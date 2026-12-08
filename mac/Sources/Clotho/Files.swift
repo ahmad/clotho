@@ -160,29 +160,24 @@ enum SSH {
     static func run(_ machine: Machine, _ command: String, input: Data? = nil) throws -> Data {
         guard let target = machine.target else { throw FileError(message: "Not a remote machine") }
         if let problem = SSHTarget.problem(target) { throw FileError(message: problem) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = options + ["--", target, command]
-        let out = Pipe(), err = Pipe(), inp = Pipe()
-        process.standardOutput = out
-        process.standardError = err
-        process.standardInput = input == nil ? FileHandle.nullDevice : inp
-        try process.run()
-        if let input {
-            inp.fileHandleForWriting.write(input)
-            try? inp.fileHandleForWriting.close()
+        return try run(executable: "/usr/bin/ssh", arguments: options + ["--", target, command], label: machine.label, input: input)
+    }
+
+    /// The same with the program named, so tests can put a stand-in where ssh goes. PipedProcess writes the
+    /// input and reads the output without anything that can raise when ssh has already exited.
+    static func run(executable: String, arguments: [String], label: String, input: Data?) throws -> Data {
+        let output = try PipedProcess.run(executable, arguments, input: input)
+        let errText = String(decoding: output.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if output.status == 255 {
+            throw FileError(message: "Can't reach \(label) over SSH. \(errText)")
         }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        let errText = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        process.waitUntilExit()
-        if process.terminationStatus == 255 {
-            throw FileError(message: "Can't reach \(machine.label) over SSH. \(errText)")
+        if output.status != 0 {
+            throw FileError(message: errText.isEmpty ? "Command failed on \(label)" : errText)
         }
-        if process.terminationStatus != 0 {
-            throw FileError(message: errText.isEmpty ? "Command failed on \(machine.label)" : errText)
+        if let failure = output.inputFailure {
+            throw FileError(message: "The command's input could not be sent to \(label): \(failure).")
         }
-        return data
+        return output.stdout
     }
 }
 

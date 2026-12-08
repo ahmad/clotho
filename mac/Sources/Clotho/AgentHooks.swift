@@ -79,7 +79,7 @@ extension AppDelegate {
                 process.standardOutput = out
                 process.standardError = FileHandle.nullDevice
                 try process.run()
-                let data = out.fileHandleForReading.readDataToEndOfFile()
+                let data = (try? out.fileHandleForReading.readToEnd()) ?? Data()
                 process.waitUntilExit()
                 return RemoteCommandResult(status: process.terminationStatus, stdout: String(decoding: data, as: UTF8.self), stderr: "")
             }.value

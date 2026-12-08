@@ -234,46 +234,15 @@ public struct SSHCommandRunner: RemoteCommandRunner {
     }
 
     public func run(_ command: String, input: Data?) throws -> RemoteCommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: sshPath)
         try SSHTarget.check(target)
-        process.arguments = options + ["--", target, command]
-        let stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-        process.standardInput = input == nil ? FileHandle.nullDevice : stdin
-        process.standardOutput = stdout
-        process.standardError = stderr
-        // Read both streams to their ends while writing, so a chatty command can't fill a pipe and stall.
-        let group = DispatchGroup()
-        let collected = Collected()
-        for (pipe, isOutput) in [(stdout, true), (stderr, false)] {
-            group.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                collected.set(data, isOutput: isOutput)
-                group.leave()
-            }
-        }
-        try process.run()
-        if let input {
-            stdin.fileHandleForWriting.write(input)
-            try? stdin.fileHandleForWriting.close()
-        }
-        process.waitUntilExit()
-        group.wait()
+        let output = try PipedProcess.run(sshPath, options + ["--", target, command], input: input)
         let text = { (data: Data) in String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
-        return RemoteCommandResult(status: process.terminationStatus, stdout: text(collected.output), stderr: text(collected.errors))
-    }
-}
-
-private final class Collected: @unchecked Sendable {
-    private let lock = NSLock()
-    private(set) var output = Data()
-    private(set) var errors = Data()
-
-    func set(_ data: Data, isOutput: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        if isOutput { output = data } else { errors = data }
+        // An ssh that failed says why itself ("Could not resolve hostname"), so its status and stderr are
+        // the answer even when the input never got there. Input lost with nothing else wrong is an error.
+        if let failure = output.inputFailure, output.status == 0 || output.inputStalled {
+            throw RemoteInstaller.Failure(message: "The command's input could not be sent to \(target): \(failure).")
+        }
+        return RemoteCommandResult(status: output.status, stdout: text(output.stdout), stderr: text(output.stderr))
     }
 }
 #endif

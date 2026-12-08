@@ -81,6 +81,13 @@ public final class ByteStream: @unchecked Sendable {
             while sent < raw.count {
                 let n = Darwin.write(writeFD, raw.baseAddress! + sent, raw.count - sent)
                 if n < 0, errno == EINTR { continue }
+                if n < 0, errno == EAGAIN {
+                    // A non-blocking descriptor that's full: wait for room instead of dropping the rest of
+                    // the frame. Closing the stream (or the other end going away) ends the wait.
+                    var waiting = pollfd(fd: writeFD, events: Int16(POLLOUT), revents: 0)
+                    _ = poll(&waiting, 1, 1000)
+                    continue
+                }
                 if n <= 0 { return }
                 sent += n
             }
@@ -214,8 +221,11 @@ public struct SSHProcessTransport: ClothodTransport {
         let errors = StderrTail()
         errors.onLine = onStderrLine
         stderr.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil } else { errors.append(data) }
+            // read(2), not availableData, which raises an exception Swift can't catch when a read fails.
+            var chunk = [UInt8](repeating: 0, count: 16 << 10)
+            let n = chunk.withUnsafeMutableBytes { read(handle.fileDescriptor, $0.baseAddress, $0.count) }
+            if n < 0, errno == EINTR || errno == EAGAIN { return }
+            if n <= 0 { handle.readabilityHandler = nil } else { errors.append(Data(chunk[..<n])) }
         }
         try process.run()
         // The stream owns duplicates, so Foundation's handles can't close them underneath it.

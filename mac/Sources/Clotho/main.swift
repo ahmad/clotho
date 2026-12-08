@@ -352,11 +352,24 @@ func log(_ message: String) {
     let url = LogFile.url
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
     if let handle = try? FileHandle(forWritingTo: url) {
-        handle.seekToEndOfFile()
-        handle.write(line.data(using: .utf8)!)
+        appendLogLine(line, to: handle)
         try? handle.close()
     } else {
         try? line.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+/// Adds `line` at the end of the log. A line that can't be written (a full disk, a handle gone bad) is
+/// dropped: the throwing calls, because the old `seekToEndOfFile()` and `write(_:)` raise an exception
+/// Swift can't catch, and logging must never end the app.
+@discardableResult
+func appendLogLine(_ line: String, to handle: FileHandle) -> Bool {
+    do {
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line.utf8))
+        return true
+    } catch {
+        return false
     }
 }
 
@@ -767,6 +780,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.appearanceChanged() } }
         }
+        // A write to a pipe or socket whose other end is gone must fail with EPIPE, never end the app.
+        // Before any machine connects, so no early write can meet the default action.
+        signal(SIGPIPE, SIG_IGN)
         let (backend, daemon) = Self.makeBackend()
         localDaemon = daemon
         addSession(MachineConnection(machine: .local, backend: backend))
@@ -777,8 +793,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         watchForWakeAndNetworkChanges()
         setUpAgentNotifications()
         installAgentsMenu()
-        // A write to a pipe or socket whose other end is gone must fail with EPIPE, never end the app.
-        signal(SIGPIPE, SIG_IGN)
         // A plain `kill` quits normally, so the dev build's cleanup runs then too.
         signal(SIGTERM, SIG_IGN)
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)

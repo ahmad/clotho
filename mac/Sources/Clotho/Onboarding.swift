@@ -124,7 +124,7 @@ enum SSHCheck {
             process.standardError = err
             process.standardInput = FileHandle.nullDevice
             do { try process.run() } catch { return .failed(.other(error.localizedDescription)) }
-            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let text = String(decoding: (try? err.fileHandleForReading.readToEnd()) ?? Data(), as: UTF8.self)
             process.waitUntilExit()
             if process.terminationStatus == 0 { return .ok }
             // Exit status other than 255 is `true` failing on the host, which means ssh itself worked.
