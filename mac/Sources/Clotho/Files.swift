@@ -165,8 +165,14 @@ enum SSH {
 
     /// The same with the program named, so tests can put a stand-in where ssh goes. PipedProcess writes the
     /// input and reads the output without anything that can raise when ssh has already exited.
-    static func run(executable: String, arguments: [String], label: String, input: Data?) throws -> Data {
-        let output = try PipedProcess.run(executable, arguments, input: input)
+    static func run(executable: String, arguments: [String], label: String, input: Data?,
+                    inputStall: TimeInterval = PipedProcess.defaultInputStall) throws -> Data {
+        let output = try PipedProcess.run(executable, arguments, input: input, inputStall: inputStall)
+        // An ssh that stopped reading was ended by PipedProcess: its status is only the signal's, so the
+        // lost input is the error (as in SSHCommandRunner.run).
+        if output.inputStalled {
+            throw FileError(message: "The command's input could not be sent to \(label): \(output.inputFailure ?? "it stopped reading").")
+        }
         let errText = String(decoding: output.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         if output.status == 255 {
             throw FileError(message: "Can't reach \(label) over SSH. \(errText)")

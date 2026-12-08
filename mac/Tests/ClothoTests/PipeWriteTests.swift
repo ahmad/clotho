@@ -25,6 +25,19 @@ final class PipeWriteTests: XCTestCase {
         }
     }
 
+    /// An ssh that stops reading its input is ended after the stall limit, and the error says the input was
+    /// lost, not "Command failed" (the status is only the signal that ended it).
+    func testSSHRunSaysTheInputWasLostWhenSSHStopsReading() throws {
+        let ssh = try stub("exec sleep 60")
+        let input = Data(repeating: 0x41, count: 1 << 20)
+        let started = Date()
+        XCTAssertThrowsError(try SSH.run(executable: ssh, arguments: [], label: "devbox", input: input, inputStall: 0.5)) { error in
+            XCTAssertTrue(error.localizedDescription.hasPrefix("The command's input could not be sent to devbox: it stopped reading after "),
+                          error.localizedDescription)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+    }
+
     func testSSHRunPassesInputAndOutput() throws {
         let ssh = try stub("wc -c | tr -d ' \\n'")
         let data = try SSH.run(executable: ssh, arguments: [], label: "devbox", input: Data(repeating: 0x41, count: 3 << 20))
