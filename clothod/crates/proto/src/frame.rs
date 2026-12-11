@@ -5,12 +5,19 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 16 << 20;
+/// Maximum decompressed VT payload allowed in a `T_SNAPSHOT_ZSTD` frame (zip-bomb cap).
+pub const MAX_SNAPSHOT_DECOMPRESSED: usize = MAX_FRAME;
+/// Maximum zstd window log accepted on decode (`2^24 = 16 MiB == MAX_FRAME`).
+const SNAPSHOT_ZSTD_WINDOW_LOG_MAX: u32 = 24;
+/// Compression level for `T_SNAPSHOT_ZSTD` frames (fast, strong ratio on VT streams).
+const SNAPSHOT_ZSTD_LEVEL: i32 = 3;
 
 pub const T_JSON: u8 = 1;
 pub const T_OUTPUT: u8 = 2;
 pub const T_INPUT: u8 = 3;
 pub const T_SNAPSHOT: u8 = 4;
 pub const T_FILE_DATA: u8 = 5;
+pub const T_SNAPSHOT_ZSTD: u8 = 6;
 
 /// FILE_DATA flag: last frame of the stream.
 pub const FILE_FIN: u8 = 1;
@@ -100,6 +107,12 @@ impl Frame {
                 let (cols, rows) = (u16_at(&body, 16)?, u16_at(&body, 18)?);
                 Frame::Snapshot { pane, seq, cols, rows, data: body[20..].to_vec() }
             }
+            T_SNAPSHOT_ZSTD => {
+                let (pane, seq) = (u64_at(&body, 0)?, u64_at(&body, 8)?);
+                let (cols, rows) = (u16_at(&body, 16)?, u16_at(&body, 18)?);
+                let data = decompress_snapshot(&body[20..], MAX_SNAPSHOT_DECOMPRESSED)?;
+                Frame::Snapshot { pane, seq, cols, rows, data }
+            }
             T_FILE_DATA => {
                 let (stream, offset) = (u64_at(&body, 0)?, u64_at(&body, 8)?);
                 let flags = *body.get(16).ok_or_else(short)?;
@@ -152,6 +165,80 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> io:
     w.write_all(&frame.encode()).await
 }
 
+/// Compress a VT snapshot payload with standard zstd framing.
+pub fn compress_snapshot(data: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::stream::encode_all(data, SNAPSHOT_ZSTD_LEVEL)
+}
+
+/// Encode a `T_SNAPSHOT_ZSTD` frame directly from pre-compressed zstd bytes.
+pub fn encode_snapshot_zstd_raw(pane: u64, seq: u64, cols: u16, rows: u16, compressed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 1 + 20 + compressed.len());
+    let len = (1 + 20 + compressed.len()) as u32;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.push(T_SNAPSHOT_ZSTD);
+    out.extend_from_slice(&pane.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&cols.to_be_bytes());
+    out.extend_from_slice(&rows.to_be_bytes());
+    out.extend_from_slice(compressed);
+    out
+}
+
+/// Compress and encode a `T_SNAPSHOT_ZSTD` frame. Refuses inputs over `MAX_SNAPSHOT_DECOMPRESSED`
+/// or compressed wire frames over `MAX_FRAME`.
+pub fn encode_snapshot_zstd(pane: u64, seq: u64, cols: u16, rows: u16, data: &[u8]) -> io::Result<Vec<u8>> {
+    if data.len() > MAX_SNAPSHOT_DECOMPRESSED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("snapshot exceeds {MAX_SNAPSHOT_DECOMPRESSED} bytes"),
+        ));
+    }
+    let compressed = compress_snapshot(data)?;
+    if 1 + 20 + compressed.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("compressed snapshot frame exceeds {MAX_FRAME} bytes"),
+        ));
+    }
+    Ok(encode_snapshot_zstd_raw(pane, seq, cols, rows, &compressed))
+}
+
+/// Decompress a `T_SNAPSHOT_ZSTD` payload with bounded streaming decode, rejecting any stream
+/// that expands past `max_bytes` (zip-bomb defense) or asks for a window larger than 16 MiB.
+pub fn decompress_snapshot(compressed: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    if compressed.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty zstd snapshot"));
+    }
+    let mut dec = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad zstd snapshot: {e}")))?;
+    dec.window_log_max(SNAPSHOT_ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd decoder init: {e}")))?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = dec
+            .read(&mut chunk)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd decode failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let need = out.len().saturating_add(n);
+        if need > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("zstd snapshot decompressed size exceeds {max_bytes} bytes"),
+            ));
+        }
+        if need > out.capacity() {
+            let want = (out.capacity().max(4096) * 2).clamp(need, max_bytes);
+            out.reserve_exact(want - out.len());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +264,54 @@ mod tests {
         }
         assert_eq!(read_frame(&mut r).await.unwrap(), Some(Frame::Unknown(99)));
         assert_eq!(read_frame(&mut r).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn snapshot_zstd_roundtrips_and_shrinks_vt_payload() {
+        let payload = "\x1bc\x1b[H\x1b[2Jhello world from clothod terminal snapshot line\r\n".repeat(400).into_bytes();
+        let encoded = encode_snapshot_zstd(42, 999_001, 120, 40, &payload).unwrap();
+        assert_eq!(encoded[4], T_SNAPSHOT_ZSTD);
+        assert!(encoded.len() < payload.len() / 5, "expected strong compression: {} vs {}", encoded.len(), payload.len());
+        let mut r = &encoded[..];
+        let decoded = read_frame(&mut r).await.unwrap().unwrap();
+        assert_eq!(decoded, Frame::Snapshot { pane: 42, seq: 999_001, cols: 120, rows: 40, data: payload });
+    }
+
+    #[tokio::test]
+    async fn snapshot_zstd_rejects_zip_bomb_past_max_frame() {
+        // 17 MiB of zeroes compresses to ~1 KiB on the wire, but expands past MAX_FRAME (16 MiB).
+        let bomb_raw = vec![0u8; MAX_FRAME + 1024];
+        let bomb_compressed = compress_snapshot(&bomb_raw).unwrap();
+        assert!(bomb_compressed.len() < 8192, "bomb should be tiny on wire: {}", bomb_compressed.len());
+        let frame_bytes = encode_snapshot_zstd_raw(7, 1, 80, 24, &bomb_compressed);
+        let mut r = &frame_bytes[..];
+        let err = read_frame(&mut r).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn snapshot_zstd_rejects_oversized_window_corrupt_truncated_and_empty() {
+        // Empty payload.
+        assert_eq!(decompress_snapshot(&[], MAX_FRAME).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Corrupt bytes.
+        assert_eq!(decompress_snapshot(b"not a zstd frame", MAX_FRAME).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Valid frame followed by trailing garbage.
+        let mut with_garbage = compress_snapshot(b"hello").unwrap();
+        with_garbage.extend_from_slice(b"junk");
+        assert_eq!(decompress_snapshot(&with_garbage, MAX_FRAME).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Truncated valid frame.
+        let valid = compress_snapshot(&vec![b'a'; 4096]).unwrap();
+        assert_eq!(decompress_snapshot(&valid[..valid.len() - 2], MAX_FRAME).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Exact boundary passes, boundary + 1 fails.
+        let exact = compress_snapshot(&vec![b'x'; 2048]).unwrap();
+        assert_eq!(decompress_snapshot(&exact, 2048).unwrap().len(), 2048);
+        assert_eq!(decompress_snapshot(&exact, 2047).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Giant window log (> 24, e.g. 27 = 128 MiB) rejected before expanding.
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(27).unwrap();
+        std::io::Write::write_all(&mut enc, b"tiny payload with huge window").unwrap();
+        let huge_window = enc.finish().unwrap();
+        assert_eq!(decompress_snapshot(&huge_window, MAX_FRAME).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

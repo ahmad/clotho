@@ -35,8 +35,6 @@ pub const EXIT_INCOMPATIBLE: i32 = 3;
 
 /// The holder's output buffer per pane (recovery replays from it).
 const RING_CAPACITY: usize = clotho_holder::RING_CAPACITY;
-/// Largest gap a reconnecting client gets as replayed output instead of a snapshot.
-const REPLAY_LIMIT: u64 = 1 << 20;
 /// Default scrollback lines in a client snapshot.
 const DEFAULT_SCROLLBACK: usize = 1000;
 /// Push a VT snapshot to the holder once this much output piled up since the last one. Must stay
@@ -102,6 +100,10 @@ pub(crate) struct Client {
     peek: Mutex<Option<PeekSub>>,
     /// Explicit client presence (`client.presence`), if reported.
     presence: Mutex<Option<ClientPresence>>,
+    /// Client opted into `T_SNAPSHOT_ZSTD` compressed snapshots in `hello.features`.
+    snapshot_zstd: AtomicBool,
+    /// Client opted into lightweight `focus.changed` / `layout.delta` events in `hello.features`.
+    sync_delta: AtomicBool,
 }
 
 /// Client foreground/idle presence state (`client.presence`, feature `presence`).
@@ -231,6 +233,19 @@ impl Client {
         self.queued.fetch_add(frame.len(), Ordering::Relaxed);
         let _ = self.tx.send(Msg::Output(frame));
     }
+}
+
+/// Encode a pane snapshot for `client`: uses `T_SNAPSHOT_ZSTD` when the client negotiated
+/// `"snapshot.zstd"` and zstd shrinks the payload within `MAX_FRAME`, otherwise `T_SNAPSHOT`.
+fn encode_snapshot_for(client: &Client, pane: u64, seq: u64, cols: u16, rows: u16, data: Vec<u8>) -> Vec<u8> {
+    if client.snapshot_zstd.load(Ordering::Relaxed) && data.len() <= clotho_proto::frame::MAX_SNAPSHOT_DECOMPRESSED {
+        if let Ok(compressed) = clotho_proto::frame::compress_snapshot(&data) {
+            if compressed.len() < data.len() && 1 + 20 + compressed.len() <= clotho_proto::frame::MAX_FRAME {
+                return clotho_proto::frame::encode_snapshot_zstd_raw(pane, seq, cols, rows, &compressed);
+            }
+        }
+    }
+    Frame::Snapshot { pane, seq, cols, rows, data }.encode()
 }
 
 /// Frames for the holder, with the bytes queued but not yet written (`debug.stats`).
@@ -1108,7 +1123,7 @@ impl Pane {
         self.last_input_at.is_some_and(|at| at.elapsed() < presence()) && self.last_input_client.is_some_and(|c| self.subs.contains_key(&c))
     }
 
-    fn new(info: &PaneInfo, scrollback: usize, own_scrollback: bool) -> Pane {
+    fn new(info: &PaneInfo, scrollback: usize, own_scrollback: bool, replay_limit: usize) -> Pane {
         Pane {
             id: info.pane,
             agent: None,
@@ -1123,9 +1138,9 @@ impl Pane {
             peek_seq: info.seq_start,
             peek_resized: false,
             ring: {
-                // Only for replays to clients, which are capped at REPLAY_LIMIT (the holder
-                // keeps the longer buffer for recovery).
-                let mut r = Ring::new(REPLAY_LIMIT as usize);
+                // Only for replays to clients, which are capped at `replay_limit` (the holder
+                // keeps the 4 MiB buffer for recovery).
+                let mut r = Ring::new(replay_limit);
                 r.reset(info.seq_start);
                 r
             },
@@ -1215,6 +1230,11 @@ pub struct Daemon {
     build: String,
     /// The holder's welcome: pid, version, protocol, exe (reported in `hello`).
     holder_info: Value,
+    holder_pid: u32,
+    started_at: Instant,
+    /// Largest gap a reconnecting client receives as `replay` instead of `snapshot`
+    /// (`limits.replay_limit_bytes` in `config.toml`, default 2 MiB, capped at 4 MiB).
+    replay_limit: usize,
     holder: HolderTx,
     model: Mutex<Model>,
     rev: AtomicU64,
@@ -1660,7 +1680,7 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         let _ = hwr.shutdown().await;
     });
 
-    let (instance, state, holder_info) = match Some(first) {
+    let (instance, state, holder_info, holder_pid) = match Some(first) {
         Some(Frame::Json(v)) => match serde_json::from_value::<FromHolder>(v)? {
             FromHolder::Welcome { instance, state, pid, protocol, version, exe, build, upgrade_formats, namespace } => {
                 // Outdated: not this build. Legacy holders (no in-place upgrade) stay so until
@@ -1685,7 +1705,7 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
                 if let Some(ns) = platform::launchd_namespace() {
                     eprintln!("clothod: launchd namespace: serve {ns}, holder {}", namespace.as_deref().unwrap_or("unknown"));
                 }
-                (instance, state, info)
+                (instance, state, info, pid)
             }
             other => bail!("expected welcome from holder, got {other:?}"),
         },
@@ -1693,6 +1713,7 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
     };
 
     let scrollback = crate::config::scrollback_lines();
+    let replay_limit = crate::config::replay_limit_bytes();
     let min_turn_secs = crate::config::min_turn_secs();
     let min_turn_ms = env_ms("CLOTHOD_TEST_MIN_TURN_MS").map(|d| d.as_millis() as u64).unwrap_or(min_turn_secs * 1000);
     let stall_timeout_secs = crate::config::stall_timeout_secs();
@@ -1708,6 +1729,9 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         instance,
         build: own_build.clone(),
         holder_info,
+        holder_pid,
+        started_at: Instant::now(),
+        replay_limit,
         holder: htx,
         model: Mutex::new(Model::default()),
         rev: AtomicU64::new(1),
@@ -2038,8 +2062,7 @@ impl Daemon {
         }
     }
 
-    fn state_json(&self) -> Value {
-        let model = self.model.lock().unwrap();
+    fn state_json_locked(&self, model: &Model, rev: u64) -> Value {
         let panes: Vec<Value> = model
             .panes()
             .iter()
@@ -2047,18 +2070,107 @@ impl Daemon {
             .map(|p| p.lock().unwrap().json())
             .collect();
         json!({
-            "rev": self.rev.load(Ordering::SeqCst),
+            "rev": rev,
             "focus": model.focus,
             "workspaces": model.workspaces,
             "panes": panes,
         })
     }
 
-    /// Model changed: tell event subscribers and persist.
+    fn state_json(&self) -> Value {
+        let model = self.model.lock().unwrap();
+        self.state_json_locked(&model, self.rev.load(Ordering::SeqCst))
+    }
+
+    /// Model changed: bump `rev` and enqueue full `state` under `self.model` lock so `state`,
+    /// `focus.changed`, and `layout.delta` are strictly serialized in monotonic `rev` order.
     fn model_changed(&self) {
-        self.next_rev();
-        self.broadcast("state", self.state_json());
+        {
+            let model = self.model.lock().unwrap();
+            let rev = self.next_rev();
+            let frame = Frame::Json(json!({"event": "state", "data": self.state_json_locked(&model, rev)})).encode();
+            for c in self.event_clients() {
+                c.control(frame.clone());
+            }
+        }
         self.persist();
+    }
+
+    /// Enqueue a `focus.changed` delta (for `sync.delta` clients) or full `state` (for legacy
+    /// clients) while the caller holds `self.model` lock. Caller must drop the lock and then
+    /// call `self.persist()`.
+    fn enqueue_focus_changed_locked(&self, model: &Model) {
+        let rev = self.next_rev();
+        let clients = self.event_clients();
+        let mut delta_frame: Option<Vec<u8>> = None;
+        let mut state_frame: Option<Vec<u8>> = None;
+        for c in clients {
+            if c.sync_delta.load(Ordering::Relaxed) {
+                let f = delta_frame.get_or_insert_with(|| {
+                    Frame::Json(json!({
+                        "event": "focus.changed",
+                        "data": {
+                            "rev": rev,
+                            "workspace": model.focus.workspace,
+                            "tab": model.focus.tab,
+                            "pane": model.focus.pane,
+                        }
+                    }))
+                    .encode()
+                });
+                c.control(f.clone());
+            } else {
+                let f = state_frame.get_or_insert_with(|| {
+                    Frame::Json(json!({"event": "state", "data": self.state_json_locked(model, rev)})).encode()
+                });
+                c.control(f.clone());
+            }
+        }
+    }
+
+    /// Enqueue a `layout.delta` (for `sync.delta` clients) or full `state` (for legacy clients)
+    /// while the caller holds `self.model` lock. Caller must drop the lock and then call
+    /// `self.persist()`.
+    fn enqueue_layout_changed_locked(&self, model: &Model, workspace: u64, tab: u64, layout: &crate::model::Node) {
+        let rev = self.next_rev();
+        let clients = self.event_clients();
+        let mut delta_frame: Option<Vec<u8>> = None;
+        let mut state_frame: Option<Vec<u8>> = None;
+        for c in clients {
+            if c.sync_delta.load(Ordering::Relaxed) {
+                let f = delta_frame.get_or_insert_with(|| {
+                    Frame::Json(json!({
+                        "event": "layout.delta",
+                        "data": {
+                            "rev": rev,
+                            "workspace": workspace,
+                            "tab": tab,
+                            "layout": layout,
+                        }
+                    }))
+                    .encode()
+                });
+                c.control(f.clone());
+            } else {
+                let f = state_frame.get_or_insert_with(|| {
+                    Frame::Json(json!({"event": "state", "data": self.state_json_locked(model, rev)})).encode()
+                });
+                c.control(f.clone());
+            }
+        }
+    }
+
+    /// Drop closed/exited pane ids from every client's `client.presence.focused_panes`.
+    fn prune_client_presence_panes(&self, panes: &[u64]) {
+        if panes.is_empty() {
+            return;
+        }
+        let clients = self.clients.lock().unwrap();
+        for c in clients.values() {
+            if let Some(cp) = c.presence.lock().unwrap().as_mut() {
+                cp.focused_panes.retain(|id| !panes.contains(id));
+            }
+        }
     }
 
     /// Store the model (and pane titles/cwds) in the holder.
@@ -2591,7 +2703,7 @@ impl Daemon {
                     Some(&(n, true)) => (n, true),
                     _ => (self.scrollback.load(Ordering::Relaxed), false),
                 };
-                let mut p = Pane::new(&info, scrollback, own);
+                let mut p = Pane::new(&info, scrollback, own, self.replay_limit);
                 let start = info.seq_start;
                 let initial = info.resizes.iter().filter(|r| r.0 <= start).last().copied();
                 if let Some((_, c, r)) = initial {
@@ -2604,7 +2716,7 @@ impl Daemon {
             FromHolder::Spawned { id, pane } => {
                 let waiter = self.spawns.lock().unwrap().remove(&id);
                 let own = waiter.as_ref().and_then(|w| w.1);
-                let mut p = Pane::new(&pane, own.unwrap_or_else(|| self.scrollback.load(Ordering::Relaxed)), own.is_some());
+                let mut p = Pane::new(&pane, own.unwrap_or_else(|| self.scrollback.load(Ordering::Relaxed)), own.is_some(), self.replay_limit);
                 // Its applications may ask for colors before anyone types in it.
                 self.refresh_palette(&mut p);
                 self.panes.lock().unwrap().insert(pane.pane, Arc::new(Mutex::new(p)));
@@ -3089,6 +3201,7 @@ impl Daemon {
             resolved
         };
         self.panes.lock().unwrap().remove(&pane);
+        self.prune_client_presence_panes(&[pane]);
         self.turns.remove_pane(pane);
         if let Some(w) = &self.layout {
             w.st.lock().unwrap().last_exit = Some(Instant::now());
@@ -3138,8 +3251,7 @@ impl Daemon {
                             _ => {}
                         }
                     }
-                    let frame = Frame::Snapshot { pane: p.id, seq: p.vt_seq, cols: p.vt.cols(), rows: p.vt.rows(), data };
-                    s.client.output(frame.encode());
+                    s.client.output(encode_snapshot_for(&s.client, p.id, p.vt_seq, p.vt.cols(), p.vt.rows(), data));
                 }
             }
             for (selection, text) in clips {
@@ -5157,6 +5269,8 @@ impl Daemon {
             colors: Mutex::new(None),
             peek: Mutex::new(None),
             presence: Mutex::new(None),
+            snapshot_zstd: AtomicBool::new(false),
+            sync_delta: AtomicBool::new(false),
         });
         self.clients.lock().unwrap().insert(id, client.clone());
 
@@ -5340,13 +5454,28 @@ impl Daemon {
                 if let Some(c) = p.get("colors") {
                     self.set_client_colors(client, Some(c))?;
                 }
+                if let Some(fv) = p.get("features").filter(|v| !v.is_null()) {
+                    let arr = fv.as_array().ok_or_else(|| err("bad_request", "features must be an array of strings"))?;
+                    let mut snap_zstd = false;
+                    let mut sync_delta = false;
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| err("bad_request", "features must be an array of strings"))?;
+                        match s {
+                            "snapshot.zstd" => snap_zstd = true,
+                            "sync.delta" => sync_delta = true,
+                            _ => {}
+                        }
+                    }
+                    client.snapshot_zstd.store(snap_zstd, Ordering::Relaxed);
+                    client.sync_delta.store(sync_delta, Ordering::Relaxed);
+                }
                 Ok(json!({
                     "protocol": proto,
                     "protocol_min": PROTOCOL_MIN,
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -5390,6 +5519,7 @@ impl Daemon {
                 }
                 Ok(v)
             }
+            "daemon.health" => Ok(self.health_json()),
             m if m.starts_with("fs.") => crate::fs::request(&self.fs_ctx(), client, m, p).await.map_err(|e| err(e.code, e.message)),
             m if m.starts_with("push.") => self.push.request(m, p).await.map_err(|e| err(e.code, e.message)),
             "agent.report" => self.agent_report_fast(p),
@@ -5631,16 +5761,69 @@ impl Daemon {
             "split.set_ratio" => {
                 let split = param_u64(p, "split")?;
                 let ratio = p.get("ratio").and_then(Value::as_f64).ok_or_else(|| err("bad_request", "missing ratio"))?;
-                if !self.model.lock().unwrap().set_ratio(split, ratio) {
-                    return Err(err("not_found", format!("no split {split}")));
+                {
+                    let mut m = self.model.lock().unwrap();
+                    let Some((ws, tab, layout)) = m.set_ratio_located(split, ratio) else {
+                        return Err(err("not_found", format!("no split {split}")));
+                    };
+                    self.enqueue_layout_changed_locked(&m, ws, tab, &layout);
                 }
-                self.model_changed();
+                self.persist();
                 Ok(json!({}))
             }
             "focus" => {
-                let ok = {
+                let client_only = match p.get("client_only") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or_else(|| err("bad_request", "client_only must be a boolean"))?,
+                };
+                if client_only {
+                    let resolved = {
+                        let m = self.model.lock().unwrap();
+                        if let Some(pane) = p.get("pane").and_then(Value::as_u64) {
+                            m.resolve_focus_pane(pane)
+                        } else if let Some(tab) = p.get("tab").and_then(Value::as_u64) {
+                            m.resolve_focus_tab(tab)
+                        } else if let Some(ws) = p.get("workspace").and_then(Value::as_u64) {
+                            m.resolve_focus_workspace(ws)
+                        } else {
+                            return Err(err("bad_request", "focus needs pane, tab or workspace"));
+                        }
+                    };
+                    let Some(focus) = resolved else {
+                        return Err(err("not_found", "no such pane, tab or workspace"));
+                    };
+                    let newly_focused = {
+                        let mut cur = client.presence.lock().unwrap();
+                        let prev_focused = cur
+                            .as_ref()
+                            .filter(|cp| cp.state == PresenceState::Focused)
+                            .map(|cp| cp.focused_panes.clone())
+                            .unwrap_or_default();
+                        let state = cur.as_ref().map(|cp| cp.state).unwrap_or(PresenceState::Focused);
+                        let next_panes: Vec<u64> = focus.pane.into_iter().collect();
+                        *cur = Some(ClientPresence {
+                            state,
+                            focused_panes: next_panes.clone(),
+                            updated_at: Instant::now(),
+                        });
+                        if state == PresenceState::Focused {
+                            focus.pane.filter(|pane| !prev_focused.contains(pane))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pane) = newly_focused {
+                        self.push.seen(pane);
+                    }
+                    return Ok(json!({
+                        "workspace": focus.workspace,
+                        "tab": focus.tab,
+                        "pane": focus.pane,
+                    }));
+                }
+                {
                     let mut m = self.model.lock().unwrap();
-                    if let Some(pane) = p.get("pane").and_then(Value::as_u64) {
+                    let ok = if let Some(pane) = p.get("pane").and_then(Value::as_u64) {
                         m.focus_pane(pane)
                     } else if let Some(tab) = p.get("tab").and_then(Value::as_u64) {
                         m.focus_tab(tab)
@@ -5648,12 +5831,13 @@ impl Daemon {
                         m.focus_workspace(ws)
                     } else {
                         return Err(err("bad_request", "focus needs pane, tab or workspace"));
+                    };
+                    if !ok {
+                        return Err(err("not_found", "no such pane, tab or workspace"));
                     }
-                };
-                if !ok {
-                    return Err(err("not_found", "no such pane, tab or workspace"));
+                    self.enqueue_focus_changed_locked(&m);
                 }
-                self.model_changed();
+                self.persist();
                 Ok(json!({}))
             }
             "pane.unsubscribe" => {
@@ -6262,7 +6446,7 @@ impl Daemon {
         let mode = match have {
             _ if defer => "snapshot",
             Some(h) if h == end => "live",
-            Some(h) if h >= pp.ring.start() && h < end && end - h <= REPLAY_LIMIT => "replay",
+            Some(h) if h >= pp.ring.start() && h < end && end - h <= self.replay_limit as u64 => "replay",
             _ => "snapshot",
         };
         let from = if mode == "replay" { have.unwrap() } else { end };
@@ -6278,7 +6462,7 @@ impl Daemon {
             "snapshot" if defer => self.watch_lagging(pane, client.id),
             "snapshot" => {
                 let data = self.snapshot(pp, Some(scrollback));
-                client.output(Frame::Snapshot { pane, seq: end, cols: pp.vt.cols(), rows: pp.vt.rows(), data }.encode());
+                client.output(encode_snapshot_for(client, pane, end, pp.vt.cols(), pp.vt.rows(), data));
             }
             _ => {}
         }
@@ -6309,6 +6493,7 @@ impl Daemon {
 
     /// SIGHUP the panes; SIGKILL whatever is still there 3 s later.
     fn hang_up(&self, panes: &[u64]) {
+        self.prune_client_presence_panes(panes);
         for &pane in panes {
             // Closed: no push for it from here on, also while its process takes time to end.
             if let Some(pp) = self.pane(pane) {
@@ -6350,6 +6535,30 @@ impl Daemon {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Privacy-safe health telemetry for Mac/iOS machine indicators (`daemon.health`, feature
+    /// `daemon.health`): zero filesystem paths, hostnames, or device secrets.
+    fn health_json(&self) -> Value {
+        let panes = self.panes.lock().unwrap().len();
+        let clients = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| c.real.load(Ordering::Relaxed))
+            .count();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_id": self.build,
+            "uptime_secs": self.started_at.elapsed().as_secs(),
+            "panes": panes,
+            "clients": clients,
+            "serve_rss_bytes": platform::process_rss_bytes(std::process::id()),
+            "holder_rss_bytes": platform::process_rss_bytes(self.holder_pid),
+            "push_devices": self.push.device_count(),
+            "rewrite_health": self.summary.sanitized_health_json(),
+        })
     }
 
     /// Queue and buffer sizes, for finding where memory goes (the soak logs these).

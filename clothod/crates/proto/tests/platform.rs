@@ -148,3 +148,11 @@ fn the_waiting_processes_are_no_peers() {
     kill_group(l);
     leader.wait().unwrap();
 }
+
+#[test]
+fn process_rss_bytes_reports_self_rss() {
+    let rss = process_rss_bytes(std::process::id()).expect("self RSS available");
+    assert!(rss > 0, "expected positive RSS bytes, got {rss}");
+    assert_eq!(process_rss_bytes(0), None);
+    assert_eq!(process_rss_bytes(u32::MAX), None);
+}

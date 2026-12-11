@@ -802,6 +802,11 @@ impl Push {
         Arc::new(Push { path, inner: Mutex::new(Inner { regs, activities, ..Default::default() }), held: AtomicUsize::new(0), batched: AtomicUsize::new(0), hold_changed: std::sync::OnceLock::new() })
     }
 
+    /// Number of registered push devices (privacy-safe count for `daemon.health`).
+    pub fn device_count(&self) -> usize {
+        self.inner.lock().unwrap().regs.len()
+    }
+
     fn activities_path(path: &Path) -> PathBuf {
         path.with_file_name("push-activities.json")
     }

@@ -49,6 +49,7 @@ has its own limit, below that (see [Subscribing](#subscribing)).
 | 3    | INPUT    | `u64 pane`, then raw bytes to write to the PTY                       | client → daemon |
 | 4    | SNAPSHOT | `u64 pane`, `u64 seq`, `u16 cols`, `u16 rows`, then VT bytes         | daemon → client |
 | 5    | FILE_DATA | `u64 stream`, `u64 offset`, `u8 flags`, then file bytes (see [Files](#files)) | both |
+| 6    | SNAPSHOT_ZSTD | `u64 pane`, `u64 seq`, `u16 cols`, `u16 rows`, then zstd-compressed VT bytes (`<= 16 MiB` decompressed; feature `snapshot.zstd`) | daemon → client |
 
 All integers are big-endian. Receivers ignore frame types they don't know, which leaves room to
 add types later.
@@ -95,7 +96,7 @@ order is what the guarantees in [Pane data](#pane-data) rely on.
 The first request on a connection must be `hello`. Any other request gets `handshake_required`.
 
 ```json
-→ {"id": 1, "method": "hello", "params": {"protocol": 1, "client": "clotho-mac/0.1"}}
+→ {"id": 1, "method": "hello", "params": {"protocol": 1, "client": "clotho-mac/0.1", "features": ["snapshot.zstd", "sync.delta"]}}
 ← {"id": 1, "result": {
      "protocol": 1, "protocol_min": 1, "protocol_max": 1,
      "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push",
@@ -104,7 +105,9 @@ The first request on a connection must be `hello`. Any other request gets `hands
                   "restore", "move", "git", "pane.move", "pane.focus",
                   "summary", "alerts", "git.changes", "worktree", "peek",
                   "agent.osc", "pane.progress", "agent.kinds", "git.changes.token",
-                  "presence", "alerts.v2", "agent.rich", "hooks"],
+                  "presence", "alerts.v2", "agent.rich", "hooks",
+                  "agent.turns", "pane.commands", "git.v2", "search.all",
+                  "snapshot.zstd", "sync.delta", "daemon.health"],
      "daemon": "clothod", "version": "0.1.0",
      "instance": "7f3a9c2e5b104d8a",
      "pid": 4242,
@@ -174,6 +177,16 @@ The first request on a connection must be `hello`. Any other request gets `hands
   and long non-agent command auto-alerts, see [Shell commands (OSC 133)](#shell-commands-osc-133)),
   `git.v2` (`git.commits`, `worktree.list`, `worktree.remove`), and `search.all` (`pane.search_all`
   across all panes within a 200 ms budget, plus 12-line `peek.subscribe`).
+  Since Phase 3: `snapshot.zstd` (optional zstd-compressed `SNAPSHOT_ZSTD` type `6` frames,
+  opt-in via client `hello.features`, bounded streaming decompression `<= 16 MiB`, plus 2 MiB
+  default replay configurable via `limits.replay_limit_bytes` in `config.toml`), `sync.delta`
+  (opt-in lightweight `focus.changed` and `layout.delta` events via client `hello.features`, plus
+  decoupled per-client focus via `client.presence` / `focus {client_only: true}`), and
+  `daemon.health` (privacy-safe `daemon.health` telemetry RPC).
+  Clients opt into wire-format extensions by passing an optional `"features": [...]` string array
+  in their `hello` request params (currently `"snapshot.zstd"` and `"sync.delta"`); older clients
+  that omit `hello.features` always receive uncompressed `SNAPSHOT` frames and full `state`
+  events.
   Builds share version numbers, so check
   `features` rather than `version`, and treat a missing list as none of them.
 - `protocol` is an integer. The daemon accepts protocol versions in `[protocol_min,
@@ -843,7 +856,7 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 
 | method | params | result |
 |---|---|---|
-| `hello` | `protocol`, `client` | see Handshake |
+| `hello` | `protocol`, `client`, `features?` (`[string]`), `colors?` | see Handshake |
 | `ping` | – | `{}`: cheap liveness check for client heartbeats |
 | `state.get` | – | model (above) |
 | `events.subscribe` | – | `{}`, then the daemon sends a `state` event right away and events after that |
@@ -860,8 +873,8 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `tab.join` | `tab`, `to_pane`, `direction?`, `ratio?`, `focus?` | `{"workspace", "tab", "split"}`: moves all of the tab's panes, its split as it is, beside `to_pane`; the tab closes. See [Moving panes](#moving-panes) |
 | `pane.split` | `pane`, `direction` (`right`, `down`, `left`, `up`), `ratio?` (default 0.5), spawn options | `{"pane", "split"}` |
 | `pane.close` | `pane` | `{}`: sends SIGHUP to the pane's process group and removes the pane from the layout |
-| `split.set_ratio` | `split`, `ratio` | `{}` |
-| `focus` | `pane` (or `tab` or `workspace`) | `{}` |
+| `split.set_ratio` | `split`, `ratio` | `{}` (emits `layout.delta` to `sync.delta` clients, `state` to others) |
+| `focus` | `pane` (or `tab` or `workspace`), `client_only?` (bool, default false) | `{}` when shared (emits `focus.changed` to `sync.delta` clients, `state` to others); with `client_only: true`, updates only this client's per-client focus without touching shared `Model.focus` or notifying other clients and returns `{"workspace", "tab", "pane"}` |
 | `pane.subscribe` | `pane`, `have_seq?`, `scrollback?`, `viewport?` | see Pane data |
 | `pane.unsubscribe` | `pane` | `{}` |
 | `pane.viewport` | `pane`, `cols`, `rows` | `{}` (see Resize) |
@@ -895,6 +908,7 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `service.status` | – | the service object; see [Start at login](#start-at-login) |
 | `service.install` | – | the service object, after the login unit is written and registered |
 | `service.uninstall` | – | the service object, after the login unit is removed (the daemon keeps running) |
+| `daemon.health` | – | `{"version", "build_id", "uptime_secs", "panes", "clients", "serve_rss_bytes", "holder_rss_bytes", "push_devices", "rewrite_health": {"state", "at"}}`: privacy-safe machine health telemetry with zero paths, hostnames, CLI stderr/reasons, or device secrets (feature `daemon.health`) |
 | `daemon.stop` | – | `{}`, then the logic process exits; shells keep running in the holder |
 | `daemon.shutdown` | `forget?` (bool) | `{}`, then all panes are hung up and the holder and daemon exit. The saved layout stays, so the next start restores it; with `forget: true` it is deleted (see [Restore after restart](#restore-after-restart)) |
 
@@ -986,7 +1000,9 @@ it:
 
 | event | data | when |
 |---|---|---|
-| `state` | full model | right after `events.subscribe`, and after any structural change (workspace/tab/pane created or closed, layout or ratio changed, rename, focus) |
+| `state` | full model | right after `events.subscribe`, after any structural change (workspace/tab/pane created or closed, move/join, rename), and on focus/ratio changes for clients that did not opt into `sync.delta` |
+| `focus.changed` | `{"rev", "workspace", "tab", "pane"}` | shared `focus` changed (only to clients that opted into `"sync.delta"` in `hello.features`; others receive `state`) |
+| `layout.delta` | `{"rev", "workspace", "tab", "layout"}` | a split's ratio changed via `split.set_ratio` (only to clients that opted into `"sync.delta"` in `hello.features`; others receive `state`) |
 | `pane` | one pane object, plus `"rev"` | a pane's fields changed (title, cwd, size, exit) |
 | `bell` | `{"pane"}` | BEL from the pane |
 | `agent` | `{"pane", "agent": <agent or null>, "from": <previous state or null>}` | an agent appeared, changed `state`, rose `attention`, promoted the next queued permission request, or went away (`agent: null`); see [Agents](#agents) |
@@ -1000,16 +1016,26 @@ it:
 | `hooks` | `{"results": [...], "agents": [...]}` (the `hooks.install`/`uninstall` reply object) | a client installed or uninstalled agent hooks (`hooks.install`/`hooks.uninstall`); see [Hooks RPC](#hooks-rpc) |
 | `peek` | `{"pane", "lines": [..]}` | the last lines of a pane changed; only to connections with a peek subscription; see [Peek](#peek) |
 
-`state`, `pane`, `bell`, `agent`, `agent.resolved`, `agent.turn`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,
+`state`, `focus.changed`, `layout.delta`, `pane`, `bell`, `agent`, `agent.resolved`, `agent.turn`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,
 `pane.resync` and `pane.clipboard` are part of a pane's data stream: they go to every subscriber of that pane,
 whether or not it subscribed to events, in order with that pane's OUTPUT and SNAPSHOT frames.
 
-Focus changes, whether they come from this client or another one, arrive as a `state` event with
-the new `focus`. That is the only way they are delivered.
+For clients without `"sync.delta"`, focus and split-ratio changes arrive as a full `state` event.
+For clients that opt into `"sync.delta"` in `hello.features`, `focus` arrives as `focus.changed`
+(apply by setting `model.focus`, setting `workspace.active_tab = tab` when both are non-null,
+setting `tab.active_pane = pane` when both are non-null, and updating `rev`), and `split.set_ratio`
+arrives as `layout.delta` (replace that tab's `layout` and update `rev`). Structural changes
+(create, close, rename, move, join, pane exit) always emit full `state` to all clients.
 
-A client keeps its model current by replacing everything on `state` and replacing one pane on
-`pane`. If `rev` jumps by more than one between events the client saw, it missed nothing that
-matters: a later `state` covers structure, and `pane` events always carry the whole pane.
+Per-client browsing (`client.presence` `focused_panes` or `focus {client_only: true}`) is
+decoupled from shared `Model.focus`: a mobile client inspecting another pane never mutates shared
+`Model.focus` or hijacks desktop focus, and closed panes are automatically pruned from
+`focused_panes`.
+
+A client keeps its model current by replacing everything on `state`, applying `focus.changed` /
+`layout.delta` (when negotiated), and replacing one pane on `pane`. If `rev` jumps by more than one
+between events the client saw, it missed nothing that matters: a later `state` covers structure,
+and `pane` events always carry the whole pane.
 
 ### Peek
 
@@ -2202,10 +2228,15 @@ The daemon picks one of three modes, and the reply always comes before the pane'
 - `live`: `have_seq` equals the pane's current seq. No catch-up is needed and live OUTPUT
   follows.
 - `replay`: the daemon still buffers everything after `have_seq`, and the gap is at most
-  1 MiB. OUTPUT frames starting at `have_seq` follow, then live output.
+  `limits.replay_limit_bytes` (default **2 MiB**, configurable in `config.toml` under `[limits]`,
+  `0..=4 MiB` capped at the 4 MiB holder ring). OUTPUT frames starting at `have_seq` follow, then
+  live output.
 - `snapshot`: there is no `have_seq`, the bytes are no longer buffered, the gap is larger, or
-  `have_seq` is in the future (stale cache). One SNAPSHOT frame at the current seq follows, then
-  live OUTPUT from that seq.
+  `have_seq` is in the future (stale cache). One SNAPSHOT (type `4`) — or `SNAPSHOT_ZSTD` (type
+  `6`) when the client opted into `"snapshot.zstd"` in `hello.features` and zstd compression
+  shrinks the payload — follows at the current seq, then live OUTPUT from that seq. Clients
+  advertising `"snapshot.zstd"` must accept both types `4` and `6` and enforce bounded streaming
+  decompression `<= 16 MiB` (`MAX_FRAME`, window log `<= 24`).
 
 `seq` in the reply is where the stream continues from, and `cols`/`rows` is the pane's current
 size. The default `scrollback` is 1000 lines of history in a snapshot (0 means none, and the cap is
@@ -2744,3 +2775,25 @@ All additions are additive under protocol v1 and gated by `hello.features`:
   panes on a machine within a 200 ms wall-clock budget (returning `truncated: bool`).
 - **12-line Peek:** `peek.subscribe` accepts `lines` from `1..=12` (still defaulting to `2` when
   omitted for backwards compatibility).
+
+### What changes for clients in Phase 3 (`snapshot.zstd`, `sync.delta`, `daemon.health`)
+
+All additions are additive under protocol v1 and gated by `hello.features`:
+
+- **`snapshot.zstd`:** Clients opting into `"snapshot.zstd"` in their `hello` `features` receive
+  zstd-compressed `SNAPSHOT_ZSTD` (frame type `6`, same 20-byte header as `SNAPSHOT` followed by a
+  standard RFC 8878 zstd stream) whenever compression shrinks the snapshot (both on `pane.subscribe`
+  and lagging resync). Clients must still accept uncompressed `SNAPSHOT` (type `4`) and enforce
+  bounded streaming decompression `<= 16 MiB` (window log `<= 24`). Default reconnect replay gap
+  increases from `1 MiB` to `2 MiB` (configurable via `limits.replay_limit_bytes` in `config.toml`,
+  capped at the `4 MiB` holder ring).
+- **`sync.delta`:** Clients opting into `"sync.delta"` in their `hello` `features` receive
+  `focus.changed {rev, workspace, tab, pane}` on `focus` and
+  `layout.delta {rev, workspace, tab, layout}` on `split.set_ratio` instead of full `state` events.
+  Structural changes still emit full `state`; non-`sync.delta` clients are unchanged. Per-client
+  active panes (`client.presence` `focused_panes` and `focus {client_only: true}`) stay decoupled
+  from shared `Model.focus` so mobile browsing never hijacks desktop focus.
+- **`daemon.health`:** Privacy-safe health RPC returning
+  `{version, build_id, uptime_secs, panes, clients, serve_rss_bytes, holder_rss_bytes, push_devices, rewrite_health: {state, at}}`
+  (omitting raw rewrite `reason` by design) with zero filesystem paths, hostnames, CLI stderr, or
+  device secrets.

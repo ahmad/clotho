@@ -367,7 +367,19 @@ impl Model {
     }
 
     pub fn set_ratio(&mut self, split: u64, ratio: f64) -> bool {
-        self.workspaces.iter_mut().flat_map(|w| w.tabs.iter_mut()).any(|t| t.layout.set_ratio(split, ratio))
+        self.set_ratio_located(split, ratio).is_some()
+    }
+
+    /// Update a split's ratio and return `(workspace_id, tab_id, new_tab_layout)` for `layout.delta`.
+    pub fn set_ratio_located(&mut self, split: u64, ratio: f64) -> Option<(u64, u64, Node)> {
+        for w in &mut self.workspaces {
+            for t in &mut w.tabs {
+                if t.layout.set_ratio(split, ratio) {
+                    return Some((w.id, t.id, t.layout.clone()));
+                }
+            }
+        }
+        None
     }
 
     // The apps mirror focus_pane, focus_tab, focus_workspace and fix_focus's fallbacks
@@ -399,14 +411,33 @@ impl Model {
     }
 
     pub fn focus_workspace(&mut self, ws: u64) -> bool {
-        let Some(w) = self.workspace(ws) else { return false };
+        let Some(focus) = self.resolve_focus_workspace(ws) else { return false };
+        self.focus = focus;
+        true
+    }
+
+    /// Read-only focus resolvers (used by per-client focus without mutating shared `Model.focus`).
+    pub fn resolve_focus_pane(&self, pane: u64) -> Option<Focus> {
+        let (ws, tab) = self.locate(pane)?;
+        Some(Focus { workspace: Some(ws), tab: Some(tab), pane: Some(pane) })
+    }
+
+    pub fn resolve_focus_tab(&self, tab: u64) -> Option<Focus> {
+        let (ws, pane) = self
+            .workspaces
+            .iter()
+            .find_map(|w| w.tabs.iter().find(|t| t.id == tab).map(|t| (w.id, t.active_pane)))?;
+        Some(Focus { workspace: Some(ws), tab: Some(tab), pane: Some(pane) })
+    }
+
+    pub fn resolve_focus_workspace(&self, ws: u64) -> Option<Focus> {
+        let w = self.workspace(ws)?;
         let tab = w
             .active_tab
             .and_then(|id| w.tabs.iter().find(|t| t.id == id))
             .or(w.tabs.first())
             .map(|t| (t.id, t.active_pane));
-        self.focus = Focus { workspace: Some(ws), tab: tab.map(|t| t.0), pane: tab.map(|t| t.1) };
-        true
+        Some(Focus { workspace: Some(ws), tab: tab.map(|t| t.0), pane: tab.map(|t| t.1) })
     }
 
     /// Put workspace `ws` at `index` (counted after taking it out; past the end means last).

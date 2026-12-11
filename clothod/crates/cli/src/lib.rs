@@ -38,14 +38,36 @@ pub fn socket_path(dir: &Path) -> PathBuf {
 
 impl Client {
     pub async fn connect(dir: &Path) -> Result<Client> {
+        Self::connect_with(
+            dir,
+            json!({"protocol": clotho_proto::PROTOCOL, "client": concat!("clotho-cli/", env!("CARGO_PKG_VERSION"))}),
+        )
+        .await
+    }
+
+    pub async fn connect_with(dir: &Path, hello_params: Value) -> Result<Client> {
         platform::check_socket_path(&socket_path(dir)).map_err(anyhow::Error::msg)?;
         let stream = UnixStream::connect(socket_path(dir)).await.with_context(|| format!("connecting to clothod in {}", dir.display()))?;
         let (rd, wr) = stream.into_split();
-        Client::over(rd, wr).await
+        Client::over_with(rd, wr, hello_params).await
     }
 
     /// Speak the protocol over any byte stream (a Unix socket, or an SSH bridge's stdio).
-    pub async fn over<R, W>(mut rd: R, mut wr: W) -> Result<Client>
+    pub async fn over<R, W>(rd: R, wr: W) -> Result<Client>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::over_with(
+            rd,
+            wr,
+            json!({"protocol": clotho_proto::PROTOCOL, "client": concat!("clotho-cli/", env!("CARGO_PKG_VERSION"))}),
+        )
+        .await
+    }
+
+    /// Speak the protocol over any byte stream with explicit `hello` params.
+    pub async fn over_with<R, W>(mut rd: R, mut wr: W, hello_params: Value) -> Result<Client>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -84,9 +106,7 @@ impl Client {
         });
         let tasks = vec![reader.abort_handle(), writer.abort_handle()];
         let mut c = Client { out, pending, closed, tasks, next_id: AtomicU64::new(1), incoming, hello: Value::Null };
-        c.hello = c
-            .request("hello", json!({"protocol": clotho_proto::PROTOCOL, "client": concat!("clotho-cli/", env!("CARGO_PKG_VERSION"))}))
-            .await?;
+        c.hello = c.request("hello", hello_params).await?;
         Ok(c)
     }
 

@@ -342,6 +342,11 @@ pub fn own_processes() -> Vec<ProcInfo> {
     os::own_processes(uid())
 }
 
+/// Resident set size in bytes for `pid`, or `None` if unavailable.
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    os::process_rss_bytes(pid)
+}
+
 /// Install id of an executable: `<version>-<hash of its bytes>` (FNV-1a; identifies a build,
 /// not a security measure). Builds of one version get different ids.
 pub fn build_id(path: &Path) -> std::io::Result<String> {

@@ -26,6 +26,10 @@ pub const MAX_MIN_TURN_SECS: u64 = 3600;
 /// a stalled `action` alert (`0` disables; feature `agent.rich`).
 pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 600;
 pub const MAX_STALL_TIMEOUT_SECS: u64 = 86_400;
+/// Largest gap a reconnecting client gets as replayed output instead of a snapshot
+/// (`limits.replay_limit_bytes` in `config.toml`, default 2 MiB, capped at the 4 MiB holder ring).
+pub const DEFAULT_REPLAY_LIMIT_BYTES: usize = 2 << 20;
+pub const MAX_REPLAY_LIMIT_BYTES: usize = clotho_holder::RING_CAPACITY;
 
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CLOTHOD_CONFIG").filter(|p| !p.is_empty()) {
@@ -144,6 +148,42 @@ pub fn set_stall_timeout_secs(n: u64) -> Result<PathBuf, String> {
     set_value("stall_timeout_secs", toml_edit::value(n as i64))
 }
 
+/// `limits.replay_limit_bytes` (default 2 MiB, capped at `MAX_REPLAY_LIMIT_BYTES` = 4 MiB):
+/// largest output gap a reconnecting client receives as `replay` instead of `snapshot`.
+pub fn replay_limit_bytes() -> usize {
+    let Some(path) = path() else { return DEFAULT_REPLAY_LIMIT_BYTES };
+    let Ok(text) = std::fs::read_to_string(&path) else { return DEFAULT_REPLAY_LIMIT_BYTES };
+    replay_limit_bytes_from_toml(&text, &path)
+}
+
+fn replay_limit_bytes_from_toml(text: &str, path: &std::path::Path) -> usize {
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return DEFAULT_REPLAY_LIMIT_BYTES };
+    let Some(val) = doc
+        .get("limits")
+        .and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("replay_limit_bytes"))
+    else {
+        return DEFAULT_REPLAY_LIMIT_BYTES;
+    };
+    match val.as_integer() {
+        Some(n) if (0..=MAX_REPLAY_LIMIT_BYTES as i64).contains(&n) => n as usize,
+        Some(n) if n > MAX_REPLAY_LIMIT_BYTES as i64 => {
+            eprintln!(
+                "clothod: {}: limits.replay_limit_bytes {n} is over the limit; using {MAX_REPLAY_LIMIT_BYTES}",
+                path.display()
+            );
+            MAX_REPLAY_LIMIT_BYTES
+        }
+        _ => {
+            eprintln!(
+                "clothod: {}: limits.replay_limit_bytes must be an integer 0..={MAX_REPLAY_LIMIT_BYTES}; using {DEFAULT_REPLAY_LIMIT_BYTES}",
+                path.display()
+            );
+            DEFAULT_REPLAY_LIMIT_BYTES
+        }
+    }
+}
+
 /// Machine-level `notify_mode` (default `Smart`).
 pub fn notify_mode() -> crate::model::NotifyMode {
     let Some(path) = path() else { return crate::model::NotifyMode::Smart };
@@ -211,4 +251,32 @@ fn set_value(key: &str, value: toml_edit::Item) -> Result<PathBuf, String> {
     // Atomic, keeping the file's permissions.
     crate::write_atomic(&path, doc.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn replay_limit_bytes_parses_clamps_and_defaults() {
+        let p = Path::new("config.toml");
+        assert_eq!(replay_limit_bytes_from_toml("", p), DEFAULT_REPLAY_LIMIT_BYTES);
+        assert_eq!(replay_limit_bytes_from_toml("[limits]\nreplay_limit_bytes = 524288\n", p), 524_288);
+        assert_eq!(replay_limit_bytes_from_toml("limits.replay_limit_bytes = 3145728\n", p), 3_145_728);
+        assert_eq!(replay_limit_bytes_from_toml("[limits]\nreplay_limit_bytes = 0\n", p), 0);
+        assert_eq!(
+            replay_limit_bytes_from_toml("[limits]\nreplay_limit_bytes = 999999999\n", p),
+            MAX_REPLAY_LIMIT_BYTES,
+            "clamped to 4 MiB holder ring"
+        );
+        assert_eq!(
+            replay_limit_bytes_from_toml("[limits]\nreplay_limit_bytes = -1\n", p),
+            DEFAULT_REPLAY_LIMIT_BYTES
+        );
+        assert_eq!(
+            replay_limit_bytes_from_toml("[limits]\nreplay_limit_bytes = \"bad\"\n", p),
+            DEFAULT_REPLAY_LIMIT_BYTES
+        );
+    }
 }

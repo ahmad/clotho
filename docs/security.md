@@ -202,7 +202,12 @@ unchanged.
 
 ## Checked, no finding
 
-- **Framing:** frames over 16 MiB close the connection, as does a zero-length frame. JSON is
+- **Framing:** frames over 16 MiB close the connection, as does a zero-length frame. Compressed
+  snapshots (`SNAPSHOT_ZSTD`, type `6`, feature `snapshot.zstd`) are decoded via bounded streaming
+  zstd decompression enforcing `window_log_max = 24` (`16 MiB`) and rejecting any stream whose
+  decompressed output exceeds `MAX_FRAME` (`16 MiB`), plus empty, truncated, corrupt, or
+  trailing-garbage payloads, closing only that connection without allocating past `16 MiB`
+  (zip-bomb defense). JSON is
   limited to 128 levels of nesting by serde_json (e2e `deeply_nested_json_closes_only_that_connection`:
   1 MiB of `[` closes that connection, and serve keeps serving). Unknown frame types are
   ignored. Requests on a connection run one at a time, so a flood is that connection's problem.
@@ -217,8 +222,13 @@ unchanged.
 - **Terminal replies** (DA, DSR, colour queries) go only to the pane that asked, and replies to
   replayed output are never sent again.
 - **Runtime dir and sockets:** 0700, owner-checked and peer-uid-checked. The holder's state
-  handover file is unlinked as soon as it is created. push.json is written 0600 in a private
-  dir.
+  handover file is created exclusively (`O_EXCL`, `0600`), unlinked as soon as it is created, and
+  streamed directly from/to pane rings in 64 KiB chunks so in-place upgrades never duplicate all
+  rings in RAM. push.json is written 0600 in a private dir.
+- **Health telemetry (`daemon.health`):** exposes only `version`, `build_id`, `uptime_secs`,
+  `panes`, `clients`, `serve_rss_bytes`, `holder_rss_bytes`, `push_devices`, and a sanitized
+  `rewrite_health` projection (`{"state", "at"}`, omitting raw `reason`/stderr) — zero filesystem
+  paths, hostnames, user names, CLI stderr, device tokens/handles, or relay URLs.
 - **Login units:** plist values are XML-escaped and systemd words quoted (`%`, `$`, `\`, `"`).
   They run `current/clothod start` with no shell (tests `plist_escapes_and_never_keeps_alive`,
   `systemd_words_are_quoted`).

@@ -183,6 +183,25 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     bsdinfo(pid).map(|i| i.pbi_ppid)
 }
 
+/// Resident set size (bytes) for `pid` via `proc_pidinfo(PROC_PIDTASKINFO)`.
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pti_resident_size)
+}
+
 pub fn own_processes(uid: u32) -> Vec<super::ProcInfo> {
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if n <= 0 {

@@ -491,8 +491,8 @@ async fn resume_sends_only_missed_output_or_a_snapshot() {
     assert_matches_daemon(&c, &resumed).await;
     drop(c);
 
-    // Large gap (> 1 MiB): a snapshot instead.
-    reference.input(p, b"head -c 1500000 /dev/zero | tr '\\0' 'y'; echo; echo big-done\r");
+    // Large gap (> 2 MiB default replay limit): a snapshot instead.
+    reference.input(p, b"head -c 2500000 /dev/zero | tr '\\0' 'y'; echo; echo big-done\r");
     wait_for_text(&reference, p, T, |l| has_line(l, "big-done")).await.unwrap();
     let mut c = env.client().await;
     let (r, mut resumed) = subscribe(&mut c, p, Some(n)).await;
@@ -9886,4 +9886,506 @@ async fn phase2_git_v2_worktree_lifecycle_and_pane_search_all() {
     wait_for_text(&bc, bp, T, |l| has_line(l, "BUDGET_CHECK")).await.unwrap();
     let tight = bc.request("pane.search_all", json!({"query": "BUDGET_CHECK"})).await.unwrap();
     assert_eq!(tight["truncated"], true, "{tight}");
+}
+
+/// Phase 3 (`snapshot.zstd`): raw wire negotiation (`T_SNAPSHOT_ZSTD = 6` vs legacy
+/// `T_SNAPSHOT = 4`), bounded streaming decompression zip-bomb rejection on the live socket,
+/// raised 2 MiB default `REPLAY_LIMIT`, and `config.toml` `limits.replay_limit_bytes`.
+#[tokio::test]
+async fn phase3_snapshot_zstd_negotiation_legacy_fallback_zip_bomb_and_replay_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    async fn read_raw(stream: &mut UnixStream) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        let kind = buf[0];
+        buf.remove(0);
+        Ok(Some((kind, buf)))
+    }
+
+    let env = Env::new();
+    let mut c = env.client().await;
+    assert!(c.hello["features"].as_array().unwrap().iter().any(|f| f == "snapshot.zstd"));
+
+    let p = new_pane(&c, sh()).await;
+    c.input(p, b"i=0; while [ $i -lt 120 ]; do echo \"snapshot-zstd-compressible-line-$i-abcdef0123456789\"; i=$((i+1)); done; echo ZSTD_READY\r");
+    wait_for_text(&c, p, T, |l| has_line(l, "ZSTD_READY")).await.unwrap();
+    let want_lines = daemon_text(&c, p).await.0;
+
+    // 1. Client opting into `"snapshot.zstd"` receives `T_SNAPSHOT_ZSTD = 6`, smaller than raw,
+    //    and decodes to the exact same VT screen.
+    let mut zraw = UnixStream::connect(env.path().join("clothod.sock")).await.unwrap();
+    zraw.write_all(
+        &Frame::Json(json!({
+            "id": 1, "method": "hello",
+            "params": {"protocol": 1, "client": "clotho-ios/3.0", "features": ["snapshot.zstd"]}
+        }))
+        .encode(),
+    )
+    .await
+    .unwrap();
+    let (k, b) = read_raw(&mut zraw).await.unwrap().unwrap();
+    assert_eq!(k, clotho_proto::frame::T_JSON);
+    assert!(Frame::decode(k, b).is_ok());
+
+    zraw.write_all(&Frame::Json(json!({"id": 2, "method": "pane.subscribe", "params": {"pane": p}})).encode())
+        .await
+        .unwrap();
+    let (rk, rb) = read_raw(&mut zraw).await.unwrap().unwrap();
+    assert_eq!(rk, clotho_proto::frame::T_JSON);
+    let Frame::Json(sub_reply) = Frame::decode(rk, rb).unwrap() else { panic!("expected reply") };
+    assert_eq!(sub_reply["result"]["mode"], "snapshot");
+    let (sk, sb) = read_raw(&mut zraw).await.unwrap().unwrap();
+    assert_eq!(sk, clotho_proto::frame::T_SNAPSHOT_ZSTD, "negotiated client must receive T_SNAPSHOT_ZSTD");
+    let compressed_len = sb.len();
+    let Frame::Snapshot { pane: sp, cols, rows, data: zdata, .. } = Frame::decode(sk, sb).unwrap() else {
+        panic!("expected decoded Snapshot");
+    };
+    assert_eq!(sp, p);
+    assert!(compressed_len < zdata.len(), "zstd frame ({compressed_len}B) should be smaller than raw ({}B)", zdata.len());
+    let mut zvt = clotho_vt::Vt::new(cols, rows);
+    zvt.feed(&zdata);
+    assert_eq!(zvt.screen_text(), want_lines);
+    drop(zraw);
+
+    // 2. Legacy client WITHOUT `"snapshot.zstd"` receives uncompressed `T_SNAPSHOT = 4`.
+    let mut lraw = UnixStream::connect(env.path().join("clothod.sock")).await.unwrap();
+    lraw.write_all(&Frame::Json(json!({"id": 1, "method": "hello", "params": {"protocol": 1, "client": "clotho-mac/1.0"}})).encode())
+        .await
+        .unwrap();
+    let _ = read_raw(&mut lraw).await.unwrap().unwrap();
+    lraw.write_all(&Frame::Json(json!({"id": 2, "method": "pane.subscribe", "params": {"pane": p}})).encode())
+        .await
+        .unwrap();
+    let _ = read_raw(&mut lraw).await.unwrap().unwrap();
+    let (lk, lb) = read_raw(&mut lraw).await.unwrap().unwrap();
+    assert_eq!(lk, clotho_proto::frame::T_SNAPSHOT, "legacy client must receive uncompressed T_SNAPSHOT");
+    let Frame::Snapshot { data: ldata, .. } = Frame::decode(lk, lb).unwrap() else { panic!("expected Snapshot") };
+    assert_eq!(ldata, zdata, "decompressed zstd payload must match uncompressed snapshot byte-for-byte");
+    drop(lraw);
+
+    // 3. Zip-bomb `T_SNAPSHOT_ZSTD` (> 16 MiB decompressed) sent by a peer closes ONLY that
+    //    connection; the daemon keeps serving healthy clients.
+    let mut bomb_conn = UnixStream::connect(env.path().join("clothod.sock")).await.unwrap();
+    bomb_conn
+        .write_all(&Frame::Json(json!({"id": 1, "method": "hello", "params": {"protocol": 1, "client": "bomb-test"}})).encode())
+        .await
+        .unwrap();
+    let _ = read_raw(&mut bomb_conn).await.unwrap().unwrap();
+    let bomb_compressed = clotho_proto::frame::compress_snapshot(&vec![0u8; clotho_proto::frame::MAX_FRAME + 4096]).unwrap();
+    let bomb_frame = clotho_proto::frame::encode_snapshot_zstd_raw(p, 1, 80, 24, &bomb_compressed);
+    bomb_conn.write_all(&bomb_frame).await.unwrap();
+    let mut drain = [0u8; 64];
+    let closed = tokio::time::timeout(T, bomb_conn.read(&mut drain)).await.unwrap();
+    assert!(matches!(closed, Ok(0) | Err(_)), "zip-bomb connection must be closed by daemon: {closed:?}");
+    assert_eq!(c.request("ping", json!({})).await.unwrap(), json!({}), "daemon keeps serving after zip-bomb rejection");
+
+    // 4. Default 2 MiB `REPLAY_LIMIT`: a ~1.35 MiB gap replays instead of snapping.
+    let (_, mut s) = subscribe(&mut c, p, None).await;
+    sync(&mut c, &mut s).await.unwrap();
+    let seq_before = s.seq;
+    c.input(p, b"head -c 1350000 /dev/zero | tr '\\0' 'r'; echo; echo REPLAY_135M_DONE\r");
+    wait_for_text(&c, p, T, |l| has_line(l, "REPLAY_135M_DONE")).await.unwrap();
+    let mut c2 = env.client().await;
+    let (r_replay, _) = subscribe(&mut c2, p, Some(seq_before)).await;
+    assert_eq!(r_replay["mode"], "replay", "1.35 MiB gap must replay under 2 MiB default: {r_replay}");
+    drop(c2);
+
+    // 5. Configurable `limits.replay_limit_bytes` in `config.toml`.
+    let mut cfg_env = Env::empty();
+    let cfg = cfg_env.dir.path().join("replay.toml");
+    std::fs::write(&cfg, "[limits]\nreplay_limit_bytes = 65536\n").unwrap();
+    cfg_env.start_with(&test_bin(), &[("CLOTHOD_CONFIG", cfg.to_str().unwrap())]);
+    let mut cc = cfg_env.client().await;
+    let cp = new_pane(&cc, sh()).await;
+    let (_, mut cs) = subscribe(&mut cc, cp, None).await;
+    sync(&mut cc, &mut cs).await.unwrap();
+    let seq0 = cs.seq;
+    // Small gap (< 64 KiB) -> replay.
+    cc.input(cp, b"echo small-gap-ok\r");
+    wait_for_text(&cc, cp, T, |l| has_line(l, "small-gap-ok")).await.unwrap();
+    let mut cc_small = cfg_env.client().await;
+    let (r_small, _) = subscribe(&mut cc_small, cp, Some(seq0)).await;
+    assert_eq!(r_small["mode"], "replay", "small gap under 64 KiB limit should replay: {r_small}");
+    drop(cc_small);
+    // Larger gap (> 64 KiB, < 2 MiB) -> snapshot.
+    cc.input(cp, b"head -c 100000 /dev/zero | tr '\\0' 'z'; echo; echo BIG64K_DONE\r");
+    wait_for_text(&cc, cp, T, |l| has_line(l, "BIG64K_DONE")).await.unwrap();
+    let mut cc_big = cfg_env.client().await;
+    let (r_big, _) = subscribe(&mut cc_big, cp, Some(seq0)).await;
+    assert_eq!(r_big["mode"], "snapshot", "100 KiB gap over 64 KiB config limit must snapshot: {r_big}");
+}
+
+/// Phase 3 (`sync.delta`): `focus.changed` and `layout.delta` for opt-in clients, full `state`
+/// preserved for legacy clients and structural changes, and decoupled per-client focus via
+/// `client.presence` / `focus {client_only: true}`.
+#[tokio::test]
+async fn phase3_sync_delta_and_decoupled_per_client_focus() {
+    async fn recv_event(c: &mut Client, name: &str) -> Value {
+        let deadline = Instant::now() + T;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let frame = tokio::time::timeout(left, c.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for event `{name}`"))
+                .expect("client stream closed");
+            if let Frame::Json(v) = frame {
+                if v["event"] == name {
+                    return v["data"].clone();
+                }
+            }
+        }
+    }
+
+    let env = Env::new();
+    let mut delta = Client::connect_with(
+        &env.path(),
+        json!({"protocol": 1, "client": "clotho-mac/2.0", "features": ["sync.delta"]}),
+    )
+    .await
+    .unwrap();
+    let mut legacy = env.client().await;
+    assert!(delta.hello["features"].as_array().unwrap().iter().any(|f| f == "sync.delta"));
+
+    // Invalid `features` type in `hello` is rejected cleanly with `bad_request`.
+    let bad_hello = Client::connect_with(&env.path(), json!({"protocol": 1, "client": "bad", "features": "sync.delta"})).await;
+    assert!(bad_hello.is_err(), "non-array hello.features must be rejected");
+
+    delta.request("events.subscribe", json!({})).await.unwrap();
+    legacy.request("events.subscribe", json!({})).await.unwrap();
+    let _ = recv_event(&mut delta, "state").await;
+    let _ = recv_event(&mut legacy, "state").await;
+
+    // Structural changes emit full `state` to BOTH clients.
+    let w = delta.request("workspace.create", sh()).await.unwrap();
+    let ws = w["workspace"].as_u64().unwrap();
+    let tab = w["tab"].as_u64().unwrap();
+    let p1 = w["pane"].as_u64().unwrap();
+    let _ = recv_event(&mut delta, "state").await;
+    let _ = recv_event(&mut legacy, "state").await;
+
+    let sp = delta.request("pane.split", json!({"pane": p1, "direction": "right", "command": ["/bin/sh"]})).await.unwrap();
+    let p2 = sp["pane"].as_u64().unwrap();
+    let split_id = sp["split"].as_u64().unwrap();
+    let _ = recv_event(&mut delta, "state").await;
+    let _ = recv_event(&mut legacy, "state").await;
+
+    // Drain any stray pane events before testing delta events.
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        while delta.try_recv().is_some() {}
+        while legacy.try_recv().is_some() {}
+    })
+    .await;
+
+    // 1. `focus`: `sync.delta` client gets `focus.changed`, legacy client gets full `state`.
+    delta.request("focus", json!({"pane": p1})).await.unwrap();
+    let fc = recv_event(&mut delta, "focus.changed").await;
+    assert_eq!(fc["workspace"], ws);
+    assert_eq!(fc["tab"], tab);
+    assert_eq!(fc["pane"], p1);
+    assert!(fc["rev"].as_u64().unwrap_or(0) > 0);
+    // Ensure no full `state` was sent to `delta` for that focus change.
+    let mut delta_extra = Vec::new();
+    while let Ok(Some(Frame::Json(v))) = tokio::time::timeout(Duration::from_millis(80), delta.recv()).await {
+        delta_extra.push(v);
+    }
+    assert!(delta_extra.iter().all(|v| v["event"] != "state"), "sync.delta client must not get full state on focus: {delta_extra:?}");
+
+    let leg_state = recv_event(&mut legacy, "state").await;
+    assert_eq!(leg_state["focus"]["pane"], p1);
+
+    // 2. `split.set_ratio`: `sync.delta` client gets `layout.delta`, legacy client gets full `state`.
+    delta.request("split.set_ratio", json!({"split": split_id, "ratio": 0.35})).await.unwrap();
+    let ld = recv_event(&mut delta, "layout.delta").await;
+    assert_eq!(ld["workspace"], ws);
+    assert_eq!(ld["tab"], tab);
+    assert!((ld["layout"]["ratio"].as_f64().unwrap() - 0.35).abs() < 1e-9, "{ld}");
+    assert!(ld["rev"].as_u64().unwrap_or(0) > fc["rev"].as_u64().unwrap());
+    let mut delta_extra2 = Vec::new();
+    while let Ok(Some(Frame::Json(v))) = tokio::time::timeout(Duration::from_millis(80), delta.recv()).await {
+        delta_extra2.push(v);
+    }
+    assert!(delta_extra2.iter().all(|v| v["event"] != "state"), "sync.delta client must not get full state on split.set_ratio: {delta_extra2:?}");
+
+    let leg_state2 = recv_event(&mut legacy, "state").await;
+    assert!((leg_state2["workspaces"][0]["tabs"][0]["layout"]["ratio"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+
+    // 3. Structural rename still emits full `state` to both.
+    delta.request("workspace.rename", json!({"workspace": ws, "name": "renamed-ws"})).await.unwrap();
+    let ds = recv_event(&mut delta, "state").await;
+    let ls = recv_event(&mut legacy, "state").await;
+    assert_eq!(ds["workspaces"][0]["name"], "renamed-ws");
+    assert_eq!(ls["workspaces"][0]["name"], "renamed-ws");
+
+    // 4. Decoupled per-client focus: mobile client browses `p2` via `client.presence` and
+    //    `focus {client_only: true}` without hijacking desktop's shared `Model.focus` (`p1`) or
+    //    emitting any `focus.changed`/`state` to desktop, and without shrinking desktop's PTY.
+    delta.request("client.presence", json!({"state": "focused", "focused_panes": [p1]})).await.unwrap();
+    let before_p2 = delta.request("pane.text", json!({"pane": p2})).await.unwrap();
+    let mobile = Client::connect_with(
+        &env.path(),
+        json!({"protocol": 1, "client": "clotho-ios/2.0", "features": ["sync.delta"]}),
+    )
+    .await
+    .unwrap();
+    mobile.request("pane.subscribe", json!({"pane": p2})).await.unwrap(); // viewport: null (Glance Mode)
+    mobile
+        .request("client.presence", json!({"state": "focused", "focused_panes": [p2], "device_id": "ios-browse"}))
+        .await
+        .unwrap();
+    let local_focus = mobile.request("focus", json!({"pane": p2, "client_only": true})).await.unwrap();
+    assert_eq!(local_focus, json!({"workspace": ws, "tab": tab, "pane": p2}));
+    assert_eq!(err_code(&mobile, "focus", json!({"pane": p2, "client_only": "yes"})).await, "bad_request");
+
+    let shared = delta.request("state.get", json!({})).await.unwrap();
+    assert_eq!(shared["focus"]["pane"], p1, "mobile browsing must not hijack shared Model.focus: {shared}");
+    let after_p2 = delta.request("pane.text", json!({"pane": p2})).await.unwrap();
+    assert_eq!((&after_p2["cols"], &after_p2["rows"]), (&before_p2["cols"], &before_p2["rows"]), "mobile browse must not resize desktop PTY");
+    let mut desktop_events = Vec::new();
+    while let Ok(Some(Frame::Json(v))) = tokio::time::timeout(Duration::from_millis(120), delta.recv()).await {
+        desktop_events.push(v);
+    }
+    assert!(
+        desktop_events.iter().all(|v| v["event"] != "focus.changed" && v["event"] != "state"),
+        "mobile browsing must not emit focus/state events to desktop: {desktop_events:?}"
+    );
+
+    // 5. Concurrency ordering: racing `split.set_ratio` / `focus` against `pane.close` must
+    //    never emit a stale `layout.delta` or `focus.changed` referencing the closed pane after
+    //    the closing `state` event, and `rev` must remain strictly monotonic.
+    let c_ratio = env.client().await;
+    let c_focus = env.client().await;
+    let c_close = env.client().await;
+    let (r_ratio, r_focus, r_close) = tokio::join!(
+        c_ratio.request("split.set_ratio", json!({"split": split_id, "ratio": 0.6})),
+        c_focus.request("focus", json!({"pane": p2})),
+        c_close.request("pane.close", json!({"pane": p2})),
+    );
+    assert!(r_close.is_ok(), "pane.close must succeed: {r_close:?}");
+    let _ = (r_ratio, r_focus); // either ran before close (Ok) or after close (not_found)
+
+    let mut ordered = Vec::new();
+    let deadline = Instant::now() + T;
+    let mut saw_closed_state = false;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(120), delta.recv()).await {
+            Ok(Some(Frame::Json(v))) => {
+                let ev = v["event"].as_str().unwrap_or("");
+                if matches!(ev, "state" | "focus.changed" | "layout.delta") {
+                    ordered.push(v.clone());
+                    if ev == "state"
+                        && v["data"]["panes"]
+                            .as_array()
+                            .is_some_and(|ps| ps.iter().all(|pp| pp["id"] != p2))
+                    {
+                        saw_closed_state = true;
+                    }
+                }
+            }
+            _ => {
+                if saw_closed_state {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_closed_state, "must observe post-close state event: {ordered:?}");
+    let mut last_rev = 0u64;
+    let mut closed_seen = false;
+    for ev in &ordered {
+        let rev = ev["data"]["rev"].as_u64().expect("model event carries rev");
+        assert!(rev > last_rev, "model event rev must be strictly monotonic ({rev} <= {last_rev}): {ordered:?}");
+        last_rev = rev;
+        let kind = ev["event"].as_str().unwrap_or("");
+        if kind == "state"
+            && ev["data"]["panes"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().all(|pp| pp["id"] != p2))
+        {
+            closed_seen = true;
+        } else if closed_seen {
+            // No stale delta may resurrect closed pane `p2` after the closing `state`.
+            if kind == "focus.changed" {
+                assert_ne!(ev["data"]["pane"], p2, "stale focus.changed after close: {ordered:?}");
+            } else if kind == "layout.delta" {
+                assert!(
+                    !ev["data"]["layout"].to_string().contains(&format!("\"pane\":{p2}")),
+                    "stale layout.delta resurrected closed pane {p2}: {ordered:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Phase 3 (streaming holder upgrade handover): multi-pane full 4 MiB ring load upgraded in place
+/// preserves exact holder PID, instance, live shells, screens, and stays well under the 200 MB
+/// holder RSS ceiling.
+#[tokio::test]
+async fn phase3_streaming_holder_upgrade_under_multi_pane_4mib_load() {
+    let mut env = Env::new();
+    let c = env.client().await;
+    let instance = c.hello["instance"].clone();
+    let holder = holder_pid(&env);
+
+    // Spawn 4 live panes and push > 4.5 MiB through each so every holder ring is full & wrapped.
+    let mut panes = Vec::new();
+    for i in 0..4 {
+        let (p, shell) = live_shell(&c).await;
+        c.input(
+            p,
+            format!("head -c 4600000 /dev/zero | tr '\\0' '{}'; echo; echo STREAM_PANE_{i}_READY\r", (b'a' + i as u8) as char)
+                .as_bytes(),
+        );
+        panes.push((p, shell));
+    }
+    let mut before_screens = Vec::new();
+    for (i, (p, _)) in panes.iter().enumerate() {
+        wait_for_text(&c, *p, Duration::from_secs(30), |l| has_line(l, &format!("STREAM_PANE_{i}_READY"))).await.unwrap();
+        before_screens.push(daemon_text(&c, *p).await);
+    }
+    drop(c);
+    env.daemon.take();
+
+    // Perform a real in-place upgrade to a distinct build id.
+    let (v2, id2) = other_build(&env, "p3-stream");
+    let out = clothod_cmd(&env, &v2, &["upgrade"]);
+    let holder_log = std::fs::read_to_string(env.state().join("holder.log")).unwrap_or_default();
+    assert!(out.status.success(), "{}\nholder log:\n{holder_log}", String::from_utf8_lossy(&out.stderr));
+
+    let c = env.client().await;
+    assert_eq!(c.hello["build"], id2);
+    assert_eq!(c.hello["holder"]["build"], id2);
+    assert_eq!(c.hello["instance"], instance);
+    assert_eq!(holder_pid(&env), holder, "holder must exec in place with the same PID");
+
+    for (i, ((p, shell), before)) in panes.iter().zip(before_screens.iter()).enumerate() {
+        assert_eq!(daemon_text(&c, *p).await, *before, "pane {i} screen must survive streaming handover intact");
+        assert_shell_alive(&c, *p, shell).await;
+    }
+
+    let health = c.request("daemon.health", json!({})).await.unwrap();
+    let holder_rss = health["holder_rss_bytes"].as_u64().expect("holder_rss_bytes present");
+    assert!(holder_rss > 0 && holder_rss < 200 * 1024 * 1024, "holder RSS should stay well under 200 MB ceiling: {holder_rss}");
+}
+
+/// Phase 3 (`daemon.health`): verifies every telemetry field and asserts zero sensitive paths,
+/// hostnames, or device secrets leak into the payload.
+#[tokio::test]
+async fn phase3_daemon_health_rpc_and_privacy() {
+    let env = Env::new();
+    let c = env.client().await;
+    assert!(c.hello["features"].as_array().unwrap().iter().any(|f| f == "daemon.health"));
+
+    // Connect a second internal probe client (`clothod-*`) — must NOT inflate `clients`.
+    let _probe = Client::connect_with(&env.path(), json!({"protocol": 1, "client": "clothod-probe/1.0"})).await.unwrap();
+
+    let h0 = c.request("daemon.health", json!({})).await.unwrap();
+    assert_eq!(h0["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(h0["build_id"], c.hello["build"]);
+    assert!(h0["uptime_secs"].as_u64().is_some(), "{h0}");
+    assert_eq!(h0["panes"], 0);
+    assert_eq!(h0["clients"], 1, "only real clients count (internal clothod-* probe excluded): {h0}");
+    assert!(h0["serve_rss_bytes"].as_u64().unwrap_or(0) > 0, "{h0}");
+    assert!(h0["holder_rss_bytes"].as_u64().unwrap_or(0) > 0, "{h0}");
+    assert_eq!(h0["push_devices"], 0);
+    assert!(h0["rewrite_health"]["state"].is_string(), "{h0}");
+
+    // Spawn a pane, connect a second real client, register a push device, re-check counts.
+    let p = new_pane(&c, sh()).await;
+    let c2 = env.client().await;
+    let secret_handle = "secret-apns-handle-never-leak-98765";
+    let secret_label = "Example-Private-Device-Label";
+    let secret_relay = "https://push-secret-relay.example.invalid";
+    c.request(
+        "push.register",
+        json!({
+            "device": "dev-health-1",
+            "handle": secret_handle,
+            "key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "label": secret_label,
+            "relay": secret_relay,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let h1 = c.request("daemon.health", json!({})).await.unwrap();
+    assert_eq!(h1["panes"], 1, "{h1}");
+    assert_eq!(h1["clients"], 2, "{h1}");
+    assert_eq!(h1["push_devices"], 1, "{h1}");
+
+    // Strict privacy check: zero paths, hostnames, or push secrets anywhere in the response.
+    let serialized = h1.to_string();
+    let host = c.hello["machine"]["hostname"].as_str().unwrap_or("");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let root = env.dir.path().to_string_lossy().to_string();
+    for forbidden in [secret_handle, secret_label, secret_relay, root.as_str(), "/tmp"] {
+        assert!(!serialized.contains(forbidden), "daemon.health leaked `{forbidden}`: {serialized}");
+    }
+    if !home.is_empty() && home != "/" {
+        assert!(!serialized.contains(&home), "daemon.health leaked HOME `{home}`: {serialized}");
+    }
+    if host.len() >= 3 {
+        assert!(!serialized.contains(host), "daemon.health leaked hostname `{host}`: {serialized}");
+    }
+
+    // Cleanup updates counts back down.
+    drop(c2);
+    c.request("push.unregister", json!({"device": "dev-health-1"})).await.unwrap();
+    c.request("pane.close", json!({"pane": p})).await.unwrap();
+    let deadline = Instant::now() + T;
+    loop {
+        let h2 = c.request("daemon.health", json!({})).await.unwrap();
+        if h2["panes"] == 0 && h2["clients"] == 1 && h2["push_devices"] == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "health counts did not settle: {h2}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Failing summarizer privacy check: even when `Health::Failing(why)` records a local path or
+    // CLI stderr in `settings.get.notification_rewrite_health.reason`, `daemon.health` exposes
+    // only `{"state", "at"}` and leaks ZERO paths or stderr.
+    let mut fail_env = Env::empty();
+    let secret_stderr_token = "SECRET_STDERR_PATH_TOKEN_4242";
+    let missing_prog = fail_env.dir.path().join("private-user-dir").join("missing-summarizer-bin");
+    let fail_script = fail_env.dir.path().join("failing-summarizer.sh");
+    std::fs::write(&fail_script, format!("#!/bin/sh\necho 'failed at {} {secret_stderr_token}' >&2\nexit 1\n", missing_prog.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fail_env.start_with(&test_bin(), &[("CLOTHOD_SUMMARIZER", fail_script.to_str().unwrap())]);
+    let fc = fail_env.client().await;
+    let fp = new_pane(&fc, sh()).await;
+    fc.request(
+        "agent.report",
+        json!({"pane": fp, "kind": "claude", "state": "done", "message": "Finished long task with details for rewrite."}),
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + T;
+    let fh = loop {
+        let h = fc.request("daemon.health", json!({})).await.unwrap();
+        if h["rewrite_health"]["state"] == "failing" {
+            break h;
+        }
+        assert!(Instant::now() < deadline, "expected rewrite_health failing: {h}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(fh["rewrite_health"].get("reason").is_none(), "daemon.health must omit raw rewrite reason: {fh}");
+    assert!(fh["rewrite_health"]["at"].as_f64().is_some(), "failing rewrite_health carries timestamp: {fh}");
+    let fh_str = fh.to_string();
+    for forbidden in [secret_stderr_token, "private-user-dir", "missing-summarizer-bin", "/tmp"] {
+        assert!(!fh_str.contains(forbidden), "daemon.health leaked `{forbidden}` on failing rewrite: {fh_str}");
+    }
 }

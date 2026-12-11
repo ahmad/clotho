@@ -8,3 +8,4 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 libc.workspace = true
+zstd.workspace = true

@@ -58,6 +58,28 @@ impl Ring {
         self.start + self.buf.len() as u64
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Contiguous slices covering the buffered bytes in order (zero-copy).
+    pub fn slices(&self) -> (&[u8], &[u8]) {
+        self.buf.as_slices()
+    }
+
+    /// Pre-allocate exact capacity up to `self.cap` (avoids repeated reallocations when
+    /// streaming a ring of known size during in-place upgrade recovery).
+    pub fn reserve_for(&mut self, len: usize) {
+        let want = len.min(self.cap);
+        if want > self.buf.capacity() {
+            self.buf.reserve_exact(want - self.buf.len());
+        }
+    }
+
     pub fn push(&mut self, data: &[u8]) {
         // Never hold more than `cap`: drop the oldest bytes first, then grow the buffer only as
         // far as the cap (VecDeque's own growth doubles: 8 MiB of memory for a 4 MiB ring).
@@ -406,20 +428,38 @@ async fn serve_conn(holder: &Arc<Holder>, conn: u64, abort: tokio::task::AbortHa
     for id in ids {
         let Some(pane) = holder.pane(id) else { continue };
         let mut p = pane.lock().unwrap();
-        let mut frames = json_frame(&FromHolder::Pane(p.info()));
-        if let Some(s) = &p.snapshot {
-            frames.extend(
-                Frame::Snapshot { pane: id, seq: s.seq, cols: s.cols, rows: s.rows, data: s.data.clone() }.encode(),
-            );
-        }
-        let start = p.ring.start();
-        let data = p.ring.since(start).unwrap_or_default();
-        for (i, chunk) in data.chunks(1 << 20).enumerate() {
-            let seq = start + (i << 20) as u64;
-            frames.extend(Frame::Output { pane: id, seq, data: chunk.to_vec() }.encode());
-        }
         // Queued (never blocking) under the pane's lock, before the pane streams live to us.
-        tx.ctrl.send(frames)?;
+        tx.ctrl.send(json_frame(&FromHolder::Pane(p.info())))?;
+        if let Some(s) = &p.snapshot {
+            let mut buf = Vec::with_capacity(4 + 1 + 20 + s.data.len());
+            let len = (1 + 20 + s.data.len()) as u32;
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.push(clotho_proto::frame::T_SNAPSHOT);
+            buf.extend_from_slice(&id.to_be_bytes());
+            buf.extend_from_slice(&s.seq.to_be_bytes());
+            buf.extend_from_slice(&s.cols.to_be_bytes());
+            buf.extend_from_slice(&s.rows.to_be_bytes());
+            buf.extend_from_slice(&s.data);
+            tx.ctrl.send(buf)?;
+        }
+        let mut seq = p.ring.start();
+        let (a, b) = p.ring.slices();
+        for slice in [a, b] {
+            for chunk in slice.chunks(1 << 20) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(4 + 1 + 16 + chunk.len());
+                let len = (1 + 16 + chunk.len()) as u32;
+                buf.extend_from_slice(&len.to_be_bytes());
+                buf.push(clotho_proto::frame::T_OUTPUT);
+                buf.extend_from_slice(&id.to_be_bytes());
+                buf.extend_from_slice(&seq.to_be_bytes());
+                buf.extend_from_slice(chunk);
+                tx.ctrl.send(buf)?;
+                seq += chunk.len() as u64;
+            }
+        }
         p.sink = Some((conn, tx.clone()));
     }
     tx.ctrl.send(json_frame(&FromHolder::Ready))?;
@@ -803,9 +843,220 @@ mod tests {
         assert_eq!(r.since(r.start()).unwrap(), &all[all.len() - cap..]);
         assert_eq!(r.since(r.end() - 10).unwrap(), &all[all.len() - 10..]);
     }
+
+    #[test]
+    fn streaming_upgrade_handover_roundtrips_wrapped_4mib_rings_and_stays_format_v1() {
+        use super::{read_upgrade_frames, write_upgrade_frame_output, write_upgrade_frame_snapshot, Ring, Snapshot, RING_CAPACITY};
+        use clotho_proto::Frame;
+        use std::io::Cursor;
+
+        // Pane 1: full 4 MiB ring wrapped so both VecDeque slices (a, b) are non-empty, plus snapshot.
+        let mut r1 = Ring::new(RING_CAPACITY);
+        let pattern: Vec<u8> = (0..131_071u32).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+        for _ in 0..48 {
+            r1.push(&pattern);
+        }
+        assert_eq!(r1.len(), RING_CAPACITY);
+        let (a1, b1) = r1.slices();
+        assert!(!a1.is_empty() && !b1.is_empty(), "test ring must span both VecDeque slices");
+        let s1 = Snapshot { seq: r1.end() - 128, cols: 132, rows: 45, data: b"\x1bc\x1b[Hpane1-snap".to_vec() };
+
+        // Pane 2: empty ring with non-zero seq_start, no snapshot.
+        let mut r2 = Ring::new(RING_CAPACITY);
+        r2.reset(987_654);
+
+        // Pane 3: partial ring + snapshot.
+        let mut r3 = Ring::new(RING_CAPACITY);
+        r3.reset(42);
+        r3.push(b"hello streaming handover");
+        let s3 = Snapshot { seq: 42, cols: 80, rows: 24, data: b"\x1bcshort".to_vec() };
+
+        let mut wire = Vec::new();
+        write_upgrade_frame_output(&mut wire, 1, r1.start(), a1, b1).unwrap();
+        write_upgrade_frame_snapshot(&mut wire, 1, &s1).unwrap();
+        let (a2, b2) = r2.slices();
+        write_upgrade_frame_output(&mut wire, 2, r2.start(), a2, b2).unwrap();
+        let (a3, b3) = r3.slices();
+        write_upgrade_frame_output(&mut wire, 3, r3.start(), a3, b3).unwrap();
+        write_upgrade_frame_snapshot(&mut wire, 3, &s3).unwrap();
+
+        // 1. Verify STATE_FORMAT = 1 wire compatibility with legacy `read_frame_sync`.
+        let mut legacy_cur = Cursor::new(&wire);
+        let f1 = clotho_proto::frame::read_frame_sync(&mut legacy_cur).unwrap().unwrap();
+        assert_eq!(f1, Frame::Output { pane: 1, seq: r1.start(), data: r1.since(r1.start()).unwrap() });
+        let f2 = clotho_proto::frame::read_frame_sync(&mut legacy_cur).unwrap().unwrap();
+        assert_eq!(f2, Frame::Snapshot { pane: 1, seq: s1.seq, cols: s1.cols, rows: s1.rows, data: s1.data.clone() });
+        let f3 = clotho_proto::frame::read_frame_sync(&mut legacy_cur).unwrap().unwrap();
+        assert_eq!(f3, Frame::Output { pane: 2, seq: 987_654, data: vec![] });
+
+        // 2. Verify streaming reader recovers exact Ring + Snapshot state without over-allocating.
+        let mut cur = Cursor::new(&wire);
+        let (rings, snaps) = read_upgrade_frames(&mut cur).unwrap();
+        assert_eq!(rings.len(), 3);
+        assert_eq!(snaps.len(), 2);
+
+        let g1 = &rings[&1];
+        assert_eq!((g1.start(), g1.end()), (r1.start(), r1.end()));
+        assert_eq!(g1.since(g1.start()).unwrap(), r1.since(r1.start()).unwrap());
+        assert!(g1.capacity() <= RING_CAPACITY + 64, "ring capacity must not double past 4 MiB: {}", g1.capacity());
+        let gs1 = &snaps[&1];
+        assert_eq!((gs1.seq, gs1.cols, gs1.rows, &gs1.data), (s1.seq, s1.cols, s1.rows, &s1.data));
+
+        let g2 = &rings[&2];
+        assert_eq!((g2.start(), g2.end()), (987_654, 987_654));
+        assert!(g2.is_empty());
+
+        let g3 = &rings[&3];
+        assert_eq!((g3.start(), g3.end()), (42, 42 + 24));
+        assert_eq!(g3.since(42).unwrap(), b"hello streaming handover");
+        let gs3 = &snaps[&3];
+        assert_eq!((gs3.seq, gs3.cols, gs3.rows, &gs3.data), (s3.seq, s3.cols, s3.rows, &s3.data));
+    }
+
+    #[test]
+    fn streaming_upgrade_reader_accepts_chunked_output_frames_and_skips_unknown() {
+        use super::{read_upgrade_frames, write_upgrade_frame_output};
+        use clotho_proto::Frame;
+        use std::io::Cursor;
+
+        let mut wire = Vec::new();
+        write_upgrade_frame_output(&mut wire, 9, 100, b"first-", b"").unwrap();
+        wire.extend(Frame::Unknown(99).encode());
+        write_upgrade_frame_output(&mut wire, 9, 106, b"second", b"").unwrap();
+        let (rings, snaps) = read_upgrade_frames(&mut Cursor::new(&wire)).unwrap();
+        assert!(snaps.is_empty());
+        assert_eq!((rings[&9].start(), rings[&9].end()), (100, 112));
+        assert_eq!(rings[&9].since(100).unwrap(), b"first-second");
+    }
 }
 
 // ---- in-place upgrade ------------------------------------------------------------------------
+
+/// Streaming buffer size for in-place upgrade handover writes and reads (64 KiB).
+const HANDOVER_CHUNK: usize = 64 * 1024;
+
+/// Stream one `T_OUTPUT` frame directly from a ring's two slices (`STATE_FORMAT = 1` wire format).
+fn write_upgrade_frame_output<W: std::io::Write>(
+    w: &mut W,
+    pane: u64,
+    seq: u64,
+    a: &[u8],
+    b: &[u8],
+) -> std::io::Result<()> {
+    let frame_len = 1 + 16 + a.len() + b.len();
+    if frame_len > clotho_proto::frame::MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("pane {pane} ring frame ({frame_len} bytes) exceeds MAX_FRAME"),
+        ));
+    }
+    w.write_all(&(frame_len as u32).to_be_bytes())?;
+    w.write_all(&[clotho_proto::frame::T_OUTPUT])?;
+    w.write_all(&pane.to_be_bytes())?;
+    w.write_all(&seq.to_be_bytes())?;
+    if !a.is_empty() {
+        w.write_all(a)?;
+    }
+    if !b.is_empty() {
+        w.write_all(b)?;
+    }
+    Ok(())
+}
+
+/// Stream one `T_SNAPSHOT` frame directly from a stored snapshot (`STATE_FORMAT = 1` wire format).
+fn write_upgrade_frame_snapshot<W: std::io::Write>(
+    w: &mut W,
+    pane: u64,
+    sn: &Snapshot,
+) -> std::io::Result<()> {
+    let frame_len = 1 + 20 + sn.data.len();
+    if frame_len > clotho_proto::frame::MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("pane {pane} snapshot frame ({frame_len} bytes) exceeds MAX_FRAME"),
+        ));
+    }
+    w.write_all(&(frame_len as u32).to_be_bytes())?;
+    w.write_all(&[clotho_proto::frame::T_SNAPSHOT])?;
+    w.write_all(&pane.to_be_bytes())?;
+    w.write_all(&sn.seq.to_be_bytes())?;
+    w.write_all(&sn.cols.to_be_bytes())?;
+    w.write_all(&sn.rows.to_be_bytes())?;
+    w.write_all(&sn.data)?;
+    Ok(())
+}
+
+/// Stream pane rings and snapshots from the handover fd directly into `Ring`s and `Snapshot`s
+/// using a single fixed 64 KiB scratch buffer (zero full-frame copies, zero intermediate
+/// `Vec<u8>` ring map).
+fn read_upgrade_frames<R: std::io::Read>(
+    r: &mut R,
+) -> Result<(HashMap<u64, Ring>, HashMap<u64, Snapshot>)> {
+    use std::collections::HashSet;
+    let mut rings: HashMap<u64, Ring> = HashMap::new();
+    let mut snaps: HashMap<u64, Snapshot> = HashMap::new();
+    let mut seen_output: HashSet<u64> = HashSet::new();
+    let mut chunk = vec![0u8; HANDOVER_CHUNK];
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        match r.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > clotho_proto::frame::MAX_FRAME {
+            anyhow::bail!("resume: bad frame length {len}");
+        }
+        let mut kind_buf = [0u8; 1];
+        r.read_exact(&mut kind_buf)?;
+        let kind = kind_buf[0];
+        let body_len = len - 1;
+        match kind {
+            clotho_proto::frame::T_OUTPUT => {
+                anyhow::ensure!(body_len >= 16, "resume: short output frame");
+                let mut hdr = [0u8; 16];
+                r.read_exact(&mut hdr)?;
+                let pane = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+                let seq = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+                let mut rem = body_len - 16;
+                let ring = rings.entry(pane).or_insert_with(|| Ring::new(RING_CAPACITY));
+                if seen_output.insert(pane) || seq != ring.end() {
+                    ring.reset(seq);
+                }
+                ring.reserve_for(ring.len().saturating_add(rem));
+                while rem > 0 {
+                    let take = rem.min(chunk.len());
+                    r.read_exact(&mut chunk[..take])?;
+                    ring.push(&chunk[..take]);
+                    rem -= take;
+                }
+            }
+            clotho_proto::frame::T_SNAPSHOT => {
+                anyhow::ensure!(body_len >= 20, "resume: short snapshot frame");
+                let mut hdr = [0u8; 20];
+                r.read_exact(&mut hdr)?;
+                let pane = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+                let seq = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+                let cols = u16::from_be_bytes(hdr[16..18].try_into().unwrap());
+                let rows = u16::from_be_bytes(hdr[18..20].try_into().unwrap());
+                let mut data = vec![0u8; body_len - 20];
+                r.read_exact(&mut data)?;
+                snaps.insert(pane, Snapshot { seq, cols, rows, data });
+            }
+            _ => {
+                let mut rem = body_len;
+                while rem > 0 {
+                    let take = rem.min(chunk.len());
+                    r.read_exact(&mut chunk[..take])?;
+                    rem -= take;
+                }
+            }
+        }
+    }
+    Ok((rings, snaps))
+}
 
 fn set_cloexec(fd: RawFd, on: bool) {
     unsafe {
@@ -880,30 +1131,53 @@ fn exec_upgrade(holder: &Holder, listener: &HealingListener, exe: &str) -> Strin
         "lock_fd": lock_fd,
         "panes": [],
     });
-    let mut body = Vec::new();
     for p in &guards {
         header["panes"].as_array_mut().unwrap().push(serde_json::json!({
             "pane": p.id, "pid": p.pid, "command": p.command, "cols": p.cols, "rows": p.rows,
             "master_fd": p.master.get_ref().as_raw_fd(), "seq_start": p.ring.start(), "resizes": p.resizes,
             "eof": p.eof, "status": p.status, "exited_sent": p.exited_sent, "has_snapshot": p.snapshot.is_some(),
         }));
-        let start = p.ring.start();
-        body.extend(Frame::Output { pane: p.id, seq: start, data: p.ring.since(start).unwrap_or_default() }.encode());
-        if let Some(sn) = &p.snapshot {
-            body.extend(Frame::Snapshot { pane: p.id, seq: sn.seq, cols: sn.cols, rows: sn.rows, data: sn.data.clone() }.encode());
-        }
     }
+    use std::io::{BufWriter, Seek, Write};
+    use std::os::unix::fs::OpenOptionsExt;
     let state_path = holder.dir.join(format!(".holder-state.{}", std::process::id()));
-    let mut file = match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&state_path) {
+    let _ = std::fs::remove_file(&state_path);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&state_path)
+    {
         Ok(f) => f,
         Err(e) => return format!("state file: {e}"),
     };
     let _ = std::fs::remove_file(&state_path);
-    let mut data = Frame::Json(header).encode();
-    data.extend(body);
-    use std::io::{Seek, Write};
-    if let Err(e) = file.write_all(&data).and_then(|_| file.seek(std::io::SeekFrom::Start(0)).map(|_| ())) {
-        return format!("writing state: {e}");
+    {
+        // Stream header, pane rings (directly from VecDeque slices), and snapshots into the
+        // unlinked 0600 file via a small 64 KiB BufWriter so upgrade never duplicates all rings
+        // into one giant contiguous RAM buffer.
+        let mut w = BufWriter::with_capacity(HANDOVER_CHUNK, &mut file);
+        if let Err(e) = w.write_all(&Frame::Json(header).encode()) {
+            return format!("writing state header: {e}");
+        }
+        for p in &guards {
+            let (a, b) = p.ring.slices();
+            if let Err(e) = write_upgrade_frame_output(&mut w, p.id, p.ring.start(), a, b) {
+                return format!("writing pane {} ring: {e}", p.id);
+            }
+            if let Some(sn) = &p.snapshot {
+                if let Err(e) = write_upgrade_frame_snapshot(&mut w, p.id, sn) {
+                    return format!("writing pane {} snapshot: {e}", p.id);
+                }
+            }
+        }
+        if let Err(e) = w.flush() {
+            return format!("flushing state: {e}");
+        }
+    }
+    if let Err(e) = file.seek(std::io::SeekFrom::Start(0)) {
+        return format!("seeking state: {e}");
     }
 
     let state_fd = file.as_raw_fd();
@@ -947,9 +1221,11 @@ fn resume(
     upgrades: mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<String>)>,
     files: Vec<(PathBuf, Vec<u8>)>,
 ) -> Result<(Arc<Holder>, HealingListener)> {
+    use std::io::BufReader;
     use std::os::fd::FromRawFd;
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    let header = match clotho_proto::frame::read_frame_sync(&mut file)? {
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut reader = BufReader::with_capacity(HANDOVER_CHUNK, file);
+    let header = match clotho_proto::frame::read_frame_sync(&mut reader)? {
         Some(Frame::Json(v)) => v,
         _ => anyhow::bail!("resume: no state header"),
     };
@@ -975,21 +1251,10 @@ fn resume(
         shutdown: tokio::sync::Notify::new(),
     });
 
-    // Frames in pane order: each pane's buffer, then its snapshot if it had one.
-    let mut rings: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
-    let mut snaps: HashMap<u64, Snapshot> = HashMap::new();
-    while let Some(frame) = clotho_proto::frame::read_frame_sync(&mut file)? {
-        match frame {
-            Frame::Output { pane, seq, data } => {
-                rings.insert(pane, (seq, data));
-            }
-            Frame::Snapshot { pane, seq, cols, rows, data } => {
-                snaps.insert(pane, Snapshot { seq, cols, rows, data });
-            }
-            _ => {}
-        }
-    }
-    drop(file);
+    // Stream each pane's ring and snapshot directly into their final `Ring`/`Snapshot`
+    // structures without duplicating full frames in memory.
+    let (mut rings, mut snaps) = read_upgrade_frames(&mut reader)?;
+    drop(reader);
 
     for ph in header["panes"].as_array().cloned().unwrap_or_default() {
         let id = ph["pane"].as_u64().context("pane id")?;
@@ -998,10 +1263,11 @@ fn resume(
         let owned = unsafe { OwnedFd::from_raw_fd(master_fd) };
         // SAFETY: the fd came across execve for this pane only; the AsyncFd owns it from now on.
         let master = Arc::new(unsafe { AsyncFd::register(owned) }.map_err(|e| anyhow::anyhow!("registering pty: {e}"))?);
-        let (seq_start, data) = rings.remove(&id).unwrap_or((0, Vec::new()));
-        let mut ring = Ring::new(RING_CAPACITY);
-        ring.reset(seq_start);
-        ring.push(&data);
+        let ring = rings.remove(&id).unwrap_or_else(|| {
+            let mut r = Ring::new(RING_CAPACITY);
+            r.reset(ph["seq_start"].as_u64().unwrap_or(0));
+            r
+        });
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let pid = ph["pid"].as_u64().unwrap_or(0) as u32;
         let eof = ph["eof"].as_bool().unwrap_or(false);

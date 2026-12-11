@@ -132,6 +132,30 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
     stat[stat.rfind(')')? + 2..].split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Resident set size (bytes) for `pid`, read directly from `/proc/<pid>/statm` (falling back to
+/// `VmRSS` in `/proc/<pid>/status`).
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+        if let Some(pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page > 0 {
+                return pages.checked_mul(page as u64);
+            }
+        }
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
 pub fn own_processes(uid: u32) -> Vec<super::ProcInfo> {
     use std::os::unix::fs::MetadataExt;
     let btime: Option<u64> = std::fs::read_to_string("/proc/stat")

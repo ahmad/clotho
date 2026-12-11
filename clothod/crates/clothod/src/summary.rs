@@ -329,6 +329,16 @@ impl Summarizer {
         self.health_json_for(program().is_some())
     }
 
+    /// Privacy-safe health projection for `daemon.health`: `{"state", "at"}` only (omits raw
+    /// `reason`, which may include local binary paths or CLI stderr).
+    pub fn sanitized_health_json(&self) -> Value {
+        let full = self.health_json();
+        json!({
+            "state": full["state"],
+            "at": full["at"],
+        })
+    }
+
     /// `available`: there is a program to run.
     fn health_json_for(&self, available: bool) -> Value {
         let fixed = |state: &str| json!({"state": state, "reason": null, "at": null});
