@@ -31,6 +31,8 @@ final class Navigator: ObservableObject {
     /// The route explicitly opened interactively (brand-new Workspace / Tab / Split); existing panes default
     /// to Read/Glance Mode. Non-published so `RouteDestination` can read it purely inside `body`.
     private var interactiveRoute: Route?
+    /// The iPad sidebar selection explicitly opened interactively (brand-new Workspace / Tab).
+    private var interactiveSelection: SidebarItem?
 
     init() {
         let defaults = UserDefaults.standard
@@ -51,11 +53,13 @@ final class Navigator: ObservableObject {
     private static var uiTesting: Bool { ProcessInfo.processInfo.arguments.contains("-UITesting") }
 
     /// The sidebar's selection on regular widths.
-    @Published var selection: SidebarItem?
+    @Published var selection: SidebarItem? {
+        didSet {
+            if selection != interactiveSelection { interactiveSelection = nil }
+        }
+    }
     /// The pane to show first when a tab opens (from an agent or a notification).
     var initialPane: PaneID?
-    /// Whether the current iPad detail selection was just created interactively.
-    var initialInteractive = false
     /// The welcome guide, or only its machine setup (the + button).
     @Published var guide: OnboardingView.Mode?
     /// The welcome guide on first launch.
@@ -90,16 +94,22 @@ final class Navigator: ObservableObject {
         interactiveRoute == route
     }
 
+    func isInteractiveSelection(_ item: SidebarItem) -> Bool {
+        interactiveSelection == item
+    }
+
     func open(_ route: Route, interactive: Bool = false) {
         interactiveRoute = interactive ? route : nil
-        initialInteractive = interactive
         switch route {
         case .machine(let id):
+            interactiveSelection = nil
             initialPane = nil
             if regular { selection = .machine(id) } else { path = [route] }
         case .pane(let id, let tab, let pane):
-            initialPane = pane
-            if regular { selection = .tab(id, tab) } else { path = [route] }
+            let item = SidebarItem.tab(id, tab)
+            interactiveSelection = interactive ? item : nil
+            initialPane = (pane == 0) ? nil : pane
+            if regular { selection = item } else { path = [route] }
         }
     }
 
@@ -569,10 +579,9 @@ struct SplitRootView: View {
             if let machine = machines.machine(id) {
                 let connection = connections.connection(for: machine)
                 PaneScreen(connection: connection, initialTab: tab, initialPane: navigator.initialPane,
-                           startInteractive: navigator.initialInteractive,
+                           startInteractive: navigator.isInteractiveSelection(.tab(id, tab)),
                            onTabChange: {
                                navigator.initialPane = nil
-                               navigator.initialInteractive = false
                                navigator.selection = .tab(id, $0)
                            },
                            onTabGone: { navigator.selection = .machine(id) })

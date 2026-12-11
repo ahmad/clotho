@@ -307,6 +307,14 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         super.didMoveToWindow()
         if window != nil {
             subscribe()
+            // Brand-new interactive panes (`glanceMode == false`) may have been installed before the SwiftUI
+            // push/split transition attached the container to `window`; ensure keyboard focus lands reliably.
+            if !glanceMode && !readOnly {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window != nil, !self.glanceMode, !self.readOnly else { return }
+                    _ = self.terminal.becomeFirstResponder()
+                }
+            }
         } else {
             onLeave?(self)
             unsubscribe()

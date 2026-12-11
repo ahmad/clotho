@@ -31,6 +31,9 @@ struct PaneScreen: View {
     @State private var isScrolledBack = false
     /// Panes spawned from this phone right now (New Workspace / New Tab / Split) start interactive immediately.
     @State private var interactivePanes: Set<PaneID>
+    /// Armed when `PaneScreen` was opened for a newly spawned pane whose pane ID may not be in `store.state`
+    /// during `init` (or when opened with `initialPane == nil`/`0` from `MachineView`). Consumed on first pane.
+    @State private var pendingInteractiveFirstPane: Bool
     /// Instance ownership token so an outgoing `PaneScreen.onDisappear` cannot clear a newly-appeared pane's presence.
     @State private var presenceToken = UUID()
 
@@ -42,16 +45,18 @@ struct PaneScreen: View {
          onTabChange: ((TabID) -> Void)? = nil, onTabGone: (() -> Void)? = nil) {
         self.connection = connection
         store = connection.store
+        let normalizedPane = (initialPane == 0) ? nil : initialPane
         _tabID = State(initialValue: initialTab)
-        _paneID = State(initialValue: initialPane)
+        _paneID = State(initialValue: normalizedPane)
         _find = StateObject(wrappedValue: PaneFind(store: connection.store))
         _isGlancing = State(initialValue: !startInteractive)
         var initialInteractive: Set<PaneID> = []
         if startInteractive {
-            let resolved = initialPane ?? connection.store.state.tab(initialTab)?.activePane
+            let resolved = normalizedPane ?? connection.store.state.tab(initialTab)?.activePane
             if let resolved { initialInteractive.insert(resolved) }
         }
         _interactivePanes = State(initialValue: initialInteractive)
+        _pendingInteractiveFirstPane = State(initialValue: startInteractive && initialInteractive.isEmpty)
         self.onTabChange = onTabChange
         self.onTabGone = onTabGone
     }
@@ -101,7 +106,7 @@ struct PaneScreen: View {
                     let host = connection.terminal(for: pane)
                     TerminalContainer(
                         host: host,
-                        startInteractive: interactivePanes.contains(pane.id),
+                        startInteractive: interactivePanes.contains(pane.id) || pendingInteractiveFirstPane,
                         onMode: { [notes] in notes.mode = $0 },
                         onCopy: { [notes] in notes.copies += 1 },
                         onSwipeTab: { step(tab: $0) },
@@ -109,7 +114,10 @@ struct PaneScreen: View {
                         onGlanceModeChange: { glancing in
                             DispatchQueue.main.async {
                                 isGlancing = glancing
-                                if !glancing { interactivePanes.insert(pane.id) }
+                                if !glancing {
+                                    interactivePanes.insert(pane.id)
+                                    pendingInteractiveFirstPane = false
+                                }
                             }
                         },
                         onScrolledBackChange: { scrolledBack in
@@ -750,6 +758,9 @@ struct TerminalContainer: UIViewRepresentable {
     func updateUIView(_ container: UIView, context: Context) {
         if host.superview !== container, host.window == nil || host.window === container.window { install(in: container) }
         bindCallbacks()
+        if startInteractive && host.glanceMode && !host.readOnly {
+            host.engageInteractive(showKeyboard: host.window != nil)
+        }
     }
 
     private func bindCallbacks() {

@@ -324,6 +324,19 @@ final class Phase1Tests: XCTestCase {
         XCTAssertEqual(Navigator.defaultTab(uiTesting: true, startTab: "agents", savedTab: nil), .agents)
     }
 
+    @MainActor
+    func testNavigatorInteractiveSelectionNormalizesZeroPaneAndClearsOnSidebarSwitch() {
+        let nav = Navigator()
+        nav.regular = true
+        nav.open(.pane(machineA, 5, 0), interactive: true)
+        XCTAssertNil(nav.initialPane, "pane 0 sentinel must normalize to nil")
+        XCTAssertTrue(nav.isInteractiveSelection(.tab(machineA, 5)))
+        // Switching to an existing sidebar tab must clear interactive mode so existing panes open in Glance Mode.
+        nav.selection = .tab(machineA, 6)
+        XCTAssertFalse(nav.isInteractiveSelection(.tab(machineA, 6)))
+        XCTAssertFalse(nav.isInteractiveSelection(.tab(machineA, 5)))
+    }
+
     func testQuickReplyChoicesExtraction() throws {
         // Structured AskUserQuestion choices take precedence.
         let askUser = try JSONDecoder().decode(

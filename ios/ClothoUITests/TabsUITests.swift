@@ -101,9 +101,12 @@ final class TabsUITests: XCTestCase {
         app.buttons["Unmute"].tapWhenSettled()
         XCTAssertTrue(muted.waitForNonExistence(timeout: 5))
         let denyButton = app.buttons["denyRequest"].firstMatch
-        for _ in 0..<8 where !denyButton.isHittable { app.swipeDown() }
-        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: denyButton)], timeout: 3)
-        denyButton.tap()
+        let navBottom = app.navigationBars.firstMatch.frame.maxY
+        for _ in 0..<10 where !(denyButton.exists && denyButton.isHittable && denyButton.frame.minY >= navBottom + 12) {
+            app.swipeDown()
+        }
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: denyButton)], timeout: 5)
+        denyButton.tapWhenSettled()
         XCTAssertTrue(denyButton.waitForNonExistence(timeout: 10))
         // The fake agents' workspace was made right after the permission one: "Workspace N+1".
         let number = Int(place.split(separator: " ").dropFirst().first ?? "") ?? 0
