@@ -8986,10 +8986,14 @@ async fn phase1_presence_escalation_and_foreground_device_suppression() {
 #[tokio::test]
 async fn phase1_fifo_permission_queue_choices_and_repush() {
     let relay = FakeRelay::start();
-    let env = push_env();
+    let env = alerts_env(&[("CLOTHOD_TEST_CLEAR_DEBOUNCE_MS", "150")]);
     let c = env.client().await;
     let mut ev = watching(&env).await;
-    register(&c, "phone", &relay.url).await;
+    c.request("push.register", json!({
+        "device": "phone", "handle": "handle-phone", "key": PUSH_PK,
+        "label": "00000000-0000-0000-0000-00000000C10D phone", "relay": relay.url, "env": "sandbox",
+        "clear_enabled": true
+    })).await.unwrap();
     let p = new_pane(&c, sh()).await;
 
     // Two concurrent hook connections sending permission requests: R1 (Bash) then R2 (AskUserQuestion).
@@ -9044,12 +9048,17 @@ async fn phase1_fifo_permission_queue_choices_and_repush() {
     let seen = events(&mut ev);
     assert!(seen.iter().any(|(name, d)| name == "agent.resolved" && d["pane"] == p && d["attention_id"] == aid1), "missing agent.resolved for aid1: {seen:?}");
 
-    // Answer R2 -> emits `agent.resolved` for aid2, keeps `attention == true` until agent resumes.
+    // Answer R2 -> emits `agent.resolved` for aid2, keeps `attention == true` until agent resumes,
+    // and sends `/v1/clear` with `cleared: [p]` and `ny: []` (no contradictory overlap!).
     c.request("agent.decide", json!({"pane": p, "request": r2_id, "decision": "deny", "message": "not now"})).await.unwrap();
     assert_eq!(t2.await.unwrap()["decision"], "deny");
     let a3 = pane_agent(&c, p).await;
     assert_eq!(a3["requests"], json!([]));
     assert_eq!(a3["attention"], true, "agent.decide must not clear attention until resume/ack");
+    let (_, clear_body) = relay.next_clear();
+    let clear_plain = opened(&clear_body);
+    assert_eq!(clear_plain["cleared"], json!([p]));
+    assert_eq!(clear_plain["ny"], json!([]), "ny must not overlap cleared after deciding last request: {clear_plain}");
     let seen2 = events(&mut ev);
     assert!(seen2.iter().any(|(name, d)| name == "agent.resolved" && d["pane"] == p && d["attention_id"] == aid2), "missing agent.resolved for aid2: {seen2:?}");
 }
@@ -9330,11 +9339,20 @@ async fn phase1_clear_batch_done_push_and_push_log() {
     assert_eq!(batch_panes, vec![p1.min(p2), p1.max(p2)]);
     relay.none_for(Duration::from_millis(600));
 
-    // 3. `push.log` RPC returns privacy-safe entries with ZERO plaintext leakage!
+    // 3. `Push::seen` cancels a queued `review_batches` item during the coalesce window even
+    //    when no Mac hold is active (`held == 0`).
+    c.request("pane.subscribe", json!({"pane": p1})).await.unwrap();
+    report(&c, p1, "running", "").await;
+    report(&c, p1, "done", "SECRET-CANCEL-3333 done.").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    c.request("pane.focus", json!({"pane": p1})).await.unwrap();
+    relay.none_for(Duration::from_millis(650));
+
+    // 4. `push.log` RPC returns privacy-safe entries with ZERO plaintext leakage!
     let plog = c.request("push.log", json!({"limit": 50})).await.unwrap();
     let raw_log = plog.to_string();
     assert!(!plog["entries"].as_array().unwrap().is_empty());
-    for secret in ["SECRET-PROMPT-7741", "SECRET-DONE-1111", "SECRET-DONE-2222", "deploy now", "finished first"] {
+    for secret in ["SECRET-PROMPT-7741", "SECRET-DONE-1111", "SECRET-DONE-2222", "SECRET-CANCEL-3333", "deploy now", "finished first"] {
         assert!(!raw_log.contains(secret), "push.log leaked plaintext `{secret}`: {raw_log}");
     }
 }
@@ -9377,9 +9395,68 @@ async fn phase1_hooks_rpc_status_install_uninstall() {
 
     assert_eq!(err_code(&c, "hooks.install", json!({"agent": "unknown"})).await, "bad_request");
 
+    // Passing a `home` param must NEVER escape CLOTHOD_HOOKS_HOME.
+    let escape = env.dir.path().join("escape-home");
+    c.request("hooks.install", json!({"agent": "claude", "home": escape.to_string_lossy()})).await.unwrap();
+    assert!(!escape.exists(), "params.home must not escape CLOTHOD_HOOKS_HOME");
+
     for agent in ["claude", "codex", "gemini", "copilot"] {
         let r = c.request("hooks.uninstall", json!({"agent": agent})).await.unwrap();
         let entry = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == agent).unwrap();
         assert_eq!(entry["installed"], false, "{agent}: {r}");
     }
+
+    // An ephemeral daemon WITHOUT CLOTHOD_HOOKS_HOME must refuse hook writes (even with `home`).
+    let mut bare = Env::empty();
+    bare.start_without(&test_bin(), &[], &["CLOTHOD_HOOKS_HOME"]);
+    let bc = bare.client().await;
+    assert_eq!(err_code(&bc, "hooks.install", json!({"agent": "claude"})).await, "bad_request");
+    assert_eq!(err_code(&bc, "hooks.install", json!({"agent": "claude", "home": escape.to_string_lossy()})).await, "bad_request");
+    assert!(!escape.exists());
+}
+
+/// Phase 1: When a pending Haiku rewrite downgrades a `done` turn from `needs_user: true -> false`,
+/// both `push.rs` and `await_rewrite` enforce the significance gate, `action_only`, and focused
+/// pane `quiet` rules without racing ahead and pushing.
+#[tokio::test]
+async fn phase1_rewrite_downgrade_respects_policy_and_significance_gate() {
+    let relay = FakeRelay::start();
+    let env = summary_env(&[("CLOTHOD_TEST_MIN_TURN_MS", "2000")], |e| {
+        fake_summarizer(e, "downgrade", "sleep 0.15; echo DONE; echo 'Just finished.'")
+    });
+    let c = env.client().await;
+    let mac = client_named(&env, "clotho-mac/1.0").await;
+    let mut ev = watching(&env).await;
+    register(&c, "phone", &relay.url).await;
+    let p = new_pane(&c, sh()).await;
+
+    // 1. Trivial <2s 0-diff `done` whose heuristic guesses `needs_user: true` (`?`), then Haiku
+    //    replies `DONE`: must drop to `passive` (no push, attention cleared, agent.resolved emitted).
+    report(&c, p, "running", "").await;
+    events(&mut ev);
+    report(&c, p, "done", "Finished — ready?").await;
+    let a = wait_agent(&c, p, "downgraded passive", |a| a["summary_pending"] == false).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("passive"), Some(false)), "{a}");
+    relay.none_for(Duration::from_millis(450));
+    let evs = events(&mut ev);
+    assert!(evs.iter().any(|(n, d)| n == "agent.resolved" && d["pane"] == p), "missing agent.resolved: {evs:?}");
+
+    // 2. `action_only` pane: `done` guessing `needs_user: true`, then Haiku replies `DONE`:
+    //    must drop to `passive` (no push).
+    c.request("notify.set", json!({"scope": "pane", "id": p, "mode": "action_only"})).await.unwrap();
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Should I proceed?").await;
+    let a = wait_agent(&c, p, "action_only downgraded", |a| a["summary_pending"] == false).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("passive"), Some(false)), "{a}");
+    relay.none_for(Duration::from_millis(450));
+
+    // 3. Focused Mac pane (in `notify_done` or long turn): `done` guessing `needs_user: true`,
+    //    then Haiku replies `DONE`: must become `review` + `quiet: true` (no push).
+    c.request("notify.set", json!({"scope": "pane", "id": p, "mode": "notify_done"})).await.unwrap();
+    mac.request("client.presence", json!({"state": "focused", "focused_panes": [p]})).await.unwrap();
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Ready to check?").await;
+    let a = wait_agent(&c, p, "focused downgraded quiet", |a| a["summary_pending"] == false).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool(), a["quiet"].as_bool()), (Some("review"), Some(true), Some(true)), "{a}");
+    relay.none_for(Duration::from_millis(450));
 }

@@ -1161,14 +1161,7 @@ fn hooks_err(code: &'static str, message: impl Into<String>) -> HooksError {
 
 const HOOK_AGENT_LIST: [&str; 4] = ["claude", "codex", "gemini", "copilot"];
 
-fn hooks_base(params: &Value, write: bool) -> std::result::Result<(PathBuf, bool), HooksError> {
-    // Tests may override the base home via CLOTHOD_HOOKS_HOME (or ephemeral `home` param).
-    if let Some(h) = params.get("home").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        if platform::ephemeral().is_none() {
-            return Err(hooks_err("bad_request", "home override is only allowed on ephemeral instances"));
-        }
-        return Ok((PathBuf::from(h), false));
-    }
+fn hooks_base(write: bool) -> std::result::Result<(PathBuf, bool), HooksError> {
     if let Some(d) = std::env::var_os("CLOTHOD_HOOKS_HOME").filter(|d| !d.is_empty()) {
         return Ok((PathBuf::from(d), false));
     }
@@ -1284,7 +1277,7 @@ pub fn hooks_request(op: &str, params: &Value) -> std::result::Result<(Value, bo
     if !matches!(op, "status" | "install" | "uninstall") {
         return Err(hooks_err("unknown_method", format!("unknown hooks operation `{op}`")));
     }
-    let (base, honor_copilot) = hooks_base(params, write)?;
+    let (base, honor_copilot) = hooks_base(write)?;
     hooks_request_in(&base, honor_copilot, op, params)
 }
 

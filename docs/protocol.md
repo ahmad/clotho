@@ -982,7 +982,7 @@ it:
 | `pane.clipboard` | `{"pane", "target", "text"}` | the pane's application copied text with OSC 52; see [Clipboard](#clipboard-osc-52) |
 | `settings` | the settings object | a client changed a setting (`settings.set` or machine `notify.set`), or `notification_rewrite_health` changed; see [Settings](#settings) |
 | `service` | the service object | a client installed or removed the login unit; see [Start at login](#start-at-login) |
-| `hooks` | the hooks status object | a client installed or uninstalled agent hooks (`hooks.install`/`hooks.uninstall`); see [Hooks RPC](#hooks-rpc) |
+| `hooks` | `{"results": [...], "agents": [...]}` (the `hooks.install`/`uninstall` reply object) | a client installed or uninstalled agent hooks (`hooks.install`/`hooks.uninstall`); see [Hooks RPC](#hooks-rpc) |
 | `peek` | `{"pane", "lines": [..]}` | the last lines of a pane changed; only to connections with a peek subscription; see [Peek](#peek) |
 
 `state`, `pane`, `bell`, `agent`, `agent.resolved`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,

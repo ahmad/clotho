@@ -2364,6 +2364,22 @@ impl Daemon {
             .map(|r| r.choices.clone())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| a.choices.clone());
+        // Policy hints if a pending rewrite downgrades `done` from `needs_user=true` -> `false`.
+        let (drop_if_not_needed, quiet_if_not_needed, active_if_not_needed) =
+            if a.state == "done" && a.needs_user_fixed.is_none() && a.rewrite_pending {
+                if a.active_review {
+                    (None, self.user_present_at(p) || a.present_at_done, true)
+                } else {
+                    let (t, active, reason, _) = self.classify_turn(p, a, false, unix_now());
+                    match t {
+                        AlertTier::Passive => (Some(reason.unwrap_or("passive")), false, false),
+                        AlertTier::Review => (None, self.user_present_at(p) || a.present_at_done, active),
+                        AlertTier::Action => (None, false, false),
+                    }
+                }
+            } else {
+                (None, false, false)
+            };
         crate::push::Alert {
             kind: a.kind.clone(),
             state: a.state.clone(),
@@ -2388,6 +2404,9 @@ impl Daemon {
             choices,
             ny: None,
             batch: Vec::new(),
+            drop_if_not_needed,
+            quiet_if_not_needed,
+            active_if_not_needed,
         }
     }
 
@@ -3083,7 +3102,7 @@ impl Daemon {
         }
         if a.state == "done" {
             if needs_user {
-                return (AlertTier::Action, false, None, watch);
+                return (AlertTier::Action, watch.is_some(), None, watch);
             }
             if watch.is_some() {
                 return (AlertTier::Review, true, None, watch);
@@ -3506,24 +3525,71 @@ impl Daemon {
             }
             let Some(pp) = me.pane(pane) else { return };
             let mut p = pp.lock().unwrap();
-            let Some(a) = p.agent.as_mut().filter(|a| a.state == state && a.message == message && a.tail == tail && a.since == since && a.rewrite_pending) else { return };
+            let Some(mut a) = p.agent.clone().filter(|a| a.state == state && a.message == message && a.tail == tail && a.since == since && a.rewrite_pending) else { return };
             a.rewrite_pending = false;
+            let mut downgraded_resolved: Option<(Option<u64>, &'static str)> = None;
+            let mut became_quiet = false;
             if let Some(r) = done {
                 a.rewrite = Some(r.text);
                 // The model's label decides for a finished turn; waiting and errors stay true.
                 if a.state == "done" && a.needs_user_fixed.is_none() {
                     a.needs_user = r.needs_user.or(a.needs_user);
                     if a.attention {
-                        a.tier = if a.needs_user == Some(true) { AlertTier::Action } else { AlertTier::Review };
+                        if a.needs_user == Some(true) {
+                            a.tier = AlertTier::Action;
+                        } else if a.active_review {
+                            a.tier = AlertTier::Review;
+                            if me.user_present_at(&p) || a.present_at_done {
+                                a.quiet = true;
+                                became_quiet = true;
+                            }
+                        } else {
+                            let (new_tier, new_active, drop_reason, _) = me.classify_turn(&p, &a, false, unix_now());
+                            match new_tier {
+                                AlertTier::Passive => {
+                                    let old_aid = a.attention_id;
+                                    a.attention = false;
+                                    a.tier = AlertTier::Passive;
+                                    a.attention_id = None;
+                                    a.active_review = false;
+                                    downgraded_resolved = Some((old_aid, drop_reason.unwrap_or("passive")));
+                                }
+                                AlertTier::Review => {
+                                    a.tier = AlertTier::Review;
+                                    a.active_review = new_active;
+                                    if me.user_present_at(&p) || a.present_at_done {
+                                        a.quiet = true;
+                                        became_quiet = true;
+                                    }
+                                }
+                                AlertTier::Action => {
+                                    a.tier = AlertTier::Action;
+                                }
+                            }
+                        }
                     }
                 }
             }
             let is_action = a.attention && a.tier == AlertTier::Action;
             let live = a.live();
+            p.agent = Some(a);
             p.rewrite_rx = None;
-            me.push.set_action_pane(pane, is_action);
-            me.push.agent(pane, live);
-            me.pane_event(&p);
+            if let Some((old_aid, reason)) = downgraded_resolved {
+                let already_sent = me.push.downgrade_to_passive(pane, reason);
+                me.push.agent(pane, live);
+                me.pane_event(&p);
+                me.broadcast("agent.resolved", json!({"pane": pane, "attention_id": old_aid}));
+                if already_sent {
+                    me.push.notify_cleared(pane);
+                }
+            } else {
+                if became_quiet {
+                    me.push.seen(pane);
+                }
+                me.push.set_action_pane(pane, is_action);
+                me.push.agent(pane, live);
+                me.pane_event(&p);
+            }
         });
     }
 
@@ -3778,10 +3844,17 @@ impl Daemon {
                 self.pane_event(&pp);
                 self.broadcast("agent", json!({"pane": pane, "agent": agent_json, "from": state}));
             } else {
-                if was_head && a.requests.is_empty() && !was_quiet {
-                    self.push.notify_cleared(pane);
-                }
+                let clear_answered = was_head && a.requests.is_empty();
                 self.set_agent(&mut pp, Some(a));
+                if clear_answered {
+                    // Keep `a.attention == true` per guardrail until agent resumes or user acks,
+                    // but remove `pane` from `action_panes` so `/v1/clear` doesn't send both
+                    // `cleared: [pane]` and `ny: [pane]`.
+                    self.push.set_action_pane(pane, false);
+                    if !was_quiet {
+                        self.push.notify_cleared(pane);
+                    }
+                }
             }
         }
         pend.tx.send(json!({"decision": decision, "message": message})).map_err(|_| stale())?;

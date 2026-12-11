@@ -152,6 +152,12 @@ pub struct Alert {
     pub ny: Option<Vec<u64>>,
     /// Coalesced Tier-2 `review` turns in the same workspace (<= 4).
     pub batch: Vec<BatchItem>,
+    /// Internal rewrite-downgrade policy hints (never serialized into push payloads): if a
+    /// pending rewrite flips `needs_user` from `true` to `false` on a `done` turn, drop/quiet
+    /// immediately without racing `await_rewrite`.
+    pub drop_if_not_needed: Option<&'static str>,
+    pub quiet_if_not_needed: bool,
+    pub active_if_not_needed: bool,
 }
 
 fn default_done_push() -> String {
@@ -383,6 +389,9 @@ pub struct Push {
     /// How many panes are held, so [`Push::seen`] (called per keystroke) costs one load when
     /// none is.
     held: AtomicUsize,
+    /// How many Tier-2 `review` entries are currently queued in `review_batches`, so
+    /// [`Push::seen`] stays lock-free when neither held nor batched while cancelling batches.
+    batched: AtomicUsize,
     /// Called whenever a hold begins or ends (the daemon stores its state then, so a restart
     /// neither loses a held push nor sends one a second time).
     hold_changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -406,7 +415,7 @@ fn safe_word(w: &str) -> String {
 /// One push decision for clothod.log:
 /// `push <sent|held|dropped> pane=<id> agent=<kind> state=<state> label=<needs-you|done|unknown>
 /// [silent] [devices=<n>] [reason=<...>]`. Never the alert's texts or the machine's label.
-fn decision(what: &str, pane: u64, kind: &str, state: &str, needs_user: Option<bool>, devices: Option<usize>, reason: Option<&str>) -> String {
+fn decision(what: &str, pane: u64, kind: &str, state: &str, needs_user: Option<bool>, is_silent: bool, devices: Option<usize>, reason: Option<&str>) -> String {
     let label = match needs_user {
         Some(true) => "needs-you",
         Some(false) => "done",
@@ -414,7 +423,7 @@ fn decision(what: &str, pane: u64, kind: &str, state: &str, needs_user: Option<b
     };
     let mut line = format!("push {what} pane={pane} agent={} state={} label={label}", safe_word(kind), safe_word(state));
     // Only a push that went out was silent.
-    if what == "sent" && state == "done" && needs_user == Some(false) {
+    if what == "sent" && is_silent {
         line.push_str(" silent");
     }
     if let Some(n) = devices {
@@ -460,7 +469,7 @@ fn log_alert_in(g: &mut Inner, what: &str, pane: u64, alert: Option<&Alert>, dev
         .map(|a| (a.kind.as_str(), a.state.as_str(), a.needs_user, a.tier, silent(a)))
         .unwrap_or(("-", "-", None, None, false));
     push_log_entry(g, what, pane, kind, state, tier, nu, is_silent, devices, reason);
-    crate::log::line(decision(what, pane, kind, state, nu, devices, reason));
+    crate::log::line(decision(what, pane, kind, state, nu, is_silent, devices, reason));
 }
 
 fn unix_now() -> f64 {
@@ -787,7 +796,7 @@ impl Push {
         let path = dir.join("push.json");
         let regs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let activities = std::fs::read(Self::activities_path(&path)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Push { path, inner: Mutex::new(Inner { regs, activities, ..Default::default() }), held: AtomicUsize::new(0), hold_changed: std::sync::OnceLock::new() })
+        Arc::new(Push { path, inner: Mutex::new(Inner { regs, activities, ..Default::default() }), held: AtomicUsize::new(0), batched: AtomicUsize::new(0), hold_changed: std::sync::OnceLock::new() })
     }
 
     fn activities_path(path: &Path) -> PathBuf {
@@ -1105,7 +1114,7 @@ impl Push {
         if cleared.is_empty() {
             return;
         }
-        let ny: Vec<u64> = g.action_panes.iter().copied().take(MAX_NY).collect();
+        let ny: Vec<u64> = g.action_panes.iter().copied().filter(|p| !cleared.contains(p)).take(MAX_NY).collect();
         let hour = Duration::from_secs(3600);
         let mut sends: Vec<(Reg, Value)> = Vec::new();
         let mut limited = 0usize;
@@ -1154,6 +1163,40 @@ impl Push {
         }
     }
 
+    fn remove_from_batches(&self, g: &mut Inner, pane: u64) {
+        let mut removed = 0usize;
+        for batch in g.review_batches.values_mut() {
+            let before = batch.len();
+            batch.retain(|(p, _, _)| *p != pane);
+            removed += before - batch.len();
+        }
+        if removed > 0 {
+            self.batched.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
+
+    /// A pending rewrite downgraded a `done` turn to `passive` (e.g. `action_only` or trivial
+    /// `< min_turn_secs`): clear its push state, log the drop once if not already dropped, and
+    /// return `true` if a push had already been sent (so the caller can schedule `/v1/clear`).
+    pub fn downgrade_to_passive(&self, pane: u64, reason: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        g.action_panes.remove(&pane);
+        self.remove_from_batches(&mut g, pane);
+        let (already_sent, dropped_alert) = {
+            let Some(ps) = g.panes.get_mut(&pane) else { return false };
+            let already_sent = ps.attention && !ps.pending && !ps.quiet;
+            let had_pending = ps.pending || self.unhold(ps);
+            ps.attention = false;
+            ps.pending = false;
+            ps.quiet = true;
+            (already_sent, had_pending.then(|| ps.alert.clone()).flatten())
+        };
+        if let Some(a) = dropped_alert {
+            log_alert_in(&mut g, "dropped", pane, Some(&a), None, Some(reason));
+        }
+        already_sent
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rise(
         self: &Arc<Self>,
@@ -1171,9 +1214,7 @@ impl Push {
             return;
         }
         if !on {
-            for batch in g.review_batches.values_mut() {
-                batch.retain(|(p, _, _)| *p != pane);
-            }
+            self.remove_from_batches(&mut g, pane);
         }
         if g.regs.is_empty() && !on {
             if let Some(mut ps) = g.panes.remove(&pane) {
@@ -1248,6 +1289,7 @@ impl Push {
             }
             let mut g = me.inner.lock().unwrap();
             let mut upgraded_action = None;
+            let mut downgraded_drop: Option<(Option<Alert>, &'static str)> = None;
             {
                 let Some(ps) = g.panes.get_mut(&pane) else { return };
                 if ps.rise != rise || !ps.attention || ps.quiet {
@@ -1270,10 +1312,28 @@ impl Push {
                         if a.tier.is_some() {
                             if nu {
                                 a.tier = Some(AlertTier::Action);
+                                a.active_review = false;
                                 upgraded_action = Some(true);
                             } else if a.state == "done" {
-                                a.tier = Some(AlertTier::Review);
-                                upgraded_action = Some(false);
+                                if let Some(reason) = a.drop_if_not_needed {
+                                    a.tier = Some(AlertTier::Passive);
+                                    let snap = Some(a.clone());
+                                    ps.pending = false;
+                                    ps.quiet = true;
+                                    upgraded_action = Some(false);
+                                    downgraded_drop = Some((snap, reason));
+                                } else if a.quiet_if_not_needed {
+                                    a.tier = Some(AlertTier::Review);
+                                    let snap = Some(a.clone());
+                                    ps.pending = false;
+                                    ps.quiet = true;
+                                    upgraded_action = Some(false);
+                                    downgraded_drop = Some((snap, "quiet"));
+                                } else {
+                                    a.tier = Some(AlertTier::Review);
+                                    a.active_review = a.active_if_not_needed;
+                                    upgraded_action = Some(false);
+                                }
                             }
                         }
                     }
@@ -1285,6 +1345,10 @@ impl Push {
                 } else {
                     g.action_panes.remove(&pane);
                 }
+            }
+            if let Some((snap, reason)) = downgraded_drop {
+                log_alert_in(&mut g, "dropped", pane, snap.as_ref(), None, Some(reason));
+                return;
             }
             me.schedule(&mut g, pane);
         });
@@ -1301,16 +1365,14 @@ impl Push {
     }
 
     /// The user looked at the pane (focused it or typed in it, from any client): a push held
-    /// for it is dropped, the Mac having shown it. Called per keystroke: one atomic load when
-    /// nothing is held.
+    /// for it (or queued in a workspace review coalesce batch) is dropped, the Mac having shown
+    /// it. Called per keystroke: two atomic loads when nothing is held or batched.
     pub fn seen(&self, pane: u64) {
-        if self.held.load(Ordering::Relaxed) == 0 {
+        if self.held.load(Ordering::Relaxed) == 0 && self.batched.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        for batch in g.review_batches.values_mut() {
-            batch.retain(|(p, _, _)| *p != pane);
-        }
+        self.remove_from_batches(&mut g, pane);
         let dropped = {
             let Some(ps) = g.panes.get_mut(&pane) else { return };
             if self.unhold(ps) {
@@ -1334,7 +1396,7 @@ impl Push {
         let mut g = self.inner.lock().unwrap();
         push_log_entry(&mut g, "dropped", pane, kind, state, Some(AlertTier::Passive), needs_user, false, None, Some(reason));
         drop(g);
-        crate::log::line(decision("dropped", pane, kind, state, needs_user, None, Some(reason)));
+        crate::log::line(decision("dropped", pane, kind, state, needs_user, false, None, Some(reason)));
     }
 
     /// Push the pane's alert now, or once its per-pane interval has passed.
@@ -1380,8 +1442,13 @@ impl Push {
             if let Some(wid) = alert.workspace_id {
                 let entry = g.review_batches.entry(wid).or_default();
                 let arm = entry.is_empty();
+                let before = entry.len();
                 entry.retain(|(p, _, _)| *p != pane);
+                let removed = before - entry.len();
                 entry.push((pane, rise, alert));
+                if removed == 0 {
+                    self.batched.fetch_add(1, Ordering::Relaxed);
+                }
                 if arm {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -1398,6 +1465,9 @@ impl Push {
     fn flush_review_batch(self: &Arc<Self>, wid: u64) {
         let mut g = self.inner.lock().unwrap();
         let Some(items) = g.review_batches.remove(&wid) else { return };
+        if !items.is_empty() {
+            self.batched.fetch_sub(items.len(), Ordering::Relaxed);
+        }
         let live: Vec<(u64, u64, Alert)> = items
             .into_iter()
             .filter(|(p, rise, _)| g.panes.get(p).is_some_and(|ps| ps.attention && !ps.quiet && ps.rise == *rise))
@@ -1548,9 +1618,7 @@ impl Push {
     /// it, and the retries of one on its way, find no pane and send nothing.
     fn forget(&self, g: &mut Inner, pane: u64) {
         g.action_panes.remove(&pane);
-        for batch in g.review_batches.values_mut() {
-            batch.retain(|(p, _, _)| *p != pane);
-        }
+        self.remove_from_batches(g, pane);
         let Some(mut ps) = g.panes.remove(&pane) else { return };
         let held = self.unhold(&mut ps);
         if held || (ps.attention && ps.pending && !g.regs.is_empty()) {
@@ -2011,13 +2079,14 @@ mod tests {
 
     #[test]
     fn decisions_are_logged_without_the_alerts_text() {
-        assert_eq!(decision("sent", 7, "claude", "done", Some(false), Some(2), None), "push sent pane=7 agent=claude state=done label=done silent devices=2");
-        assert_eq!(decision("dropped", 7, "claude", "done", Some(false), None, Some("settled away")), "push dropped pane=7 agent=claude state=done label=done reason=settled away");
-        assert_eq!(decision("held", 7, "claude", "waiting", Some(true), None, None), "push held pane=7 agent=claude state=waiting label=needs-you");
-        assert_eq!(decision("dropped", 3, "codex", "done", None, None, Some("seen at the Mac")), "push dropped pane=3 agent=codex state=done label=unknown reason=seen at the Mac");
-        assert_eq!(decision("dropped", 3, "claude", "done", Some(true), Some(1), Some("rate limited")), "push dropped pane=3 agent=claude state=done label=needs-you devices=1 reason=rate limited");
+        assert_eq!(decision("sent", 7, "claude", "done", Some(false), true, Some(2), None), "push sent pane=7 agent=claude state=done label=done silent devices=2");
+        assert_eq!(decision("sent", 7, "claude", "done", Some(false), false, Some(1), None), "push sent pane=7 agent=claude state=done label=done devices=1");
+        assert_eq!(decision("dropped", 7, "claude", "done", Some(false), true, None, Some("settled away")), "push dropped pane=7 agent=claude state=done label=done reason=settled away");
+        assert_eq!(decision("held", 7, "claude", "waiting", Some(true), false, None, None), "push held pane=7 agent=claude state=waiting label=needs-you");
+        assert_eq!(decision("dropped", 3, "codex", "done", None, false, None, Some("seen at the Mac")), "push dropped pane=3 agent=codex state=done label=unknown reason=seen at the Mac");
+        assert_eq!(decision("dropped", 3, "claude", "done", Some(true), false, Some(1), Some("rate limited")), "push dropped pane=3 agent=claude state=done label=needs-you devices=1 reason=rate limited");
         // A reported kind is any text: it stays one word on one line.
-        assert_eq!(decision("dropped", 1, "my agent\nx", "", None, None, Some("muted")), "push dropped pane=1 agent=my-agent-x state=- label=unknown reason=muted");
+        assert_eq!(decision("dropped", 1, "my agent\nx", "", None, false, None, Some("muted")), "push dropped pane=1 agent=my-agent-x state=- label=unknown reason=muted");
     }
 
     /// A held push goes when the hold ends, unless the pane was seen or stopped asking first.
