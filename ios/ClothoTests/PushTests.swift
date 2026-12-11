@@ -117,7 +117,8 @@ final class PushTests: XCTestCase {
             content.userInfo = ["e": sealed]
             let out = try XCTUnwrap(PushAlert.decrypt(content, key: try vectorPrivateKey()), name)
             XCTAssertEqual(out.title, nu ? "Needs you · clotho › clothod" : "Done · clotho › clothod", name)
-            XCTAssertEqual(out.categoryIdentifier, AlertActions.replyCategory, name)
+            XCTAssertEqual(out.categoryIdentifier, nu ? AlertActions.questionCategory : AlertActions.reviewCategory, name)
+            XCTAssertEqual(out.interruptionLevel, nu ? .timeSensitive : .passive, name)
         }
     }
 
@@ -292,8 +293,10 @@ final class PushTests: XCTestCase {
             try delivered(PushAlert(m: Self.vectorLabel, p: 7, k: kind, s: state, msg: "x", w: "W", tb: "T", rq: rq, nu: true)).categoryIdentifier
         }
         for kind in ["claude", "gemini", "codex", "copilot"] {
-            XCTAssertEqual(try category(kind, "done"), AlertActions.replyCategory, kind)
-            XCTAssertEqual(try category(kind, "waiting"), AlertActions.replyCategory, kind)
+            XCTAssertEqual(try category(kind, "done"), AlertActions.questionCategory, kind)
+            XCTAssertEqual(try category(kind, "waiting"), AlertActions.questionCategory, kind)
+            XCTAssertEqual(try delivered(PushAlert(m: Self.vectorLabel, p: 7, k: kind, s: "done", msg: "x", w: "W", tb: "T", nu: false)).categoryIdentifier,
+                           AlertActions.reviewCategory, kind)
             XCTAssertEqual(try category(kind, "error"), "", kind)
         }
         for kind in ["deploy", "other", "", "nightly.backup"] {
@@ -320,7 +323,7 @@ final class PushTests: XCTestCase {
             alert.msg = "needs permission"; alert.s = "waiting"; alert.tool = "Bash"; alert.cmd = "ls"
             XCTAssertEqual(try delivered(alert).body, "needs permission", kind)
         }
-        XCTAssertEqual(try delivered(PushAlert(m: Self.vectorLabel, p: 7, k: "deploy", s: "done", msg: "ok", w: "W", tb: "T", nu: false)).subtitle, "devbox")
+        XCTAssertEqual(try delivered(PushAlert(m: Self.vectorLabel, p: 7, k: "deploy", s: "done", msg: "ok", w: "W", tb: "T", nu: false)).subtitle, "deploy · devbox")
         XCTAssertEqual(PushAlert(m: "x", p: 1, k: "deploy", s: "done").notice(machine: "devbox").title, "deploy finished on devbox")
         XCTAssertEqual(PushAlert(m: "x", p: 1, k: "other", s: "done").notice(machine: "devbox").title, "Agent finished on devbox")
 

@@ -100,10 +100,11 @@ final class ProgressStripTests: XCTestCase {
 @MainActor
 final class KeyBarLabelTests: XCTestCase {
     func testEveryKeyHasARealLabelAndAnIdentifier() throws {
-        let buttons = KeyBar(frame: CGRect(x: 0, y: 0, width: 320, height: KeyBar.height)).keyButtons
-        XCTAssertEqual(buttons.count, 14)
+        let bar = KeyBar(frame: CGRect(x: 0, y: 0, width: 390, height: KeyBar.height))
+        XCTAssertEqual(bar.essentialButtons.count, 11)
+        XCTAssertEqual(bar.secondaryButtons.count, 9)
         var labels: [String: String] = [:]
-        for button in buttons {
+        for button in bar.essentialButtons + bar.secondaryButtons {
             let label = try XCTUnwrap(button.accessibilityLabel), identifier = try XCTUnwrap(button.accessibilityIdentifier)
             XCTAssertFalse(label.isEmpty)
             XCTAssertFalse(label.contains("."), "\(identifier) reads its symbol's name: \(label)")
@@ -119,5 +120,8 @@ final class KeyBarLabelTests: XCTestCase {
         XCTAssertEqual(labels["key.newline"], "Newline")
         XCTAssertEqual(labels["key.paste"], "Paste")
         XCTAssertEqual(labels["key.esc"], "esc")
+        XCTAssertEqual(labels["key.more"], "More keys")
+        XCTAssertEqual(labels["key.snippets"], "Snippets")
+        XCTAssertEqual(labels["key.photoPaste"], "Paste Photo")
     }
 }

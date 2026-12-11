@@ -37,9 +37,12 @@ final class TabsUITests: XCTestCase {
         XCTAssertTrue(asking.label.contains("Local Mac (dev)"), asking.label)
         XCTAssertTrue(asking.label.contains("Claude"), asking.label)
         XCTAssertTrue(asking.label.contains("Needs you"), asking.label)
-        XCTAssertTrue(app.buttons["allowRequest"].exists)
-        XCTAssertTrue(app.buttons["denyRequest"].exists)
-        XCTAssertFalse(app.buttons["Resolve"].exists, "a Resolve button shows on the row")
+        let allow = app.buttons["allowRequest"].firstMatch
+        let deny = app.buttons["denyRequest"].firstMatch
+        XCTAssertTrue(allow.exists)
+        XCTAssertTrue(deny.exists)
+        XCTAssertGreaterThanOrEqual(allow.frame.height, 43.5, "Allow target must be >= 44pt")
+        XCTAssertGreaterThanOrEqual(deny.frame.height, 43.5, "Deny target must be >= 44pt")
         let badge = app.tabBars.buttons["Agents"].value as? String ?? ""
         XCTAssertFalse(badge.isEmpty, "no badge on Agents")
         // One muted agent for the screenshots: its bell is crossed out, and it moves under Working.
@@ -71,7 +74,10 @@ final class TabsUITests: XCTestCase {
         // Dark, from Settings.
         app.showTab("Settings")
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Summarize Agent Messages"].exists || app.staticTexts["SUMMARIZE AGENT MESSAGES"].exists)
+        let summarizeHeader = app.staticTexts.matching(NSPredicate(format: "label == 'Summarize Agent Messages' OR label == 'SUMMARIZE AGENT MESSAGES'")).firstMatch
+        for _ in 0..<3 where !summarizeHeader.exists { app.swipeUp() }
+        XCTAssertTrue(summarizeHeader.exists)
+        for _ in 0..<3 where !app.buttons["appearancePicker"].isHittable { app.swipeDown() }
         attach(app, "settings light")
         choose(app, "Dark")
         attach(app, "settings dark")
@@ -94,9 +100,11 @@ final class TabsUITests: XCTestCase {
         muted.press(forDuration: 1.2)
         app.buttons["Unmute"].tapWhenSettled()
         XCTAssertTrue(muted.waitForNonExistence(timeout: 5))
-        for _ in 0..<8 where !app.buttons["denyRequest"].isHittable { app.swipeDown() }
-        app.buttons["denyRequest"].tap()
-        XCTAssertTrue(app.buttons["denyRequest"].waitForNonExistence(timeout: 10))
+        let denyButton = app.buttons["denyRequest"].firstMatch
+        for _ in 0..<8 where !denyButton.isHittable { app.swipeDown() }
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: denyButton)], timeout: 3)
+        denyButton.tap()
+        XCTAssertTrue(denyButton.waitForNonExistence(timeout: 10))
         // The fake agents' workspace was made right after the permission one: "Workspace N+1".
         let number = Int(place.split(separator: " ").dropFirst().first ?? "") ?? 0
         let running = "Workspace \(number + 1) ›"

@@ -3,17 +3,18 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// One pane full screen. A strip above it switches between the tab's panes (tap or swipe), the title menu
-/// jumps to any tab, and every action is a backend call.
+/// One pane full screen. Starts in Read/Glance Mode for existing panes (leaving desktop Mac PTYs untouched
+/// until the user taps the terminal to type or taps "Fit to phone"), docks a slim In-Pane Agent Action Bar
+/// whenever the open pane's agent needs attention, shows a floating "↓ Bottom" button when scrolled back, and
+/// supports one-handed Tab swipes with subtle page dots on multi-Tab Workspaces.
 struct PaneScreen: View {
     @ObservedObject var connection: MachineConnection
     @ObservedObject private var store: ModelStore
+    @EnvironmentObject private var connections: Connections
     @Environment(\.dismiss) private var dismiss
     @State private var tabID: TabID
     @State private var paneID: PaneID?
     @State private var browsingFiles: String?
-    /// The short "Copied" and resume notes. Not observed here: a note coming or going must not redraw this
-    /// view's toolbar, which would close an open Pane actions menu.
     @State private var notes = PaneNotes()
     @State private var pickingPhoto = false
     @State private var photo: PhotosPickerItem?
@@ -22,64 +23,111 @@ struct PaneScreen: View {
     @StateObject private var find: PaneFind
     @State private var finding = false
     @State private var showingHistory: PaneID?
-    /// Restored notes dismissed here, gone at once; the machine's pane update clears them everywhere else.
+    @State private var replyingRow: AgentRow?
     @State private var dismissedRestore: Set<PaneID> = []
+    /// Tracks whether the currently shown pane is in Read/Glance Mode.
+    @State private var isGlancing: Bool
+    /// Tracks whether the user has scrolled back in the terminal (shows floating "↓ Bottom").
+    @State private var isScrolledBack = false
+    /// Panes spawned from this phone right now (New Workspace / New Tab / Split) start interactive immediately.
+    @State private var interactivePanes: Set<PaneID>
 
-    /// In the iPad's detail column: switching tabs here moves the sidebar's selection, and a closed tab
-    /// goes back to the machine (instead of popping the stack).
     private let onTabChange: ((TabID) -> Void)?
     private let onTabGone: (() -> Void)?
 
     init(connection: MachineConnection, initialTab: TabID, initialPane: PaneID? = nil,
+         startInteractive: Bool = false,
          onTabChange: ((TabID) -> Void)? = nil, onTabGone: (() -> Void)? = nil) {
         self.connection = connection
         store = connection.store
         _tabID = State(initialValue: initialTab)
         _paneID = State(initialValue: initialPane)
         _find = StateObject(wrappedValue: PaneFind(store: connection.store))
+        _isGlancing = State(initialValue: !startInteractive)
+        var initialInteractive: Set<PaneID> = []
+        if startInteractive {
+            let resolved = initialPane ?? connection.store.state.tab(initialTab)?.activePane
+            if let resolved { initialInteractive.insert(resolved) }
+        }
+        _interactivePanes = State(initialValue: initialInteractive)
         self.onTabChange = onTabChange
         self.onTabGone = onTabGone
     }
 
     private var tab: ClothoKit.Tab? { store.state.tab(tabID) }
     private var workspace: Workspace? { store.state.workspace(containing: tabID) }
+    private var workspaceTabs: [ClothoKit.Tab] { workspace?.tabs ?? [] }
+    private var currentTabIndex: Int { workspaceTabs.firstIndex(where: { $0.id == tabID }) ?? 0 }
     private var panes: [PaneID] { tab?.layout.panes ?? [] }
     private var pane: Pane? { store.state.pane(currentPane) }
 
-    /// The pane shown: the one picked here if it's still in the tab, else the tab's active pane.
     private var currentPane: PaneID? {
         if let paneID, panes.contains(paneID) { return paneID }
         return tab?.activePane ?? panes.first
     }
 
+    private var currentAgentRow: AgentRow? {
+        guard let pane, let info = pane.agent, let tab, let workspace else { return nil }
+        return AgentRow(
+            machineID: connection.id,
+            machineName: connection.machine.displayName,
+            pane: pane.id,
+            tab: tab.id,
+            workspace: workspace.name,
+            title: store.displayTitle(of: tab),
+            info: info,
+            changes: AgentRow.changes(of: pane.git, features: store.hello?.features),
+            progress: AgentRow.progress(of: pane.progress, features: store.features, live: store.isConnected && !store.isSaved),
+            tier: AlertCoordinator.effectiveTier(for: info, pane: pane, workspace: workspace, machine: store.settings),
+            notifyMode: pane.notifyMode,
+            watchOnce: pane.isWatchOnce,
+            snoozeUntil: pane.snoozeUntil
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            // The Tab's progress, right under the navigation bar (whose title is the Tab's). Its room is always
-            // there, so progress coming and going never resizes the pane.
             ProgressStrip(reserving: tab.flatMap { store.tabProgress($0) })
                 .accessibilityIdentifier("tabProgress")
             if panes.count > 1 { paneStrip }
             if finding {
                 FindBar(find: find, machine: connection.machine.displayName) { stopFinding() }
             }
-            // Saved or not connected: a slim bar of its own, never over the pane's text.
             statusBar
             ZStack(alignment: .topTrailing) {
                 if let pane {
-                    TerminalContainer(host: connection.terminal(for: pane), onMode: { [notes] in notes.mode = $0 }, onCopy: { [notes] in notes.copies += 1 },
-                                      onSwipeTab: { step(tab: $0) }, onZoom: { fontSize = Double($0) })
-                        .id(pane.id)
-                        // Zero-size: the notes draw nothing over the pane (see PaneNotesView).
-                        .background(PaneNotesView(notes: notes))
-                        // The saved screen, dimmed until the machine is live; it then draws over in place.
-                        .opacity(store.isSaved ? 0.5 : 1)
-                        .animation(.easeOut(duration: 0.25), value: store.isSaved)
-                        .overlay {
-                            if store.isSaved && !connection.hasSavedScreen(pane.id) {
-                                Text("No preview yet").font(.callout).foregroundStyle(.secondary)
-                                    .accessibilityIdentifier("noPreview")
+                    let host = connection.terminal(for: pane)
+                    TerminalContainer(
+                        host: host,
+                        startInteractive: interactivePanes.contains(pane.id),
+                        onMode: { [notes] in notes.mode = $0 },
+                        onCopy: { [notes] in notes.copies += 1 },
+                        onSwipeTab: { step(tab: $0) },
+                        onZoom: { fontSize = Double($0) },
+                        onGlanceModeChange: { glancing in
+                            DispatchQueue.main.async {
+                                isGlancing = glancing
+                                if !glancing { interactivePanes.insert(pane.id) }
                             }
+                        },
+                        onScrolledBackChange: { scrolledBack in
+                            DispatchQueue.main.async { isScrolledBack = scrolledBack }
+                        },
+                        onPastePhoto: { pickingPhoto = true }
+                    )
+                    .id(pane.id)
+                    .background(PaneNotesView(notes: notes))
+                    .opacity(store.isSaved ? 0.5 : 1)
+                    .animation(.easeOut(duration: 0.25), value: store.isSaved)
+                    .overlay {
+                        if store.isSaved && !connection.hasSavedScreen(pane.id) {
+                            Text("No preview yet").font(.callout).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("noPreview")
                         }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        floatingTerminalControls(for: host)
+                    }
                 } else {
                     Color(Theme.background)
                 }
@@ -87,27 +135,53 @@ struct PaneScreen: View {
                     RestoredNote(restore: restore) { dismissRestore(pane.id) }
                 }
             }
-            // The pane's repo, branch, worktree and pull request, under the terminal.
-            if let git = pane?.git { GitStrip(git: git) }
-            // Uploads for pasted images and photos: progress, and any failure (nothing is pasted then).
+            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention.
+            if let pane, let agent = pane.agent, agent.needsAttention, !store.isSaved {
+                InPaneAgentBar(
+                    pane: pane,
+                    agent: agent,
+                    connection: connection,
+                    onReply: {
+                        if let row = currentAgentRow { replyingRow = row }
+                    }
+                )
+            }
+            // Git strip (with diff delta + page dots + one-handed Tab swipe), or slim Tab pager strip outside git.
+            if let git = pane?.git {
+                GitStrip(git: git, tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
+                         onSwipeTab: workspaceTabs.count > 1 ? { step(tab: $0) } : nil)
+            } else if workspaceTabs.count > 1 {
+                TabPagerStrip(tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
+                              onSwipeTab: { step(tab: $0) })
+            }
             TransferBar(machine: connection.machine.id)
         }
         .background(Color(Theme.background))
-        // Tap the title for the other tabs, or Rename to edit this one's title in place.
         .navigationTitle(titleBinding)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarRole(.editor)
         .toolbarTitleMenu { tabMenu }
         .toolbar {
             ToolbarItem(placement: .primaryAction) { actionsMenu.disabled(store.isSaved) }
-            // In the navigation bar, so it doesn't resize the pane for the two seconds it shows.
-            // Short notes on the leading side, so the actions button never moves while they come and go.
         }
         .background { ShortcutButtons(screen: self) }
-        // The find bar follows the pane on screen.
-        .onChange(of: currentPane) { if finding { attachFind() } }
+        .onAppear {
+            connections.setActivePane(machine: connection.id, pane: currentPane)
+            syncHostIndicators()
+        }
+        .onDisappear {
+            connections.setActivePane(machine: nil, pane: nil)
+        }
+        .onChange(of: currentPane) { _, newPane in
+            connections.setActivePane(machine: connection.id, pane: newPane)
+            if finding { attachFind() }
+            syncHostIndicators()
+        }
         .sheet(item: Binding(get: { showingHistory.map(HistoryTarget.init) }, set: { showingHistory = $0?.pane })) { target in
             AgentHistoryView(connection: connection, pane: target.pane)
+        }
+        .sheet(item: $replyingRow) { row in
+            QuickReplySheet(row: row, connection: connection)
         }
         .onChange(of: tab == nil) { _, gone in
             guard gone else { return }
@@ -132,6 +206,55 @@ struct PaneScreen: View {
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { browsingFiles = nil } } }
             }
         }
+    }
+
+    private func syncHostIndicators() {
+        guard let pane else {
+            isGlancing = true
+            isScrolledBack = false
+            return
+        }
+        let host = connection.terminal(for: pane)
+        isGlancing = !interactivePanes.contains(pane.id) && host.glanceMode
+        isScrolledBack = host.isScrolledBack
+    }
+
+    @ViewBuilder
+    private func floatingTerminalControls(for host: PaneHostView) -> some View {
+        HStack(spacing: 8) {
+            if isScrolledBack {
+                Button {
+                    host.scrollToBottom()
+                } label: {
+                    Label("Bottom", systemImage: "arrow.down")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Scroll to bottom")
+                .accessibilityIdentifier("scrollToBottom")
+            }
+            if isGlancing && !store.isSaved {
+                Button {
+                    interactivePanes.insert(host.paneID)
+                    host.engageInteractive(showKeyboard: false)
+                } label: {
+                    Label("Fit to phone", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("fitToPhone")
+            }
+        }
+        .padding(.trailing, 10)
+        .padding(.bottom, 10)
     }
 
     // MARK: Pieces
@@ -166,14 +289,12 @@ struct PaneScreen: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(selected ? Color.selection.opacity(0.35) : Color.primary.opacity(0.08), in: Capsule())
-                            // The pane's own progress, along the chip's bottom edge, inside it.
                             .overlay(alignment: .bottom) {
                                 if let progress {
                                     ProgressStrip(progress: progress).padding(.horizontal, 10).padding(.bottom, 1)
                                         .accessibilityHidden(true)
                                 }
                             }
-                            // The selected pane is underlined too, so it reads at a glance (as on the Mac).
                             .overlay(alignment: .bottom) {
                                 if selected {
                                     Capsule().fill(Color.selection).frame(height: 2.5).padding(.horizontal, 8).offset(y: 4)
@@ -195,7 +316,6 @@ struct PaneScreen: View {
         })
     }
 
-    /// The pane's connection when it isn't live. Rare changes, so its own room in the layout is fine.
     @ViewBuilder private var statusBar: some View {
         if connection.cantReach {
             HStack(spacing: 6) {
@@ -229,9 +349,6 @@ struct PaneScreen: View {
         }
     }
 
-    /// How the last (re)subscribe resumed, briefly: live or replay means no reload happened.
-
-    /// The tab's title; setting it (from the title's Rename) renames the tab on the machine.
     private var titleBinding: Binding<String> {
         Binding(get: { tab.map(store.displayTitle(of:)) ?? "" }, set: { name in
             let name = name.trimmingCharacters(in: .whitespaces), id = tabID
@@ -265,7 +382,6 @@ struct PaneScreen: View {
             Button { split(.right) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }
             Button { split(.down) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }
             Divider()
-            // The size shows in the title, so a pinch's result can be read here too.
             Menu("Text size · \(Int(fontSize)) pt") {
                 Button("Larger") { fontSize = min(fontSize + 1, 28) }
                 Button("Smaller") { fontSize = max(fontSize - 1, 7) }
@@ -274,12 +390,15 @@ struct PaneScreen: View {
                 ForEach(AppearanceChoice.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
+            if let pane, store.features.contains(.alertsV2) {
+                PanePolicyMenu(connection: connection, pane: pane.id, notifyMode: pane.notifyMode,
+                               watchOnce: pane.isWatchOnce, snoozeUntil: pane.snoozeUntil)
+            }
             Button { startFinding() } label: { Label("Find…", systemImage: "magnifyingglass") }
             if let pane, pane.agent != nil || store.hello?.features.contains(.agentHistory) == true {
                 Button { showingHistory = pane.id } label: { Label("Agent History", systemImage: "clock.arrow.circlepath") }
             }
             #if LIVE_ACTIVITIES
-            // Follow the agent on the lock screen and in the Dynamic Island (state and elapsed time only).
             if let pane, pane.agent != nil, connection.canFollow || connection.isFollowing(pane.id) {
                 if connection.isFollowing(pane.id) {
                     Button { connection.unfollow(pane.id) } label: { Label("Stop Following", systemImage: "pin.slash") }
@@ -339,6 +458,7 @@ struct PaneScreen: View {
         connection.run("New tab") { backend in
             let created = try await backend.createTab(in: workspace.id)
             await MainActor.run {
+                interactivePanes.insert(created.pane)
                 tabID = created.tab
                 paneID = created.pane
                 onTabChange?(created.tab)
@@ -347,16 +467,18 @@ struct PaneScreen: View {
     }
 
     func split(_ direction: Direction) {
-        guard let current = currentPane else { return }
-        let size = connection.terminal(for: store.state.pane(current)!).fittedSize()
+        guard let current = currentPane, let currentModel = store.state.pane(current) else { return }
+        let size = connection.terminal(for: currentModel).fittedSize()
         connection.run("Split") { backend in
             let created = try await backend.split(current, direction: direction,
                                                   spawn: SpawnOptions(cwd: nil, cols: size.cols, rows: size.rows))
-            await MainActor.run { paneID = created.pane }
+            await MainActor.run {
+                interactivePanes.insert(created.pane)
+                paneID = created.pane
+            }
         }
     }
 
-    /// Saves a photo or screenshot on the machine and pastes its path into the pane, for an agent to attach.
     private func pastePhoto(_ item: PhotosPickerItem) {
         guard let pane else { return }
         let host = connection.terminal(for: pane)
@@ -386,18 +508,189 @@ struct PaneScreen: View {
 
     private func attachFind() {
         guard let pane else { return }
-        // After the terminal is in its container.
         DispatchQueue.main.async { find.attach(connection.terminal(for: pane)) }
     }
 
     private func stopFinding() {
         finding = false
         find.close()
-        if let pane { _ = connection.terminal(for: pane).terminal.becomeFirstResponder() }
+        if let pane {
+            let host = connection.terminal(for: pane)
+            if !host.glanceMode { _ = host.terminal.becomeFirstResponder() }
+        }
     }
 
     func changeFont(_ delta: Double) {
         fontSize = min(max(fontSize + delta, 7), 28)
+    }
+}
+
+/// Slim pinned In-Pane Agent Action Bar shown at the bottom of `PaneScreen` whenever the open pane's agent
+/// needs attention. Protected by `ClothoKit.DecisionGuard` (0.5s settle guard).
+struct InPaneAgentBar: View {
+    let pane: Pane
+    let agent: AgentInfo
+    @ObservedObject var connection: MachineConnection
+    let onReply: () -> Void
+
+    @StateObject private var guardModel = DecisionGuardModel()
+    @State private var denyingWithReason: PermissionRequest?
+    @State private var denyReasonText = ""
+    @State private var note: String?
+
+    private var activeRequest: PermissionRequest? {
+        connection.canDecide ? agent.pendingRequests.first : nil
+    }
+
+    private var headline: String {
+        if let req = activeRequest { return req.question }
+        return agent.headline ?? "\(agent.shortKindName) \(agent.state.alertVerb(needsUser: agent.needsUser))"
+    }
+
+    private var acceptsReply: Bool {
+        (agent.state == .waiting || agent.state == .done) && agent.acceptsReplies && connection.canReply
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: agent.state == .error ? "exclamationmark.triangle.fill" : "hand.raised.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(agent.state == .error ? .red : .orange)
+                Text(headline)
+                    .font(activeRequest != nil ? .caption.monospaced() : .caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if agent.pendingRequests.count > 1 {
+                    Text("+\(agent.pendingRequests.count - 1)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !agent.pendingChoices.isEmpty && connection.canReply {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(agent.pendingChoices.prefix(6).enumerated()), id: \.offset) { _, choice in
+                            Button(choice) {
+                                connection.reply(to: pane.id, text: choice, keys: ["enter"])
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.primary)
+                        }
+                    }
+                }
+            }
+
+            if let answered = connection.answered[pane.id] {
+                Label(answered == .allow ? "Allowed" : "Denied",
+                      systemImage: answered == .allow ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(answered == .allow ? .green : .red)
+            } else if let request = activeRequest {
+                let enabled = guardModel.canDecide(requestID: request.id)
+                HStack(spacing: 8) {
+                    Button { answer(request, .allow) } label: {
+                        Label("Allow", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                    .accessibilityIdentifier("paneBarAllow")
+
+                    Button(role: .destructive) { answer(request, .deny) } label: {
+                        Label("Deny", systemImage: "xmark")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                    .accessibilityIdentifier("paneBarDeny")
+
+                    Button {
+                        denyReasonText = ""
+                        denyingWithReason = request
+                    } label: {
+                        Image(systemName: "text.bubble")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.red)
+                            .frame(minWidth: 44, minHeight: 40)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Deny with Reason…")
+                    .accessibilityIdentifier("paneBarDenyReason")
+                }
+                .disabled(!enabled)
+                .opacity(guardModel.isSettling ? 0.65 : 1)
+            } else {
+                HStack(spacing: 8) {
+                    if acceptsReply {
+                        Button(action: onReply) {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: Color.accentColor.opacity(0.15), text: .accentColor))
+                        .accessibilityIdentifier("paneBarReply")
+                    }
+                    Button { connection.ackAgent(pane.id) } label: {
+                        Label("Resolve", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .primary))
+                    .accessibilityIdentifier("paneBarResolve")
+                }
+            }
+
+            if let note {
+                Text(note).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("paneAgentBar")
+        .onAppear { guardModel.sync(requestID: activeRequest?.id) }
+        .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .alert("Deny with Reason", isPresented: Binding(
+            get: { denyingWithReason != nil },
+            set: { if !$0 { denyingWithReason = nil } }
+        )) {
+            TextField("Tell the agent why", text: $denyReasonText)
+            Button("Deny", role: .destructive) {
+                if let req = denyingWithReason {
+                    let trimmed = denyReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    denyingWithReason = nil
+                    answer(req, .deny, reason: trimmed.isEmpty ? nil : trimmed)
+                }
+            }
+            Button("Cancel", role: .cancel) { denyingWithReason = nil }
+        } message: {
+            if let req = denyingWithReason { Text(req.question) }
+        }
+    }
+
+    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil) {
+        guard guardModel.begin(requestID: request.id, decision: decision) else { return }
+        note = nil
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Task {
+            switch await connection.decide(pane.id, request: request.id, decision: decision, message: reason) {
+            case .done:
+                guardModel.finish(requestID: request.id, error: nil)
+            case .alreadyAnswered:
+                note = "Already answered."
+                guardModel.finish(requestID: request.id, error: BackendError(code: "stale", message: "Already answered"))
+            case .failed(let message):
+                note = "Couldn't answer: \(message)"
+                guardModel.finish(requestID: request.id, error: BackendError(code: "failed", message: message))
+            }
+        }
     }
 }
 
@@ -429,14 +722,18 @@ private struct ShortcutButtons: View {
     }
 }
 
-/// Hosts the pane's long-lived terminal view. Swapping panes swaps the hosted view; the terminal itself
-/// (and the seq it reached) lives on in the connection.
+/// Hosts the pane's long-lived terminal view. Respects Glance Mode (never auto-raises the keyboard or sends
+/// viewport resize when glancing at an existing pane).
 struct TerminalContainer: UIViewRepresentable {
     let host: PaneHostView
+    var startInteractive: Bool = false
     var onMode: (Subscription.Mode) -> Void
     var onCopy: () -> Void = {}
     var onSwipeTab: (Int) -> Void = { _ in }
     var onZoom: (CGFloat) -> Void = { _ in }
+    var onGlanceModeChange: (Bool) -> Void = { _ in }
+    var onScrolledBackChange: (Bool) -> Void = { _ in }
+    var onPastePhoto: () -> Void = {}
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -446,25 +743,35 @@ struct TerminalContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ container: UIView, context: Context) {
-        // Back from another container, unless another window shows this pane now (one terminal view per pane:
-        // the window that opened it last keeps it, instead of the two trading it on every update).
         if host.superview !== container, host.window == nil || host.window === container.window { install(in: container) }
+        bindCallbacks()
+    }
+
+    private func bindCallbacks() {
         host.onModeChange = onMode
         host.onCopy = onCopy
         host.onSwipeTab = onSwipeTab
         host.onZoom = onZoom
+        host.onGlanceModeChange = onGlanceModeChange
+        host.onScrolledBackChange = onScrolledBackChange
+        host.onPastePhoto = onPastePhoto
     }
 
     private func install(in container: UIView) {
         container.subviews.forEach { $0.removeFromSuperview() }
         host.frame = container.bounds
         host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        host.onModeChange = onMode
-        host.onCopy = onCopy
-        host.onSwipeTab = onSwipeTab
-        host.onZoom = onZoom
+        bindCallbacks()
+        if startInteractive {
+            host.engageInteractive(showKeyboard: false)
+        }
         container.addSubview(host)
-        DispatchQueue.main.async { _ = host.terminal.becomeFirstResponder() }
+        if !host.glanceMode && !host.readOnly {
+            DispatchQueue.main.async {
+                guard !host.glanceMode, !host.readOnly else { return }
+                _ = host.terminal.becomeFirstResponder()
+            }
+        }
     }
 }
 
@@ -478,18 +785,12 @@ private struct FilesStart: Identifiable {
     var id: String { path }
 }
 
-/// What PaneNotesView shows; set by the pane, read only by that view.
 @MainActor
 final class PaneNotes: ObservableObject {
-    /// How the last (re)subscribe resumed, shown for two seconds: live or replay means no reload happened.
     @Published var mode: Subscription.Mode?
-    /// Bumped each time the pane copies to the clipboard, which shows "Copied" briefly.
     @Published var copies = 0
 }
 
-/// The pane's short notes, which never draw over its text or change the toolbar (that closed an open Pane
-/// actions menu): "Copied" is a success haptic and a VoiceOver announcement; how the last subscribe resumed is
-/// an accessibility element only (tests check that a return resumes instead of reloading).
 struct PaneNotesView: View {
     @ObservedObject var notes: PaneNotes
 

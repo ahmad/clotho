@@ -6,18 +6,18 @@ enum AppTab: String, Hashable, CaseIterable {
     case agents, machines, settings
 }
 
-/// What one window shows. On a narrow width (iPhone, Slide Over, a narrow Split View) three tabs, Agents,
-/// Machines and Settings, the first two each a stack of screens; on a regular width (iPad full screen or a wide
-/// split) a sidebar of machines, workspaces and agents next to the selected machine or tab. Both layouts read
-/// the same state, so resizing the window keeps the place.
+/// What one window shows. Defaults cleanly to `Agents` without any jarring 8-second auto-tab-flip (PLAN.md:549-551).
 @MainActor
 final class Navigator: ObservableObject {
-    /// The tab shown on narrow widths, and each list tab's own stack: a pane opened from Agents goes back to Agents.
-    @Published var tab: AppTab = .machines {
-        didSet { if tab != oldValue { tabChosen = true; UserDefaults.standard.set(tab.rawValue, forKey: Self.lastTabKey) } }
+    @Published var tab: AppTab = .agents {
+        didSet { if tab != oldValue { UserDefaults.standard.set(tab.rawValue, forKey: Self.lastTabKey) } }
     }
-    @Published var agentsPath: [Route] = []
-    @Published var machinesPath: [Route] = []
+    @Published var agentsPath: [Route] = [] {
+        didSet { if agentsPath.isEmpty { interactiveRoute = nil } }
+    }
+    @Published var machinesPath: [Route] = [] {
+        didSet { if machinesPath.isEmpty { interactiveRoute = nil } }
+    }
     /// The stack of the tab on screen (Machines' while Settings shows).
     var path: [Route] {
         get { tab == .agents ? agentsPath : machinesPath }
@@ -27,47 +27,43 @@ final class Navigator: ObservableObject {
         }
     }
     static let lastTabKey = "LastTab"
-    private var launchDone = false
 
-    /// The agents have had their moment to come in: later ones don't change the tab.
-    func launchSettled() { launchDone = true }
-    /// Set once the user (or the app) picked a tab, so the launch's choice doesn't override it.
-    private(set) var tabChosen = false
+    /// The route explicitly opened interactively (brand-new Workspace / Tab / Split); existing panes default
+    /// to Read/Glance Mode. Non-published so `RouteDestination` can read it purely inside `body`.
+    private var interactiveRoute: Route?
 
-    /// The tab a launch starts on: the last one used. Agents instead when an agent needs the user (`launchTab`).
-    /// UI tests start on Machines (or `-StartTab agents`), and only `-AutoAgentsTab YES` switches at launch.
     init() {
         let defaults = UserDefaults.standard
-        if Self.uiTesting {
-            tab = defaults.string(forKey: "StartTab").flatMap(AppTab.init) ?? .machines
-        } else {
-            tab = defaults.string(forKey: Self.lastTabKey).flatMap(AppTab.init) ?? .machines
+        tab = Self.defaultTab(
+            uiTesting: Self.uiTesting,
+            startTab: defaults.string(forKey: "StartTab"),
+            savedTab: defaults.string(forKey: Self.lastTabKey)
+        )
+    }
+
+    nonisolated static func defaultTab(uiTesting: Bool, startTab: String?, savedTab: String?) -> AppTab {
+        if uiTesting {
+            return startTab.flatMap(AppTab.init) ?? .machines
         }
+        return savedTab.flatMap(AppTab.init) ?? .agents
     }
 
     private static var uiTesting: Bool { ProcessInfo.processInfo.arguments.contains("-UITesting") }
 
-    /// At launch, once the machines' agents are known: Agents when any needs the user, unless a tab or a pane
-    /// was opened meanwhile.
-    func launchTab(needingYou: Int) {
-        guard !launchDone, !tabChosen, agentsPath.isEmpty, machinesPath.isEmpty, needingYou > 0 else { return }
-        if Self.uiTesting, !UserDefaults.standard.bool(forKey: "AutoAgentsTab") { return }
-        tab = .agents
-    }
     /// The sidebar's selection on regular widths.
     @Published var selection: SidebarItem?
     /// The pane to show first when a tab opens (from an agent or a notification).
     var initialPane: PaneID?
+    /// Whether the current iPad detail selection was just created interactively.
+    var initialInteractive = false
     /// The welcome guide, or only its machine setup (the + button).
     @Published var guide: OnboardingView.Mode?
-    /// The welcome guide on first launch. It is the window's content, not a presentation: a full-screen cover
-    /// asked for while a slow launch was still bringing the window up was sometimes dropped, leaving Home.
+    /// The welcome guide on first launch.
     @Published var firstRun = false
     /// Quick open (⌘P, or the search button).
     @Published var quickOpen = false
     var regular = false
 
-    /// The machine on screen, if any.
     var focusedMachine: UUID? {
         if regular {
             switch selection {
@@ -81,7 +77,6 @@ final class Navigator: ObservableObject {
         }
     }
 
-    /// The tab on screen, if any.
     var focusedTab: TabID? {
         if regular {
             if case .tab(_, let tab) = selection { return tab }
@@ -91,19 +86,23 @@ final class Navigator: ObservableObject {
         return nil
     }
 
-    func open(_ route: Route) {
+    func isInteractiveOpen(_ route: Route) -> Bool {
+        interactiveRoute == route
+    }
+
+    func open(_ route: Route, interactive: Bool = false) {
+        interactiveRoute = interactive ? route : nil
+        initialInteractive = interactive
         switch route {
         case .machine(let id):
             initialPane = nil
             if regular { selection = .machine(id) } else { path = [route] }
         case .pane(let id, let tab, let pane):
             initialPane = pane
-            // On the iPhone, onto the stack of the tab it's opened from (Machines from Settings).
             if regular { selection = .tab(id, tab) } else { path = [route] }
         }
     }
 
-    /// Carries the place over when the width class changes (rotation, Split View, Stage Manager).
     func switchLayout(regular: Bool) {
         guard regular != self.regular else { return }
         self.regular = regular
@@ -133,6 +132,16 @@ enum Route: Hashable {
     case pane(UUID, TabID, PaneID)
 }
 
+/// Target for resilient deep-link staging when tapping a push notification or widget while SSH/Tailnet
+/// reconnects (no 5-second silent drop).
+struct DeepLinkTarget: Identifiable, Equatable {
+    let id = UUID()
+    let machineID: UUID
+    let machineName: String
+    let pane: PaneID
+    let preview: AlertPreview?
+}
+
 extension OnboardingView.Mode: Identifiable {
     var id: Self { self }
 }
@@ -142,6 +151,7 @@ struct RootView: View {
     @EnvironmentObject private var connections: Connections
     @Environment(\.horizontalSizeClass) private var sizeClass
     @StateObject private var navigator = Navigator()
+    @State private var staging: DeepLinkTarget?
 
     var body: some View {
         Group {
@@ -153,13 +163,31 @@ struct RootView: View {
         .onAppear { navigator.switchLayout(regular: sizeClass == .regular) }
         .onChange(of: sizeClass) { _, size in navigator.switchLayout(regular: size == .regular) }
         .onAppear {
-            AgentNotifier.shared.onOpen = { machine, pane in openPane(machine: machine, pane: pane) }
+            AgentNotifier.shared.onOpen = { machine, pane, preview in
+                openPane(machine: machine, pane: pane, preview: preview)
+            }
             AgentNotifier.shared.isLive = { [connections] id in connections.existing(id)?.store.isConnected == true }
             AgentNotifier.shared.onAction = { [machines, connections] action in
                 await AlertActionRunner.run(action, machines: machines, connections: connections)
             }
         }
         .fullScreenCover(item: $navigator.guide) { mode in guide(mode) }
+        .sheet(item: $staging) { target in
+            if let machine = machines.machine(target.machineID) {
+                DeepLinkStagingSheet(
+                    target: target,
+                    connection: connections.connection(for: machine),
+                    onOpenPane: { tab in
+                        staging = nil
+                        navigator.open(.pane(target.machineID, tab, target.pane))
+                    },
+                    onOpenMachine: {
+                        staging = nil
+                        navigator.open(.machine(target.machineID))
+                    }
+                )
+            }
+        }
         .sheet(isPresented: $navigator.quickOpen) {
             QuickOpenView(focusedMachine: navigator.focusedMachine, focusedTab: navigator.focusedTab, open: { route in
                 navigator.quickOpen = false
@@ -176,16 +204,16 @@ struct RootView: View {
             .environmentObject(connections)
         }
         .background {
-            // ⌘P anywhere in the window.
             Button("Quick Open") { navigator.quickOpen = true }
                 .keyboardShortcut("p", modifiers: .command)
                 .hidden()
         }
-        // From the widget: clotho://pane/<machine>/<pane> opens that pane; anything else, Home.
+        // From the widget: clotho://pane/<machine>/<pane> opens or stages that pane; anything else, Home.
         .onOpenURL { url in
             let parts = url.pathComponents.filter { $0 != "/" }
             if url.host == "pane", parts.count == 2, let machine = UUID(uuidString: parts[0]), let pane = PaneID(parts[1]) {
-                openPane(machine: machine, pane: pane)
+                let preview = Self.cachedPreview(machine: machine, pane: pane)
+                openPane(machine: machine, pane: pane, preview: preview)
             } else {
                 navigator.path = []
             }
@@ -199,15 +227,11 @@ struct RootView: View {
         }
     }
 
-    /// The guide, in place on first launch or as a cover from the Machines screen.
     private func guide(_ mode: OnboardingView.Mode) -> some View {
         OnboardingView(mode: mode) { opened in
             navigator.guide = nil
             navigator.firstRun = false
             AgentNotifier.shared.deferPrompt = false
-            // The guide no longer asks: right after it, with a machine set up, is the moment.
-            AgentNotifier.shared.promptIfUndecided()
-            // On the iPad the sidebar selects it; on the iPhone, Home already shows it.
             if let opened, navigator.regular { navigator.open(.machine(opened)) }
         }
         .environmentObject(machines)
@@ -215,21 +239,254 @@ struct RootView: View {
         .onAppear { AgentNotifier.shared.deferPrompt = true }
     }
 
-    /// From a notification: the machine may not be connected yet, so wait for its model. Opening doesn't
-    /// resolve the agent.
-    private func openPane(machine id: UUID, pane: PaneID) {
+    /// Opens a pane directly if the live model already has it; otherwise opens `DeepLinkStagingSheet`
+    /// immediately with the cached/decrypted alert summary while SSH/Tailnet reconnects (no 5s silent drop).
+    /// Opening never resolves the agent (PLAN.md:227-230).
+    private func openPane(machine id: UUID, pane: PaneID, preview: AlertPreview?) {
         guard let machine = machines.machine(id) else { return }
         let connection = connections.connection(for: machine)
-        connection.connect()
-        Task {
-            for _ in 0..<50 {
-                if let tab = connection.store.state.location(of: pane)?.tab {
-                    navigator.open(.pane(id, tab.id, pane))
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
+        if connection.store.isConnected, !connection.store.isSaved,
+           let tab = connection.store.state.location(of: pane)?.tab {
+            staging = nil
+            navigator.open(.pane(id, tab.id, pane))
+            return
         }
+        connection.connect()
+        if connection.cantReach { connection.reconnect("deep-link") }
+        let resolvedPreview = preview ?? Self.cachedPreview(machine: id, pane: pane, connection: connection)
+        staging = DeepLinkTarget(machineID: id, machineName: machine.displayName, pane: pane, preview: resolvedPreview)
+    }
+
+    /// Builds a fallback preview from Keychain `AgentsSummary` or the saved model when tapped from the widget.
+    static func cachedPreview(machine id: UUID, pane: PaneID, connection: MachineConnection? = nil) -> AlertPreview? {
+        if let conn = connection, let p = conn.store.state.pane(pane), let agent = p.agent {
+            let loc = conn.store.state.location(of: pane)
+            let place = [loc?.workspace.name, loc.map { conn.store.displayTitle(of: $0.tab) }].compactMap { $0 }.joined(separator: " › ")
+            let title = place.isEmpty ? "\(agent.shortKindName) on \(conn.machine.displayName)" : place
+            let body = agent.pendingRequests.first?.question ?? agent.headline ?? ""
+            return AlertPreview(title: title, subtitle: conn.machine.displayName, body: body,
+                                kind: agent.kind, state: agent.state.rawValue, machineName: conn.machine.displayName,
+                                requestID: agent.pendingRequests.first?.id, choices: agent.pendingChoices)
+        }
+        if let item = AgentsSummary.load().agents.first(where: { $0.machine == id && $0.pane == pane }) {
+            let state = AgentInfo.State(rawValue: item.state) ?? .unknown
+            let what = "\(AgentInfo.shortName(ofKind: item.kind)) \(state.alertVerb(needsUser: item.needsUser))"
+            let subtitle = [item.workspace, item.machineName].compactMap { $0 }.joined(separator: " · ")
+            return AlertPreview(title: what, subtitle: subtitle, body: "", kind: item.kind, state: item.state,
+                                machineName: item.machineName)
+        }
+        return nil
+    }
+}
+
+/// Immediate staging sheet shown when tapping a push notification or widget while SSH/Tailnet is reconnecting.
+/// Shows the decrypted/cached alert summary, live connection status, quick actions, and transitions smoothly
+/// straight into the live Pane the instant it arrives.
+struct DeepLinkStagingSheet: View {
+    let target: DeepLinkTarget
+    @ObservedObject var connection: MachineConnection
+    @ObservedObject private var store: ModelStore
+    let onOpenPane: (TabID) -> Void
+    let onOpenMachine: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var handoffTriggered = false
+    @State private var queuedAction: String?
+    @State private var actionBusy = false
+    @State private var actionNote: String?
+
+    init(target: DeepLinkTarget, connection: MachineConnection,
+         onOpenPane: @escaping (TabID) -> Void, onOpenMachine: @escaping () -> Void) {
+        self.target = target
+        self.connection = connection
+        self.store = connection.store
+        self.onOpenPane = onOpenPane
+        self.onOpenMachine = onOpenMachine
+    }
+
+    private var liveTab: TabID? {
+        guard store.isConnected, !store.isSaved else { return nil }
+        return store.state.location(of: target.pane)?.tab.id
+    }
+
+    private var savedTab: TabID? {
+        guard store.isSaved else { return nil }
+        return store.state.location(of: target.pane)?.tab.id
+    }
+
+    private var paneGoneOnLiveDaemon: Bool {
+        store.isConnected && !store.isSaved && store.state != ModelState() && liveTab == nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                // Live connection state header
+                HStack(spacing: 10) {
+                    ConnectionDot(connection: connection)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(target.machineName).font(.headline)
+                        Text(paneGoneOnLiveDaemon ? "Connected" : connection.connectionLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !store.isConnected && !connection.cantReach {
+                        ProgressView()
+                    }
+                }
+                .padding(12)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                // Cached / decrypted alert summary card
+                if let preview = target.preview {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !preview.title.isEmpty {
+                            Text(preview.title).font(.headline)
+                        }
+                        if !preview.subtitle.isEmpty {
+                            Text(preview.subtitle).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if !preview.body.isEmpty {
+                            Text(preview.body)
+                                .font(preview.requestID != nil ? .callout.monospaced() : .callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 2)
+                        }
+                        stagingQuickActions(for: preview)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                    .accessibilityIdentifier("stagingAlertPreview")
+                }
+
+                if let actionNote {
+                    Text(actionNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if paneGoneOnLiveDaemon {
+                    Label("This pane is no longer open on \(target.machineName).", systemImage: "info.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Open \(target.machineName)", action: onOpenMachine)
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity)
+                } else if connection.cantReach {
+                    Text(connection.cantReachReason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        connection.reconnect("staging-retry")
+                    } label: {
+                        Label("Reconnect to \(target.machineName)", systemImage: "arrow.clockwise")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("stagingReconnect")
+                } else {
+                    Text("Opening Pane \(target.pane) as soon as \(target.machineName) connects…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let savedTab, !paneGoneOnLiveDaemon {
+                    Button {
+                        onOpenPane(savedTab)
+                    } label: {
+                        Label("View Cached Preview Now", systemImage: "clock.arrow.circlepath")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("stagingOpenSaved")
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Opening Agent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .onAppear { checkHandoff() }
+            .onChange(of: store.state) { _, _ in checkHandoff() }
+            .onChange(of: store.isConnected) { _, _ in checkHandoff() }
+            .onChange(of: store.phase) { _, _ in checkHandoff() }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder
+    private func stagingQuickActions(for preview: AlertPreview) -> some View {
+        if let requestID = preview.requestID, !requestID.isEmpty {
+            HStack(spacing: 8) {
+                Button {
+                    runStagingDecision(requestID: requestID, decision: .allow)
+                } label: {
+                    Label(queuedAction == "allow" ? "Allowing…" : "Allow", systemImage: "checkmark")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                .disabled(actionBusy || !store.isConnected || store.isSaved)
+                .accessibilityIdentifier("stagingAllow")
+
+                Button(role: .destructive) {
+                    runStagingDecision(requestID: requestID, decision: .deny)
+                } label: {
+                    Label(queuedAction == "deny" ? "Denying…" : "Deny", systemImage: "xmark")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                .disabled(actionBusy || !store.isConnected || store.isSaved)
+                .accessibilityIdentifier("stagingDeny")
+            }
+            .padding(.top, 6)
+        } else if ["waiting", "done", "error"].contains(preview.state ?? "") {
+            Button {
+                actionBusy = true
+                queuedAction = "resolve"
+                connection.ackAgent(target.pane)
+                actionNote = "Resolve sent."
+                actionBusy = false
+            } label: {
+                Label("Resolve", systemImage: "checkmark")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .primary))
+            .disabled(actionBusy || !store.isConnected || store.isSaved)
+            .padding(.top, 6)
+            .accessibilityIdentifier("stagingResolve")
+        }
+    }
+
+    private func runStagingDecision(requestID: String, decision: PermissionDecision) {
+        actionBusy = true
+        queuedAction = decision.rawValue
+        actionNote = nil
+        Task {
+            switch await connection.decide(target.pane, request: requestID, decision: decision) {
+            case .done:
+                actionNote = decision == .allow ? "Allowed." : "Denied."
+            case .alreadyAnswered:
+                actionNote = "Already answered."
+            case .failed(let msg):
+                actionNote = "Couldn't answer: \(msg)"
+            }
+            actionBusy = false
+            queuedAction = nil
+        }
+    }
+
+    private func checkHandoff() {
+        guard !handoffTriggered, let tab = liveTab else { return }
+        handoffTriggered = true
+        onOpenPane(tab)
     }
 }
 
@@ -264,7 +521,6 @@ struct SplitRootView: View {
                     Button { navigator.quickOpen = true } label: { Label("Quick Open", systemImage: "magnifyingglass") }
                     Button { navigator.guide = .addMachine } label: { Label("Add machine", systemImage: "plus") }
                 }
-                // One menu, so the sidebar's title keeps its room.
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
                         Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
@@ -305,15 +561,20 @@ struct SplitRootView: View {
         switch navigator.selection {
         case .machine(let id):
             if let machine = machines.machine(id) {
-                MachineView(connection: connections.connection(for: machine)) { tab in
-                    navigator.open(.pane(id, tab, 0))
+                MachineView(connection: connections.connection(for: machine)) { tab, interactive in
+                    navigator.open(.pane(id, tab, 0), interactive: interactive)
                 }
             }
         case .tab(let id, let tab):
             if let machine = machines.machine(id) {
                 let connection = connections.connection(for: machine)
                 PaneScreen(connection: connection, initialTab: tab, initialPane: navigator.initialPane,
-                           onTabChange: { navigator.initialPane = nil; navigator.selection = .tab(id, $0) },
+                           startInteractive: navigator.initialInteractive,
+                           onTabChange: {
+                               navigator.initialPane = nil
+                               navigator.initialInteractive = false
+                               navigator.selection = .tab(id, $0)
+                           },
                            onTabGone: { navigator.selection = .machine(id) })
                     .onAppear { connection.connect() }
             }
@@ -374,7 +635,6 @@ private struct SidebarMachine: View {
                         Label(store.displayTitle(of: tab),
                               systemImage: tab.layout.panes.count > 1 ? "rectangle.split.2x1" : "terminal")
                             .lineLimit(1)
-                            // The Tab's progress under its name, across the row; the row keeps its height.
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .overlay(alignment: .bottom) {
                                 if let progress = store.tabProgress(tab) {

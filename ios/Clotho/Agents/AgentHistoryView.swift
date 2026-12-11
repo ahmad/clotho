@@ -1,14 +1,14 @@
 import ClothoKit
 import SwiftUI
 
-/// One pane's agent history (protocol.md "Agent history"): what it did and asked, newest first. The machine
-/// keeps the last 200 entries per pane across restarts. New entries arrive while the sheet is open.
+/// One pane's agent history (protocol.md "Agent history"): what it did and asked, newest first. Uses ClothoKit's
+/// `AgentHistoryStore` so inclusive `since`-boundary incremental polls never duplicate boundary entries.
 struct AgentHistoryView: View {
     @ObservedObject var connection: MachineConnection
     @ObservedObject private var store: ModelStore
     let pane: PaneID
     @Environment(\.dismiss) private var dismiss
-    @State private var entries: [AgentHistoryEntry] = []
+    @State private var historyStore = AgentHistoryStore()
     @State private var loaded = false
     @State private var error: String?
 
@@ -19,6 +19,7 @@ struct AgentHistoryView: View {
     }
 
     private var supported: Bool { store.hello?.features.contains(.agentHistory) == true }
+    private var entries: [AgentHistoryEntry] { historyStore.entries }
     private var title: String {
         store.state.location(of: pane).map { store.displayTitle(of: $0.tab) } ?? "Agent"
     }
@@ -46,16 +47,21 @@ struct AgentHistoryView: View {
             .refreshable { await load(all: true) }
         }
         .task(id: store.hello?.instance) { await load(all: true) }
-        // Each agent change on this pane adds an entry there.
+        // Each agent change on this pane adds an entry there; `AgentHistoryStore.merge` deduplicates the
+        // inclusive `since` boundary cleanly.
         .onChange(of: store.state.pane(pane)?.agent) { Task { await load(all: false) } }
     }
 
     private func load(all: Bool) async {
         guard supported else { return }
         do {
-            let since = all ? nil : entries.last?.at
+            let since = all ? nil : historyStore.lastTimestamp
             let history = try await store.backend.agentHistory(pane, limit: nil, since: since)
-            entries = since == nil ? history.entries : entries + history.entries
+            if since == nil {
+                historyStore.replace(with: history)
+            } else {
+                historyStore.merge(history)
+            }
             error = nil
         } catch {
             self.error = error.localizedDescription

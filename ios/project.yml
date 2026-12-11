@@ -57,6 +57,8 @@ targets:
       properties:
         ClothoRelayURL: $(CLOTHO_RELAY_URL)
         AppIdentifierPrefix: $(AppIdentifierPrefix)
+        UIBackgroundModes:
+          - remote-notification
     preBuildScripts:
       - name: Pack clothod builds
         # CLOTHOD_DIST (from build.sh) bundles another dist, e.g. a dev build of unreleased clothod.

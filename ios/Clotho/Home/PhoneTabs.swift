@@ -1,15 +1,16 @@
 import ClothoKit
 import SwiftUI
+import UserNotifications
 
-/// The iPhone's (and any narrow window's) three tabs: Agents, Machines and Settings. Agents and Machines each
-/// keep their own stack, so a pane opened from an agent goes Back to Agents. Agents carries a badge with the
-/// number of agents that need the user.
+/// The iPhone's (and any narrow window's) three tabs: Agents, Machines and Settings (PLAN.md:549-551).
+/// Defaults calmly to Agents without any 8-second auto-tab-flip. Agents carries a Tier-1 badge counting only
+/// agents that need action (`AlertCoordinator.countsForBadge`).
 struct PhoneTabs: View {
     @EnvironmentObject private var machines: MachineList
     @EnvironmentObject private var connections: Connections
     @EnvironmentObject private var navigator: Navigator
 
-    /// The badge, and what a launch goes by: only agents in Needs you. A turn that only finished isn't counted.
+    /// The badge: Tier-1 `needsYou` only (plain Done never inflates the badge).
     private var needingYou: Int { AgentRow.needsYouCount(connections.agentRows) }
 
     var body: some View {
@@ -27,38 +28,93 @@ struct PhoneTabs: View {
         }
         // Every machine connects at launch, whichever tab shows first, so its agents (and the badge) are there.
         .onAppear { machines.all.forEach { connections.connection(for: $0).connect() } }
-        .onChange(of: needingYou, initial: true) { _, count in navigator.launchTab(needingYou: count) }
-        .task {
-            // The launch's choice is made only while the agents first come in.
-            try? await Task.sleep(for: .seconds(8))
-            navigator.launchSettled()
-        }
     }
 }
 
-/// The Agents tab: agents that need the user, then the rest, on every machine. A row opens its pane on this
-/// tab's own stack.
+/// The Agents tab: calm contextual inbox cards (notification permission / remote hook setup, never auto-popping
+/// modals on connect), followed by Needs you, Done, and Working across every connected machine.
 struct AgentsTab: View {
     @EnvironmentObject private var machines: MachineList
     @EnvironmentObject private var connections: Connections
     @EnvironmentObject private var navigator: Navigator
     @State private var replying: AgentRow?
     @State private var history: AgentRow?
+    @State private var notifStatus: UNAuthorizationStatus = .authorized
+    @AppStorage("InboxNotifCardDismissed") private var notifCardDismissed = false
+    @AppStorage("InboxHooksCardDismissed") private var hooksCardDismissed = false
+    @State private var hooksSetupMachine: MachineConnection?
+
+    private var showContextualPrompts: Bool {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-UITesting") && !UserDefaults.standard.bool(forKey: "ShowInboxPrompts") { return false }
+        return true
+    }
+
+    private var machineNeedingHooks: MachineConnection? {
+        guard showContextualPrompts, !hooksCardDismissed else { return nil }
+        return machines.all
+            .compactMap { connections.existing($0.id) }
+            .first { $0.store.isConnected && $0.store.features.contains(.hooks) && RemoteHooksHelper.shouldSuggestSetup($0.store.hooks) }
+    }
+
+    private var showNotifCard: Bool {
+        showContextualPrompts && !notifCardDismissed && !machines.all.isEmpty && notifStatus == .notDetermined
+    }
 
     var body: some View {
         NavigationStack(path: $navigator.agentsPath) {
             List {
+                if showNotifCard {
+                    Section {
+                        InboxPromptCard(
+                            symbol: "bell.badge",
+                            title: "Get notified when an agent needs you",
+                            bodyText: "Receive Time Sensitive alerts for permission prompts and questions while Clotho is closed.",
+                            actionTitle: "Enable Alerts",
+                            action: {
+                                Task {
+                                    _ = await AgentNotifier.shared.requestPermission()
+                                    await refreshNotifStatus()
+                                }
+                            },
+                            dismiss: { notifCardDismissed = true }
+                        )
+                    }
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                }
+                if let target = machineNeedingHooks {
+                    Section {
+                        InboxPromptCard(
+                            symbol: "bolt.badge.checkmark",
+                            title: "Set up agent status on \(target.machine.displayName)",
+                            bodyText: "Install hooks so Claude Code, Codex, Gemini, and Copilot report permission prompts and turns live.",
+                            actionTitle: "Review & Install…",
+                            action: { hooksSetupMachine = target },
+                            dismiss: { hooksCardDismissed = true }
+                        )
+                    }
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                }
                 AgentsSection(rows: connections.agentRows, connections: connections, open: { row in
                     navigator.open(.pane(row.machineID, row.tab, row.pane))
                 }, replying: $replying, history: $history)
             }
             .agentSheets(replying: $replying, history: $history, connections: connections)
-            // Edge to edge, like an inbox: easier to scan than cards.
+            .sheet(item: $hooksSetupMachine) { conn in
+                NavigationStack {
+                    RemoteHooksView(connection: conn)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { hooksSetupMachine = nil }
+                            }
+                        }
+                }
+            }
             .listStyle(.plain)
             .environment(\.defaultMinListRowHeight, 0)
             .refreshable { await connections.refresh(machines.all) }
             .overlay {
-                if connections.agentRows.isEmpty {
+                if connections.agentRows.isEmpty && !showNotifCard && machineNeedingHooks == nil {
                     ContentUnavailableView {
                         Label("No agents", systemImage: "sparkles")
                     } description: {
@@ -69,7 +125,6 @@ struct AgentsTab: View {
                 }
             }
             .navigationTitle("Agents")
-            // A small title, so more rows fit.
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -77,7 +132,50 @@ struct AgentsTab: View {
                 }
             }
             .navigationDestination(for: Route.self) { RouteDestination(route: $0) }
+            .task { await refreshNotifStatus() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                Task { await refreshNotifStatus() }
+            }
         }
+    }
+
+    private func refreshNotifStatus() async {
+        notifStatus = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
+}
+
+/// Calm, dismissible contextual card in the Agents Inbox (replaces jarring first-connect system modals).
+private struct InboxPromptCard: View {
+    let symbol: String
+    let title: String
+    let bodyText: String
+    let actionTitle: String
+    let action: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    Text(bodyText).font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 10) {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("Not Now", action: dismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -86,18 +184,19 @@ struct RouteDestination: View {
     let route: Route
     @EnvironmentObject private var machines: MachineList
     @EnvironmentObject private var connections: Connections
+    @EnvironmentObject private var navigator: Navigator
 
     var body: some View {
         switch route {
         case .machine(let id):
-            // Kept for old links (a notification for a machine): Machines shows every machine already.
             if let machine = machines.machine(id) {
                 MachineView(connection: connections.connection(for: machine))
             }
         case .pane(let id, let tab, let pane):
             if let machine = machines.machine(id) {
-                // One pane full screen: the tab bar goes while it shows, and comes back with Back.
-                PaneScreen(connection: connections.connection(for: machine), initialTab: tab, initialPane: pane)
+                let interactive = navigator.isInteractiveOpen(route)
+                PaneScreen(connection: connections.connection(for: machine), initialTab: tab, initialPane: pane,
+                           startInteractive: interactive)
                     .toolbar(.hidden, for: .tabBar)
             }
         }

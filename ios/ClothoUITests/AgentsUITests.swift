@@ -38,7 +38,9 @@ final class AgentsUITests: XCTestCase {
         let waitingLabel = anyWaiting.label
         let waiting = onTop.matching(NSPredicate(format: "label == %@", waitingLabel)).firstMatch
         XCTAssertTrue(waitingLabel.contains("Needs you"), waitingLabel)
-        XCTAssertFalse(app.buttons["Resolve"].exists, "a Resolve button shows on the row")
+        let inlineResolve = app.buttons["resolveAgent"].firstMatch
+        XCTAssertTrue(inlineResolve.exists, "triage cards should show a 44pt+ inline Resolve action")
+        XCTAssertGreaterThanOrEqual(inlineResolve.frame.height, 43.5, "triage card buttons must be >= 44pt")
         // Line 4 names the machine and the agent, and says how much the pane's work tree changed.
         XCTAssertTrue(waitingLabel.contains("Local Mac (dev)"), waitingLabel)
         XCTAssertTrue(waitingLabel.contains("128 lines added, 32 removed, in 6 files"), waitingLabel)
@@ -59,7 +61,8 @@ final class AgentsUITests: XCTestCase {
         let finishedLabel = finished.label
         XCTAssertTrue(finishedLabel.contains(finished.identifier == "doneAgent" ? "· Done" : "· Needs you"), finishedLabel)
         finished.swipeLeft()
-        app.buttons["Resolve"].tapWhenSettled()
+        let swipeResolve = app.buttons.matching(NSPredicate(format: "label == 'Resolve' AND identifier != 'resolveAgent'")).firstMatch
+        swipeResolve.tapWhenSettled()
         let resolved = attention.matching(NSPredicate(format: "label == %@", finishedLabel)).firstMatch
         XCTAssertTrue(resolved.waitForNonExistence(timeout: 5), "the resolved agent still asks for attention")
         XCTAssertEqual(app.workingAgentCount(), workingBefore + 1, "the resolved agent isn't under Working")
@@ -68,9 +71,10 @@ final class AgentsUITests: XCTestCase {
         // Mute the waiting agent from its menu: it leaves the top for Working, marked muted. Unmute takes the mark away.
         app.revealAgent(waiting)
         waiting.press(forDuration: 1.2)
-        let mute = app.buttons["Mute"]
+        let mute = app.buttons["Mute"].firstMatch
         XCTAssertTrue(mute.waitForExistence(timeout: 3), "no Mute in the agent's menu")
-        XCTAssertTrue(app.buttons["Resolve"].exists, "no Resolve in the agent's menu")
+        let menuResolve = app.buttons.matching(NSPredicate(format: "label == 'Resolve' AND identifier != 'resolveAgent'")).firstMatch
+        XCTAssertTrue(menuResolve.exists, "no Resolve in the agent's menu")
         mute.tapWhenSettled()
         XCTAssertTrue(waiting.waitForNonExistence(timeout: 5), "the muted agent is still on top")
         let muted = quietRows.matching(NSPredicate(format: "label CONTAINS 'Muted'")).firstMatch

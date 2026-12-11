@@ -224,12 +224,14 @@ final class AgentKindsUITests: XCTestCase {
 
         // Resolve by swiping: the daemon keeps the agent while its program runs, without attention.
         // (Not while Resolve already shows: a second swipe would carry the first one out.)
-        for _ in 0..<3 where !app.buttons["Resolve"].exists {
+        let swipeResolve = app.buttons.matching(NSPredicate(format: "label == 'Resolve' AND identifier != 'resolveAgent'")).firstMatch
+        let swipeReply = app.buttons.matching(NSPredicate(format: "label == 'Reply' AND identifier != 'replyAgent'")).firstMatch
+        for _ in 0..<3 where !swipeResolve.exists {
             row.swipeLeft()
-            _ = app.buttons["Resolve"].waitForExistence(timeout: 2)
+            _ = swipeResolve.waitForExistence(timeout: 2)
         }
-        XCTAssertFalse(app.buttons["Reply"].exists, "Reply beside Resolve on a program's notification")
-        app.buttons["Resolve"].tapWhenSettled()
+        XCTAssertFalse(swipeReply.exists, "Reply beside Resolve on a program's notification")
+        swipeResolve.tapWhenSettled()
         XCTAssertTrue(row.waitForNonExistence(timeout: 10), "the resolved notification still asks for attention")
         app.setWorkingAgents(expanded: true)
         let resolved = app.buttons.matching(identifier: "quietAgent").matching(text).firstMatch
@@ -259,35 +261,37 @@ final class AgentKindsUITests: XCTestCase {
     /// not in the swipe from its leading edge (where Reply goes, beside Pin). The swipe's actions may still show
     /// after: the next scroll or swipe puts them away.
     private func assertNoReply(_ app: XCUIApplication, on row: XCUIElement) {
-        let reply = app.buttons["Reply"]
+        let menuOrSwipeReply = app.buttons.matching(NSPredicate(format: "label == 'Reply' AND identifier != 'replyAgent'")).firstMatch
         if row.identifier != "quietAgent" {
             let before = row.frame
             row.press(forDuration: 1.2)
-            let resolve = app.buttons["Resolve"]
-            XCTAssertTrue(resolve.waitForExistence(timeout: 3), "no menu on the row")
-            XCTAssertFalse(reply.exists, "Reply in the menu of a row nobody reads replies on")
+            let menuMarker = app.buttons.matching(NSPredicate(format: "label IN {'Pin', 'Unpin'}")).firstMatch
+            XCTAssertTrue(menuMarker.waitForExistence(timeout: 3), "no menu on the row")
+            XCTAssertFalse(menuOrSwipeReply.exists, "Reply in the menu of a row nobody reads replies on")
             // Close the menu without choosing: a tap on the dimmed screen, as far above or below the menu and the
             // row as it gets.
             let window = app.windows.firstMatch.frame
-            var taken = [before, resolve.frame]
-            for name in ["Pin", "Unpin", "Mute", "History"] where app.buttons[name].exists { taken.append(app.buttons[name].frame) }
+            var taken = [before, menuMarker.frame]
+            for name in ["Resolve", "Pin", "Unpin", "Mute", "History"] where app.buttons[name].firstMatch.exists {
+                taken.append(app.buttons[name].firstMatch.frame)
+            }
             let gap = { (y: CGFloat) -> CGFloat in
                 taken.map { y < $0.minY ? $0.minY - y : (y > $0.maxY ? y - $0.maxY : 0) }.min() ?? 0
             }
             let heights = stride(from: 0.06, through: 0.94, by: 0.04).map { window.minY + window.height * CGFloat($0) }
-            for y in heights.sorted(by: { gap($0) > gap($1) }).prefix(3) where resolve.exists {
+            for y in heights.sorted(by: { gap($0) > gap($1) }).prefix(3) where menuMarker.exists {
                 app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: window.midX, dy: y)).tap()
-                _ = resolve.waitForNonExistence(timeout: 3)
+                _ = menuMarker.waitForNonExistence(timeout: 3)
             }
-            XCTAssertFalse(resolve.exists, "the row's menu is still open")
+            XCTAssertFalse(menuMarker.exists, "the row's menu is still open")
             sleep(1)
         }
         row.swipeRight()
-        XCTAssertTrue(app.buttons["Pin"].waitForExistence(timeout: 3), "the swipe showed no actions")
-        XCTAssertFalse(reply.exists, "Reply in the swipe of \(row.label)")
+        XCTAssertTrue(app.buttons["Pin"].firstMatch.waitForExistence(timeout: 3), "the swipe showed no actions")
+        XCTAssertFalse(menuOrSwipeReply.exists, "Reply in the swipe of \(row.label)")
         // Back the way it came, which puts the actions away.
         row.swipeLeft()
-        _ = app.buttons["Pin"].waitForNonExistence(timeout: 2)
+        _ = app.buttons["Pin"].firstMatch.waitForNonExistence(timeout: 2)
     }
 
     // MARK: The iPhone's list

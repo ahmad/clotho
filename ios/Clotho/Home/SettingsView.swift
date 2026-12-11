@@ -3,13 +3,14 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-/// The Settings tab (a sheet on the iPad): what used to sit in menus and sheets around Home. Notifications and
-/// each machine's alerts, each machine's summaries (Claude Haiku on the machine) and agent status, the app's
-/// appearance, each machine's own settings, the welcome guide, and the versions.
+/// The Settings tab (a sheet on the iPad): notifications, done-turn push preference, alert decision log,
+/// each machine's summaries, remote agent status hooks (behind explicit confirmation), display preferences,
+/// machine settings, welcome guide, and versions.
 struct SettingsView: View {
     @EnvironmentObject private var machines: MachineList
     @EnvironmentObject private var connections: Connections
     @EnvironmentObject private var navigator: Navigator
+    @ObservedObject private var push = PushRegistrar.shared
     @AppStorage(AppearanceChoice.storageKey) private var appearance = AppearanceChoice.system
     @State private var notifications: UNAuthorizationStatus?
 
@@ -39,7 +40,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Machines")
                 } footer: {
-                    Text("Each machine's scrollback and start at login. They live on the machine, so every device sees the same.")
+                    Text("Each machine's scrollback, notification policy, and start at login. They live on the machine, so every device sees the same.")
                 }
             }
             Section {
@@ -84,6 +85,14 @@ struct SettingsView: View {
             default:
                 ProgressView()
             }
+            Picker(selection: $push.donePush) {
+                Text("Auto").tag(DonePushPreference.auto)
+                Text("Always").tag(DonePushPreference.always)
+                Text("Never").tag(DonePushPreference.never)
+            } label: {
+                Label("Finished Turns", systemImage: "checkmark.circle")
+            }
+            .accessibilityIdentifier("donePushPicker")
             ForEach(machines.all.filter { $0.kind == .ssh }) { machine in
                 Toggle(isOn: Binding(get: { machine.alerts ?? true }, set: { on in
                     var changed = machine
@@ -93,10 +102,18 @@ struct SettingsView: View {
                     Text("Alerts from \(machine.displayName)")
                 }
             }
+            if !machines.all.isEmpty {
+                NavigationLink {
+                    PushLogView(connections: connections, machines: machines.all)
+                } label: {
+                    Label("Why Didn't It Alert?", systemImage: "questionmark.bubble")
+                }
+                .accessibilityIdentifier("whyDidntItAlert")
+            }
         } header: {
             Text("Notifications")
         } footer: {
-            Text("Clotho tells you when an agent needs you or finishes. With alerts on, a machine also reaches this iPhone while Clotho is closed, encrypted end to end.")
+            Text("Urgent prompts (permissions, questions, errors) break through as Time Sensitive alerts. Finished turns follow your choice above: Auto respects each machine's mode and minimum turn time.")
         }
     }
 
@@ -125,11 +142,26 @@ struct SettingsView: View {
     // MARK: Agent status
 
     private var agentStatusSection: some View {
-        Section {
-            Text("Claude Code and Codex report working, waiting and done through hooks on each machine. Set them up from the Mac app (Set Up Agent Status…), or run clothod hooks install claude (and codex) on the machine.")
-                .font(.footnote).foregroundStyle(.secondary)
+        let live = connected
+        return Section {
+            if live.isEmpty {
+                Text("Connect to a machine to check or install Claude Code, Codex, Gemini CLI, and Copilot hooks.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(live, id: \.machine.id) { connection in
+                    NavigationLink {
+                        RemoteHooksView(connection: connection)
+                    } label: {
+                        AgentHooksSummaryRow(connection: connection)
+                    }
+                    .accessibilityIdentifier("agentHooks-\(connection.machine.displayName)")
+                }
+            }
         } header: {
             Text("Agent Status")
+        } footer: {
+            Text("Inspect and install agent status hooks on each machine. Clotho always asks you to confirm the exact config files before writing anything.")
         }
     }
 
@@ -164,20 +196,41 @@ struct SettingsView: View {
     }
 }
 
+/// One machine's row inside Settings › Agent Status.
+private struct AgentHooksSummaryRow: View {
+    @ObservedObject var connection: MachineConnection
+    @ObservedObject private var store: ModelStore
+
+    init(connection: MachineConnection) {
+        self.connection = connection
+        self.store = connection.store
+    }
+
+    var body: some View {
+        LabeledContent {
+            if !store.features.contains(.hooks) {
+                Text("Update clothod").foregroundStyle(.secondary)
+            } else {
+                Text(RemoteHooksHelper.summary(store.hooks)).foregroundStyle(.secondary)
+            }
+        } label: {
+            Label(connection.machine.displayName, systemImage: "bolt.badge.checkmark")
+        }
+        .task(id: store.hello?.instance) {
+            guard store.isConnected, store.features.contains(.hooks), store.hooks == nil else { return }
+            _ = try? await store.loadHooks()
+        }
+    }
+}
+
 extension SettingsView {
-    /// The line under a machine's "Summarize agent messages" switch when its rewrite isn't working, on a daemon
-    /// that reports the rewrite's health (feature `alerts`): why it fails, or that the machine has no Claude Code
-    /// to run it. Nil for ok, off, not yet known and no health: the switch alone. The wording is ClothoKit's
-    /// (`RewriteHealth.problemCaption`), shared with the Mac.
     static func healthCaption(_ health: DaemonSettings.RewriteHealth?, alerts: Bool) -> (text: String, failing: Bool)? {
         guard alerts, let health else { return nil }
         return health.problemCaption
     }
 }
 
-/// One machine's "Summarize agent messages" switch (`notification_rewrite`, clothod 0.1.29). It lives on the
-/// machine, so the Mac and every phone see the same. Under it, when the machine's rewrite isn't working, why
-/// (`notification_rewrite_health`, clothod 0.1.32); it follows the daemon's `settings` event.
+/// One machine's "Summarize agent messages" switch (`notification_rewrite`, clothod 0.1.29).
 private struct SummaryToggle: View {
     @ObservedObject var connection: MachineConnection
     @ObservedObject private var store: ModelStore
@@ -205,7 +258,6 @@ private struct SummaryToggle: View {
                     .disabled(busy)
                     .accessibilityIdentifier("summarize-\(name)")
                 if let health {
-                    // No line limit: it wraps at the larger text sizes. VoiceOver reads it right after the switch.
                     Text(health.text)
                         .font(.caption)
                         .foregroundStyle(health.failing ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))

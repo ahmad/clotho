@@ -16,7 +16,7 @@ final class QuickReplyUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Claude' AND label CONTAINS 'Needs you'")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10), "no waiting Claude in the Agents list")
         row.press(forDuration: 1)
-        let reply = app.buttons["Reply"]
+        let reply = app.buttons.matching(NSPredicate(format: "label == 'Reply' AND identifier != 'replyAgent'")).firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 5), "no Reply action (daemon without pane.keys?)")
         reply.tap()
         XCTAssertTrue(app.navigationBars["Reply to Claude"].waitForExistence(timeout: 5))
@@ -24,10 +24,10 @@ final class QuickReplyUITests: XCTestCase {
         if spec.hasPrefix("key:") {
             app.buttons[String(spec.dropFirst(4))].tap()
         } else {
-            let field = app.textFields["Message"]
+            let field = app.textViews["quickReplyField"].exists ? app.textViews["quickReplyField"] : app.textFields["quickReplyField"]
             field.tap()
             field.typeText(String(spec.dropFirst(5)))
-            app.buttons["Send"].tap()
+            app.buttons["sendQuickReply"].tap()
         }
         sleep(1)
         attach(app, "sent")

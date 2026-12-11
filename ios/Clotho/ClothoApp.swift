@@ -37,7 +37,9 @@ struct ClothoApp: App {
             case .active:
                 connections.resumeAll()
                 AgentNotifier.shared.refreshAuthorization()
-            default: break
+            case .inactive:
+                break
+            @unknown default: break
             }
         }
     }

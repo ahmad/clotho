@@ -2,11 +2,81 @@ import ClothoKit
 import SwiftUI
 import UIKit
 
-/// The agents on every connected machine, in three groups (ClothoKit's AgentStatusGroup): those that need the user ("Needs you",
-/// the longest wait first), those that just finished ("Done"), and the rest ("Working": running, idle, resolved,
-/// muted), folded away under its header until the user opens it. Pinned agents have their own section on top,
-/// always shown. Rows are compact; Resolve, Mute, Reply and History are swipe actions and the long-press menu.
-/// The Agents tab on the iPhone, and the top of the iPad's sidebar.
+/// Reusable `@MainActor` ObservableObject wrapper around `ClothoKit.DecisionGuard` enforcing the 0.5s
+/// accidental-tap settle window and single-flight / retry-delay locking on both Triage Cards and the In-Pane
+/// Agent Action Bar.
+@MainActor
+final class DecisionGuardModel: ObservableObject {
+    @Published private(set) var state = DecisionGuard()
+    @Published private(set) var now = Date()
+    private var timerTask: Task<Void, Never>?
+
+    var isSettling: Bool { state.isSettling(at: now) }
+
+    func canDecide(requestID: String?) -> Bool {
+        state.canDecide(requestID: requestID, at: now)
+    }
+
+    func sync(requestID: String?, settleDelay: TimeInterval = DecisionGuard.defaultSettleDelay) {
+        let currentNow = Date()
+        let prev = state.requestID
+        state.show(requestID: requestID, now: currentNow, settleDelay: settleDelay)
+        now = currentNow
+        if prev != requestID, state.isSettling(at: currentNow) {
+            scheduleRefresh(after: state.remainingSettle(at: currentNow) + 0.03)
+        }
+    }
+
+    func becameActive(settleDelay: TimeInterval = DecisionGuard.defaultSettleDelay) {
+        let currentNow = Date()
+        state.becameActive(now: currentNow, settleDelay: settleDelay)
+        now = currentNow
+        if state.isSettling(at: currentNow) {
+            scheduleRefresh(after: state.remainingSettle(at: currentNow) + 0.03)
+        }
+    }
+
+    @discardableResult
+    func begin(requestID: String, decision: PermissionDecision) -> Bool {
+        let currentNow = Date()
+        now = currentNow
+        return state.beginDecision(requestID: requestID, decision: decision, now: currentNow)
+    }
+
+    func finish(requestID: String, error: Error?, retryDelay: TimeInterval = DecisionGuard.defaultRetryDelay) {
+        let currentNow = Date()
+        now = currentNow
+        state.finishDecision(requestID: requestID, error: error, now: currentNow, retryDelay: retryDelay)
+        if case .failed = state.phase {
+            scheduleRefresh(after: retryDelay + 0.05) { [weak self] in
+                guard let self else { return }
+                let later = Date()
+                self.state.clearExpiredFailure(at: later)
+                self.now = later
+            }
+        }
+    }
+
+    private func scheduleRefresh(after delay: TimeInterval, action: (@MainActor () -> Void)? = nil) {
+        timerTask?.cancel()
+        timerTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard !Task.isCancelled, let self else { return }
+            if let action {
+                action()
+            } else {
+                self.now = Date()
+            }
+        }
+    }
+}
+
+/// The agents on every connected machine, in three groups (`ClothoKit.AgentStatusGroup` / `AgentDirectory`):
+/// - `Needs you` (longest wait first, `nil` `since` last): scannable 44pt+ triage cards with Allow/Deny/Reason/Reply/Resolve
+/// - `Done` (newest first): 44pt+ triage cards with Reply (for coding agents) and Resolve
+/// - `Working` (folded until opened): compact rows with live 2-line peek activity tails (`peek.subscribe` + `PeekLines.pick`)
 struct AgentsSection: View {
     let rows: [AgentRow]
     let connections: Connections
@@ -23,7 +93,6 @@ struct AgentsSection: View {
     var body: some View {
         if !rows.isEmpty {
             let pinned = pins.split(rows)
-            // The groups hold the agents that aren't pinned, and count only those.
             let groups = AgentRow.groups(pinned.rest)
             if !pinned.pinned.isEmpty {
                 Section {
@@ -67,15 +136,12 @@ struct AgentsSection: View {
         }
     }
 
-    /// Room around each row, so the list reads easily.
-    static let insets = EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20)
+    static let insets = EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
 
-    /// "Working, 3 agents": what VoiceOver reads for the Working group's header.
     static func workingLabel(count: Int) -> String {
         "\(AgentStatusGroup.working.title), \(count) \(count == 1 ? "agent" : "agents")"
     }
 
-    /// A row as its group shows it (the pinned section mixes the groups).
     @ViewBuilder private func groupRow(_ row: AgentRow) -> some View {
         switch row.group {
         case .needsYou: attentionRow(row, openID: "needsYouAgent")
@@ -85,22 +151,38 @@ struct AgentsSection: View {
     }
 
     private func quietRow(_ row: AgentRow) -> some View {
-        AgentRowView(row: row, pinned: pins.isPinned(row), open: { open(row) }, openID: "quietAgent")
-            .listRowInsets(Self.insets)
-            .swipeActions(edge: .trailing) { muteButton(row) }
-            .swipeActions(edge: .leading) { pinButton(row) }
-            .contextMenu { pinButton(row); muteButton(row); historyButton(row) }
-    }
-
-    /// A row of Needs you or Done: both have the daemon's attention, so both take Resolve.
-    private func attentionRow(_ row: AgentRow, openID: String) -> some View {
         let connection = connections.existing(row.machineID)
-        return VStack(alignment: .leading, spacing: 8) {
-            AgentRowView(row: row, pinned: pins.isPinned(row), open: { open(row) }, openID: openID)
-            if let connection {
-                PermissionButtons(row: row, connection: connection)
+        return VStack(alignment: .leading, spacing: 6) {
+            AgentRowView(row: row, pinned: pins.isPinned(row), open: { open(row) }, openID: "quietAgent")
+            if let connection, row.info.state == .running || row.info.state == .starting {
+                WorkingPeekTail(peeks: connection.peeks, pane: row.pane)
             }
         }
+        .listRowInsets(Self.insets)
+        .swipeActions(edge: .trailing) { muteButton(row) }
+        .swipeActions(edge: .leading) { pinButton(row) }
+        .contextMenu {
+            pinButton(row)
+            muteButton(row)
+            panePolicyMenu(row)
+            historyButton(row)
+        }
+    }
+
+    /// Actionable 44pt+ triage card for Needs you and Done rows.
+    private func attentionRow(_ row: AgentRow, openID: String) -> some View {
+        let connection = connections.existing(row.machineID)
+        return TriageCardRow(
+            row: row,
+            pinned: pins.isPinned(row),
+            openID: openID,
+            connection: connection,
+            onOpen: { open(row) },
+            onReply: { replying = row },
+            onResolve: { resolve(row) },
+            onPin: { pins.toggle(row) },
+            onHistory: { history = row }
+        )
         .listRowInsets(Self.insets)
         .swipeActions(edge: .trailing) {
             Button { resolve(row) } label: { Label("Resolve", systemImage: "checkmark") }
@@ -121,9 +203,6 @@ struct AgentsSection: View {
         }
         .contextMenu {
             Button { resolve(row) } label: { Label("Resolve", systemImage: "checkmark") }
-            pinButton(row)
-            muteButton(row)
-            historyButton(row)
             if row.acceptsReply, let connection {
                 if connection.canReply {
                     Button { replying = row } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
@@ -131,10 +210,13 @@ struct AgentsSection: View {
                     Text("Update clothod on \(row.machineName) to reply")
                 }
             }
+            pinButton(row)
+            muteButton(row)
+            panePolicyMenu(row)
+            historyButton(row)
         }
     }
 
-    /// Pin keeps the agent in its own section at the top (on this phone only); Unpin puts it back.
     private func pinButton(_ row: AgentRow) -> some View {
         let pinned = pins.isPinned(row)
         return Button { pins.toggle(row) } label: {
@@ -143,16 +225,12 @@ struct AgentsSection: View {
         .tint(.orange)
     }
 
-    /// What the agent did and asked, from the machine (`agent.history`).
     @ViewBuilder private func historyButton(_ row: AgentRow) -> some View {
         if let connection = connections.existing(row.machineID), connection.store.hello?.features.contains(.agentHistory) == true {
             Button { history = row } label: { Label("History", systemImage: "clock.arrow.circlepath") }
         }
     }
 
-    /// Mute keeps an agent under Working with no notifications until it's unmuted or its session ends; Unmute
-    /// undoes it (the agent comes back to the top the next time it needs the user). Daemons without
-    /// `agent.mute` get neither.
     @ViewBuilder private func muteButton(_ row: AgentRow) -> some View {
         if let connection = connections.existing(row.machineID), connection.canMute {
             if row.isMuted {
@@ -165,33 +243,227 @@ struct AgentsSection: View {
         }
     }
 
-    /// `agent.ack`: only asks the daemon. The row follows the daemon's events, on every client: it may stay where
-    /// it is, lose attention (and move to Working), or go.
+    @ViewBuilder private func panePolicyMenu(_ row: AgentRow) -> some View {
+        if let connection = connections.existing(row.machineID), connection.store.features.contains(.alertsV2) {
+            PanePolicyMenu(connection: connection, pane: row.pane, notifyMode: row.notifyMode,
+                           watchOnce: row.watchOnce, snoozeUntil: row.snoozeUntil)
+        }
+    }
+
     private func resolve(_ row: AgentRow) {
         connections.existing(row.machineID)?.ackAgent(row.pane)
     }
 }
 
-/// One agent, as in a mail inbox: where it is, what it said, and who it is with how long ago.
-///
-///     Platform › api-server
-///     Ran the tests; two failures in push.rs. Wants
-///     to know whether to fix them now.
-///     devbox · ✦ Claude · 4m
-///
-/// The kind has its symbol before its name (`AgentInfo.kindSymbolName`, from ClothoKit's table only: a kind's
-/// text never names a symbol). The caption ends with how much the pane's work tree changed, when the machine counts it ("· +128 −32 · 6
-/// files"). The sections say whether it needs the user, so the row doesn't repeat a status; only an error says
-/// so, in red. A muted agent has a crossed-out bell in its caption (Mute and Unmute are in the swipe and the menu).
-/// A Done row has a lighter title; Working rows are dimmer, with one line of summary. A pane whose program
-/// reports progress has a thin bar under the caption.
+/// Reusable per-pane notification policy submenu (`notify.set` modes, Watch Until Done, Snooze 15m/1h).
+struct PanePolicyMenu: View {
+    let connection: MachineConnection
+    let pane: PaneID
+    let notifyMode: NotifyMode?
+    let watchOnce: Bool
+    let snoozeUntil: Double?
+
+    private var isSnoozed: Bool {
+        snoozeUntil.map { $0 > Date().timeIntervalSince1970 } ?? false
+    }
+
+    var body: some View {
+        Menu {
+            Button {
+                connection.setNotifyPolicy(scope: .pane, id: pane, mode: .some(nil))
+            } label: {
+                Label("Inherit Workspace", systemImage: notifyMode == nil ? "checkmark" : "arrow.uturn.up")
+            }
+            ForEach(NotifyMode.allCases, id: \.self) { mode in
+                Button {
+                    connection.setNotifyPolicy(scope: .pane, id: pane, mode: .some(mode))
+                } label: {
+                    Label(mode.shortTitle, systemImage: notifyMode == mode ? "checkmark" : "bell")
+                }
+            }
+            Divider()
+            Button {
+                connection.setNotifyPolicy(scope: .pane, id: pane, watchOnce: !watchOnce)
+            } label: {
+                Label(watchOnce ? "Stop Watching" : "Watch Until Done", systemImage: watchOnce ? "eye.slash" : "eye")
+            }
+            if isSnoozed {
+                Button {
+                    connection.setNotifyPolicy(scope: .pane, id: pane, snoozeUntil: .some(nil))
+                } label: { Label("Cancel Snooze", systemImage: "bell") }
+            } else {
+                Button {
+                    let until = Date().timeIntervalSince1970 + 15 * 60
+                    connection.setNotifyPolicy(scope: .pane, id: pane, snoozeUntil: .some(until))
+                } label: { Label("Snooze 15m", systemImage: "moon.zzz") }
+                Button {
+                    let until = Date().timeIntervalSince1970 + 60 * 60
+                    connection.setNotifyPolicy(scope: .pane, id: pane, snoozeUntil: .some(until))
+                } label: { Label("Snooze 1h", systemImage: "moon.zzz") }
+            }
+        } label: {
+            Label("Notifications", systemImage: "bell.badge")
+        }
+    }
+}
+
+/// Live 2-line activity tail for visible `Working` rows (`peek.subscribe` + `PeekLines.pick`).
+private struct WorkingPeekTail: View {
+    @ObservedObject var peeks: PeekStore
+    let pane: PaneID
+
+    var body: some View {
+        Group {
+            if let lines = peeks.tails[pane], !lines.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(DiffText.display(line))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.tertiarySystemFill).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityIdentifier("workingPeekTail")
+            }
+        }
+        .onAppear { peeks.retain(pane: pane) }
+        .onDisappear { peeks.release(pane: pane) }
+    }
+}
+
+/// Scannable 44pt+ triage card for `Needs you` and `Done` rows: expandable command/summary (up to 6 lines),
+/// compact git-delta pill, `DecisionGuard`-protected Allow / Deny / Deny with Reason…, Reply (waiting + done),
+/// Resolve, and quick Snooze/Mute overflow menu.
+private struct TriageCardRow: View {
+    let row: AgentRow
+    let pinned: Bool
+    let openID: String
+    let connection: MachineConnection?
+    let onOpen: () -> Void
+    let onReply: () -> Void
+    let onResolve: () -> Void
+    let onPin: () -> Void
+    let onHistory: () -> Void
+    @State private var expanded = false
+
+    private var hasPermissionRequest: Bool {
+        connection?.canDecide == true && row.wantsAttention && row.info.pendingRequests.first != nil
+    }
+
+    private var isLongSummary: Bool {
+        (row.summary?.count ?? 0) > 76 || (row.summary?.contains("\n") == true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            AgentRowView(
+                row: row,
+                pinned: pinned,
+                expanded: expanded,
+                showCompactGitPill: true,
+                open: onOpen,
+                openID: openID
+            )
+
+            if isLongSummary {
+                Button(expanded ? "Show less" : "Show more") {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("toggleSummaryExpand")
+            }
+
+            if let connection {
+                if hasPermissionRequest || connection.answered[row.pane] != nil {
+                    PermissionButtons(row: row, connection: connection)
+                } else {
+                    triageActionsBar(connection: connection)
+                }
+            }
+        }
+    }
+
+    private func triageActionsBar(connection: MachineConnection) -> some View {
+        HStack(spacing: 8) {
+            if row.acceptsReply, connection.canReply {
+                Button(action: onReply) {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(TriageActionButtonStyle(fill: Color.accentColor.opacity(0.14), text: .accentColor))
+                .accessibilityIdentifier("replyAgent")
+            }
+
+            Button(action: onResolve) {
+                Label("Resolve", systemImage: "checkmark")
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .primary))
+            .accessibilityIdentifier("resolveAgent")
+
+            Spacer(minLength: 4)
+
+            Menu {
+                if connection.store.features.contains(.alertsV2) {
+                    Button {
+                        let until = Date().timeIntervalSince1970 + 15 * 60
+                        connection.setNotifyPolicy(scope: .pane, id: row.pane, snoozeUntil: .some(until))
+                    } label: { Label("Snooze 15m", systemImage: "moon.zzz") }
+                    Button {
+                        let until = Date().timeIntervalSince1970 + 60 * 60
+                        connection.setNotifyPolicy(scope: .pane, id: row.pane, snoozeUntil: .some(until))
+                    } label: { Label("Snooze 1h", systemImage: "moon.zzz") }
+                    Button {
+                        connection.setNotifyPolicy(scope: .pane, id: row.pane, watchOnce: !row.watchOnce)
+                    } label: {
+                        Label(row.watchOnce ? "Stop Watching" : "Watch Until Done", systemImage: row.watchOnce ? "eye.slash" : "eye")
+                    }
+                    Divider()
+                }
+                if connection.canMute {
+                    Button { connection.muteAgent(row.pane, !row.isMuted) } label: {
+                        Label(row.isMuted ? "Unmute" : "Mute", systemImage: row.isMuted ? "bell" : "bell.slash")
+                    }
+                }
+                Button(action: onPin) {
+                    Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin")
+                }
+                if connection.store.hello?.features.contains(.agentHistory) == true {
+                    Button(action: onHistory) { Label("History", systemImage: "clock.arrow.circlepath") }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .accessibilityLabel("More actions")
+            .accessibilityIdentifier("agentMoreActions")
+        }
+    }
+}
+
+/// One agent row header: where it is, expandable command/summary (monospace for permission asks), compact git-delta
+/// pill, and machine/kind/age caption.
 struct AgentRowView: View {
     let row: AgentRow
-    /// Pinned on this phone (AgentPins): a pin in the caption.
     var pinned = false
-    /// Opens the agent's pane; nil shows the row on its own (the quick reply sheet's header).
+    var expanded = false
+    var showCompactGitPill = false
     var open: (() -> Void)? = nil
     var openID: String? = nil
+
+    private var isPermission: Bool {
+        row.wantsAttention && row.info.pendingRequests.first != nil
+    }
 
     var body: some View {
         if let open {
@@ -210,25 +482,37 @@ struct AgentRowView: View {
 
     private var content: some View {
         let group = row.group
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("\(row.workspace) › \(row.title)")
-                .font(.body.weight(Self.titleWeight(group)))
-                .foregroundStyle(group == .working ? .secondary : .primary)
-                .lineLimit(1).truncationMode(.middle)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(row.workspace) › \(row.title)")
+                    .font(.body.weight(Self.titleWeight(group)))
+                    .foregroundStyle(group == .working ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                if showCompactGitPill, let compact = ChangeCountText.compact(row.changes) {
+                    Text(compact)
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .accessibilityIdentifier("agentGitDelta")
+                }
+            }
             if let summary = row.summary {
                 Text(summary)
-                    .font(.callout)
+                    .font(isPermission ? .callout.monospaced() : .callout)
                     .foregroundStyle(group == .working ? .tertiary : .secondary)
-                    .lineLimit(group == .working ? 1 : 2)
+                    .lineLimit(group == .working ? 1 : (expanded ? 6 : 2))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                // The age is compact, as on the Mac ("1m", "2h"), and updated each minute.
-                // One text with the kind's symbol and the error mark, so a caption that wraps (the accessibility
-                // sizes) keeps its order. The symbol is decorative: VoiceOver reads the name (accessibilityText).
                 TimelineView(.everyMinute) { context in
                     (Text(verbatim: "\(row.machineName) · ")
                         + Text(Image(systemName: row.info.kindSymbolName))
-                        + Text(verbatim: " " + Self.captionTail(row, now: context.date))
+                        + Text(verbatim: " " + Self.captionTail(row, now: context.date, includeChanges: !showCompactGitPill))
                         + Text(row.info.state == .error ? " · Error" : "").foregroundStyle(.red).fontWeight(.medium))
                         .monospacedDigit()
                 }
@@ -238,13 +522,16 @@ struct AgentRowView: View {
                 if row.isMuted {
                     Image(systemName: "bell.slash").imageScale(.small)
                 }
+                if row.isSnoozed() {
+                    Image(systemName: "moon.zzz.fill").imageScale(.small).foregroundStyle(.indigo)
+                }
+                if row.watchOnce {
+                    Image(systemName: "eye.fill").imageScale(.small).foregroundStyle(Color.accentColor)
+                }
             }
             .font(.footnote)
             .foregroundStyle(.tertiary)
-            // Where it doesn't fit on one line (the iPad's sidebar, the larger text sizes) the caption wraps
-            // instead of losing its end, the change counts.
             .lineLimit(2)
-            // Drawn only: the row's VoiceOver text says it (accessibilityText).
             if let progress = row.progress {
                 ProgressStrip(progress: progress).accessibilityHidden(true)
             }
@@ -253,7 +540,6 @@ struct AgentRowView: View {
         .contentShape(Rectangle())
     }
 
-    /// Needs you stands out, Done is plain, Working as before.
     private static func titleWeight(_ group: AgentStatusGroup) -> Font.Weight {
         switch group {
         case .needsYou: return .semibold
@@ -263,23 +549,18 @@ struct AgentRowView: View {
     }
 
     /// The row's last line: "devbox · Claude · 4m", and with the pane's change counts "devbox · Claude · 4m ·
-    /// +128 −32 · 6 files" (ClothoKit's `ChangeCountText.strip`; nothing when nothing changed). The text only:
-    /// the row draws the kind's symbol before its name.
+    /// +128 −32 · 6 files".
     static func caption(_ row: AgentRow, now: Date = Date()) -> String {
         "\(row.machineName) · \(captionTail(row, now: now))"
     }
 
-    /// The caption from the kind's name on ("Claude · 4m · +128 −32 · 6 files"): what follows the kind's symbol.
-    static func captionTail(_ row: AgentRow, now: Date = Date()) -> String {
+    static func captionTail(_ row: AgentRow, now: Date = Date(), includeChanges: Bool = true) -> String {
         var parts = [row.info.shortKindName]
         if let since = row.info.sinceDate { parts.append(age(since, now: now)) }
-        if let changes = ChangeCountText.strip(row.changes) { parts.append(changes) }
+        if includeChanges, let changes = ChangeCountText.strip(row.changes) { parts.append(changes) }
         return parts.joined(separator: " · ")
     }
 
-    /// What VoiceOver (and the UI tests) read: the lines, then the status ("Needs you", "Done", else the state;
-    /// an error that needs the user says both), the changes as said ("128 lines added, 32 removed, in 6 files"),
-    /// the pane's progress ("Progress 40 percent"), "Pinned" and "Muted".
     static func accessibilityText(_ row: AgentRow, pinned: Bool = false) -> String {
         var parts = ["\(row.workspace) › \(row.title)"]
         if let summary = row.summary { parts.append(summary) }
@@ -359,15 +640,11 @@ extension View {
 }
 
 extension AgentRow {
-    /// The row's two lines: the pending permission request's question ("Allow Bash: npm test?"), else the
-    /// permission ask, the summary or the plain message (`AgentInfo.headline`).
     var summary: String? {
         if wantsAttention, let request = info.pendingRequests.first { return request.question }
         return info.headline.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// The row's group when it has the daemon's attention ("Needs you", "Done"); else its state ("Running",
-    /// "Waiting", "Error"). A settling agent reads "Done" and is in Working.
     var status: String {
         switch group {
         case .needsYou, .done: return group.title
@@ -421,7 +698,7 @@ extension AgentInfo.State {
 }
 
 extension AgentRowView {
-    /// How long an agent has been in its state, compact as on the Mac: "now", "1m", "6m", "2h", "3d".
+    /// How long an agent has been in its state, compact: "now", "1m", "6m", "2h", "3d".
     static func age(_ since: Date, now: Date = Date()) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(since)))
         switch seconds {
@@ -433,82 +710,126 @@ extension AgentRowView {
     }
 }
 
-/// Allow and Deny for an agent's pending permission request (`agent.decide`), on its card. They answer that
-/// request by id, so a late tap can't approve a different prompt; Claude's own dialog in the terminal stays
-/// up too, and whichever answers first wins.
+/// 44pt+ Allow, Deny, and Deny with Reason… for an agent's pending permission request (`agent.decide`),
+/// protected by `ClothoKit.DecisionGuard`'s 0.5s accidental-tap settle window.
 struct PermissionButtons: View {
     let row: AgentRow
     @ObservedObject var connection: MachineConnection
-    @State private var working = false
+    @StateObject private var guardModel = DecisionGuardModel()
     @State private var note: String?
+    @State private var denyingWithReason: PermissionRequest?
+    @State private var denyReasonText = ""
+
+    private var activeRequest: PermissionRequest? {
+        row.wantsAttention && connection.canDecide ? row.info.pendingRequests.first : nil
+    }
 
     var body: some View {
-        if let answered = connection.answered[row.pane] {
-            Label(answered == .allow ? "Allowed" : "Denied", systemImage: answered == .allow ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(answered == .allow ? .green : .red)
-                .accessibilityIdentifier("answered")
-        } else if let request = row.info.pendingRequests.first, connection.canDecide, row.wantsAttention {
-            // The question itself is the row's summary line ("Allow Bash: npm test?"): only the answers here.
-            HStack(spacing: 8) {
-                Button { answer(request, .allow) } label: { Label("Allow", systemImage: "checkmark") }
-                    .buttonStyle(Pill(fill: .green, text: .white))
+        Group {
+            if let answered = connection.answered[row.pane] {
+                Label(answered == .allow ? "Allowed" : "Denied", systemImage: answered == .allow ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(answered == .allow ? .green : .red)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .accessibilityIdentifier("answered")
+            } else if let request = activeRequest {
+                let enabled = guardModel.canDecide(requestID: request.id)
+                HStack(spacing: 8) {
+                    Button { answer(request, .allow) } label: {
+                        Label("Allow", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
                     .accessibilityIdentifier("allowRequest")
-                Button(role: .destructive) { answer(request, .deny) } label: { Label("Deny", systemImage: "xmark") }
-                    .buttonStyle(Pill(fill: Color(.tertiarySystemFill), text: .red))
+
+                    Button(role: .destructive) { answer(request, .deny) } label: {
+                        Label("Deny", systemImage: "xmark")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
                     .accessibilityIdentifier("denyRequest")
-                if row.info.pendingRequests.count > 1 {
-                    Text("+\(row.info.pendingRequests.count - 1)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .accessibilityLabel("\(row.info.pendingRequests.count - 1) more waiting after this one")
+
+                    Button {
+                        denyReasonText = ""
+                        denyingWithReason = request
+                    } label: {
+                        Image(systemName: "text.bubble")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.red)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Deny with Reason…")
+                    .accessibilityIdentifier("denyWithReason")
+
+                    if row.info.pendingRequests.count > 1 {
+                        Text("+\(row.info.pendingRequests.count - 1)")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .accessibilityLabel("\(row.info.pendingRequests.count - 1) more waiting after this one")
+                    }
+                }
+                .disabled(!enabled)
+                .opacity(guardModel.isSettling ? 0.65 : 1)
+            }
+            if let note {
+                Text(note).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("decideNote")
+            }
+        }
+        .onAppear { guardModel.sync(requestID: activeRequest?.id) }
+        .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .alert("Deny with Reason", isPresented: Binding(
+            get: { denyingWithReason != nil },
+            set: { if !$0 { denyingWithReason = nil } }
+        )) {
+            TextField("Tell the agent why", text: $denyReasonText)
+            Button("Deny", role: .destructive) {
+                if let req = denyingWithReason {
+                    let trimmed = denyReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    denyingWithReason = nil
+                    answer(req, .deny, reason: trimmed.isEmpty ? nil : trimmed)
                 }
             }
-            .disabled(working)
-        }
-        if let note {
-            Text(note).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("decideNote")
+            Button("Cancel", role: .cancel) { denyingWithReason = nil }
+        } message: {
+            if let req = denyingWithReason {
+                Text(req.question)
+            }
         }
     }
 
-    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision) {
-        working = true
+    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil) {
+        guard guardModel.begin(requestID: request.id, decision: decision) else { return }
         note = nil
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task {
-            switch await connection.decide(row.pane, request: request.id, decision: decision) {
-            case .done: break
-            case .alreadyAnswered: note = "Already answered."
-            case .failed(let message): note = "Couldn't answer: \(message)"
+            switch await connection.decide(row.pane, request: request.id, decision: decision, message: reason) {
+            case .done:
+                guardModel.finish(requestID: request.id, error: nil)
+            case .alreadyAnswered:
+                note = "Already answered."
+                guardModel.finish(requestID: request.id, error: BackendError(code: "stale", message: "Already answered"))
+            case .failed(let message):
+                note = "Couldn't answer: \(message)"
+                guardModel.finish(requestID: request.id, error: BackendError(code: "failed", message: message))
             }
-            working = false
         }
     }
 }
 
-/// A small capsule button (Allow, Deny): smaller than the system's smallest bordered button.
-private struct Pill: ButtonStyle {
+/// HIG-compliant >=44pt rounded action button style for Triage Cards and In-Pane Agent Action Bar.
+struct TriageActionButtonStyle: ButtonStyle {
     let fill: Color
     let text: Color
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .labelStyle(PillLabel())
-            .font(.caption.weight(.semibold))
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(text)
             .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(fill, in: Capsule())
+            .background(fill, in: RoundedRectangle(cornerRadius: 10))
             .opacity(configuration.isPressed || !enabled ? 0.6 : 1)
-            .contentShape(Capsule())
-    }
-}
-
-private struct PillLabel: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon.imageScale(.small)
-            configuration.title
-        }
+            .contentShape(RoundedRectangle(cornerRadius: 10))
     }
 }

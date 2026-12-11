@@ -1,9 +1,11 @@
 import ClothoKit
 import UIKit
 import UserNotifications
+import WidgetKit
 
-/// Carries out a notification action (Allow, Deny, Reply) on its machine. iOS wakes the app in the background
-/// for it and gives it a short time: connect over SSH, send the answer, and close again. If the machine can't
+/// Carries out a notification action (Allow, Deny, Deny with Reason…, Reply, Resolve, Snooze 15m, Mute) on its
+/// machine. iOS wakes the app in the background for it and gives it a short time: connect over SSH, send the
+/// answer, clear the delivered alert & update badge/widget immediately, and close again. If the machine can't
 /// be reached in time, a notification says so, so an answer never fails silently.
 @MainActor
 enum AlertActionRunner {
@@ -33,6 +35,7 @@ enum AlertActionRunner {
             return report(machine.displayName, "Clotho couldn't reach it in time. Open Clotho to answer.")
         }
 
+        var succeeded = false
         switch action.kind {
         case .allow, .deny:
             guard let request = action.request else { return }
@@ -50,7 +53,7 @@ enum AlertActionRunner {
             }
             switch await connection.decide(action.pane, request: request, decision: decision, message: reason) {
             case .done, .alreadyAnswered:
-                break
+                succeeded = true
             case .failed(let message):
                 // The machine may have applied it before the connection dropped: say so, and check there.
                 report(machine.displayName, "Clotho couldn't confirm the answer (\(message)). Open Clotho to check.")
@@ -63,10 +66,59 @@ enum AlertActionRunner {
             }
             do {
                 try await connection.store.backend.sendKeys(action.pane, text: message, keys: ["enter"])
+                succeeded = true
             } catch {
                 report(machine.displayName, "The reply didn't go through (\(error.localizedDescription)). Open Clotho to reply.")
             }
+        case .resolve:
+            do {
+                try await connection.store.backend.ackAgent(action.pane)
+                succeeded = true
+            } catch {
+                report(machine.displayName, "Couldn't resolve the alert (\(error.localizedDescription)). Open Clotho to resolve.")
+            }
+        case .mute:
+            do {
+                if connection.store.features.contains(.alertsV2) {
+                    _ = try await connection.store.setNotifyPolicy(scope: .pane, id: action.pane, mode: .some(.muted))
+                    succeeded = true
+                } else if connection.canMute {
+                    try await connection.store.backend.muteAgent(action.pane, muted: true)
+                    succeeded = true
+                } else {
+                    report(machine.displayName, "Update clothod on \(machine.displayName) to mute from alerts.")
+                }
+            } catch {
+                report(machine.displayName, "Couldn't mute this pane (\(error.localizedDescription)).")
+            }
+        case .snooze(let minutes):
+            guard connection.store.features.contains(.alertsV2) else {
+                return report(machine.displayName, "Update clothod on \(machine.displayName) to snooze alerts.")
+            }
+            let until = Date().timeIntervalSince1970 + Double(max(1, minutes) * 60)
+            do {
+                _ = try await connection.store.setNotifyPolicy(scope: .pane, id: action.pane, snoozeUntil: .some(until))
+                succeeded = true
+            } catch {
+                report(machine.displayName, "Couldn't snooze this pane (\(error.localizedDescription)).")
+            }
         }
+
+        if succeeded {
+            await clearLocalArtifacts(machine: machine, pane: action.pane)
+        }
+    }
+
+    /// Immediately clears delivered notifications for `(machine, pane)`, prunes Keychain `AgentsSummary`,
+    /// updates the app badge count, and reloads widgets.
+    private static func clearLocalArtifacts(machine: Machine, pane: PaneID) async {
+        let label = PushLabel.make(machine: machine.id, name: machine.displayName)
+        await AgentNotifier.shared.removeDelivered(machine: machine.id, machineLabel: label, panes: [pane])
+        let updated = AgentsSummary.load().removing(machine: machine.id, pane: pane, now: Date().timeIntervalSince1970)
+        if updated.save() {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        AgentNotifier.shared.syncBadgeCount(updated.totalBadgeCount)
     }
 
     /// A plain local notification about an action that couldn't be done.

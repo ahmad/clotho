@@ -1,14 +1,12 @@
 import ClothoKit
 import SwiftUI
 
-/// One machine's clothod settings (protocol.md "Settings" and "Start at login"): how much history each pane
-/// keeps, and whether clothod starts when the user logs in there. Both live on the machine, so every client
-/// sees the same values.
+/// One machine's clothod settings (protocol.md "Settings", "Start at login", "3-tier alerts and policy",
+/// and "Hooks RPC"): scrollback, notification policy, minimum turn time, alert decision log, hooks, and login item.
 struct MachineSettingsView: View {
     @ObservedObject var connection: MachineConnection
     @ObservedObject private var store: ModelStore
     @State private var error: String?
-    /// Why the login item's status couldn't be read; shown in its own section instead of a spinner.
     @State private var serviceError: String?
     @State private var busy = false
 
@@ -25,8 +23,10 @@ struct MachineSettingsView: View {
             if !store.isConnected {
                 Section { Text("Connect to \(name) to see its settings.").foregroundStyle(.secondary) }
             } else {
+                notificationPolicySection
                 scrollbackSection
                 loginSection
+                hooksSection
                 alertsSection
             }
             if let error {
@@ -45,7 +45,9 @@ struct MachineSettingsView: View {
         } catch {
             self.error = error.localizedDescription
         }
-        // A test install is never a login item, and clothod refuses to describe one (it has no label of its own).
+        if features.contains(.hooks) {
+            _ = try? await store.loadHooks()
+        }
         guard features.contains(.service), !connection.machine.isTestInstall else { return }
         do {
             try await store.loadService()
@@ -64,9 +66,106 @@ struct MachineSettingsView: View {
         }
     }
 
-    // MARK: Scrollback
+    // MARK: Notification Policy (`alerts.v2`)
 
-    /// "Send test alert" (it was on the machine screen, which Home replaced).
+    @ViewBuilder private var notificationPolicySection: some View {
+        if features.contains(.alertsV2) {
+            Section {
+                if let settings = store.settings {
+                    Picker("Default Mode", selection: Binding(
+                        get: { settings.notifyMode ?? .smart },
+                        set: { mode in perform { _ = try await store.setNotifyPolicy(scope: .machine, mode: .some(mode)) } }
+                    )) {
+                        ForEach(NotifyMode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("machineNotifyModePicker")
+
+                    if let minSecs = settings.minTurnSecs, let range = settings.limits.minTurnSecs {
+                        Picker("Quiet Short Turns Under", selection: Binding(
+                            get: { minSecs },
+                            set: { secs in perform { _ = try await store.changeSettings(.init(minTurnSecs: secs)) } }
+                        )) {
+                            ForEach(MinTurnChoices.values(current: minSecs, range: range), id: \.self) { secs in
+                                Text(MinTurnChoices.label(secs, default: range.default)).tag(secs)
+                            }
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("minTurnSecsPicker")
+                    }
+
+                    Toggle("Watch Next Finished Turn", isOn: Binding(
+                        get: { settings.watchOnce == true },
+                        set: { on in perform { _ = try await store.setNotifyPolicy(scope: .machine, watchOnce: on) } }
+                    ))
+                    .disabled(busy)
+                    .accessibilityIdentifier("machineWatchOnceToggle")
+
+                    if let until = settings.snoozeUntil, until > Date().timeIntervalSince1970 {
+                        HStack {
+                            Label {
+                                Text("Snoozed until \(Date(timeIntervalSince1970: until), format: .dateTime.hour().minute())")
+                            } icon: {
+                                Image(systemName: "moon.zzz.fill").foregroundStyle(.indigo)
+                            }
+                            Spacer()
+                            Button("Cancel") {
+                                perform { _ = try await store.setNotifyPolicy(scope: .machine, snoozeUntil: .some(nil)) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(busy)
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            Button("Snooze 15m") { snoozeMachine(minutes: 15) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            Button("Snooze 1h") { snoozeMachine(minutes: 60) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        .disabled(busy)
+                    }
+                } else {
+                    ProgressView()
+                }
+                NavigationLink {
+                    PushLogView(connection: connection)
+                } label: {
+                    Label("Why Didn't It Alert?", systemImage: "questionmark.bubble")
+                }
+            } header: {
+                Text("Notification Policy")
+            } footer: {
+                Text("Smart notifies on permissions, questions, errors, and substantive finished turns (or any turn with git changes). Workspaces and Panes can override this mode.")
+            }
+        }
+    }
+
+    private func snoozeMachine(minutes: Int) {
+        let until = Date().timeIntervalSince1970 + Double(minutes * 60)
+        perform { _ = try await store.setNotifyPolicy(scope: .machine, snoozeUntil: .some(until)) }
+    }
+
+    // MARK: Hooks
+
+    @ViewBuilder private var hooksSection: some View {
+        if features.contains(.hooks) {
+            Section("Agent Status Hooks") {
+                NavigationLink {
+                    RemoteHooksView(connection: connection)
+                } label: {
+                    LabeledContent("Manage Hooks", value: RemoteHooksHelper.summary(store.hooks))
+                }
+            }
+        }
+    }
+
+    // MARK: Alerts test
+
     @ViewBuilder private var alertsSection: some View {
         if connection.supportsPush, connection.alertsOn, PushRegistrar.shared.handle != nil {
             Section {
@@ -78,6 +177,8 @@ struct MachineSettingsView: View {
             }
         }
     }
+
+    // MARK: Scrollback
 
     @ViewBuilder private var scrollbackSection: some View {
         Section {
@@ -155,6 +256,28 @@ struct MachineSettingsView: View {
     }
 }
 
+/// Choices for `min_turn_secs` (`alerts.v2`, clothod 0.1.34).
+enum MinTurnChoices {
+    static func values(current: Int, range: DaemonSettings.Range) -> [Int] {
+        let presets = [0, 10, 15, 30, 60, 120, 300, range.default, current]
+        return Array(Set(presets.filter { $0 >= range.min && $0 <= range.max })).sorted()
+    }
+
+    static func label(_ seconds: Int, default: Int) -> String {
+        let text: String
+        if seconds == 0 {
+            text = "Off (alert all)"
+        } else if seconds < 60 {
+            text = "\(seconds)s"
+        } else if seconds % 60 == 0 {
+            text = "\(seconds / 60)m"
+        } else {
+            text = "\(seconds)s"
+        }
+        return seconds == `default` ? text + " (default)" : text
+    }
+}
+
 /// The scrollback picker's values: round sizes within the daemon's limits, plus the current value.
 enum ScrollbackChoices {
     static func values(current: Int, range: DaemonSettings.Range) -> [Int] {
@@ -202,4 +325,3 @@ extension Machine {
     /// which must never become a login item.
     var isTestInstall: Bool { devDirs == true || kind == .localSocket }
 }
-

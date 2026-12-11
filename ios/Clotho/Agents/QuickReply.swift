@@ -1,8 +1,52 @@
 import ClothoKit
 import SwiftUI
 
-/// Answers a waiting agent without opening its pane: one tap for the usual choices of a permission prompt
-/// (1, 2, 3 or Esc), or typed text followed by Enter.
+/// Extracts contextual choice chips for `QuickReplySheet`.
+/// - When `AgentInfo.pendingChoices` (`AskUserQuestion`, clothod 0.1.34) is non-empty, returns those exact options.
+/// - Else when waiting and the message/summary clearly presents numbered choices (`1.`/`2.` or `1)`/`2)`),
+///   returns compact `1`, `2`, `3`, `Enter`, `Esc` chips.
+/// - Otherwise returns empty — never clutters freeform questions or finished turns with bogus `1/2/3` buttons.
+enum QuickReplyChoices {
+    struct Chip: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let text: String?
+        let keys: [String]
+    }
+
+    /// Standard quick follow-up prompt chips shown above the composer.
+    static let promptChips: [String] = ["/compact", "Continue", "Run tests"]
+
+    static func extract(from info: AgentInfo) -> [Chip] {
+        let structured = info.pendingChoices.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !structured.isEmpty {
+            return structured.enumerated().map { index, label in
+                Chip(id: "choice-\(index)", label: label, text: label, keys: ["enter"])
+            }
+        }
+        guard info.state == .waiting else { return [] }
+        let corpus = [info.message, info.summary].compactMap { $0 }.joined(separator: "\n")
+        guard hasNumberedOptions(in: corpus) else { return [] }
+        return [
+            Chip(id: "num-1", label: "1", text: nil, keys: ["1"]),
+            Chip(id: "num-2", label: "2", text: nil, keys: ["2"]),
+            Chip(id: "num-3", label: "3", text: nil, keys: ["3"]),
+            Chip(id: "key-enter", label: "Enter", text: nil, keys: ["enter"]),
+            Chip(id: "key-esc", label: "Esc", text: nil, keys: ["escape"]),
+        ]
+    }
+
+    static func hasNumberedOptions(in text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let hasOne = text.range(of: #"(?:^|\s)1[.)]\s+\S"#, options: .regularExpression) != nil
+        let hasTwo = text.range(of: #"(?:^|\s)2[.)]\s+\S"#, options: .regularExpression) != nil
+        return hasOne && hasTwo
+    }
+}
+
+/// Auto-focused quick reply sheet for BOTH `waiting` AND `done` coding agents: shows contextual choice chips
+/// ONLY when choices exist (`AskUserQuestion` or numbered options), quick prompt chips (`/compact`, `Continue`,
+/// `Run tests`), and an auto-focused bottom composer.
 struct QuickReplySheet: View {
     let row: AgentRow
     let connection: MachineConnection
@@ -10,45 +54,123 @@ struct QuickReplySheet: View {
     @State private var text = ""
     @FocusState private var focused: Bool
 
+    private var choices: [QuickReplyChoices.Chip] {
+        QuickReplyChoices.extract(from: row.info)
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    AgentRowView(row: row)
-                }
-                Section("Choose") {
-                    HStack {
-                        choice("1") { send(text: nil, keys: ["1"]) }
-                        choice("2") { send(text: nil, keys: ["2"]) }
-                        choice("3") { send(text: nil, keys: ["3"]) }
-                        choice("Enter") { send(text: nil, keys: ["enter"]) }
-                        choice("Esc") { send(text: nil, keys: ["escape"]) }
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        AgentRowView(row: row)
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+
+                        if !choices.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Choices")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                FlowChips(chips: choices) { chip in
+                                    send(text: chip.text, keys: chip.keys)
+                                }
+                            }
+                            .accessibilityIdentifier("quickReplyChoices")
+                        }
                     }
-                    .buttonStyle(.bordered)
+                    .padding(16)
                 }
-                Section("Reply") {
-                    TextField("Message", text: $text, axis: .vertical)
-                        .focused($focused)
-                        .lineLimit(1...6)
-                    Button("Send") { send(text: text, keys: ["enter"]) }
-                        .disabled(text.isEmpty)
+
+                Divider()
+
+                // Quick prompt chips + auto-focused bottom composer.
+                VStack(alignment: .leading, spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(QuickReplyChoices.promptChips, id: \.self) { chip in
+                                Button(chip) {
+                                    text = chip
+                                    focused = true
+                                }
+                                .font(.footnote.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                .foregroundStyle(.primary)
+                                .accessibilityIdentifier("promptChip-\(chip)")
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+
+                    HStack(alignment: .bottom, spacing: 8) {
+                        TextField("Message", text: $text, axis: .vertical)
+                            .focused($focused)
+                            .lineLimit(1...5)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+                            .accessibilityIdentifier("quickReplyField")
+
+                        Button {
+                            send(text: text, keys: ["enter"])
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 32))
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("Send")
+                        .accessibilityIdentifier("quickReplySend")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
                 }
+                .padding(.top, 10)
+                .background(Color(.systemBackground))
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("Reply to \(row.info.shortKindName)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
+            .onAppear {
+                focused = true
+                // Reinforce focus after sheet transition settles so iOS raises the keyboard reliably.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { focused = true }
+            }
         }
         .presentationDetents([.medium, .large])
-    }
-
-    private func choice(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(label, action: action).frame(maxWidth: .infinity)
     }
 
     private func send(text: String?, keys: [String]) {
         connection.reply(to: row.pane, text: text, keys: keys)
         dismiss()
+    }
+}
+
+/// Compact wrapping/scrolling row of choice buttons with >=44pt touch height.
+private struct FlowChips: View {
+    let chips: [QuickReplyChoices.Chip]
+    let tap: (QuickReplyChoices.Chip) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(chips) { chip in
+                    Button { tap(chip) } label: {
+                        Text(chip.label)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(2)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("quickReplyChip-\(chip.id)")
+                }
+            }
+        }
     }
 }

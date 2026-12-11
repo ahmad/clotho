@@ -25,6 +25,10 @@ struct AgentActivityAttributes: ActivityAttributes {
         var detail: String? = nil
         /// Done: the last message. Error: the error. Waiting: the question it shows.
         var msg: String? = nil
+        /// Optional agent source ("hook", "detected", "osc", clothod 0.1.34).
+        var src: String? = nil
+        /// Optional replyability flag (clothod 0.1.34).
+        var replyable: Bool? = nil
     }
 
     /// The app's id for the machine and the pane, to open it from the activity. Set on this phone when the
@@ -84,9 +88,12 @@ extension AgentActivityAttributes.ContentState {
     /// "Agent". Only ever shown as text.
     var name: String { AgentInfo.shortName(ofKind: kind) }
 
-    /// Whether `msg` is a coding agent's (Markdown) or any other program's (plain text, shown as typed). The
-    /// content has no source, so the kind decides, as for a push record.
-    private var isPlainText: Bool { !AgentKind.of(kind).isCodingAgent }
+    /// Whether `msg` is a coding agent's (Markdown) or any other program's (plain text, shown as typed).
+    /// Prefers explicit `src` (clothod 0.1.34), falling back to `kind` on older daemons.
+    private var isPlainText: Bool {
+        if let src { return src == "osc" }
+        return !AgentKind.of(kind).isCodingAgent
+    }
 
     /// "is working", "is waiting for you", "finished", "hit an error".
     var verb: String {

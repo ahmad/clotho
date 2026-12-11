@@ -3,8 +3,8 @@ import Security
 
 /// What the "Needs you" widget shows (docs/ios-redesign.md, phase 6): agents that need the user, with no
 /// terminal text and no agent messages. The app writes it when its agent list changes, the notification
-/// extension adds each alert's agent, and the widget reads it. It lives in the Keychain group the app and its
-/// extensions already share, so the widget needs no App Group.
+/// extension reconciles each alert's agent and `ny` snapshot, and the widget reads it. It lives in the Keychain
+/// group the app and its extensions already share, so the widget needs no App Group.
 struct AgentsSummary: Codable, Equatable, Sendable {
     struct Agent: Codable, Equatable, Sendable, Identifiable {
         var machine: UUID
@@ -26,6 +26,9 @@ struct AgentsSummary: Codable, Equatable, Sendable {
 
     var updated: Double
     var agents: [Agent]
+    /// Optional authoritative Tier-1 (`needsYou`) count per machine UUID string from `ny` snapshots or live
+    /// connections. Nil on summaries written by older builds.
+    var machineCounts: [String: Int]? = nil
 
     static let empty = AgentsSummary(updated: 0, agents: [])
     /// The widget shows at most this many; more only make the item bigger.
@@ -34,18 +37,85 @@ struct AgentsSummary: Codable, Equatable, Sendable {
     /// How many need the user: what the widget counts. Plain Done agents are listed but not counted.
     var needingYou: Int { agents.filter(\.needsYou).count }
 
+    /// Total Tier-1 (`needsYou`) badge count across all machines, using authoritative `machineCounts` (from
+    /// `ny` or live connections) when present and falling back to listed `agents` per machine otherwise.
+    var totalBadgeCount: Int {
+        var countsByMachine: [String: Int] = [:]
+        for agent in agents where agent.needsYou {
+            countsByMachine[agent.machine.uuidString, default: 0] += 1
+        }
+        if let machineCounts {
+            for (machineID, count) in machineCounts {
+                countsByMachine[machineID] = max(0, count)
+            }
+        }
+        return countsByMachine.values.reduce(0, +)
+    }
+
     /// Those that need the user first, then newest first; at most `maxAgents`.
     func normalized() -> AgentsSummary {
         let sorted = agents.sorted { ($0.needsYou ? 0 : 1, -$0.since) < ($1.needsYou ? 0 : 1, -$1.since) }
-        return AgentsSummary(updated: updated, agents: Array(sorted.prefix(Self.maxAgents)))
+        return AgentsSummary(updated: updated, agents: Array(sorted.prefix(Self.maxAgents)), machineCounts: machineCounts)
     }
 
-    /// An alert's agent added (or replacing the same pane's), for the notification extension: it knows
-    /// what just started needing the user, not what stopped (the app's next write settles that).
+    /// An alert's agent added (or replacing the same pane's), for v1 alerts without `ny`.
     func adding(_ agent: Agent, now: Double) -> AgentsSummary {
         var agents = self.agents.filter { $0.id != agent.id }
         agents.append(agent)
-        return AgentsSummary(updated: now, agents: agents).normalized()
+        var counts = machineCounts
+        counts?.removeValue(forKey: agent.machine.uuidString)
+        return AgentsSummary(updated: now, agents: agents, machineCounts: counts?.isEmpty == true ? nil : counts).normalized()
+    }
+
+    /// Reconciles one machine against an encrypted v2 alert's `ny` (authoritative active Tier-1 pane IDs) and
+    /// optionally adds/replaces the arriving alert's agent. Prunes stale entries for `machine` not in `ny`.
+    func reconciling(machine: UUID, needsYouPanes: [UInt64]?, adding agent: Agent?, now: Double) -> AgentsSummary {
+        var list = self.agents
+        var counts = machineCounts ?? [:]
+        if let ny = needsYouPanes {
+            let active = Set(ny)
+            list.removeAll { existing in
+                existing.machine == machine && !active.contains(existing.pane)
+            }
+            counts[machine.uuidString] = active.count
+        } else {
+            counts.removeValue(forKey: machine.uuidString)
+        }
+        if let agent {
+            list.removeAll { $0.id == agent.id }
+            list.append(agent)
+        }
+        return AgentsSummary(updated: now, agents: list, machineCounts: counts.isEmpty ? nil : counts).normalized()
+    }
+
+    /// Reconciles one machine after a `/v1/clear` background push: drops all `cleared` panes and any Tier-1
+    /// pane for `machine` not in `needsYouPanes`, and records the authoritative Tier-1 count for `machine`.
+    func reconcilingClear(machine: UUID, cleared: [UInt64], needsYouPanes: [UInt64], now: Double) -> AgentsSummary {
+        let clearedSet = Set(cleared)
+        let active = Set(needsYouPanes)
+        let filtered = agents.filter { agent in
+            guard agent.machine == machine else { return true }
+            if clearedSet.contains(agent.pane) { return false }
+            if agent.needsYou { return active.contains(agent.pane) }
+            return true
+        }
+        var counts = machineCounts ?? [:]
+        counts[machine.uuidString] = active.count
+        return AgentsSummary(updated: now, agents: filtered, machineCounts: counts).normalized()
+    }
+
+    /// Immediately removes one pane after a user action (Allow, Deny, Resolve, Mute, Snooze, Reply) succeeds.
+    func removing(machine: UUID, pane: UInt64, now: Double) -> AgentsSummary {
+        let removed = agents.first { $0.machine == machine && $0.pane == pane }
+        let remaining = agents.filter { !($0.machine == machine && $0.pane == pane) }
+        var counts = machineCounts
+        if var map = counts, let prev = map[machine.uuidString] {
+            if removed?.needsYou ?? true {
+                map[machine.uuidString] = max(0, prev - 1)
+            }
+            counts = map
+        }
+        return AgentsSummary(updated: now, agents: remaining, machineCounts: counts).normalized()
     }
 
     // MARK: Keychain

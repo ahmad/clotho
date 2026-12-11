@@ -1,36 +1,103 @@
+import ClothoKit
 import UserNotifications
 import WidgetKit
 
-/// Decrypts an agent alert (docs/push.md) and fills in its text. If anything fails, iOS shows the
+/// Decrypts an agent alert (docs/push.md) strictly once via ClothoKit's `PushEnvelope`, fills in its copy &
+/// interruption level, reconciles stale delivered notifications & `AgentsSummary` from encrypted `ny`, and sets
+/// `content.badge` to the total Tier-1 (`needsYou`) count across machines. If anything fails, iOS shows the
 /// generic text the relay sent, which reveals nothing.
 final class NotificationService: UNNotificationServiceExtension {
+    private let lock = NSLock()
     private var contentHandler: ((UNNotificationContent) -> Void)?
-    private var original: UNNotificationContent?
+    private var fallbackContent: UNNotificationContent?
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
-        // The alert's actions (Allow, Deny, Reply) only show once their categories are registered, and the app
-        // registers them when it launches. After an update the first alerts can arrive before it has run, so the
-        // extension registers the same set too (it replaces the app's with an identical one).
-        UNUserNotificationCenter.current().setNotificationCategories(AlertActions.categories)
-        // Decrypting is quick and synchronous; the expiry handler only covers a slow Keychain read.
+        let center = UNUserNotificationCenter.current()
+        // Register the full action set here too in case an alert arrives right after an update before the app launches.
+        center.setNotificationCategories(AlertActions.categories)
+
+        lock.lock()
         self.contentHandler = contentHandler
-        original = request.content
+        self.fallbackContent = request.content
+        lock.unlock()
+
         let key = PushKey.privateKey(create: false)
-        let content = PushAlert.decrypt(request.content, key: key) ?? request.content
-        // The widget learns about this agent now, while the app may be closed.
-        if let ciphertext = request.content.userInfo["e"] as? String, let key,
-           let alert = try? PushAlert.open(ciphertext, collapseID: request.content.threadIdentifier, key: key),
-           let target = PushLabel.parse(alert.m), ["waiting", "done", "error"].contains(alert.s) {
-            let now = Date().timeIntervalSince1970
-            let agent = AgentsSummary.Agent(machine: target.machine, machineName: target.name, pane: alert.p, workspace: alert.w,
-                                            kind: alert.k, state: alert.s, since: alert.t ?? now, needsUser: alert.nu)
-            if AgentsSummary.load().adding(agent, now: now).save() { WidgetCenter.shared.reloadAllTimelines() }
+        guard let decrypted = PushAlert.decryptWithPayload(request.content, key: key) else {
+            finish(with: request.content)
+            return
         }
-        self.contentHandler = nil
-        contentHandler(content)
+
+        let content = decrypted.content
+        let payload = decrypted.payload
+        let target = decrypted.target
+
+        // Update Keychain AgentsSummary (and reconcile stale panes from `ny` when present).
+        let now = Date().timeIntervalSince1970
+        let arrivingAgent: AgentsSummary.Agent?
+        if ["waiting", "done", "error"].contains(payload.state) {
+            arrivingAgent = AgentsSummary.Agent(
+                machine: target.machine,
+                machineName: target.name,
+                pane: payload.pane,
+                workspace: payload.workspace,
+                kind: payload.kind,
+                state: payload.state,
+                since: payload.timestamp > 0 ? payload.timestamp : now,
+                needsUser: payload.needsUser
+            )
+        } else {
+            arrivingAgent = nil
+        }
+
+        let updatedSummary = AgentsSummary.load().reconciling(
+            machine: target.machine,
+            needsYouPanes: payload.needsYouPanes,
+            adding: arrivingAgent,
+            now: now
+        )
+        if updatedSummary.save() {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+
+        // Badge shows total Tier-1 (`needsYou`) count across machines (never plain Done).
+        content.badge = NSNumber(value: updatedSummary.totalBadgeCount)
+
+        // Piggyback reconciliation: remove stale delivered notifications for this machine not in `ny`.
+        guard let ny = payload.needsYouPanes else {
+            finish(with: content)
+            return
+        }
+        let keep = Set(ny)
+        lock.lock()
+        self.fallbackContent = content
+        lock.unlock()
+        center.getDeliveredNotifications { [weak self] delivered in
+            let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+            let stale = DeliveredAlertMatcher.staleIdentifiers(
+                delivered: items,
+                machine: target.machine,
+                keepPanes: keep,
+                exceptPane: payload.pane
+            )
+            if !stale.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: stale)
+            }
+            self?.finish(with: content)
+        }
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if let original { contentHandler?(original) }
+        lock.lock()
+        let content = fallbackContent
+        lock.unlock()
+        if let content { finish(with: content) }
+    }
+
+    private func finish(with content: UNNotificationContent) {
+        lock.lock()
+        let handler = contentHandler
+        contentHandler = nil
+        lock.unlock()
+        handler?(content)
     }
 }

@@ -2,13 +2,17 @@ import ClothoKit
 import CryptoKit
 import Foundation
 import UIKit
+import UserNotifications
+import WidgetKit
 
 /// Agent alerts while the app is closed (docs/push.md). Gets an APNs token, trades it at the relay for a
 /// push handle, and registers the handle and the phone's push key with every machine whose clothod
-/// supports `push`. Machines then send alerts through the relay; the extension decrypts them.
+/// supports `push`. Machines then send alerts through the relay; the extension decrypts them, and `/v1/clear`
+/// wakes the app briefly in the background to remove resolved banners.
 @MainActor
 final class PushRegistrar: ObservableObject {
     static let shared = PushRegistrar()
+    static let donePushKey = "PushDonePreference"
 
     /// The relay's address: the Cloudflare Worker in ios/relay, built in from the CLOTHO_RELAY_URL build setting
     /// (Info.plist `ClothoRelayURL`; scripts/clotho-build passes it from the dev box's private settings). Nil
@@ -30,7 +34,20 @@ final class PushRegistrar: ObservableObject {
     @Published private(set) var handle: String?
     @Published private(set) var lastError: String?
 
-    /// Identifies this phone to machines, so registering again replaces the old entry.
+    /// Per-device preference for Tier-2 `review` (done) pushes (`push.register` `done_push`, clothod 0.1.34).
+    /// Persisted in `UserDefaults`; changing it re-registers with every connected machine.
+    @Published var donePush: DonePushPreference = {
+        UserDefaults.standard.string(forKey: PushRegistrar.donePushKey).flatMap(DonePushPreference.init(rawValue:)) ?? .auto
+    }() {
+        didSet {
+            guard donePush != oldValue else { return }
+            UserDefaults.standard.set(donePush.rawValue, forKey: Self.donePushKey)
+            NotificationCenter.default.post(name: .pushHandleChanged, object: nil)
+        }
+    }
+
+    /// Identifies this phone to machines, so registering again replaces the old entry and `client.presence`
+    /// suppresses redundant APNs pushes while this device is foregrounded.
     let device: String = {
         if let id = UserDefaults.standard.string(forKey: "PushDevice") { return id }
         let id = UUID().uuidString
@@ -143,12 +160,87 @@ final class PushRegistrar: ObservableObject {
     }
     #endif
 
-    /// What a machine needs to send this phone alerts, labelled with the machine's id and name in the app.
+    /// What a machine needs to send this phone alerts and encrypted background clears, labelled with the
+    /// machine's id and name in the app.
     func registration(for machine: Machine) -> PushRegistration? {
         guard let handle, let relay, let key = PushKey.privateKey(create: true) else { return nil }
-        return PushRegistration(device: device, handle: handle, key: key.publicKey.rawRepresentation.base64EncodedString(),
-                                label: PushLabel.make(machine: machine.id, name: machine.displayName),
-                                relay: relay.absoluteString, env: environment)
+        return PushRegistration(
+            device: device,
+            handle: handle,
+            key: key.publicKey.rawRepresentation.base64EncodedString(),
+            label: PushLabel.make(machine: machine.id, name: machine.displayName),
+            relay: relay.absoluteString,
+            env: environment,
+            clearEnabled: true,
+            donePush: donePush
+        )
+    }
+}
+
+/// Decryption & reconciliation logic for encrypted `/v1/clear` background pushes (docs/push.md).
+enum PushClearHandler {
+    struct Outcome: Equatable {
+        var machine: UUID
+        var payload: PushClearPayload
+        var updatedSummary: AgentsSummary
+        var badgeCount: Int
+    }
+
+    /// Decrypts a `/v1/clear` remote notification payload, verifies its AAD (`SHA-256(label + "/clear")`),
+    /// and reconciles `summary` against `cleared` and `ny`. Returns nil if not a valid clear push.
+    static func decodeAndReconcile(
+        userInfo: [AnyHashable: Any],
+        key: Curve25519.KeyAgreement.PrivateKey?,
+        summary: AgentsSummary,
+        now: Double = Date().timeIntervalSince1970
+    ) -> Outcome? {
+        guard let ciphertext = userInfo["e"] as? String,
+              let cid = PushCrypto.collapseID(from: userInfo),
+              let key,
+              case .clear(let payload)? = try? PushCrypto.openEnvelope(ciphertext, collapseID: cid, key: key),
+              PushLabel.clearCollapseID(label: payload.machine) == cid,
+              let target = PushLabel.parse(payload.machine) else {
+            return nil
+        }
+        let updated = summary.reconcilingClear(
+            machine: target.machine,
+            cleared: payload.cleared,
+            needsYouPanes: payload.needsYouPanes,
+            now: now
+        )
+        return Outcome(machine: target.machine, payload: payload, updatedSummary: updated, badgeCount: updated.totalBadgeCount)
+    }
+
+    /// Applies a `/v1/clear` background push to `UNUserNotificationCenter`, Keychain `AgentsSummary`, widgets,
+    /// and app badge count. Returns `.newData` when a valid clear payload was processed, `.noData` otherwise.
+    @MainActor
+    static func handle(userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        let key = PushKey.privateKey(create: false)
+        let current = AgentsSummary.load()
+        guard let outcome = decodeAndReconcile(userInfo: userInfo, key: key, summary: current) else {
+            return .noData
+        }
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+        var ids = DeliveredAlertMatcher.clearIdentifiers(
+            delivered: items,
+            machine: outcome.machine,
+            machineLabel: outcome.payload.machine,
+            cleared: Set(outcome.payload.cleared),
+            needsYouPanes: Set(outcome.payload.needsYouPanes)
+        )
+        // Always include canonical `PushClearPayload.clearedIdentifiers` too.
+        for id in outcome.payload.clearedIdentifiers where !ids.contains(id) { ids.append(id) }
+        if !ids.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: ids)
+        }
+        if outcome.updatedSummary.save() {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        try? await center.setBadgeCount(outcome.badgeCount)
+        log("push: cleared \(outcome.payload.cleared.count) pane(s), remaining Tier-1 badge \(outcome.badgeCount)")
+        return .newData
     }
 }
 
@@ -156,7 +248,7 @@ extension Notification.Name {
     static let pushHandleChanged = Notification.Name("ClothoPushHandleChanged")
 }
 
-/// Receives the APNs token, which only arrives through an app delegate.
+/// Receives the APNs token and encrypted `/v1/clear` background pushes, which arrive through UIApplicationDelegate.
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         MainActor.assumeIsolated { PushRegistrar.shared.start() }
@@ -169,5 +261,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         MainActor.assumeIsolated { PushRegistrar.shared.didFailToRegister(error) }
+    }
+
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+                     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        Task { @MainActor in
+            let result = await PushClearHandler.handle(userInfo: userInfo)
+            completionHandler(result)
+        }
     }
 }

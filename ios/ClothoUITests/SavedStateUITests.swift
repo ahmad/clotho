@@ -65,7 +65,9 @@ final class SavedStateUITests: XCTestCase {
         sleep(1)
         attach(app, "live again")
 
-        // Close what the test made.
+        // Close what the test made (reopened existing pane starts in Glance Mode: tap to type).
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        sleep(1)
         app.typeText("cd; rmdir /tmp/saved-state-test\n")
         actions.tap()
         let close = app.buttons["Close tab"]

@@ -78,8 +78,18 @@ final class AgentGroupsTests: XCTestCase {
         let groups = AgentRow.groups(rows.shuffled())
         XCTAssertEqual(groups.needsYou.map(\.pane), [2, 3, 1], "the longest wait first, whatever the state")
         XCTAssertEqual(groups.done.map(\.pane), [5, 6, 4], "the newest first")
-        XCTAssertEqual(groups.working.map(\.pane), [9, 7, 11, 10, 8], "idle, running, starting, then finished ones, newest first")
+        XCTAssertEqual(groups.working.map(\.pane), [10, 8, 7, 9, 11], "canonical AgentDirectory order: newest since first")
         XCTAssertEqual(groups.needsYou.count + groups.done.count + groups.working.count, rows.count, "every agent is in one group")
+        // nil `since` always sorts last in every group (shared with macOS via ClothoKit.AgentDirectory).
+        let withNils = [
+            row(20, .waiting, needsUser: true, since: nil), row(21, .waiting, needsUser: true, since: 100),
+            row(22, .done, needsUser: false, since: nil), row(23, .done, needsUser: false, since: 100),
+            row(24, .running, attention: nil, since: nil), row(25, .running, attention: nil, since: 100),
+        ]
+        let nilGroups = AgentRow.groups(withNils)
+        XCTAssertEqual(nilGroups.needsYou.map(\.pane), [21, 20])
+        XCTAssertEqual(nilGroups.done.map(\.pane), [23, 22])
+        XCTAssertEqual(nilGroups.working.map(\.pane), [25, 24])
         // The badge counts Needs you only: a turn that only finished (Done) isn't in it, though it has attention.
         XCTAssertEqual(AgentRow.needsYouCount(rows), groups.needsYou.count)
         XCTAssertEqual(AgentRow.needsYouCount(rows), 3)

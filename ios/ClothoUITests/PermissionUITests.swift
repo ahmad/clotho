@@ -36,7 +36,9 @@ final class PermissionUITests: XCTestCase {
         XCTAssertTrue(asking.exists, "the row doesn't name the request")
         XCTAssertTrue(asking.label.contains("Needs you"), asking.label)
         XCTAssertTrue(app.buttons["denyRequest"].exists)
+        XCTAssertGreaterThanOrEqual(allow.frame.height, 43.5, "Allow target must be >= 44pt")
         attach(app, "card")
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: allow)], timeout: 3)
         allow.tap()
         // "Allowed" shows until the agent moves on; here the hook ends right after the decision and the agent
         // clears about a second later, so it may already be gone. The Allow button must be, either way.

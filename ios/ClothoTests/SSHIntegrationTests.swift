@@ -241,25 +241,43 @@ final class SSHIntegrationTests: XCTestCase {
         try await waitUntil("the pane in the model") { store.state.pane(created.pane) != nil }
         guard let pane = store.state.pane(created.pane) else { return }
 
-        // The phone shows the pane: its subscribe carries its viewport, so the pane takes the phone's size.
-        let host = PaneHostView(pane: pane, store: store)
-        var sent = 0
-        host.onFocusSent = { sent += 1 }
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
-        host.frame = window.bounds
-        window.addSubview(host)
-        window.isHidden = false
-        host.layoutIfNeeded()
-        let phone = host.fittedSize()
-        try await waitUntil("the phone's size") { host.paneSize == phone }
-
-        // Another client (the Mac, say) subscribes with a bigger viewport: that's a focus, so the pane is its size.
+        // Another client (the Mac, say) subscribes first with a bigger viewport.
         let other = ClothodBackend(configuration: .init(transport: SSHTransport(machine: machine), clientName: "clotho-ios-test-other"))
         let otherStore = ModelStore(backend: other)
         try await otherStore.start()
         defer { otherStore.stop() }
+
+        // The phone opens the pane in Glance Mode first: `subscribe` sends `viewport: nil`, leaving the desktop
+        // PTY completely untouched and suppressing `noteFocus()` until the user engages interactive mode.
+        let host = PaneHostView(pane: pane, store: store)
+        var sent = 0
+        var subscribeViewports: [Size?] = []
+        host.onFocusSent = { sent += 1 }
+        host.onSubscribeViewport = { subscribeViewports.append($0) }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        host.frame = window.bounds
+        let phone = host.fittedSize()
         let big = Size(cols: phone.cols + 30, rows: phone.rows + 10)
         _ = try await other.subscribe(created.pane, haveSeq: nil, scrollback: 0, viewport: big)
+        try await waitUntil("other client sized the pane") { store.state.pane(created.pane)?.cols == big.cols }
+
+        window.addSubview(host)
+        window.isHidden = false
+        host.layoutIfNeeded()
+        try await waitUntil("glance subscribe completed") { host.lastMode != nil }
+        XCTAssertEqual(subscribeViewports, [nil], "Glance Mode must subscribe with viewport: nil")
+        host.noteFocus()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(sent, 0, "Glance Mode must suppress focusPane")
+        XCTAssertEqual(host.paneSize, big, "Glance Mode must not shrink the desktop PTY")
+
+        // Engaging interactive mode ("Fit to phone" or tap-to-type) sends the phone's viewport & focus.
+        host.engageInteractive(showKeyboard: false)
+        try await waitUntil("the phone's size") { host.paneSize == phone }
+        try await waitUntil("initial interactive focus sent") { sent == 1 }
+
+        // Another client focuses again with its bigger viewport: the pane takes the desktop size.
+        _ = try await other.focusPane(created.pane)
         try await waitUntil("the other client's size") { host.paneSize == big }
 
         // Focus on the phone, three times in quick succession: one request, and the pane is the phone's size again.
@@ -268,13 +286,13 @@ final class SSHIntegrationTests: XCTestCase {
         host.noteFocus()
         try await waitUntil("the phone's size after focus") { host.paneSize == phone }
         try await Task.sleep(nanoseconds: 600_000_000)
-        XCTAssertEqual(sent, 1, "focus actions close together send one request")
+        XCTAssertEqual(sent, 2, "focus actions close together send one request")
 
         // Read-only (a saved model) never focuses.
         host.readOnly = true
         host.noteFocus()
         try await Task.sleep(nanoseconds: 600_000_000)
-        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(sent, 2)
 
         host.removeFromSuperview()
         try await backend.closeWorkspace(created.workspace)

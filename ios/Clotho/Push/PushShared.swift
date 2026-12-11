@@ -4,8 +4,9 @@ import Foundation
 import Security
 import UserNotifications
 
-// Shared by the app and the notification service extension (docs/push.md): the phone's push key, the
-// encrypted alert machines send, and how an alert reads.
+// Shared by the app and the notification service extension (docs/push.md): the phone's push key, HPKE
+// decryption via ClothoKit's `PushEnvelope` / `PushAlertPayload` / `PushClearPayload`, and notification copy &
+// categories. MUST NOT reference `UserDefaults` (ClothoNotify's PrivacyInfo.xcprivacy declares none).
 
 /// The X25519 key machines encrypt alerts to. Made once, kept in the Keychain group the app shares with
 /// the extension, readable after first unlock (alerts arrive while the phone is locked), never synced.
@@ -63,8 +64,147 @@ enum PushKey {
     }
 }
 
-/// What a machine encrypts into an alert (docs/push.md): `{"v":1, "m", "p", "k", "s", "msg", "t"}`, and
-/// since clothod 0.1.13 the detail fields below, each optional.
+/// Cached/decrypted alert preview attached to local & push notifications for immediate deep-link staging
+/// while SSH/Tailnet reconnects.
+struct AlertPreview: Equatable, Sendable {
+    var title: String
+    var subtitle: String
+    var body: String
+    var kind: String?
+    var state: String?
+    var machineName: String?
+    var requestID: String?
+    var choices: [String]
+
+    init(title: String, subtitle: String = "", body: String = "", kind: String? = nil, state: String? = nil,
+         machineName: String? = nil, requestID: String? = nil, choices: [String] = []) {
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.kind = kind
+        self.state = state
+        self.machineName = machineName
+        self.requestID = requestID
+        self.choices = choices
+    }
+
+    init?(userInfo: [AnyHashable: Any], fallbackTitle: String = "", fallbackSubtitle: String = "", fallbackBody: String = "") {
+        let title = (userInfo["previewTitle"] as? String) ?? fallbackTitle
+        let subtitle = (userInfo["previewSubtitle"] as? String) ?? fallbackSubtitle
+        let body = (userInfo["previewBody"] as? String) ?? fallbackBody
+        guard !title.isEmpty || !body.isEmpty else { return nil }
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.kind = userInfo["kind"] as? String
+        self.state = userInfo["state"] as? String
+        self.machineName = userInfo["machineName"] as? String
+        self.requestID = userInfo["request"] as? String
+        self.choices = (userInfo["choices"] as? [String]) ?? []
+    }
+}
+
+/// Single-pass HPKE primitives for v1/v2 alerts and v2 `/v1/clear` silent clears (docs/push.md).
+enum PushCrypto {
+    static let info = Data("clotho push v1".utf8)
+    static let suite = HPKE.Ciphersuite(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .chaChaPoly)
+    /// X25519's encapsulated key, in front of the ciphertext.
+    static let encLength = 32
+
+    /// Extracts the HPKE AAD collapse ID: prefers top-level `cid` (new relay), falling back to
+    /// `content.threadIdentifier` (older relay).
+    static func collapseID(from content: UNNotificationContent) -> String {
+        if let cid = content.userInfo["cid"] as? String, !cid.isEmpty { return cid }
+        return content.threadIdentifier
+    }
+
+    /// Extracts top-level `cid` from a background remote notification's `userInfo`.
+    static func collapseID(from userInfo: [AnyHashable: Any]) -> String? {
+        guard let cid = userInfo["cid"] as? String, !cid.isEmpty else { return nil }
+        return cid
+    }
+
+    /// Opens `base64(enc || ct)`; the collapse ID is the associated data.
+    static func openData(_ ciphertext: String, collapseID: String, key: Curve25519.KeyAgreement.PrivateKey) throws -> Data {
+        guard let data = Data(base64Encoded: ciphertext), data.count > encLength else { throw CocoaError(.coderInvalidValue) }
+        var recipient = try HPKE.Recipient(privateKey: key, ciphersuite: suite, info: info,
+                                           encapsulatedKey: data.prefix(encLength))
+        return try recipient.open(data.dropFirst(encLength), authenticating: Data(collapseID.utf8))
+    }
+
+    /// Decrypts once and decodes into a `ClothoKit.PushEnvelope` (`.alert` or `.clear`).
+    /// Falls back to decoding a v1 `PushAlert` from the same already-decrypted bytes if a synthetic payload omits `t`
+    /// (real `clothod` always sends `t`). HPKE decryption runs strictly once.
+    static func openEnvelope(_ ciphertext: String, collapseID: String, key: Curve25519.KeyAgreement.PrivateKey) throws -> PushEnvelope {
+        let plaintext = try openData(ciphertext, collapseID: collapseID, key: key)
+        do {
+            return try PushEnvelope.decode(from: plaintext)
+        } catch DecodingError.keyNotFound(let codingKey, _) where codingKey.stringValue == "t" {
+            let legacy = try JSONDecoder().decode(PushAlert.self, from: plaintext)
+            return .alert(legacy.payload)
+        }
+    }
+
+    /// Seals any JSON-encodable push payload (for tests and `-PushSelfTest`).
+    static func seal<T: Encodable>(_ value: T, collapseID: String, to key: Curve25519.KeyAgreement.PublicKey) throws -> String {
+        var sender = try HPKE.Sender(recipientKey: key, ciphersuite: suite, info: info)
+        let ct = try sender.seal(try JSONEncoder().encode(value), authenticating: Data(collapseID.utf8))
+        return (sender.encapsulatedKey + ct).base64EncodedString()
+    }
+}
+
+extension PushAlertPayload {
+    /// Renders this alert payload via ClothoKit's `AgentNotice`, preserving v1 plain-text fallback for non-coding
+    /// agents when `src` is absent and tab fallback when neither message nor prompt is present.
+    func renderedNotice(machineName name: String) -> AgentNotice {
+        let fallbackPlainText = source == nil && !AgentKind.of(kind).isCodingAgent
+        var rendered: AgentNotice
+        if fallbackPlainText {
+            let usedPlaceTitle = tab != nil
+                && AgentNotice.placeTitle(state: state, needsUser: needsUser, workspace: workspace, tab: tab) != nil
+            rendered = AgentNotice(
+                kind: kind,
+                state: state,
+                machine: name,
+                workspace: workspace,
+                project: project,
+                duration: duration,
+                result: message.isEmpty ? nil : message,
+                tool: tool,
+                toolInput: toolInput,
+                fallback: prompt ?? tab,
+                summary: summary,
+                needsUser: needsUser,
+                tab: tab,
+                plainText: true,
+                gitChanges: gitChanges,
+                includeAgentInSubtitle: usedPlaceTitle
+            )
+            if let batch {
+                let extra = batch.filter { $0.pane != pane }.count
+                if extra > 0 {
+                    if rendered.body.isEmpty {
+                        rendered.body = extra == 1 ? "1 more finished" : "\(extra) more finished"
+                    } else {
+                        let suffix = extra == 1 ? " (+1 more finished)" : " (+\(extra) more finished)"
+                        let room = max(0, AgentNotice.bodyLimit - suffix.count)
+                        rendered.body = AgentNotice.clip(rendered.body, to: room) + suffix
+                    }
+                }
+            }
+        } else {
+            rendered = notice(machineName: name)
+            if rendered.body.isEmpty, let tab, !tab.isEmpty {
+                let text = isOscSourced ? AgentNotice.plainLine(tab) : PlainText.oneLine(tab)
+                rendered.body = AgentNotice.clip(text, to: AgentNotice.bodyLimit)
+            }
+        }
+        return rendered
+    }
+}
+
+/// What a machine encrypts into an alert (docs/push.md): wraps ClothoKit's `PushAlertPayload` / `PushEnvelope`
+/// for single-pass decryption in both `ClothoNotify` and the app.
 struct PushAlert: Codable, Equatable, Sendable {
     var v: Int
     /// The label the app registered with (`PushLabel`).
@@ -77,8 +217,7 @@ struct PushAlert: Codable, Equatable, Sendable {
     /// Workspace name and id, and the project.
     var w: String?
     var wid: UInt64?
-    /// The Tab's title as the apps show it. Always there since clothod 0.1.33; before that only for a Tab the
-    /// user had named, so a record from an older daemon may have none and its title then stops at the Workspace.
+    /// The Tab's title as the apps show it.
     var tb: String?
     var pj: String?
     /// The first line of the prompt the user typed for this turn.
@@ -92,36 +231,57 @@ struct PushAlert: Codable, Equatable, Sendable {
     var rq: String?
     /// A short summary of `msg` by a small model (clothod 0.1.29): the body when it's there.
     var sm: String?
-    /// The agent's `needs_user`: true when the user has to act, false for a turn that just finished. Nil from a
-    /// daemon that doesn't send it, and the alert then reads as it did before.
+    /// The agent's `needs_user`.
     var nu: Bool?
+    // v2 (`alerts.v2`, clothod 0.1.34) fields:
+    var tr: String?
+    var src: String?
+    var replyable: Bool?
+    var gc: String?
+    var choices: [String]?
+    var ny: [UInt64]?
+    var batch: [PushBatchItem]?
 
     init(v: Int = 1, m: String, p: UInt64, k: String, s: String, msg: String? = nil, t: Double? = nil,
          w: String? = nil, wid: UInt64? = nil, tb: String? = nil, pj: String? = nil, q: String? = nil,
          tool: String? = nil, cmd: String? = nil, d: Double? = nil, rq: String? = nil, sm: String? = nil,
-         nu: Bool? = nil) {
+         nu: Bool? = nil, tr: String? = nil, src: String? = nil, replyable: Bool? = nil, gc: String? = nil,
+         choices: [String]? = nil, ny: [UInt64]? = nil, batch: [PushBatchItem]? = nil) {
         self.v = v; self.m = m; self.p = p; self.k = k; self.s = s; self.msg = msg; self.t = t
-        self.w = w; self.wid = wid; self.tb = tb; self.pj = pj; self.q = q; self.tool = tool; self.cmd = cmd; self.d = d; self.rq = rq; self.sm = sm
-        self.nu = nu
+        self.w = w; self.wid = wid; self.tb = tb; self.pj = pj; self.q = q; self.tool = tool; self.cmd = cmd
+        self.d = d; self.rq = rq; self.sm = sm; self.nu = nu
+        self.tr = tr; self.src = src; self.replyable = replyable; self.gc = gc
+        self.choices = choices; self.ny = ny; self.batch = batch
     }
 
-    /// The alert's text (ClothoKit's AgentNotice, the same as the app's own banner and the Mac's): the summary
-    /// when there is one, else the message as plain text; a permission ask always names its tool and command
-    /// first. With neither, the body is the prompt, then the tab title.
-    ///
-    /// The record doesn't say where the agent's status came from, so the kind decides how its text is read:
-    /// a coding agent's is Markdown, as above; any other kind's (a script, a program that sent a notification,
-    /// "other") is plain text, shown as typed, `msg` before `sm`, and never read as a permission ask.
+    init(payload: PushAlertPayload) {
+        self.init(
+            v: payload.version, m: payload.machine, p: payload.pane, k: payload.kind, s: payload.state,
+            msg: payload.message.isEmpty ? nil : payload.message, t: payload.timestamp,
+            w: payload.workspace, wid: payload.workspaceID, tb: payload.tab, pj: payload.project,
+            q: payload.prompt, tool: payload.tool, cmd: payload.toolInput, d: payload.duration,
+            rq: payload.requestID, sm: payload.summary, nu: payload.needsUser, tr: payload.tierCode,
+            src: payload.source, replyable: payload.replyable, gc: payload.gitChanges,
+            choices: payload.choices, ny: payload.needsYouPanes, batch: payload.batch
+        )
+    }
+
+    var payload: PushAlertPayload {
+        PushAlertPayload(
+            version: v, machine: m, pane: p, kind: k, state: s, message: msg ?? "", timestamp: t ?? 0,
+            workspace: w, workspaceID: wid, tab: tb, project: pj, prompt: q, tool: tool, toolInput: cmd,
+            requestID: rq, duration: d, summary: sm, needsUser: nu, tierCode: tr, source: src,
+            replyable: replyable, gitChanges: gc, choices: choices, needsYouPanes: ny, batch: batch
+        )
+    }
+
     func notice(machine name: String) -> AgentNotice {
-        AgentNotice(kind: k, state: s, machine: name, workspace: w, project: pj, duration: d, result: msg,
-                    tool: tool, toolInput: cmd, fallback: q ?? tb, summary: sm, needsUser: nu,
-                    plainText: !AgentKind.of(k).isCodingAgent)
+        payload.renderedNotice(machineName: name)
     }
 
-    static let info = Data("clotho push v1".utf8)
-    static let suite = HPKE.Ciphersuite(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .chaChaPoly)
-    /// X25519's encapsulated key, in front of the ciphertext.
-    static let encLength = 32
+    static let info = PushCrypto.info
+    static let suite = PushCrypto.suite
+    static let encLength = PushCrypto.encLength
 
     /// Opens `base64(enc || ct)`; the collapse id is the associated data.
     static func open(_ ciphertext: String, collapseID: String, key: Curve25519.KeyAgreement.PrivateKey) throws -> PushAlert {
@@ -130,42 +290,84 @@ struct PushAlert: Codable, Equatable, Sendable {
 
     /// The record's bytes as the machine sealed them (JSON, padded to 1024 bytes by clothod).
     static func openData(_ ciphertext: String, collapseID: String, key: Curve25519.KeyAgreement.PrivateKey) throws -> Data {
-        guard let data = Data(base64Encoded: ciphertext), data.count > encLength else { throw CocoaError(.coderInvalidValue) }
-        var recipient = try HPKE.Recipient(privateKey: key, ciphersuite: suite, info: info,
-                                           encapsulatedKey: data.prefix(encLength))
-        return try recipient.open(data.dropFirst(encLength), authenticating: Data(collapseID.utf8))
+        try PushCrypto.openData(ciphertext, collapseID: collapseID, key: key)
+    }
+
+    /// Single-pass decryption returning BOTH the mutated notification content AND the decoded `PushAlertPayload`
+    /// so `NotificationService` never decrypts twice.
+    static func decryptWithPayload(
+        _ content: UNNotificationContent,
+        key: Curve25519.KeyAgreement.PrivateKey?
+    ) -> (content: UNMutableNotificationContent, payload: PushAlertPayload, target: (machine: UUID, name: String))? {
+        let cid = PushCrypto.collapseID(from: content)
+        guard !cid.isEmpty,
+              let ciphertext = content.userInfo["e"] as? String,
+              let key,
+              case .alert(let payload)? = try? PushCrypto.openEnvelope(ciphertext, collapseID: cid, key: key),
+              let target = PushLabel.parse(payload.machine),
+              PushLabel.collapseID(label: payload.machine, pane: payload.pane) == cid,
+              let out = content.mutableCopy() as? UNMutableNotificationContent else { return nil }
+
+        let notice = payload.renderedNotice(machineName: target.name)
+        AlertText.apply(notice, state: payload.state, needsUser: payload.needsUser, workspace: payload.workspace,
+                        tab: payload.tab, to: out)
+
+        // Interruption level & sound: Tier-1 action is time-sensitive, silent review is passive, active review is active.
+        let tier = payload.tier
+        switch tier {
+        case .action:
+            out.interruptionLevel = .timeSensitive
+        case .review:
+            let silentFromRelay = content.sound == nil || content.interruptionLevel == .passive
+            let silentLegacy = payload.tierCode == nil && payload.state == "done" && payload.needsUser == false
+            if silentFromRelay || silentLegacy {
+                out.interruptionLevel = .passive
+                out.sound = nil
+            } else {
+                out.interruptionLevel = .active
+                out.sound = content.sound ?? .default
+            }
+        case .passive:
+            out.interruptionLevel = .passive
+            out.sound = nil
+        }
+
+        // Canonical thread identifier: `<machineID>/<workspaceID>`, falling back to workspace name for older daemons.
+        if payload.workspaceID != nil {
+            out.threadIdentifier = AlertCoordinator.threadIdentifier(machine: target.machine.uuidString, workspaceID: payload.workspaceID)
+        } else {
+            out.threadIdentifier = AlertText.thread(machine: target.machine, workspace: payload.workspace)
+        }
+
+        var info = out.userInfo
+        info.removeValue(forKey: "e")
+        info.removeValue(forKey: "cid")
+        info["machine"] = target.machine.uuidString
+        info["machineName"] = target.name
+        info["pane"] = NSNumber(value: payload.pane)
+        info["tier"] = tier.rawValue
+        info["kind"] = payload.kind
+        info["state"] = payload.state
+        info["previewTitle"] = out.title
+        info["previewSubtitle"] = out.subtitle
+        info["previewBody"] = out.body
+        if let rq = payload.requestID, !rq.isEmpty, payload.state == "waiting" { info["request"] = rq }
+        if let choices = payload.choices, !choices.isEmpty { info["choices"] = choices }
+        out.userInfo = info
+
+        out.categoryIdentifier = AlertActions.category(for: payload)
+        return (out, payload, target)
     }
 
     /// The notification as it should show: the relay's generic content with the alert's text, grouped by
-    /// machine and routed to the pane on tap like the app's own notifications. Nil if it can't be opened.
+    /// machine/workspace and routed to the pane on tap like the app's own notifications. Nil if it can't be opened.
     static func decrypt(_ content: UNNotificationContent, key: Curve25519.KeyAgreement.PrivateKey?) -> UNNotificationContent? {
-        // The relay puts the collapse id in thread-id; it's the associated data.
-        guard let ciphertext = content.userInfo["e"] as? String, let key,
-              let alert = try? open(ciphertext, collapseID: content.threadIdentifier, key: key),
-              let target = PushLabel.parse(alert.m),
-              PushLabel.collapseID(label: alert.m, pane: alert.p) == content.threadIdentifier,
-              let out = content.mutableCopy() as? UNMutableNotificationContent else { return nil }
-        // The relay sets the interruption level; here only the text, and no sound for a plain Done.
-        AlertText.apply(alert.notice(machine: target.name), state: alert.s, needsUser: alert.nu, workspace: alert.w,
-                        tab: alert.tb, to: out)
-        out.threadIdentifier = AlertText.thread(machine: target.machine, workspace: alert.wid.map(String.init) ?? alert.w)
-        var info = out.userInfo
-        info.removeValue(forKey: "e")
-        info["machine"] = target.machine.uuidString
-        info["pane"] = NSNumber(value: alert.p)
-        if let rq = alert.rq, alert.s == "waiting" { info["request"] = rq }
-        out.userInfo = info
-        // The record has no source: a coding agent's kind stands in for "reports through its hooks".
-        out.categoryIdentifier = AlertActions.category(state: alert.s, request: alert.rq,
-                                                       acceptsReplies: AgentKind.of(alert.k).isCodingAgent)
-        return out
+        decryptWithPayload(content, key: key)?.content
     }
 
     /// What clothod does, for tests and the "Send test alert" check.
     static func seal(_ alert: PushAlert, collapseID: String, to key: Curve25519.KeyAgreement.PublicKey) throws -> String {
-        var sender = try HPKE.Sender(recipientKey: key, ciphersuite: suite, info: info)
-        let ct = try sender.seal(try JSONEncoder().encode(alert), authenticating: Data(collapseID.utf8))
-        return (sender.encapsulatedKey + ct).base64EncodedString()
+        try PushCrypto.seal(alert, collapseID: collapseID, to: key)
     }
 }
 
@@ -186,6 +388,79 @@ enum PushLabel {
     static func collapseID(label: String, pane: UInt64) -> String {
         SHA256.hash(data: Data("\(label)/\(pane)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
+
+    /// AAD and collapse ID for encrypted `/v1/clear` background pushes: first 32 hex digits of
+    /// SHA-256(label + "/clear").
+    static func clearCollapseID(label: String) -> String {
+        SHA256.hash(data: Data("\(label)/clear".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Pure matching helpers for clearing delivered notifications across both remote APNs pushes (keyed by
+/// `userInfo["machine"]`/`userInfo["pane"]`) and local notifications (keyed by collapse ID or canonical ID).
+enum DeliveredAlertMatcher {
+    /// Returns identifiers of delivered notifications on `machine` whose pane is NOT in `keepPanes`
+    /// (excluding `exceptPane` when a fresh alert for that pane is arriving).
+    static func staleIdentifiers(
+        delivered: [(identifier: String, userInfo: [AnyHashable: Any])],
+        machine: UUID,
+        keepPanes: Set<UInt64>,
+        exceptPane: UInt64? = nil
+    ) -> [String] {
+        let machineID = machine.uuidString
+        return delivered.compactMap { item in
+            if let itemMachine = item.userInfo["machine"] as? String,
+               let pane = (item.userInfo["pane"] as? NSNumber)?.uint64Value {
+                guard itemMachine == machineID else { return nil }
+                if let exceptPane, pane == exceptPane { return nil }
+                return keepPanes.contains(pane) ? nil : item.identifier
+            }
+            if let key = AlertCoordinator.parseNotificationIdentifier(item.identifier),
+               key.machine == machineID {
+                if let exceptPane, key.pane == exceptPane { return nil }
+                return keepPanes.contains(key.pane) ? nil : item.identifier
+            }
+            return nil
+        }
+    }
+
+    /// Returns identifiers of delivered notifications on `machine` matching any pane in `cleared` OR any Tier-1
+    /// notification on `machine` not in `needsYouPanes` (when provided).
+    static func clearIdentifiers(
+        delivered: [(identifier: String, userInfo: [AnyHashable: Any])],
+        machine: UUID,
+        machineLabel: String? = nil,
+        cleared: Set<UInt64>,
+        needsYouPanes: Set<UInt64>? = nil
+    ) -> [String] {
+        let machineID = machine.uuidString
+        var matched = Set<String>()
+        for pane in cleared {
+            matched.insert(AlertCoordinator.notificationIdentifier(machine: machineID, pane: pane))
+            if let machineLabel {
+                matched.insert(PushLabel.collapseID(label: machineLabel, pane: pane))
+            }
+        }
+        for item in delivered {
+            if let itemMachine = item.userInfo["machine"] as? String,
+               let pane = (item.userInfo["pane"] as? NSNumber)?.uint64Value,
+               itemMachine == machineID {
+                if cleared.contains(pane) {
+                    matched.insert(item.identifier)
+                } else if let needsYouPanes {
+                    let tier = item.userInfo["tier"] as? String
+                    if tier != AlertTier.review.rawValue && !needsYouPanes.contains(pane) {
+                        matched.insert(item.identifier)
+                    }
+                }
+            } else if let key = AlertCoordinator.parseNotificationIdentifier(item.identifier),
+                      key.machine == machineID,
+                      cleared.contains(key.pane) {
+                matched.insert(item.identifier)
+            }
+        }
+        return Array(matched)
+    }
 }
 
 /// How an agent alert shows: AgentNotice's subtitle and body under a title that says first whether the user
@@ -196,9 +471,6 @@ enum AlertText {
     /// Mac's: "Needs you · Platform › cargo test" when the user has to act, "Done · Platform › cargo test" for
     /// a turn that just finished, and without a tab "Needs you · Platform". A record without `needsUser` (an
     /// older daemon) or without a workspace keeps the notice's own title.
-    ///
-    /// A turn that just finished with nothing for the user to do (`state` done, `needsUser` false) is silent;
-    /// otherwise the sound is left as it is (a push keeps the relay's, and the app sets its own banner's).
     static func apply(_ notice: AgentNotice, state: String, needsUser: Bool?, workspace: String?, tab: String?,
                       to content: UNMutableNotificationContent) {
         content.title = AgentNotice.placeTitle(state: state, needsUser: needsUser, workspace: workspace, tab: tab) ?? notice.title
@@ -214,24 +486,39 @@ enum AlertText {
     }
 }
 
-/// What an agent alert lets the user do without opening the app: answer a permission request (Allow, which needs
-/// the phone unlocked, Deny, or Deny with a reason the agent is told), or reply to a waiting or finished agent
-/// that takes replies.
-/// The same for a push (the extension sets the category) and the app's own banner.
+/// What an agent alert lets the user do without opening the app:
+/// - `agent.permission`: Allow (unlocked), Deny, Deny with Reason…, Mute
+/// - `agent.question`: Reply…, Snooze 15m, Mute
+/// - `agent.review`: Resolve, Reply…, Mute
+/// Registered identically by the app and `ClothoNotify`, matching macOS (`AlertNotificationCategory`).
 enum AlertActions {
-    static let permissionCategory = "agent.permission"
+    static let permissionCategory = AlertNotificationCategory.permission.rawValue
+    static let questionCategory = AlertNotificationCategory.question.rawValue
+    static let reviewCategory = AlertNotificationCategory.review.rawValue
+    /// Legacy alias kept registered so pre-upgrade delivered notifications still show Reply.
     static let replyCategory = "agent.reply"
+
     static let allow = "allow"
     static let deny = "deny"
     static let denyWithReason = "denyReason"
     static let reply = "reply"
+    static let resolve = "resolve"
+    static let snooze15m = "snooze15m"
+    static let mute = "mute"
 
-    /// A waiting agent with a request id is a permission request. Other waits and finished turns take a reply
-    /// only when the agent does (`AgentInfo.acceptsReplies`; for a push record, a coding agent's kind): a
-    /// script's report or a program's notification has nobody to answer, and gets no actions.
-    static func category(state: String, request: String?, acceptsReplies: Bool) -> String {
+    /// Canonical category for a decrypted `PushAlertPayload`.
+    static func category(for payload: PushAlertPayload) -> String {
+        if payload.state == "waiting", payload.hasPermissionRequest { return permissionCategory }
+        guard payload.canReply, payload.state == "waiting" || payload.state == "done" else { return "" }
+        return payload.tier == .review ? reviewCategory : questionCategory
+    }
+
+    /// Canonical category for state, optional request ID, reply support, and alert tier.
+    static func category(state: String, request: String?, acceptsReplies: Bool, tier: AlertTier? = nil) -> String {
         if state == "waiting", let request, !request.isEmpty { return permissionCategory }
-        return acceptsReplies && (state == "waiting" || state == "done") ? replyCategory : ""
+        guard acceptsReplies, state == "waiting" || state == "done" else { return "" }
+        let resolvedTier = tier ?? (state == "done" ? .review : .action)
+        return resolvedTier == .review ? reviewCategory : questionCategory
     }
 
     static var categories: Set<UNNotificationCategory> {
@@ -240,12 +527,20 @@ enum AlertActions {
         let reasonAction = UNTextInputNotificationAction(identifier: denyWithReason, title: "Deny with Reason…",
                                                          options: [.destructive], textInputButtonTitle: "Deny",
                                                          textInputPlaceholder: "Tell the agent why")
-        let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply", options: [],
+        let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply…", options: [],
                                                         textInputButtonTitle: "Send", textInputPlaceholder: "Message")
+        let resolveAction = UNNotificationAction(identifier: resolve, title: "Resolve", options: [])
+        let snoozeAction = UNNotificationAction(identifier: snooze15m, title: "Snooze 15m", options: [])
+        let muteAction = UNNotificationAction(identifier: mute, title: "Mute", options: [.destructive])
         return [
-            UNNotificationCategory(identifier: permissionCategory, actions: [allowAction, denyAction, reasonAction],
+            UNNotificationCategory(identifier: permissionCategory, actions: [allowAction, denyAction, reasonAction, muteAction],
                                    intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: replyCategory, actions: [replyAction], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: questionCategory, actions: [replyAction, snoozeAction, muteAction],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: reviewCategory, actions: [resolveAction, replyAction, muteAction],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: replyCategory, actions: [replyAction],
+                                   intentIdentifiers: [], options: []),
         ]
     }
 }

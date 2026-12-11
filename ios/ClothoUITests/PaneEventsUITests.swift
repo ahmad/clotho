@@ -31,10 +31,12 @@ final class PaneEventsUITests: XCTestCase {
         attach(app, "machine screen")
         XCTAssertTrue(found, "the tab row never showed the pane's new cwd: live pane events aren't applied")
 
-        // Close what the test made.
+        // Close what the test made (reopened existing pane starts in Glance Mode: tap to type).
         guard found else { return }
         row.tap()
         XCTAssertTrue(app.buttons["Pane actions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["fitToPhone"].waitForExistence(timeout: 3), "reopened existing pane should start in Glance Mode")
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
         sleep(1)
         app.typeText("cd; rmdir /tmp/\(dir)\n")
         app.buttons["Pane actions"].tap()

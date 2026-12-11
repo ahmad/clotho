@@ -87,7 +87,9 @@ extension MachineConnection {
             state: state, kind: AgentActivityAttributes.relayKind(agent.kind), since: since, started: started,
             tool: tool.flatMap { AgentActivityAttributes.line($0, max: 64) },
             detail: tool == nil ? nil : (request.map { $0.summary } ?? agent.toolInput).flatMap { AgentActivityAttributes.line($0, max: 200) },
-            msg: message.flatMap { AgentActivityAttributes.line($0, max: 300) })
+            msg: message.flatMap { AgentActivityAttributes.line($0, max: 300) },
+            src: agent.source,
+            replyable: agent.source == nil ? nil : agent.acceptsReplies)
     }
 }
 #endif

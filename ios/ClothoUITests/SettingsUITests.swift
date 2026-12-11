@@ -17,6 +17,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 10))
         settings.tap()
         let picker = app.buttons["scrollbackPicker"]
+        for _ in 0..<4 where !picker.exists { app.swipeUp() }
         if !picker.waitForExistence(timeout: 10) {
             XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Update clothod'")).firstMatch.exists)
             throw XCTSkip("this clothod has no settings")
@@ -31,6 +32,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [written], timeout: 10), .completed, "scrollback_lines = 5000 not in \(config)")
 
         let login = app.switches["startAtLogin"]
+        for _ in 0..<4 where !login.exists { app.swipeUp() }
         XCTAssertTrue(login.waitForExistence(timeout: 10))
         XCTAssertFalse(login.isEnabled, "a test install must never become a login item")
         attach(app, "changed")
@@ -67,7 +69,9 @@ final class SettingsUITests: XCTestCase {
 
         let name = "Local Mac (dev)"
         var skip: String?
-        if !app.switches["summarize-\(name)"].waitForExistence(timeout: 15) {
+        let summarizeSwitch = app.switches["summarize-\(name)"]
+        for _ in 0..<3 where !summarizeSwitch.exists { app.swipeUp() }
+        if !summarizeSwitch.waitForExistence(timeout: 15) {
             skip = "this clothod has no summaries"
         } else {
             let caption = app.staticTexts["summarizeHealth-\(name)"]

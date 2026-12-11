@@ -17,7 +17,7 @@ final class ClothoTests: XCTestCase {
         XCTAssertEqual(decoded.first?.devDirs, true)
     }
 
-    /// Reply only on a hook-reported waiting coding agent that still wants attention.
+    /// Reply on hook-reported coding agents in `waiting` OR `done` states that still want attention.
     func testReplyOnlyForHookWaitingWithAttention() {
         func row(_ state: AgentInfo.State, _ source: String?, _ attention: Bool?, kind: String = "claude") -> AgentRow {
             AgentRow(machineID: UUID(), machineName: "m", pane: 1, tab: 1, workspace: "w", title: "t",
@@ -33,7 +33,9 @@ final class ClothoTests: XCTestCase {
         XCTAssertFalse(row(.waiting, "detected", true).acceptsReply, "detected agent (bell)")
         XCTAssertFalse(row(.waiting, "detected", nil).acceptsReply, "quiet output read as waiting")
         XCTAssertFalse(row(.running, "hook", true).acceptsReply)
-        XCTAssertFalse(row(.done, "hook", true).acceptsReply)
+        XCTAssertTrue(row(.done, "hook", true).acceptsReply, "finished coding agent accepts follow-up replies")
+        XCTAssertFalse(row(.done, "hook", false).acceptsReply, "resolved finished turn no longer needs reply")
+        XCTAssertFalse(row(.done, "hook", true, kind: "deploy").acceptsReply, "scripts never take replies")
     }
 
     /// Pane copies (OSC 52) reach the pasteboard only for the clipboard target, from a visible pane, with text.

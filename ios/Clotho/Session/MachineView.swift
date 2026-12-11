@@ -6,21 +6,27 @@ struct MachineView: View {
     @ObservedObject var connection: MachineConnection
     @ObservedObject private var store: ModelStore
     @State private var openTab: TabID?
+    @State private var openTabInteractive = false
     @State private var renaming: RenameTarget?
     @State private var confirmingUpdate = false
     @State private var confirmingRestart = false
 
     /// Opens a tab somewhere else instead of pushing it (the iPad's detail column).
-    private let onOpenTab: ((TabID) -> Void)?
+    private let onOpenTab: ((TabID, Bool) -> Void)?
 
-    init(connection: MachineConnection, onOpenTab: ((TabID) -> Void)? = nil) {
+    init(connection: MachineConnection, onOpenTab: ((TabID, Bool) -> Void)? = nil) {
         self.connection = connection
         store = connection.store
         self.onOpenTab = onOpenTab
     }
 
-    private func show(_ tab: TabID) {
-        if let onOpenTab { onOpenTab(tab) } else { openTab = tab }
+    private func show(_ tab: TabID, interactive: Bool = false) {
+        if let onOpenTab {
+            onOpenTab(tab, interactive)
+        } else {
+            openTabInteractive = interactive
+            openTab = tab
+        }
     }
 
     private func workspaceSection(_ workspace: Workspace) -> some View {
@@ -60,7 +66,7 @@ struct MachineView: View {
             Button {
                 connection.run("New tab") { backend in
                     let created = try await backend.createTab(in: workspace.id)
-                    await MainActor.run { show(created.tab) }
+                    await MainActor.run { show(created.tab, interactive: true) }
                 }
             } label: {
                 Label("New Tab", systemImage: "plus").font(.callout)
@@ -86,6 +92,28 @@ struct MachineView: View {
                 }
                 Spacer()
                 Menu {
+                    if store.features.contains(.alertsV2), store.isConnected {
+                        Menu("Notifications") {
+                            Button("Inherit Default") { connection.setNotifyPolicy(scope: .workspace, id: workspace.id, mode: .some(nil)) }
+                            ForEach(NotifyMode.allCases, id: \.self) { mode in
+                                Button(mode.shortTitle) { connection.setNotifyPolicy(scope: .workspace, id: workspace.id, mode: .some(mode)) }
+                            }
+                            Divider()
+                            Button(workspace.isWatchOnce ? "Stop Watching" : "Watch Until Done") {
+                                connection.setNotifyPolicy(scope: .workspace, id: workspace.id, watchOnce: !workspace.isWatchOnce)
+                            }
+                            if workspace.isSnoozed() {
+                                Button("Cancel Snooze") { connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(nil)) }
+                            } else {
+                                Button("Snooze 15m") {
+                                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(Date().timeIntervalSince1970 + 15 * 60))
+                                }
+                                Button("Snooze 1h") {
+                                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(Date().timeIntervalSince1970 + 60 * 60))
+                                }
+                            }
+                        }
+                    }
                     Button("Rename") { renaming = .workspace(workspace.id, workspace.name) }
                     Button("Close workspace", role: .destructive) {
                         connection.run("Close workspace") { try await $0.closeWorkspace(workspace.id) }
@@ -181,7 +209,7 @@ struct MachineView: View {
                     let name = "Workspace \(store.state.workspaces.count + 1)"
                     connection.run("New workspace") { backend in
                         let created = try await backend.createWorkspace(name: name)
-                        await MainActor.run { show(created.tab) }
+                        await MainActor.run { show(created.tab, interactive: true) }
                     }
                 } label: {
                     Label("New Workspace", systemImage: "plus.rectangle.on.rectangle")
@@ -190,7 +218,7 @@ struct MachineView: View {
             }
         }
         .navigationDestination(item: $openTab) { tab in
-            PaneScreen(connection: connection, initialTab: tab)
+            PaneScreen(connection: connection, initialTab: tab, startInteractive: openTabInteractive)
         }
         .onAppear { connection.connect() }
         .alert("Clotho", isPresented: Binding(get: { connection.lastError != nil }, set: { if !$0 { connection.lastError = nil } })) {

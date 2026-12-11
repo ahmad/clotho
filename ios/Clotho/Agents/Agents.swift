@@ -20,14 +20,23 @@ struct AgentRow: Identifiable, Hashable {
     /// now (`AgentRow.progress(of:features:live:)`): a thin bar under the caption. Only drawn and spoken on the
     /// row: no alert, banner, badge or widget entry reads it, and it has no part in the order.
     var progress: PaneProgress? = nil
+    /// Effective alert tier resolved via `AlertCoordinator.effectiveTier` (machine/workspace/pane policy).
+    var tier: AlertTier = .passive
+    /// Per-pane notification mode override (`alerts.v2`).
+    var notifyMode: NotifyMode? = nil
+    /// One-shot "Watch until done" flag on this pane (`alerts.v2`).
+    var watchOnce: Bool = false
+    /// Snooze deadline on this pane (`alerts.v2`).
+    var snoozeUntil: Double? = nil
 
     var id: String { "\(machineID.uuidString)/\(pane)" }
+    var alertKey: AlertPaneKey { AlertPaneKey(machine: machineID.uuidString, pane: pane) }
 
-    /// Only a coding agent that reported through its hook that it's waiting on the user, and hasn't been
-    /// answered yet, takes a quick reply (`AgentInfo.acceptsReplies`). Idle, detected (quiet output read as
-    /// waiting) or acknowledged agents don't, and neither does a script's report or a program's notification
-    /// (`source: "osc"`): nobody there reads a reply.
-    var acceptsReply: Bool { info.state == .waiting && info.acceptsReplies && wantsAttention }
+    /// Coding agents reporting through their hooks accept quick replies on BOTH `waiting` AND `done` turns
+    /// when attention is up (`AgentInfo.acceptsReplies`). Scripts and OSC notifications never take replies.
+    var acceptsReply: Bool {
+        (info.state == .waiting || info.state == .done) && info.acceptsReplies && wantsAttention
+    }
 
     /// The daemon's `attention`: set when an agent reports it needs the user (or rings the bell), cleared when
     /// the agent starts working again or the user resolves it (agent.ack, on any device). Viewing, opening or
@@ -37,10 +46,15 @@ struct AgentRow: Identifiable, Hashable {
 
     /// Muted by the user (agent.mute): it stays under Working and sends no notifications until unmuted or until
     /// this agent session ends.
-    var isMuted: Bool { info.isMuted }
+    var isMuted: Bool { info.isMuted || notifyMode == .muted }
+
+    /// Whether notifications for this pane are currently snoozed.
+    func isSnoozed(at now: Date = Date()) -> Bool {
+        snoozeUntil.map { $0 > now.timeIntervalSince1970 } ?? false
+    }
 
     /// Anything wanting attention first (waiting, then errors, then finished), then the rest; newest first within each.
-    /// The order of `Connections.agentRows` and of the Working group; the list's groups are `groups` (AgentGroups).
+    /// The order of `Connections.agentRows`; the list's groups are `groups` (AgentGroups / AgentDirectory).
     static func sorted(_ rows: [AgentRow]) -> [AgentRow] {
         func rank(_ row: AgentRow) -> Int {
             switch (row.info.state, row.wantsAttention) {
@@ -72,31 +86,36 @@ struct AgentRow: Identifiable, Hashable {
     /// count as it was is no reason to redraw.
     static func == (a: AgentRow, b: AgentRow) -> Bool {
         a.id == b.id && a.info == b.info && a.title == b.title && a.changes?.counts == b.changes?.counts
-            && a.progress == b.progress
+            && a.progress == b.progress && a.notifyMode == b.notifyMode && a.watchOnce == b.watchOnce
+            && a.snoozeUntil == b.snoozeUntil
     }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 extension MachineConnection {
-    /// The agents in this machine's model. With the FakeAgents setting (`-FakeAgents YES`), panes
-    /// without an `agent` get a made-up one, so the list can be worked on before clothod reports agents.
+    /// The agents in this machine's model, resolved through `ClothoKit`'s `AgentDirectory` / `AlertCoordinator`.
+    /// With `-FakeAgents YES`, panes without an `agent` get a made-up one for testing/screenshots.
     var agentRows: [AgentRow] {
         let state = store.state
         let features = store.hello?.features
-        // Progress is live or nothing: never from a saved model, or while the machine is away.
         let live = store.isConnected && !store.isSaved
+        let now = Date()
         var rows: [AgentRow] = []
         for workspace in state.workspaces {
             for tab in workspace.tabs {
                 for id in tab.layout.panes {
                     guard let pane = state.pane(id), let info = pane.agent ?? fakeAgent(for: pane) else { continue }
-                    // A made-up agent gets made-up counts; a real one its pane's, from a daemon that counts them.
                     let changes = pane.agent == nil ? MachineConnection.fakeChanges(info) : AgentRow.changes(of: pane.git, features: features)
                     let progress = pane.agent == nil ? FakeAgents.progress(info, pane: id)
                         : AgentRow.progress(of: pane.progress, features: store.features, live: live)
-                    rows.append(AgentRow(machineID: machine.id, machineName: machine.displayName, pane: id, tab: tab.id,
-                                         workspace: workspace.name, title: store.displayTitle(of: tab), info: info, changes: changes,
-                                         progress: progress))
+                    let tier = AlertCoordinator.effectiveTier(for: info, pane: pane, workspace: workspace,
+                                                              machine: store.settings, now: now)
+                    rows.append(AgentRow(
+                        machineID: machine.id, machineName: machine.displayName, pane: id, tab: tab.id,
+                        workspace: workspace.name, title: store.displayTitle(of: tab), info: info,
+                        changes: changes, progress: progress, tier: tier,
+                        notifyMode: pane.notifyMode, watchOnce: pane.isWatchOnce, snoozeUntil: pane.snoozeUntil
+                    ))
                 }
             }
         }
@@ -128,6 +147,14 @@ extension MachineConnection {
         run("Acknowledge") { try await $0.ackAgent(pane) }
     }
 
+    /// `notify.set` (`alerts.v2`, clothod 0.1.34): updates machine, workspace, or pane notification policy.
+    func setNotifyPolicy(scope: NotifyScope, id: UInt64? = nil, mode: NotifyMode?? = nil,
+                         watchOnce: Bool? = nil, snoozeUntil: Double?? = nil) {
+        guard store.features.contains(.alertsV2) else { return }
+        run("Notification policy") { _ = try await $0.setNotifyPolicy(scope: scope, id: id, mode: mode,
+                                                                      watchOnce: watchOnce, snoozeUntil: snoozeUntil) }
+    }
+
     /// Whether this machine answers permission requests (`agent.decide`, clothod 0.1.13).
     var canDecide: Bool { store.isConnected && store.features.contains(.agentDecide) }
 
@@ -150,21 +177,16 @@ extension MachineConnection {
         } catch let error as BackendError where error.isStale {
             return .alreadyAnswered
         } catch {
-            // The request and the daemon's answer, for diagnosing a failed answer from a notification or card.
             let code = (error as? BackendError)?.code ?? "?"
             log("[\(machine.displayName)] agent.decide {pane: \(pane), request: \(request), decision: \(decision.rawValue)} failed: code \(code), \(error.localizedDescription)")
             return .failed(error.localizedDescription)
         }
     }
 
-    /// Whether this machine's daemon takes `pane.keys`, which quick replies need: a bare CR doesn't submit once
-    /// an agent turns on the kitty keyboard protocol, and only the daemon knows the pane's current modes.
-    /// Older daemons get no reply action (never a raw-CR fallback).
+    /// Whether this machine's daemon takes `pane.keys`, which quick replies need.
     var canReply: Bool { store.hello?.features.contains(.paneKeys) ?? false }
 
-    /// Answers a waiting agent: `text` (pasted, bracketed if the app asked) and then `keys` such as ["enter"],
-    /// encoded by the daemon for the pane's modes. The agent leaves the top of the list when it starts working
-    /// on the reply (its state changes), not because of the input itself.
+    /// Answers an agent: `text` (pasted, bracketed if the app asked) and then `keys` such as ["enter"].
     func reply(to pane: PaneID, text: String?, keys: [String]) {
         guard canReply else { return }
         run("Reply") { try await $0.sendKeys(pane, text: text?.isEmpty == true ? nil : text, keys: keys) }
@@ -178,14 +200,12 @@ extension MachineConnection {
             .waiting: "Allow `cargo test --release`?", .running: "Editing src/protocol.rs",
             .done: "Finished: 3 files changed", .error: "API error: overloaded", .starting: "Starting",
         ]
-        // Waiting and errors need the user; a finished turn does on odd panes only, so every group has rows.
         let needsUser: Bool?
         switch state {
         case .waiting, .error: needsUser = true
         case .done: needsUser = pane.id % 2 == 1
         default: needsUser = nil
         }
-        // With `-FakeAgentKinds YES` the other kinds, a script's report and a program's notification stand in.
         let made = FakeAgents.kinds ? FakeAgents.kind(for: pane.id) : nil
         return AgentInfo(kind: made?.kind ?? (pane.id % 2 == 0 ? "codex" : "claude"), state: state, source: made?.source ?? "hook",
                          message: made?.message ?? messages[state],
@@ -213,8 +233,6 @@ enum FakeAgents {
     /// progress, so screenshots need no typing. Off by default: the plain fakes stay Claude and Codex.
     static var kinds: Bool { enabled && UserDefaults.standard.bool(forKey: "FakeAgentKinds") }
 
-    /// What `kinds` cycles through, by pane id: the other coding agents, a script's own kind reported through
-    /// the hook, and a program's notification (`source: "osc"`), whose text is plain and reads as typed.
     static let made: [(kind: String, source: String, message: String?)] = [
         ("gemini", "hook", nil), ("opencode", "hook", nil), ("copilot", "hook", nil), ("aider", "hook", nil),
         ("amp", "hook", nil), ("cursor", "hook", nil), ("deploy", "hook", nil),
@@ -225,9 +243,6 @@ enum FakeAgents {
         made[Int(pane % UInt64(made.count))]
     }
 
-    /// A made-up progress for a made-up running agent (only with `kinds`). The running fakes are every fifth
-    /// pane, so the turn is counted in fives: every other one is at 40 percent (ten panes in a row always show
-    /// one), and those between are indeterminate and an error in turn.
     static func progress(_ info: AgentInfo, pane: PaneID, kinds: Bool = FakeAgents.kinds) -> PaneProgress? {
         guard kinds, info.state == .running else { return nil }
         let turn = pane / 5
@@ -238,16 +253,17 @@ enum FakeAgents {
 
 // MARK: - Notifications
 
-/// Local notifications when an agent starts needing the user, while the app is running. While it's closed,
-/// machines send the same alert as a push (docs/push.md, PushRegistrar); both use the pane's collapse id
-/// as their identifier, so one replaces the other instead of stacking.
+/// Local notifications when an agent starts needing the user, while the app is running. Uses ClothoKit's
+/// `AlertCoordinator` and `AlertSummaryHold`, suppresses banners when the user is already viewing `(machine, pane)`
+/// in `PaneScreen`, skips Tier-3 `.passive` alerts, auto-clears on `agent.resolved`, and syncs the app icon badge
+/// to Tier-1 (`needsYou`) count only.
 @MainActor
 final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = AgentNotifier()
-    /// The user tapped a notification; the home screen opens that pane.
-    var onOpen: ((UUID, PaneID) -> Void)?
-    /// The user picked one of a notification's actions (Allow, Deny, Reply); RootView carries it out. Actions
-    /// that arrive before it's set (a background launch for the action) wait for it.
+    /// The user tapped a notification; RootView opens that pane (or stages it immediately while reconnecting).
+    var onOpen: ((UUID, PaneID, AlertPreview?) -> Void)?
+    /// The user picked one of a notification's actions (Allow, Deny, Reply, Resolve, Snooze, Mute); RootView
+    /// carries it out. Actions arriving before it's set wait for it.
     var onAction: ((AlertAction) async -> Void)? {
         didSet {
             guard let onAction else { return }
@@ -261,13 +277,45 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
     private var pendingActions: [(AlertAction, () -> Void)] = []
     /// Whether the app has a live connection to a machine, whose own notifications make its pushes redundant.
     var isLive: ((UUID) -> Bool)?
+    /// The pane currently displayed in `PaneScreen`, if any. Used ONLY to suppress redundant banners — NEVER
+    /// clears `agent.attention` (PLAN.md:227-230).
+    var activePane: (machine: UUID, pane: PaneID)?
     private var authorized = false
+    @Published private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
 
-    /// While the welcome guide shows, it asks for permission itself, at its notifications step.
+    /// While the welcome guide shows, contextual prompts wait.
     var deferPrompt = false
 
-    /// Becomes the notification delegate and reads the current permission. It doesn't ask for it: that waits
-    /// until there's a machine whose agents can need the user (the guide's step, or `promptIfUndecided`).
+    /// How long a banner waits for the machine's summary: synced with `AlertSummaryHold.wait`.
+    static var summaryWait: TimeInterval = AlertCoordinator.defaultSummaryHoldDelay {
+        didSet { shared.summaryHold.wait = summaryWait }
+    }
+
+    private struct HeldContext {
+        var machine: Machine
+        var place: Place
+        var pane: Pane?
+        var workspace: Workspace?
+        var settings: DaemonSettings?
+        var agent: AgentInfo?
+    }
+
+    private var heldContexts: [AlertPaneKey: HeldContext] = [:]
+    private lazy var summaryHold: AlertSummaryHold = {
+        let hold = AlertSummaryHold(
+            current: { [weak self] key in self?.heldContexts[key]?.agent },
+            post: { [weak self] key, agent in
+                guard let self, let ctx = self.heldContexts.removeValue(forKey: key) else { return }
+                self.post(machine: ctx.machine, pane: key.pane, place: ctx.place, agent: agent,
+                          paneModel: ctx.pane, workspace: ctx.workspace, settings: ctx.settings)
+            }
+        )
+        hold.wait = Self.summaryWait
+        hold.onDrop = { [weak self] key in self?.heldContexts.removeValue(forKey: key) }
+        return hold
+    }()
+
+    /// Becomes the notification delegate and reads the current permission.
     func setUp() {
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().setNotificationCategories(AlertActions.categories)
@@ -281,6 +329,7 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
     func refreshAuthorization() {
         Task {
             let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            authorizationStatus = status
             authorized = [.authorized, .provisional, .ephemeral].contains(status)
         }
     }
@@ -290,16 +339,21 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
     func requestPermission() async -> Bool {
         let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         authorized = granted
+        authorizationStatus = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         return granted
     }
 
-    /// Asks once a machine is connected, for users who skipped the guide's step.
-    func promptIfUndecided() {
-        guard !deferPrompt, !ProcessInfo.processInfo.arguments.contains("-UITesting") else { return }
-        Task {
-            guard await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .notDetermined, !deferPrompt else { return }
-            await requestPermission()
-        }
+    /// Syncs the iOS app icon badge count to Tier-1 (`needsYou`) alerts only.
+    func syncBadgeCount(_ count: Int) {
+        let safe = max(0, count)
+        Task { try? await UNUserNotificationCenter.current().setBadgeCount(safe) }
+    }
+
+    /// Whether foreground banner presentation should be suppressed because `PaneScreen` is already showing
+    /// `(machine, pane)`. Presence/viewing NEVER clears `agent.attention`.
+    func isShowingPane(machine: UUID, pane: PaneID) -> Bool {
+        guard let active = activePane else { return false }
+        return active.machine == machine && active.pane == pane
     }
 
     /// Where the agent is: its workspace and tab, from the machine's model.
@@ -309,142 +363,213 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         var tab: String
         /// The pane's cwd, whose last part names the project.
         var cwd: String? = nil
+        /// Optional git changes for rich subtitle delta (`+128 −32 · 6f`).
+        var gitChanges: PaneGit.Changes? = nil
     }
 
-    func agentChanged(machine: Machine, pane: PaneID, place: Place, before: AgentInfo?, after: AgentInfo?) {
-        let key = HeldKey(machine: machine.id, pane: pane)
-        if var entry = held[key] {
-            // A held banner follows the agent: it goes once the summary lands, and not at all if the agent moved on.
-            entry.machine = machine
-            entry.place = place
-            entry.agent = after
-            held[key] = entry
-            if after?.isSummaryPending != true { release(key) }
+    func agentChanged(machine: Machine, pane: PaneID, place: Place, before: AgentInfo?, after: AgentInfo?,
+                      paneModel: Pane? = nil, workspace: Workspace? = nil, settings: DaemonSettings? = nil) {
+        let key = AlertPaneKey(machine: machine.id.uuidString, pane: pane)
+        if summaryHold.isHolding(key) {
+            heldContexts[key] = HeldContext(machine: machine, place: place, pane: paneModel,
+                                            workspace: workspace, settings: settings, agent: after)
+            summaryHold.agentChanged(key, to: after)
             return
         }
         guard authorized, let after, after.notifiesRise(from: before) else { return }
-        // The machine is rewriting the message (clothod 0.1.29): wait for it, as the push does, up to
-        // `summaryWait`, then go with whatever summary there is.
+        // Suppress foreground banner if the user is already viewing this exact pane in `PaneScreen`.
+        guard !isShowingPane(machine: machine.id, pane: pane) else { return }
+        // Skip Tier 3 `.passive` alerts completely.
+        let tier = AlertCoordinator.effectiveTier(for: after, pane: paneModel, workspace: workspace, machine: settings)
+        guard tier != .passive else { return }
         if after.isSummaryPending {
-            let timer = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.release(key) } }
-            held[key] = Held(machine: machine, place: place, state: after.state, agent: after, timer: timer)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.summaryWait, execute: timer)
+            heldContexts[key] = HeldContext(machine: machine, place: place, pane: paneModel,
+                                            workspace: workspace, settings: settings, agent: after)
+            summaryHold.hold(key, state: after.state)
             return
         }
-        post(machine: machine, pane: pane, place: place, agent: after)
+        post(machine: machine, pane: pane, place: place, agent: after,
+             paneModel: paneModel, workspace: workspace, settings: settings)
     }
 
-    /// How long a banner waits for the machine's summary: as long as clothod holds a push for it.
-    static var summaryWait: TimeInterval = 6
-
-    private struct HeldKey: Hashable {
-        var machine: UUID
-        var pane: PaneID
+    /// Called on `agent.resolved` (clothod 0.1.34): cancels any pending summary hold and immediately removes
+    /// delivered alerts for `(machine, pane)`.
+    func agentResolved(machine: Machine, pane: PaneID) {
+        let key = AlertPaneKey(machine: machine.id.uuidString, pane: pane)
+        summaryHold.resolve(key)
+        let label = PushLabel.make(machine: machine.id, name: machine.displayName)
+        Task { await removeDelivered(machine: machine.id, machineLabel: label, panes: [pane]) }
     }
 
-    private struct Held {
-        var machine: Machine
-        var place: Place
-        var state: AgentInfo.State
-        var agent: AgentInfo?
-        var timer: DispatchWorkItem
-    }
-
-    private var held: [HeldKey: Held] = [:]
-
-    /// Posts a held banner with the agent as it is now, unless it no longer needs the user in the same state.
-    private func release(_ key: HeldKey) {
-        guard let entry = held.removeValue(forKey: key) else { return }
-        entry.timer.cancel()
-        guard let agent = entry.agent, agent.needsAttention, agent.state == entry.state else { return }
-        post(machine: entry.machine, pane: key.pane, place: entry.place, agent: agent)
-    }
-
-    private func post(machine: Machine, pane: PaneID, place: Place, agent: AgentInfo) {
-        guard authorized, let request = Self.banner(machine: machine, pane: pane, place: place, before: nil, after: agent) else { return }
+    private func post(machine: Machine, pane: PaneID, place: Place, agent: AgentInfo,
+                      paneModel: Pane? = nil, workspace: Workspace? = nil, settings: DaemonSettings? = nil) {
+        guard authorized, !isShowingPane(machine: machine.id, pane: pane),
+              let request = Self.banner(machine: machine, pane: pane, place: place, before: nil, after: agent,
+                                        paneModel: paneModel, workspace: workspace, settings: settings) else { return }
         UNUserNotificationCenter.current().add(request)
     }
 
-    /// The local banner for an agent change, if it calls for one: only when the daemon raises attention
-    /// (false → true) into waiting, done or error, not on every state change. Never for a muted agent, or for
-    /// a quiet rise (a turn that ended while the user was at the pane, which the daemon doesn't push either);
-    /// those still badge and show in the Agents list, which follow `needsAttention`. Nor for a settling one,
-    /// whose attention hasn't risen yet. It reads like the push for the same rise (AlertText), which it
-    /// replaces (same identifier), and like it a turn that only finished (done, `needsUser` false) is silent.
-    /// Reply is offered only for an agent that takes one (`AgentInfo.acceptsReplies`), as on its row.
-    static func banner(machine: Machine, pane: PaneID, place: Place, before: AgentInfo?, after: AgentInfo?) -> UNNotificationRequest? {
+    /// The local banner for an agent change, if it calls for one: uses `AlertCoordinator` for 3-tier filtering
+    /// (skips `.passive`), sets `interruptionLevel` (`.timeSensitive` for `.action`, `.passive` for silent `.review`,
+    /// `.active` for opted-in `.review`), canonical `threadIdentifier`, rich subtitle, and expanded categories.
+    static func banner(machine: Machine, pane: PaneID, place: Place, before: AgentInfo?, after: AgentInfo?,
+                       paneModel: Pane? = nil, workspace: Workspace? = nil, settings: DaemonSettings? = nil) -> UNNotificationRequest? {
         guard let after, after.notifiesRise(from: before) else { return nil }
+        let tier = AlertCoordinator.effectiveTier(for: after, pane: paneModel, workspace: workspace, machine: settings)
+        guard tier != .passive else { return nil }
+
         let content = UNMutableNotificationContent()
-        AlertText.apply(notice(machine: machine, place: place, agent: after), state: after.state.rawValue,
-                        needsUser: after.needsUser, workspace: place.workspace, tab: place.tab, to: content)
-        content.threadIdentifier = AlertText.thread(machine: machine.id, workspace: place.workspaceID.map(String.init) ?? place.workspace)
-        content.sound = after.playsSound ? .default : nil
-        var info: [String: Any] = ["machine": machine.id.uuidString, "pane": pane]
+        let rendered = notice(machine: machine, place: place, agent: after)
+        AlertText.apply(rendered, state: after.state.rawValue, needsUser: after.needsUser,
+                        workspace: place.workspace, tab: place.tab, to: content)
+        if let wid = place.workspaceID {
+            content.threadIdentifier = AlertCoordinator.threadIdentifier(machine: machine.id.uuidString, workspaceID: wid)
+        } else {
+            content.threadIdentifier = AlertText.thread(machine: machine.id, workspace: place.workspace)
+        }
+
+        switch tier {
+        case .action:
+            content.interruptionLevel = .timeSensitive
+            content.sound = after.playsSound ? .default : nil
+        case .review:
+            let watchOrNotifyDone = AlertCoordinator.isWatchOnce(pane: paneModel, workspace: workspace, machine: settings)
+                || AlertCoordinator.effectiveMode(pane: paneModel, workspace: workspace, machine: settings) == .notifyDone
+            let loudReview = watchOrNotifyDone || after.playsSound
+            content.interruptionLevel = loudReview ? .active : .passive
+            content.sound = loudReview ? .default : nil
+        case .passive:
+            return nil
+        }
+
+        var info: [String: Any] = [
+            "machine": machine.id.uuidString,
+            "machineName": machine.displayName,
+            "pane": pane,
+            "tier": tier.rawValue,
+            "kind": after.kind,
+            "state": after.state.rawValue,
+            "previewTitle": content.title,
+            "previewSubtitle": content.subtitle,
+            "previewBody": content.body,
+        ]
         let request = after.state == .waiting ? after.pendingRequests.first?.id : nil
         if let request { info["request"] = request }
+        if !after.pendingChoices.isEmpty { info["choices"] = after.pendingChoices }
         content.userInfo = info
-        content.categoryIdentifier = AlertActions.category(state: after.state.rawValue, request: request,
-                                                                  acceptsReplies: after.acceptsReplies)
+
+        content.categoryIdentifier = AlertActions.category(
+            state: after.state.rawValue,
+            request: request,
+            acceptsReplies: after.acceptsReplies,
+            tier: tier
+        )
         let label = PushLabel.make(machine: machine.id, name: machine.displayName)
         return UNNotificationRequest(identifier: PushLabel.collapseID(label: label, pane: pane), content: content, trigger: nil)
     }
 
-    /// As the push for the same rise reads; the tab title is the last fallback for the body, as before. An osc
-    /// agent's text is a program's output, plain by contract: it is shown as typed, never read as Markdown.
+    /// As the push for the same rise reads; includes agent short name in subtitle when using `placeTitle` and
+    /// compact git delta when available.
     static func notice(machine: Machine, place: Place, agent: AgentInfo) -> AgentNotice {
-        AgentNotice(kind: agent.kind, state: agent.state.rawValue, machine: machine.displayName, workspace: place.workspace,
-                    project: place.cwd.flatMap(AgentNotice.project), duration: agent.turnDuration, result: agent.message,
-                    // The oldest pending request, as the push for this wait describes it (and AgentNotice(info:)).
-                    tool: agent.pendingRequests.first?.tool ?? agent.tool,
-                    toolInput: agent.pendingRequests.first.map { $0.summary } ?? agent.toolInput,
-                    fallback: agent.prompt ?? place.tab, summary: agent.summary, needsUser: agent.needsUser,
-                    plainText: agent.isOscSourced)
+        let usedPlaceTitle = !place.tab.isEmpty
+            && AgentNotice.placeTitle(state: agent.state.rawValue, needsUser: agent.needsUser,
+                                      workspace: place.workspace, tab: place.tab) != nil
+        return AgentNotice(
+            kind: agent.kind,
+            state: agent.state.rawValue,
+            machine: machine.displayName,
+            workspace: place.workspace,
+            project: place.cwd.flatMap(AgentNotice.project),
+            duration: agent.turnDuration,
+            result: agent.message,
+            tool: agent.pendingRequests.first?.tool ?? agent.tool,
+            toolInput: agent.pendingRequests.first.map { $0.summary } ?? agent.toolInput,
+            fallback: agent.prompt ?? place.tab,
+            summary: agent.summary,
+            needsUser: agent.needsUser,
+            tab: place.tab,
+            plainText: agent.isOscSourced,
+            gitChanges: ChangeCountText.compact(place.gitChanges),
+            includeAgentInSubtitle: usedPlaceTitle
+        )
     }
 
     /// Removes delivered agent notifications (local or pushed) for a machine's panes that no longer want attention.
     func removeDelivered(machine: UUID, except attention: Set<PaneID>) {
         let center = UNUserNotificationCenter.current()
         center.getDeliveredNotifications { delivered in
-            let stale = delivered.filter { note in
-                let info = note.request.content.userInfo
-                guard info["machine"] as? String == machine.uuidString, let pane = (info["pane"] as? NSNumber)?.uint64Value else { return false }
-                return !attention.contains(pane)
-            }.map(\.request.identifier)
+            let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+            let stale = DeliveredAlertMatcher.staleIdentifiers(delivered: items, machine: machine, keepPanes: attention)
             if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
+        }
+    }
+
+    /// Removes delivered agent notifications for specific panes on `machine` (used by `agent.resolved` and
+    /// `AlertActionRunner`).
+    func removeDelivered(machine: UUID, machineLabel: String? = nil, panes: Set<PaneID>) async {
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+        let matched = DeliveredAlertMatcher.clearIdentifiers(
+            delivered: items,
+            machine: machine,
+            machineLabel: machineLabel,
+            cleared: panes
+        )
+        if !matched.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matched)
         }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        // A push for a machine the app is connected to repeats the local notification it already showed.
-        let info = notification.request.content.userInfo
+        let content = notification.request.content
+        let info = content.userInfo
         let pushed = notification.request.trigger is UNPushNotificationTrigger
         let machine = (info["machine"] as? String).flatMap(UUID.init(uuidString:))
+        let pane = (info["pane"] as? NSNumber)?.uint64Value
+        let passive = content.interruptionLevel == .passive
         Task { @MainActor in
-            if pushed, let machine, self.isLive?(machine) == true { completionHandler([]) } else { completionHandler([.banner, .sound, .list]) }
+            if let machine, let pane, self.isShowingPane(machine: machine, pane: pane) {
+                completionHandler([])
+                return
+            }
+            if pushed, let machine, self.isLive?(machine) == true {
+                completionHandler([])
+                return
+            }
+            if passive {
+                completionHandler([.list])
+            } else {
+                completionHandler([.banner, .sound, .list])
+            }
         }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        let info = response.notification.request.content.userInfo
+        let content = response.notification.request.content
+        let info = content.userInfo
         guard let machine = (info["machine"] as? String).flatMap(UUID.init(uuidString:)),
               let pane = (info["pane"] as? NSNumber)?.uint64Value else { return completionHandler() }
         let request = info["request"] as? String
         let text = (response as? UNTextInputNotificationResponse)?.userText
+        let preview = AlertPreview(userInfo: info, fallbackTitle: content.title, fallbackSubtitle: content.subtitle, fallbackBody: content.body)
         let kind: AlertAction.Kind?
         switch response.actionIdentifier {
         case AlertActions.allow: kind = .allow
         case AlertActions.deny: kind = .deny(reason: nil)
         case AlertActions.denyWithReason: kind = .deny(reason: text)
         case AlertActions.reply: kind = .reply(text ?? "")
+        case AlertActions.resolve: kind = .resolve
+        case AlertActions.snooze15m: kind = .snooze(minutes: 15)
+        case AlertActions.mute: kind = .mute
         default: kind = nil
         }
         guard let kind else {
-            Task { @MainActor in self.onOpen?(machine, pane) }
+            Task { @MainActor in self.onOpen?(machine, pane, preview) }
             return completionHandler()
         }
-        // Done only once the machine has the answer (or it couldn't be reached), within iOS's background time.
         let action = AlertAction(machine: machine, pane: pane, request: request, kind: kind)
         Task { @MainActor in
             if let onAction = self.onAction {
@@ -463,6 +588,9 @@ struct AlertAction: Equatable, Sendable {
         case allow
         case deny(reason: String?)
         case reply(String)
+        case resolve
+        case snooze(minutes: Int)
+        case mute
     }
 
     var machine: UUID

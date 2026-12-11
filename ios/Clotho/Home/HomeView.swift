@@ -211,7 +211,7 @@ private struct HomeMachineSection: View {
         let id = machine.id
         connection.run("New workspace") { backend in
             let created = try await backend.createWorkspace(name: name)
-            await MainActor.run { navigator.open(.pane(id, created.tab, created.pane)) }
+            await MainActor.run { navigator.open(.pane(id, created.tab, created.pane), interactive: true) }
         }
     }
 
@@ -260,16 +260,59 @@ private struct HomeMachineSection: View {
             Button {
                 connection.run("New tab") { backend in
                     let created = try await backend.createTab(in: workspace.id)
-                    await MainActor.run { navigator.open(.pane(machine.id, created.tab, created.pane)) }
+                    await MainActor.run { navigator.open(.pane(machine.id, created.tab, created.pane), interactive: true) }
                 }
             } label: { Label("New Tab", systemImage: "plus") }
                 .disabled(!store.isConnected)
+            if store.features.contains(.alertsV2), store.isConnected {
+                workspaceNotificationsMenu(workspace)
+            }
             Button { renaming = workspace.id } label: { Label("Rename", systemImage: "pencil") }
                 .disabled(!store.isConnected)
             Button(role: .destructive) {
                 connection.run("Close workspace") { try await $0.closeWorkspace(workspace.id) }
             } label: { Label("Close workspace", systemImage: "xmark") }
                 .disabled(!store.isConnected)
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceNotificationsMenu(_ workspace: Workspace) -> some View {
+        Menu {
+            Button {
+                connection.setNotifyPolicy(scope: .workspace, id: workspace.id, mode: .some(nil))
+            } label: {
+                Label("Inherit Default", systemImage: workspace.notifyMode == nil ? "checkmark" : "arrow.uturn.up")
+            }
+            ForEach(NotifyMode.allCases, id: \.self) { mode in
+                Button {
+                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, mode: .some(mode))
+                } label: {
+                    Label(mode.shortTitle, systemImage: workspace.notifyMode == mode ? "checkmark" : "bell")
+                }
+            }
+            Divider()
+            Button {
+                connection.setNotifyPolicy(scope: .workspace, id: workspace.id, watchOnce: !workspace.isWatchOnce)
+            } label: {
+                Label(workspace.isWatchOnce ? "Stop Watching" : "Watch Until Done", systemImage: workspace.isWatchOnce ? "eye.slash" : "eye")
+            }
+            if workspace.isSnoozed() {
+                Button {
+                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(nil))
+                } label: { Label("Cancel Snooze", systemImage: "bell") }
+            } else {
+                Button {
+                    let until = Date().timeIntervalSince1970 + 15 * 60
+                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(until))
+                } label: { Label("Snooze 15m", systemImage: "moon.zzz") }
+                Button {
+                    let until = Date().timeIntervalSince1970 + 60 * 60
+                    connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(until))
+                } label: { Label("Snooze 1h", systemImage: "moon.zzz") }
+            }
+        } label: {
+            Label("Notifications", systemImage: workspace.notifyMode == .muted ? "bell.slash" : "bell")
         }
     }
 }
@@ -296,6 +339,13 @@ struct WorkspaceRow: View {
                     if needsYou {
                         Circle().fill(Color.orange).frame(width: 8, height: 8)
                             .accessibilityLabel("needs you")
+                    }
+                    if workspace.notifyMode == .muted {
+                        Image(systemName: "bell.slash").font(.caption2).foregroundStyle(.secondary)
+                    } else if workspace.isSnoozed() {
+                        Image(systemName: "moon.zzz.fill").font(.caption2).foregroundStyle(.indigo)
+                    } else if workspace.isWatchOnce {
+                        Image(systemName: "eye.fill").font(.caption2).foregroundStyle(Color.accentColor)
                     }
                 }
                 if let tab {

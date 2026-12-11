@@ -67,7 +67,7 @@ final class AlertDetailTests: XCTestCase {
                                    "pj": "api-server", "q": "run the tests", "d": 245]
         let plain = try deliver(record(done.merging(["nu": false]) { $1 })).0
         XCTAssertEqual(plain.title, "Done · Platform › cargo test")
-        XCTAssertEqual(plain.subtitle, "devbox · api-server · 4m")
+        XCTAssertEqual(plain.subtitle, "Claude · devbox · api-server · 4m")
         XCTAssertEqual(plain.body, "All 214 tests pass.")
         XCTAssertEqual(plain.threadIdentifier, machine.uuidString + "/3")
         XCTAssertEqual(try deliver(record(done.merging(["nu": true]) { $1 })).0.title, "Needs you · Platform › cargo test")
@@ -149,9 +149,10 @@ final class AlertDetailTests: XCTestCase {
 final class AlertActionTests: XCTestCase {
     func testCategories() {
         XCTAssertEqual(AlertActions.category(state: "waiting", request: "a1b2", acceptsReplies: true), AlertActions.permissionCategory)
-        XCTAssertEqual(AlertActions.category(state: "waiting", request: nil, acceptsReplies: true), AlertActions.replyCategory, "a question takes a reply")
-        XCTAssertEqual(AlertActions.category(state: "done", request: nil, acceptsReplies: true), AlertActions.replyCategory)
-        XCTAssertEqual(AlertActions.category(state: "done", request: "a1b2", acceptsReplies: true), AlertActions.replyCategory, "a stale id on a finished turn")
+        XCTAssertEqual(AlertActions.category(state: "waiting", request: nil, acceptsReplies: true), AlertActions.questionCategory, "a question takes a reply + snooze")
+        XCTAssertEqual(AlertActions.category(state: "done", request: nil, acceptsReplies: true), AlertActions.reviewCategory)
+        XCTAssertEqual(AlertActions.category(state: "done", request: nil, acceptsReplies: true, tier: .action), AlertActions.questionCategory)
+        XCTAssertEqual(AlertActions.category(state: "done", request: "a1b2", acceptsReplies: true), AlertActions.reviewCategory, "a stale id on a finished turn")
         XCTAssertEqual(AlertActions.category(state: "error", request: nil, acceptsReplies: true), "")
         // An agent with nobody to answer (a script's report, a program's notification) gets no Reply; a
         // permission request is still answered with Allow or Deny.
@@ -164,6 +165,11 @@ final class AlertActionTests: XCTestCase {
         let allow = permission?.actions.first { $0.identifier == AlertActions.allow }
         XCTAssertTrue(allow?.options.contains(.authenticationRequired) == true, "Allow needs the phone unlocked")
         XCTAssertTrue(permission?.actions.contains { $0 is UNTextInputNotificationAction && $0.identifier == AlertActions.denyWithReason } == true)
+        XCTAssertEqual(permission?.actions.map(\.identifier), [AlertActions.allow, AlertActions.deny, AlertActions.denyWithReason, AlertActions.mute])
+        let question = AlertActions.categories.first { $0.identifier == AlertActions.questionCategory }
+        XCTAssertEqual(question?.actions.map(\.identifier), [AlertActions.reply, AlertActions.snooze15m, AlertActions.mute])
+        let review = AlertActions.categories.first { $0.identifier == AlertActions.reviewCategory }
+        XCTAssertEqual(review?.actions.map(\.identifier), [AlertActions.resolve, AlertActions.reply, AlertActions.mute])
     }
 
     /// A push with `rq` from clothod becomes an actionable alert carrying the request id.
@@ -186,7 +192,7 @@ final class AlertActionTests: XCTestCase {
         let old = PushAlert(m: label, p: 7, k: "claude", s: "waiting", msg: "Which database?")
         content.userInfo = ["e": try PushAlert.seal(old, collapseID: collapse, to: key.publicKey)]
         let plain = try XCTUnwrap(PushAlert.decrypt(content, key: key))
-        XCTAssertEqual(plain.categoryIdentifier, AlertActions.replyCategory)
+        XCTAssertEqual(plain.categoryIdentifier, AlertActions.questionCategory)
         XCTAssertNil(plain.userInfo["request"])
     }
 
