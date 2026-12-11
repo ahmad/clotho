@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod fs;
 pub mod push;
 pub mod service;
+pub mod shell;
 pub mod summary;
 pub mod git;
 pub mod gitrun;
@@ -18,6 +19,7 @@ pub mod layout;
 pub mod log;
 pub mod model;
 pub mod owner;
+pub mod turns;
 pub mod worktree;
 
 use std::io::Write;

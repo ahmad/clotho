@@ -165,10 +165,22 @@ impl PeekSub {
 }
 
 /// The most lines a peek carries, and the most characters of each.
-const PEEK_LINES: usize = 8;
+const PEEK_LINES: usize = 12;
 const PEEK_CHARS: usize = 200;
 /// The most pane ids one `peek.subscribe` names.
 const PEEK_PANES: usize = 4096;
+/// Maximum OSC 133 command marks kept per pane (`pane.commands`, feature `pane.commands`).
+const COMMAND_MARKS_MAX: usize = 500;
+/// Maximum bytes returned by `pane.command_output` (64 KiB).
+const COMMAND_OUTPUT_MAX: usize = 64 * 1024;
+/// Consecutive `PostToolUseFailure` events before escalating to a Tier-1 `error` alert.
+const CONSECUTIVE_TOOL_FAILURE_THRESHOLD: u32 = 3;
+/// Wall-clock budget for machine-wide `pane.search_all` (feature `search.all`).
+const SEARCH_ALL_BUDGET: Duration = Duration::from_millis(200);
+
+fn search_all_budget() -> Duration {
+    env_ms("CLOTHOD_TEST_SEARCH_BUDGET_MS").unwrap_or(SEARCH_ALL_BUDGET)
+}
 
 /// The last `n` of a pane's peek lines.
 fn last_lines(lines: &[String], n: usize) -> &[String] {
@@ -331,6 +343,14 @@ struct Agent {
     turn_git_token: Option<String>,
     /// True when `watch_once` or `notify_done` elevated a `review` turn to active delivery.
     active_review: bool,
+    /// Consecutive `PostToolUseFailure` events in the current turn (`>= 3` escalates to `error`).
+    consecutive_tool_failures: u32,
+    /// True while currently raising a stalled-agent attention alert.
+    stalled: bool,
+    /// True once a stall alert has fired for the current silence window (prevents repeat alerts).
+    stalled_alerted: bool,
+    /// Most recent finalized `Turn::turn_id` for this agent, so async rewrites/settling update it.
+    last_turn_id: Option<u64>,
 }
 
 /// A tool call the agent asks permission for, answerable from a client (`agent.decide`) while
@@ -487,6 +507,10 @@ impl Agent {
             choices: Vec::new(),
             turn_git_token: None,
             active_review: false,
+            consecutive_tool_failures: 0,
+            stalled: false,
+            stalled_alerted: false,
+            last_turn_id: None,
         }
     }
 
@@ -548,6 +572,11 @@ impl Agent {
             attention_id: v.get("attention_id").and_then(Value::as_u64),
             choices: parse_choices(v),
             active_review: flag("active_review"),
+            rewrite: text("rewrite").filter(|s| !s.is_empty()),
+            rewrite_tried: text("rewrite").is_some_and(|s| !s.is_empty()),
+            stalled: flag("stalled"),
+            stalled_alerted: flag("stalled_alerted") || flag("stalled"),
+            last_turn_id: v.get("last_turn_id").and_then(Value::as_u64),
             // The kind is printed in the decision log: held to a name here too.
             ..Agent::blank(&crate::kinds::normalise(&text("kind")?), &state, if pane_bound && v.get("source").and_then(Value::as_str) == Some("osc") { "osc" } else { "hook" })
         };
@@ -600,6 +629,15 @@ impl Agent {
         if self.active_review {
             v["active_review"] = json!(true);
         }
+        if let Some(ref rw) = self.rewrite {
+            v["rewrite"] = json!(rw);
+        }
+        if self.stalled_alerted {
+            v["stalled_alerted"] = json!(true);
+        }
+        if let Some(tid) = self.last_turn_id {
+            v["last_turn_id"] = json!(tid);
+        }
         v
     }
 
@@ -639,6 +677,9 @@ impl Agent {
         });
         if !self.choices.is_empty() {
             v["choices"] = json!(self.choices);
+        }
+        if self.stalled {
+            v["stalled"] = json!(true);
         }
         v
     }
@@ -769,6 +810,37 @@ struct Pane {
     progress_owner: Owner,
     /// Per-pane notification policy (`notify.set`), persisted across agent exits and restarts.
     notify: NotifyPolicy,
+    /// Structured per-pane Turn timeline (`agent.turns`, feature `agent.turns`).
+    turns: crate::turns::PaneTurns,
+    /// Last PTY output or hook/tool activity, for stalled-agent detection.
+    agent_last_activity: Instant,
+    /// OSC 133 completed command marks (`pane.commands`, feature `pane.commands`), oldest first.
+    commands: VecDeque<CommandMark>,
+    next_command_index: u64,
+    active_command: Option<ActiveCommand>,
+}
+
+/// One completed shell command captured from OSC 133 (`A/B/C/D;exit`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CommandMark {
+    index: u64,
+    command: Option<String>,
+    started_at: f64,
+    ended_at: Option<f64>,
+    exit_code: Option<i32>,
+    row_start: u64,
+    row_end: u64,
+}
+
+struct ActiveCommand {
+    command: Option<String>,
+    started_at: f64,
+    row_start: u64,
+}
+
+enum TurnGitWork {
+    SnapshotBaseline { pane: u64, turn_id: u64, loc: crate::git::Location },
+    FinalizeDelta { pane: u64, turn_id: u64, loc: crate::git::Location, baseline: crate::changes::TurnSnapshot },
 }
 
 /// What a notification, progress or status sequence in a pane's output asks for (`osc_state`).
@@ -1071,6 +1143,11 @@ impl Pane {
             progress: None,
             progress_owner: Owner::Unknown,
             notify: NotifyPolicy::default(),
+            turns: crate::turns::PaneTurns::new(),
+            agent_last_activity: Instant::now(),
+            commands: VecDeque::new(),
+            next_command_index: 1,
+            active_command: None,
         }
     }
 
@@ -1178,6 +1255,12 @@ pub struct Daemon {
     machine_notify: Mutex<NotifyPolicy>,
     /// Monotonic id stamped on each attention rise (`agent.resolved`).
     next_attention_id: AtomicU64,
+    /// Structured turn timeline async JSONL persistence (`<state_dir>/turns`).
+    turns: Arc<crate::turns::TurnStore>,
+    /// Stall detection timeout (seconds, 0 disables; `settings.get`/`set`).
+    stall_timeout_secs: AtomicU64,
+    /// Effective stall detection timeout in ms (`CLOTHOD_TEST_STALL_MS` override until updated).
+    stall_timeout_ms: AtomicU64,
 }
 
 /// Work trees panes are in, and pull request lookups, shared by every pane on them.
@@ -1601,6 +1684,9 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
     let scrollback = crate::config::scrollback_lines();
     let min_turn_secs = crate::config::min_turn_secs();
     let min_turn_ms = env_ms("CLOTHOD_TEST_MIN_TURN_MS").map(|d| d.as_millis() as u64).unwrap_or(min_turn_secs * 1000);
+    let stall_timeout_secs = crate::config::stall_timeout_secs();
+    let stall_timeout_ms = env_ms("CLOTHOD_TEST_STALL_MS").map(|d| d.as_millis() as u64).unwrap_or(stall_timeout_secs * 1000);
+    let state_base = if platform::ephemeral().is_some() { dir.clone() } else { platform::log_dir(&dir) };
     let machine_notify = NotifyPolicy {
         mode: Some(crate::config::notify_mode()),
         watch_once: false,
@@ -1644,7 +1730,7 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         colors_seq: AtomicU64::new(0),
         // Ephemeral (test) instances keep registrations with themselves, so they go away together.
         places: Mutex::new(HashMap::new()),
-        push: crate::push::Push::load(&if platform::ephemeral().is_some() { dir.clone() } else { platform::log_dir(&dir) }),
+        push: crate::push::Push::load(&state_base),
         git: Mutex::new(GitCache::default()),
         gh_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         git_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1655,6 +1741,9 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         min_turn_ms: AtomicU64::new(min_turn_ms),
         machine_notify: Mutex::new(machine_notify),
         next_attention_id: AtomicU64::new(1),
+        turns: Arc::new(crate::turns::TurnStore::new(state_base.join("turns"))),
+        stall_timeout_secs: AtomicU64::new(stall_timeout_secs),
+        stall_timeout_ms: AtomicU64::new(stall_timeout_ms),
         layout: crate::layout::path().map(|path| LayoutWriter {
             path,
             host: platform::hostname(),
@@ -2000,6 +2089,8 @@ impl Daemon {
                     "notify_mode": p.notify.mode, "watch_once": p.notify.watch_once, "snooze_until": p.notify.snooze_until,
                     // Its push is held at the Mac until then (unix seconds); see `restore_model`.
                     "push_held_until": self.push.held_until(*id),
+                    // Push waiting in its rewrite window or review batch; see `restore_model`.
+                    "push_pending": self.push.is_pending_unsent(*id),
                     "agent": p.agent.as_ref().filter(|a| (a.source == "hook" && a.pid.is_some()) || a.pane_bound).map(Agent::saved)}))
             })
             .collect();
@@ -2200,6 +2291,8 @@ impl Daemon {
         // Panes whose push was held at the Mac when the previous process stopped, and when
         // each hold ends (unix seconds).
         let mut held_pushes: Vec<(u64, f64)> = Vec::new();
+        // Panes whose unheld push was waiting in the rewrite window / batch when serve stopped.
+        let mut pending_pushes: Vec<u64> = Vec::new();
         let mut model: Model = state.get("model").cloned().and_then(|m| serde_json::from_value(m).ok()).unwrap_or_default();
         if let Some(Value::Object(meta)) = state.get("meta") {
             for (id, m) in meta {
@@ -2237,6 +2330,8 @@ impl Daemon {
                         // Its push was held at the Mac: held again below, for the time left.
                         if let Some(until) = m.get("push_held_until").and_then(Value::as_f64).filter(|_| a.attention && !a.quiet && !a.muted) {
                             held_pushes.push((p.id, until));
+                        } else if m.get("push_pending").and_then(Value::as_bool) == Some(true) && a.attention && !a.quiet && !a.muted && !a.settling {
+                            pending_pushes.push(p.id);
                         }
                         if a.attention && a.tier == AlertTier::Action {
                             self.push.set_action_pane(p.id, true);
@@ -2296,6 +2391,15 @@ impl Daemon {
                 model.remove_pane(id);
             }
         }
+        // Load persisted JSONL turn timelines for surviving panes and prune any orphaned files.
+        let live_ids: HashSet<u64> = {
+            let panes = self.panes.lock().unwrap();
+            for (&id, pp) in panes.iter() {
+                pp.lock().unwrap().turns = self.turns.load_pane(id);
+            }
+            panes.keys().copied().collect()
+        };
+        self.turns.prune_orphans(&live_ids);
         *self.model.lock().unwrap() = model;
         self.persist();
         // After `persist`, which tells where each pane is (the alert names its Workspace and
@@ -2309,6 +2413,28 @@ impl Daemon {
             let Some(a) = p.agent.as_ref().filter(|a| a.attention) else { continue };
             let left = Duration::try_from_secs_f64(until - unix_now()).unwrap_or_default().min(max_hold);
             self.push.restore_held(id, self.alert_of(&p, a), left);
+        }
+        // A push that was waiting in the 6 s rewrite window (or review batch) on restart is
+        // resumed cleanly instead of dropped (STATUS.md).
+        for id in pending_pushes {
+            let Some(pp) = self.pane(id) else { continue };
+            let mut p = pp.lock().unwrap();
+            let Some(mut a) = p.agent.clone().filter(|a| a.attention && !a.quiet && !a.muted) else { continue };
+            let mut rewrite_rx = None;
+            if a.rewrite.is_none() && !a.untrusted_text() {
+                if let Some(rx) = self.summary.start(a.summary_input()) {
+                    a.rewrite_pending = true;
+                    a.rewrite_tried = true;
+                    p.rewrite_rx = Some((a.since, rx.clone()));
+                    rewrite_rx = Some(rx);
+                }
+            }
+            let alert = self.alert_of(&p, &a);
+            p.agent = Some(a);
+            if let (Some(rx), Some(a_ref)) = (rewrite_rx.clone(), p.agent.as_ref()) {
+                self.await_rewrite(id, a_ref, rx);
+            }
+            self.push.restore_pending(id, alert, rewrite_rx);
         }
     }
 
@@ -2502,7 +2628,21 @@ impl Daemon {
             p.vt_seq = p.vt_seq.max(seq);
         }
         p.ring.push(data);
-        p.last_output = Instant::now();
+        let now = Instant::now();
+        p.last_output = now;
+        p.agent_last_activity = now;
+        if self.live.load(Ordering::Relaxed) && !data.is_empty() {
+            if let Some(mut a) = p.agent.clone().filter(|a| a.stalled) {
+                a.state = "running".into();
+                a.stalled = false;
+                a.stalled_alerted = false;
+                a.message = None;
+                a.attention = false;
+                self.set_agent(p, Some(a));
+            } else if let Some(a) = p.agent.as_mut().filter(|a| a.stalled_alerted && a.state == "running") {
+                a.stalled_alerted = false;
+            }
+        }
 
         // Feed the VT what it hasn't seen, applying recorded resizes at their positions.
         let mut events = Vec::new();
@@ -2607,7 +2747,7 @@ impl Daemon {
                 }
                 // Replayed output after a restart asked long ago: nothing alerts again, and what
                 // it left (a waiting agent) came back with the stored state.
-                VtEvent::Notify { .. } | VtEvent::Progress(_) | VtEvent::Status(_) if !live => {}
+                VtEvent::Notify { .. } | VtEvent::Progress(_) | VtEvent::Status(_) | VtEvent::ShellMark(_) if !live => {}
                 VtEvent::Notify { title, body } => {
                     let message = match (title, body) {
                         (Some(t), Some(b)) => format!("{t}: {b}"),
@@ -2619,11 +2759,106 @@ impl Daemon {
                 }
                 VtEvent::Progress(progress) => self.osc_progress(p, progress),
                 VtEvent::Status(status) => self.osc_status(p, status),
+                VtEvent::ShellMark(mark) => self.on_shell_mark(p, mark),
             }
         }
         if live && (title_changed || cwd_changed) {
             // Title spinner churn notifies clients without dirtying persisted state every second.
             self.pane_event_inner(p, cwd_changed);
+        }
+    }
+
+    /// Opt-in OSC 133 shell integration (`A`/`B`/`C`/`D;exit`, feature `pane.commands`).
+    /// Strictly replay-gated by caller (`live == true`). Long non-agent commands raise an
+    /// untrusted `source: "osc"` alert (never sent to any summarizer, rate-limited by `p.osc`).
+    fn on_shell_mark(&self, p: &mut Pane, mark: clotho_vt::ShellMark) {
+        use clotho_vt::ShellMarkKind;
+        match mark.kind {
+            ShellMarkKind::PromptStart => {
+                p.active_command = None;
+            }
+            ShellMarkKind::CommandStart => {}
+            ShellMarkKind::OutputStart => {
+                let row_start = if mark.col > 0 { mark.abs_row.saturating_add(1) } else { mark.abs_row };
+                p.active_command = Some(ActiveCommand {
+                    command: mark.command,
+                    started_at: unix_now(),
+                    row_start,
+                });
+            }
+            ShellMarkKind::CommandEnd { exit_code } => {
+                let Some(active) = p.active_command.take() else { return };
+                let ended_at = unix_now();
+                let row_end = if mark.col > 0 {
+                    mark.abs_row.saturating_add(1)
+                } else {
+                    mark.abs_row.max(active.row_start)
+                };
+                let index = p.next_command_index;
+                p.next_command_index = p.next_command_index.saturating_add(1);
+                if p.commands.len() >= COMMAND_MARKS_MAX {
+                    p.commands.pop_front();
+                }
+                p.commands.push_back(CommandMark {
+                    index,
+                    command: active.command.clone(),
+                    started_at: active.started_at,
+                    ended_at: Some(ended_at),
+                    exit_code,
+                    row_start: active.row_start,
+                    row_end,
+                });
+
+                // Only alert when the pane has NO active hooked agent.
+                if p.agent.as_ref().is_some_and(|a| a.source == "hook" && !a.pane_bound && !a.seen) {
+                    return;
+                }
+                let (_, watch, _) = self.effective_policy(p, ended_at);
+                let elapsed_ms = ((ended_at - active.started_at).max(0.0) * 1000.0) as u64;
+                let min_ms = self.min_turn_ms.load(Ordering::Relaxed);
+                if watch.is_none() && elapsed_ms < min_ms {
+                    return;
+                }
+                if !p.osc.rise() {
+                    p.osc.drop_one();
+                    return;
+                }
+                let cmd_label = active
+                    .command
+                    .as_deref()
+                    .map(|c| clotho_vt::printable(c, 160))
+                    .filter(|c| !c.is_empty());
+                let (state, message, needs_user_fixed) = match exit_code {
+                    Some(code) if code != 0 => {
+                        let msg = match cmd_label {
+                            Some(c) => format!("{c} exited with code {code}"),
+                            None => format!("Command exited with code {code}"),
+                        };
+                        ("error", clotho_vt::printable(&msg, 300), Some(true))
+                    }
+                    _ => {
+                        let msg = match cmd_label {
+                            Some(c) => format!("{c} finished"),
+                            None => "Command finished".to_string(),
+                        };
+                        ("done", clotho_vt::printable(&msg, 300), Some(false))
+                    }
+                };
+                // A previous completed shell command is replaced cleanly by this new one so
+                // attention rises fresh.
+                if p.agent.as_ref().is_some_and(|a| a.seen || (a.source == "osc" && a.kind == "shell")) {
+                    self.set_agent(p, None);
+                }
+                let mut a = Agent::blank("shell", state, "osc");
+                a.message = Some(message);
+                a.message_from_output = true;
+                a.pane_bound = true;
+                a.turn_started = Some(active.started_at);
+                a.needs_user_fixed = needs_user_fixed;
+                a.set_owner(owner::resolve(p.pid, None, None));
+                p.osc.agent_idle = 0;
+                self.set_agent(p, Some(a));
+            }
         }
     }
 
@@ -2843,6 +3078,7 @@ impl Daemon {
             resolved
         };
         self.panes.lock().unwrap().remove(&pane);
+        self.turns.remove_pane(pane);
         if let Some(w) = &self.layout {
             w.st.lock().unwrap().last_exit = Some(Instant::now());
         }
@@ -3313,8 +3549,9 @@ impl Daemon {
                     } else {
                         // A hook's `done` settles first (`settle()`): agents often go on by
                         // themselves right after a turn ends, and that is no reason to call the
-                        // user. Waiting and errors raise at once; so does `done` when settling is off.
-                        let settle_now = a.state == "done" && !had && !settle().is_zero();
+                        // user. Waiting, errors, and already-exited OSC 133 shell commands raise
+                        // at once; so does `done` when settling is off.
+                        let settle_now = a.state == "done" && !had && !settle().is_zero() && !(a.source == "osc" && a.kind == "shell");
                         let raise = !settle_now;
                         a.attention = raise || (had && !working);
                         a.settling = settle_now;
@@ -3572,8 +3809,32 @@ impl Daemon {
             }
             let is_action = a.attention && a.tier == AlertTier::Action;
             let live = a.live();
+            let completed_rewrite = a.rewrite.is_some();
+            if completed_rewrite {
+                if let Some(tid) = a.last_turn_id {
+                    let new_summary = a.summary();
+                    let new_tier = a.tier;
+                    let changed = p
+                        .turns
+                        .query(Some(tid.saturating_sub(1)), 50)
+                        .into_iter()
+                        .find(|t| t.turn_id == tid)
+                        .is_some_and(|t| t.summary != new_summary || t.tier != new_tier);
+                    if changed {
+                        if let Some((_, plan)) = p.turns.update_turn(tid, |t| {
+                            t.summary = new_summary;
+                            t.tier = new_tier;
+                        }) {
+                            me.turns.persist(pane, plan);
+                        }
+                    }
+                }
+            }
             p.agent = Some(a);
             p.rewrite_rx = None;
+            if completed_rewrite {
+                me.persist_soon();
+            }
             if let Some((old_aid, reason)) = downgraded_resolved {
                 let already_sent = me.push.downgrade_to_passive(pane, reason);
                 me.push.agent(pane, live);
@@ -3630,6 +3891,16 @@ impl Daemon {
         // The rewrite's label if it came in time (a later one still replaces the guess).
         a.needs_user = a.needs_user.or_else(|| Some(crate::summary::needs_user_guess(a.message.as_deref(), a.tail.as_deref())));
         self.set_agent(&mut p, Some(a));
+        if let Some((tid, tier, summary)) = p.agent.as_ref().and_then(|a| a.last_turn_id.map(|id| (id, a.tier, a.summary()))) {
+            if let Some((_, plan)) = p.turns.update_turn(tid, |t| {
+                t.tier = tier;
+                if summary.is_some() {
+                    t.summary = summary;
+                }
+            }) {
+                self.turns.persist(pane, plan);
+            }
+        }
     }
 
     /// `agent.mute`: set or clear the pane's agent's `muted`. Muting clears attention.
@@ -3761,8 +4032,134 @@ impl Daemon {
         }
     }
 
-    fn agent_report(&self, p: &Value) -> RpcResult {
-        self.agent_report_with(p, None)
+    /// Configurable stalled-agent detection (feature `agent.rich`): if a hooked agent stays
+    /// `running` with neither PTY output nor hook/tool events for >= `stall_timeout_ms`, raise a
+    /// Tier-1 `action` stalled alert once per silence window. Cleared when output, tool, or state
+    /// resumes (or via `agent.ack`, without re-firing until activity resumes).
+    fn check_stall(&self, p: &mut Pane) {
+        let timeout_ms = self.stall_timeout_ms.load(Ordering::Relaxed);
+        if timeout_ms == 0 || p.exited.is_some() {
+            return;
+        }
+        let Some(a) = p.agent.as_ref() else { return };
+        if a.source != "hook" || a.pane_bound || a.state != "running" || a.stalled_alerted || a.muted {
+            return;
+        }
+        if p.agent_last_activity.elapsed() < Duration::from_millis(timeout_ms) {
+            return;
+        }
+        let mut stalled = a.clone();
+        stalled.state = "waiting".into();
+        stalled.stalled = true;
+        stalled.stalled_alerted = true;
+        stalled.message = Some("Agent appears stalled (no output or tool activity)".into());
+        stalled.attention = true;
+        self.set_agent(p, Some(stalled));
+    }
+
+    async fn agent_report_async(&self, p: &Value) -> RpcResult {
+        let (res, work) = self.agent_report_with_turn(p, None)?;
+        if let Some(work) = work {
+            self.run_turn_git_work(work).await;
+        }
+        Ok(res)
+    }
+
+    async fn run_turn_git_work(&self, work: TurnGitWork) {
+        use crate::{changes, git};
+        match work {
+            TurnGitWork::SnapshotBaseline { pane, turn_id, loc } => {
+                let slots = self.git_slots.clone();
+                let snap = tokio::time::timeout(Duration::from_millis(1200), async {
+                    let _slot = slots.acquire_owned().await.ok()?;
+                    let head_text = std::fs::read_to_string(loc.gitdir.join("HEAD")).unwrap_or_default();
+                    let head = git::head_sha(&loc.commondir, &head_text);
+                    let branch = match git::parse_head(&head_text) {
+                        git::Head::Branch(b) => Some(b),
+                        _ => None,
+                    };
+                    let base = git::base_ref(&loc.commondir, branch.as_deref()).map(|(name, sha)| changes::Base { name, sha });
+                    let repo = crate::gitrun::Repo::open(&loc.root).await.ok()?;
+                    changes::turn_snapshot(&repo, head.as_deref(), base.as_ref()).await
+                })
+                .await
+                .ok()
+                .flatten();
+                if let (Some(snap), Some(pp)) = (snap, self.pane(pane)) {
+                    let mut pp = pp.lock().unwrap();
+                    if let Some(active) = pp.turns.active.as_mut().filter(|a| a.turn_id == turn_id) {
+                        active.git_baseline = Some(snap);
+                    }
+                }
+            }
+            TurnGitWork::FinalizeDelta { pane, turn_id, loc, baseline } => {
+                let slots = self.git_slots.clone();
+                let delta = tokio::time::timeout(Duration::from_millis(1500), async {
+                    let _slot = slots.acquire_owned().await.ok()?;
+                    let head_text = std::fs::read_to_string(loc.gitdir.join("HEAD")).unwrap_or_default();
+                    let head = git::head_sha(&loc.commondir, &head_text);
+                    let branch = match git::parse_head(&head_text) {
+                        git::Head::Branch(b) => Some(b),
+                        _ => None,
+                    };
+                    let base = git::base_ref(&loc.commondir, branch.as_deref()).map(|(name, sha)| changes::Base { name, sha });
+                    let repo = crate::gitrun::Repo::open(&loc.root).await.ok()?;
+                    changes::turn_diff_delta(&repo, &baseline, head.as_deref(), base.as_ref(), crate::turns::MAX_DIFF_PATHS).await
+                })
+                .await
+                .ok()
+                .flatten();
+                let ev = if let Some(pp) = self.pane(pane) {
+                    let mut pp = pp.lock().unwrap();
+                    if let Some(d) = delta {
+                        if let Some((updated, plan)) = pp.turns.update_turn(turn_id, |t| {
+                            t.diff_delta = Some(d);
+                        }) {
+                            self.turns.persist(pane, plan);
+                            Some(updated.lightweight_json())
+                        } else {
+                            None
+                        }
+                    } else if let Some((existing, plan)) = pp.turns.update_turn(turn_id, |_| {}) {
+                        self.turns.persist(pane, plan);
+                        Some(existing.lightweight_json())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(turn_json) = ev {
+                    self.broadcast("agent.turn", json!({"pane": pane, "turn": turn_json}));
+                }
+            }
+        }
+    }
+
+    /// Resolve git location for pane `pp` if available and usable (skips reftable and cached `no_git`).
+    fn turn_git_loc(&self, pp: &Pane) -> Option<crate::git::Location> {
+        let cwd = pp
+            .cwd
+            .clone()
+            .or_else(|| pp.polled_cwd.clone())
+            .or_else(|| platform::process_cwd(pp.pid).map(|c| c.to_string_lossy().into_owned()));
+        let loc = if cwd == pp.git_cwd {
+            pp.git_loc.clone()
+        } else {
+            cwd.as_deref().and_then(|c| crate::git::locate(Path::new(c)))
+        }?;
+        if unreadable_refs(&loc) {
+            return None;
+        }
+        let no_git = self
+            .git
+            .lock()
+            .unwrap()
+            .changes
+            .get(&loc.gitdir)
+            .and_then(|e| e.value.as_ref())
+            .is_some_and(|s| matches!(s.reason, Some("no_git" | "git_unsupported")));
+        (!no_git).then_some(loc)
     }
 
     /// `agent.permission`: the agent asks permission for a tool call. It waits like a report of
@@ -3777,7 +4174,7 @@ impl Daemon {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut params = p.clone();
         params["state"] = json!("waiting");
-        let r = self.agent_report_with(&params, Some((Request { id, tool, summary, key, choices }, Pending { tx, client })))?;
+        let (r, _) = self.agent_report_with_turn(&params, Some((Request { id, tool, summary, key, choices }, Pending { tx, client })))?;
         if r.get("ignored").is_some() {
             return Err(err("ignored", "nested agent"));
         }
@@ -3887,9 +4284,9 @@ impl Daemon {
         }
     }
 
-    fn agent_report_with(&self, p: &Value, request: Option<(Request, Pending)>) -> RpcResult {
+    fn agent_report_with_turn(&self, p: &Value, request: Option<(Request, Pending)>) -> std::result::Result<(Value, Option<TurnGitWork>), RpcError> {
         let pane = param_u64(p, "pane")?;
-        let state = p.get("state").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing state"))?;
+        let raw_state = p.get("state").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing state"))?;
         let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
         let mut pp = pp.lock().unwrap();
         // A pane id can exist in several daemons; the reporter proves it runs in this one's pane.
@@ -3903,20 +4300,23 @@ impl Daemon {
         // user talks to, so their turns and exits must not move its state or push.
         if let Some(pid) = p.get("pid").and_then(Value::as_u64) {
             if nested_agent(pid as u32, pp.pid) {
-                return Ok(json!({"ignored": "nested"}));
+                return Ok((json!({"ignored": "nested"}), None));
             }
         }
+        // Any real hook report resets stall inactivity timer.
+        pp.agent_last_activity = Instant::now();
         // The turn moved on: requests it settled (the user answered in the terminal: a
         // PostToolUse for that very call), or all of them (a new prompt, the turn's end).
         if let Some(r) = p.get("retire").and_then(Value::as_str) {
             pp.retire(|q| r == "all" || q.key == r);
         }
-        if state == "clear" {
+        if raw_state == "clear" {
+            pp.turns.active = None;
             self.set_agent(&mut pp, None);
-            return Ok(json!({}));
+            return Ok((json!({}), None));
         }
-        if !AGENT_STATES.contains(&state) {
-            return Err(err("bad_request", format!("unknown agent state `{state}`")));
+        if !AGENT_STATES.contains(&raw_state) {
+            return Err(err("bad_request", format!("unknown agent state `{raw_state}`")));
         }
         // Bounded: these go into every agent event, the history and push records.
         // A name, whatever was sent: it is also printed in the decision log.
@@ -3951,23 +4351,37 @@ impl Daemon {
         if pane_bound {
             pp.osc.agent_idle = 0;
         }
-        // The turn: a prompt starts one (empty: one the user didn't type); so does work after the
-        // agent stopped. A new session starts afresh. Bounded like every reported text.
+        // Tool event tracking (`pre` | `post` | `fail`) for Turn timeline & repeated failure escalation.
+        let tool_event = p.get("tool_event").and_then(Value::as_str);
         let text = |k: &str, max: usize| p.get(k).and_then(Value::as_str).map(|t| clotho_vt::printable(t, max));
         let asked = text("prompt", AGENT_PROMPT_MAX);
-        let fresh = state == "starting";
-        let resumed = state == "running" && prev.as_ref().is_none_or(|a| !matches!(a.state.as_str(), "running" | "waiting"));
+        let fresh = raw_state == "starting";
+        let resumed = raw_state == "running" && prev.as_ref().is_none_or(|a| !matches!(a.state.as_str(), "running" | "waiting") || a.stalled);
         let new_turn = asked.is_some() || resumed || fresh;
+        let consecutive_tool_failures = match tool_event {
+            Some("fail") => {
+                let base = if new_turn { 0 } else { prev.as_ref().map(|a| a.consecutive_tool_failures).unwrap_or(0) };
+                base.saturating_add(1)
+            }
+            Some("post") => 0,
+            _ if new_turn || matches!(raw_state, "done" | "starting") => 0,
+            _ => prev.as_ref().map(|a| a.consecutive_tool_failures).unwrap_or(0),
+        };
+        let escalated_failure = tool_event == Some("fail") && consecutive_tool_failures >= CONSECUTIVE_TOOL_FAILURE_THRESHOLD;
+        let state = if escalated_failure { "error" } else { raw_state };
+
         let prompt = match asked {
             Some(q) => Some(q).filter(|q| !q.is_empty()),
             None if new_turn => None,
             None => prev.as_ref().and_then(|a| a.prompt.clone()),
         };
+        let raw_tool_name = text("tool", AGENT_TOOL_NAME_MAX).filter(|t| !t.is_empty());
+        let raw_tool_input = text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty());
         // A tool report brings both (the input may be absent); otherwise the turn's last stays.
         // An empty tool clears it (a wait that isn't about a tool).
         let (mut tool, mut tool_input, mut choices) = match text("tool", AGENT_TOOL_NAME_MAX) {
             Some(t) if t.is_empty() => (None, None, Vec::new()),
-            Some(t) => (Some(t), text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty()), parse_choices(p)),
+            Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p)),
             None if new_turn => (None, None, Vec::new()),
             None => (
                 prev.as_ref().and_then(|a| a.tool.clone()),
@@ -3980,7 +4394,8 @@ impl Daemon {
                 },
             ),
         };
-        let turn_started = if fresh { None } else if new_turn { Some(unix_now()) } else { prev.as_ref().and_then(|a| a.turn_started) };
+        let now = unix_now();
+        let turn_started = if fresh { None } else if new_turn { Some(now) } else { prev.as_ref().and_then(|a| a.turn_started) };
         let turn_git_token = if new_turn {
             self.pane_git_changes(&pp).and_then(|c| c.get("token").and_then(Value::as_str).map(String::from))
         } else {
@@ -4009,7 +4424,20 @@ impl Daemon {
             let skip = t.chars().count().saturating_sub(AGENT_TAIL_MAX);
             clotho_vt::printable(&t.chars().skip(skip).collect::<String>(), AGENT_TAIL_MAX)
         });
-        let message: Option<String> = p.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| m.chars().take(500).collect());
+        let full_reply = p.get("full_reply").and_then(Value::as_str).and_then(crate::turns::sanitize_full_reply);
+        let message: Option<String> = if escalated_failure {
+            let tname = raw_tool_name.as_deref().or(tool.as_deref()).unwrap_or("tool");
+            let detail = text("tool_error", 200)
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_tool_input.clone());
+            let m = match detail {
+                Some(d) => format!("Repeated tool failure ({consecutive_tool_failures}x): {tname} — {d}"),
+                None => format!("Repeated tool failure ({consecutive_tool_failures}x): {tname}"),
+            };
+            Some(clotho_vt::printable(&m, 300))
+        } else {
+            p.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| m.chars().take(500).collect())
+        };
         // A reply's end belongs to its message: a second report with another message and no
         // `tail` has none.
         let tail = tail.filter(|t| !t.is_empty()).or_else(|| same.filter(|a| a.message == message).and_then(|a| a.tail.clone()));
@@ -4023,6 +4451,38 @@ impl Daemon {
         // above, for as long as the text is the same.
         let needs_user_fixed = p.get("needs_user").and_then(Value::as_bool).filter(|_| state == "done")
             .or_else(|| same.filter(|a| state == "done" && a.message == message && a.tail == tail).and_then(|a| a.needs_user_fixed));
+        let session = p
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|s| crate::layout::safe_session(s))
+            .map(String::from)
+            .or_else(|| prev.as_ref().and_then(|a| a.session.clone()));
+        let last_turn_id = if new_turn { None } else { prev.as_ref().and_then(|a| a.last_turn_id) };
+
+        // Update active turn timeline before `set_agent` so tool calls and turn boundaries stay ordered.
+        let mut turn_work: Option<TurnGitWork> = None;
+        if !pane_bound {
+            if fresh {
+                pp.turns.active = None;
+            } else if new_turn || (pp.turns.active.is_none() && matches!(state, "running" | "waiting")) {
+                let tid = pp.turns.start_turn(session.clone(), prompt.clone(), turn_started.unwrap_or(now), state);
+                if let Some(loc) = self.turn_git_loc(&pp) {
+                    turn_work = Some(TurnGitWork::SnapshotBaseline { pane, turn_id: tid, loc });
+                }
+            } else if let Some(active) = pp.turns.active.as_mut() {
+                active.state = state.into();
+                if active.session.is_none() {
+                    active.session = session.clone();
+                }
+                if active.prompt.is_none() {
+                    active.prompt = prompt.clone();
+                }
+            }
+            if let Some(ev @ ("pre" | "post" | "fail")) = tool_event {
+                pp.turns.record_tool(ev, raw_tool_name.as_deref(), raw_tool_input.as_deref());
+            }
+        }
+
         let a = Agent {
             kind,
             state: state.into(),
@@ -4032,7 +4492,7 @@ impl Daemon {
             attention: prev.as_ref().map(|a| a.attention).unwrap_or(false),
             // Only ids that are safe to type back as a resume line (layout::safe_session) are
             // kept; anything else is as if none was sent.
-            session: p.get("session").and_then(Value::as_str).filter(|s| crate::layout::safe_session(s)).map(String::from).or(prev.and_then(|a| a.session)),
+            session,
             pid,
             in_pane_group: owner == Some(Owner::Pane),
             guess: false,
@@ -4054,10 +4514,90 @@ impl Daemon {
             needs_user_fixed,
             choices,
             turn_git_token,
+            consecutive_tool_failures,
+            stalled: false,
+            stalled_alerted: false,
+            last_turn_id,
             ..Agent::blank("", "", "hook")
         };
         self.set_agent(&mut pp, Some(a));
-        Ok(json!({}))
+
+        // Finalize turn record on `done` or `error` (non-pane-bound hooked agents).
+        if !pane_bound && matches!(state, "done" | "error") {
+            let (tier, summary, session_now, prompt_now, turn_started_now) = pp
+                .agent
+                .as_ref()
+                .map(|a| (a.tier, a.summary(), a.session.clone(), a.prompt.clone(), a.turn_started))
+                .unwrap_or((AlertTier::Passive, None, None, None, turn_started));
+            let active = pp.turns.active.take();
+            let duplicate_turn_id = if active.is_none() {
+                turn_started_now.and_then(|ts| {
+                    pp.turns
+                        .last_finalized()
+                        .filter(|last| (last.started_at - ts).abs() < 1e-3 && last.state == state)
+                        .map(|last| last.turn_id)
+                })
+            } else {
+                None
+            };
+            if let Some(dup_id) = duplicate_turn_id {
+                if let Some((updated, plan)) = pp.turns.update_turn(dup_id, |t| {
+                    t.ended_at = Some(now);
+                    t.tier = tier;
+                    if summary.is_some() {
+                        t.summary = summary.clone();
+                    }
+                    if full_reply.is_some() {
+                        t.full_reply = full_reply.clone();
+                    }
+                }) {
+                    if let Some(a_mut) = pp.agent.as_mut() {
+                        a_mut.last_turn_id = Some(updated.turn_id);
+                    }
+                    self.turns.persist(pane, plan);
+                    self.broadcast("agent.turn", json!({"pane": pane, "turn": updated.lightweight_json()}));
+                }
+            } else {
+                let (turn_id, started_at, tools, baseline) = match active {
+                    Some(mut act) => {
+                        if let Some(pt) = act.pending_tool.take() {
+                            act.tools.push(crate::turns::TurnTool {
+                                name: pt.name,
+                                input: pt.input,
+                                ok: state != "error",
+                                ms: Some(pt.started.elapsed().as_millis() as u64),
+                            });
+                        }
+                        (act.turn_id, act.started_at, act.tools, act.git_baseline)
+                    }
+                    None => (pp.turns.alloc_id(), turn_started_now.unwrap_or(now), Vec::new(), None),
+                };
+                let turn = crate::turns::Turn {
+                    turn_id,
+                    session: session_now,
+                    prompt: prompt_now,
+                    started_at,
+                    ended_at: Some(now),
+                    state: state.into(),
+                    tier,
+                    summary,
+                    full_reply,
+                    tools,
+                    diff_delta: None,
+                };
+                let (finalized, plan) = pp.turns.push_finalized(turn);
+                if let Some(a_mut) = pp.agent.as_mut() {
+                    a_mut.last_turn_id = Some(finalized.turn_id);
+                }
+                if let (Some(baseline), Some(loc)) = (baseline, self.turn_git_loc(&pp)) {
+                    turn_work = Some(TurnGitWork::FinalizeDelta { pane, turn_id: finalized.turn_id, loc, baseline });
+                } else {
+                    self.turns.persist(pane, plan);
+                    self.broadcast("agent.turn", json!({"pane": pane, "turn": finalized.lightweight_json()}));
+                }
+            }
+        }
+        Ok((json!({}), turn_work))
     }
 
     fn tick(self: &Arc<Self>, snapshot_check: bool) {
@@ -4067,6 +4607,9 @@ impl Daemon {
             let events = p.vt.flush_expired_sync();
             if !events.is_empty() {
                 self.on_vt_events(&mut p, events);
+            }
+            if self.live.load(Ordering::Relaxed) {
+                self.check_stall(&mut p);
             }
             if snapshot_check && self.live.load(Ordering::Relaxed) {
                 self.detect_agent(&mut p);
@@ -4280,8 +4823,8 @@ impl Daemon {
         loc.ok_or_else(|| err("not_a_repo", format!("pane {pane} is not in a git repository")))
     }
 
-    /// `git.changes` and `git.diff`: run off the read loop (the caller spawns this), behind the
-    /// same two slots as the summaries, within GIT_REQUEST in all.
+    /// `git.changes`, `git.diff`, and `git.commits`: run off the read loop (the caller spawns
+    /// this), behind the same two slots as the summaries, within GIT_REQUEST in all.
     async fn git_request(&self, method: &str, p: &Value) -> RpcResult {
         use crate::{changes, git};
         let loc = self.pane_git_loc(p)?;
@@ -4299,7 +4842,11 @@ impl Daemon {
             }
         };
         // Everything about the request is checked before git runs.
-        let limit = number("limit", changes::DEFAULT_LIMIT as u64)?;
+        let default_limit = if method == "git.commits" { changes::DEFAULT_COMMITS_LIMIT as u64 } else { changes::DEFAULT_LIMIT as u64 };
+        let limit = number("limit", default_limit)?;
+        if method == "git.commits" && limit == 0 {
+            return Err(err("bad_request", "limit must be at least 1"));
+        }
         let diff = match method {
             "git.diff" => Some((text("path", true)?.unwrap_or_default(), text("group", true)?.unwrap_or_default(), text("old_path", false)?, number("context", changes::DEFAULT_CONTEXT)?)),
             _ => None,
@@ -4318,9 +4865,20 @@ impl Daemon {
             };
             let base = git::base_ref(&loc.commondir, branch.as_deref()).map(|(name, sha)| changes::Base { name, sha });
             let repo = crate::gitrun::Repo::open(&loc.root).await.map_err(|e| changes::error(&e))?;
-            match &diff {
-                Some((path, group, old_path, context)) => changes::diff(&repo, head.as_deref(), base.as_ref(), group, path, old_path.as_deref(), *context).await,
-                None => {
+            match method {
+                "git.diff" => {
+                    let (path, group, old_path, context) = diff.as_ref().unwrap();
+                    changes::diff(&repo, head.as_deref(), base.as_ref(), group, path, old_path.as_deref(), *context).await
+                }
+                "git.commits" => {
+                    let mut v = changes::commits(&repo, head.as_deref(), base.as_ref(), usize::try_from(limit).unwrap_or(usize::MAX)).await?;
+                    let info = git::info(&loc, &head_text);
+                    v["root"] = json!(info.root);
+                    v["branch"] = json!(info.branch);
+                    v["head"] = json!(info.head);
+                    Ok(v)
+                }
+                _ => {
                     let mut v = changes::list(&repo, head.as_deref(), base.as_ref(), usize::try_from(limit).unwrap_or(usize::MAX)).await?;
                     let info = git::info(&loc, &head_text);
                     v["root"] = json!(info.root);
@@ -4336,13 +4894,64 @@ impl Daemon {
             Err(_) => Err(("timeout", "git took too long".to_string())),
         };
         let v = result.map_err(|(code, message)| err(code, clotho_vt::printable(&message, 500)))?;
-        if diff.is_none() {
+        if method == "git.changes" {
             // The list was just read: the panes' summary follows it without a run of its own.
             if let Some(e) = self.git.lock().unwrap().changes.get_mut(&loc.gitdir) {
                 e.value = Some(summary_of(&v));
             }
         }
         Ok(v)
+    }
+
+    /// `worktree.list` and `worktree.remove` (feature `git.v2`): run off the read loop, strictly
+    /// through hardened `gitrun.rs`.
+    async fn worktree_request(&self, client: &Client, method: &str, p: &Value) -> RpcResult {
+        let loc = self.pane_git_loc(p)?;
+        match method {
+            "worktree.list" => {
+                let items = crate::worktree::list(&loc.root).await.map_err(|(code, msg)| err(code, msg))?;
+                let worktrees: Vec<Value> = items
+                    .into_iter()
+                    .map(|w| {
+                        let short_head = w.head.as_deref().map(|h| h[..h.len().min(7)].to_string());
+                        json!({
+                            "path": w.path.to_string_lossy(),
+                            "head": short_head,
+                            "branch": w.branch,
+                            "detached": w.detached,
+                            "bare": w.bare,
+                            "locked": w.locked,
+                            "prunable": w.prunable,
+                            "is_main": w.is_main,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"worktrees": worktrees}))
+            }
+            "worktree.remove" => {
+                let path = p
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| err("bad_request", "missing path"))?;
+                let force = match p.get("force") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or_else(|| err("bad_request", "force must be true or false"))?,
+                };
+                let removed = crate::worktree::remove(&loc.root, Path::new(path), force).await.map_err(|(code, msg)| {
+                    log(format_args!("{} could not remove worktree {}: {code}", client.label(), clotho_vt::printable(path, 200)));
+                    err(code, msg)
+                })?;
+                let removed_path = removed.path.to_string_lossy().into_owned();
+                log(format_args!(
+                    "{} removed worktree {} (force={force})",
+                    client.label(),
+                    clotho_vt::printable(&removed_path, 300)
+                ));
+                Ok(json!({"removed": true, "path": removed_path, "branch": removed.branch}))
+            }
+            _ => Err(err("unknown_method", format!("unknown method `{method}`"))),
+        }
     }
 
     /// `tab.create` and `workspace.create` with `worktree`: make the worktree beside the repo
@@ -4569,7 +5178,7 @@ impl Daemon {
                             }
                             Err(e) => Err(e),
                         }
-                    } else if matches!(method.as_str(), "git.changes" | "git.diff")
+                    } else if matches!(method.as_str(), "git.changes" | "git.diff" | "git.commits" | "worktree.list" | "worktree.remove")
                         || (matches!(method.as_str(), "tab.create" | "workspace.create") && params.get("worktree").is_some_and(|w| !w.is_null()))
                     {
                         // These run git, which can take seconds (a worktree's checkout, longer):
@@ -4577,7 +5186,8 @@ impl Daemon {
                         let (d, c, req_id) = (self.clone(), client.clone(), req_id.clone());
                         tokio::spawn(async move {
                             let result = match method.as_str() {
-                                "git.changes" | "git.diff" => d.git_request(&method, &params).await,
+                                "git.changes" | "git.diff" | "git.commits" => d.git_request(&method, &params).await,
+                                "worktree.list" | "worktree.remove" => d.worktree_request(&c, &method, &params).await,
                                 _ => d.create_in_worktree(&c, &method, &params).await,
                             };
                             c.json(match result {
@@ -4686,7 +5296,7 @@ impl Daemon {
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -4732,7 +5342,7 @@ impl Daemon {
             }
             m if m.starts_with("fs.") => crate::fs::request(&self.fs_ctx(), client, m, p).await.map_err(|e| err(e.code, e.message)),
             m if m.starts_with("push.") => self.push.request(m, p).await.map_err(|e| err(e.code, e.message)),
-            "agent.report" => self.agent_report(p),
+            "agent.report" => self.agent_report_async(p).await,
             "agent.decide" => {
                 let r = self.agent_decide(p);
                 let what = format!("pane {} request {} {}", p["pane"], p["request"], p["decision"]);
@@ -4748,6 +5358,8 @@ impl Daemon {
                 let mut pp = pp.lock().unwrap();
                 if let Some(mut a) = pp.agent.clone() {
                     a.attention = false;
+                    a.stalled = false;
+                    a.consecutive_tool_failures = 0;
                     // Seen while it settled: nothing rises later, and the log says why.
                     if a.settling {
                         self.push.dropped(pane, &a.kind, &a.state, a.needs_user, "acknowledged");
@@ -4767,6 +5379,10 @@ impl Daemon {
                     if seen && !stays {
                         self.set_agent(&mut pp, None);
                     }
+                    drop(pp);
+                    // Persist immediately (like `agent.mute`) so a restart/crash right after
+                    // `agent.ack` never resurrects an already-acknowledged alert.
+                    self.persist();
                 }
                 Ok(json!({}))
             }
@@ -5083,6 +5699,122 @@ impl Daemon {
                 let entries: Vec<&Value> = picked[picked.len().saturating_sub(limit)..].to_vec();
                 Ok(json!({"pane": pane, "entries": entries, "max": HISTORY_MAX}))
             }
+            "agent.turns" => {
+                let pane = param_u64(p, "pane")?;
+                let limit = match p.get("limit") {
+                    None | Some(Value::Null) => crate::turns::MAX_TURNS_PER_PANE,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| err("bad_request", "limit must be a positive integer"))?
+                        .min(crate::turns::MAX_TURNS_PER_PANE as u64) as usize,
+                };
+                let since_turn = match p.get("since_turn") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| err("bad_request", "since_turn must be a non-negative integer"))?),
+                };
+                let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+                let pp = pp.lock().unwrap();
+                let turns = pp.turns.query(since_turn, limit);
+                let active = pp.turns.active.as_ref().map(|act| {
+                    let (tier, summary) = pp.agent.as_ref().map(|a| (a.tier, a.summary())).unwrap_or((AlertTier::Passive, None));
+                    act.snapshot_turn(tier, summary)
+                });
+                Ok(json!({"pane": pane, "turns": turns, "max": crate::turns::MAX_TURNS_PER_PANE, "active": active}))
+            }
+            "pane.commands" => {
+                let pane = param_u64(p, "pane")?;
+                let limit = match p.get("limit") {
+                    None | Some(Value::Null) => 50usize,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| err("bad_request", "limit must be a positive integer"))?
+                        .min(COMMAND_MARKS_MAX as u64) as usize,
+                };
+                let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+                let pp = pp.lock().unwrap();
+                let skip = pp.commands.len().saturating_sub(limit);
+                let commands: Vec<&CommandMark> = pp.commands.iter().skip(skip).collect();
+                Ok(json!({"pane": pane, "commands": commands, "max": COMMAND_MARKS_MAX}))
+            }
+            "pane.command_output" => {
+                let pane = param_u64(p, "pane")?;
+                let index = match p.get("index") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| err("bad_request", "index must be a non-negative integer"))?),
+                };
+                let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+                let pp = pp.lock().unwrap();
+                let mark = match index {
+                    Some(idx) => pp.commands.iter().find(|c| c.index == idx),
+                    None => pp.commands.back(),
+                }
+                .cloned()
+                .ok_or_else(|| err("not_found", "no command mark found"))?;
+                let (output, truncated, evicted) = match pp.vt.extract_lines(mark.row_start, mark.row_end, COMMAND_OUTPUT_MAX) {
+                    Some((text, trunc)) => (text, trunc, false),
+                    None => (String::new(), true, true),
+                };
+                Ok(json!({
+                    "pane": pane,
+                    "index": mark.index,
+                    "command": mark.command,
+                    "exit_code": mark.exit_code,
+                    "output": output,
+                    "truncated": truncated,
+                    "evicted": evicted,
+                }))
+            }
+            "pane.search_all" => {
+                let query = p["query"].as_str().ok_or_else(|| err("bad_request", "missing query"))?;
+                let regex = p["regex"].as_bool().unwrap_or(false);
+                let case_sensitive = p["case_sensitive"].as_bool().unwrap_or(false);
+                let limit = p["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize;
+                // Validate query/regex up front even when no panes exist.
+                Vt::new(2, 1)
+                    .search(query, regex, case_sensitive, None, 1, Duration::from_millis(50))
+                    .map_err(|e| err("bad_request", e))?;
+                let mut panes: Vec<(u64, Arc<Mutex<Pane>>)> = self
+                    .panes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, p)| (*id, p.clone()))
+                    .collect();
+                panes.sort_by_key(|(id, _)| *id);
+                let pos = |q: clotho_vt::Pos| json!({"line": q.line, "col": q.col});
+                let budget = search_all_budget();
+                let deadline = Instant::now() + budget;
+                let mut matches: Vec<Value> = Vec::new();
+                let mut truncated = false;
+                for (id, pane_arc) in panes {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || matches.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let remaining = limit - matches.len();
+                    let pp = pane_arc.lock().unwrap();
+                    let r = pp
+                        .vt
+                        .search(query, regex, case_sensitive, None, remaining, left)
+                        .map_err(|e| err("bad_request", e))?;
+                    for m in r.matches {
+                        matches.push(json!({
+                            "pane": id,
+                            "start": pos(m.start),
+                            "end": pos(m.end),
+                            "text": m.text,
+                            "line_text": m.line_text,
+                        }));
+                    }
+                    if r.next.is_some() {
+                        truncated = true;
+                    }
+                }
+                Ok(json!({"matches": matches, "truncated": truncated}))
+            }
             "pane.search" => {
                 let pane = param_u64(p, "pane")?;
                 let query = p["query"].as_str().ok_or_else(|| err("bad_request", "missing query"))?;
@@ -5350,12 +6082,14 @@ impl Daemon {
             // Read-only: whether rewrites work (`settings.set` rejects it).
             "notification_rewrite_health": self.summary.health_json(),
             "min_turn_secs": self.min_turn_secs.load(Ordering::Relaxed),
+            "stall_timeout_secs": self.stall_timeout_secs.load(Ordering::Relaxed),
             "notify_mode": mn.mode.unwrap_or(NotifyMode::Smart),
             "watch_once": mn.watch_once,
             "snooze_until": mn.snooze_until,
             "limits": {
                 "scrollback_lines": {"min": 0, "max": crate::config::MAX_SCROLLBACK, "default": crate::config::DEFAULT_SCROLLBACK},
                 "min_turn_secs": {"min": 0, "max": crate::config::MAX_MIN_TURN_SECS, "default": crate::config::DEFAULT_MIN_TURN_SECS},
+                "stall_timeout_secs": {"min": 0, "max": crate::config::MAX_STALL_TIMEOUT_SECS, "default": crate::config::DEFAULT_STALL_TIMEOUT_SECS},
             },
             "config": crate::config::path().map(|p| p.to_string_lossy().into_owned()),
         })
@@ -5366,7 +6100,7 @@ impl Daemon {
     /// created from here on; panes spawned with their own `scrollback_lines` keep it.
     fn set_settings(&self, p: &Value) -> RpcResult {
         let Some(obj) = p.as_object() else { return Err(err("bad_request", "params must be an object")) };
-        if let Some(k) = obj.keys().find(|k| !["scrollback_lines", "notification_rewrite", "min_turn_secs"].contains(&k.as_str())) {
+        if let Some(k) = obj.keys().find(|k| !["scrollback_lines", "notification_rewrite", "min_turn_secs", "stall_timeout_secs"].contains(&k.as_str())) {
             return Err(err("bad_request", format!("unknown setting `{k}`")));
         }
         let rewrite = match obj.get("notification_rewrite") {
@@ -5390,6 +6124,15 @@ impl Daemon {
                     .ok_or_else(|| err("bad_request", format!("min_turn_secs must be an integer 0..={max_turn}")))?,
             ),
         };
+        let max_stall = crate::config::MAX_STALL_TIMEOUT_SECS;
+        let stall_secs = match obj.get("stall_timeout_secs") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| *n <= max_stall)
+                    .ok_or_else(|| err("bad_request", format!("stall_timeout_secs must be an integer 0..={max_stall}")))?,
+            ),
+        };
         if let Some(on) = rewrite {
             crate::config::set_notification_rewrite(on).map_err(|e| err("config_failed", e))?;
             self.summary.set_enabled(on);
@@ -5398,6 +6141,11 @@ impl Daemon {
             crate::config::set_min_turn_secs(secs).map_err(|e| err("config_failed", e))?;
             self.min_turn_secs.store(secs, Ordering::Relaxed);
             self.min_turn_ms.store(secs.saturating_mul(1000), Ordering::Relaxed);
+        }
+        if let Some(secs) = stall_secs {
+            crate::config::set_stall_timeout_secs(secs).map_err(|e| err("config_failed", e))?;
+            self.stall_timeout_secs.store(secs, Ordering::Relaxed);
+            self.stall_timeout_ms.store(secs.saturating_mul(1000), Ordering::Relaxed);
         }
         let mut changed = Vec::new();
         if let Some(n) = lines {
@@ -5525,6 +6273,7 @@ impl Daemon {
                     r
                 };
                 self.push.pane_closing(pane);
+                self.turns.remove_pane(pane);
                 if let Some((aid, quiet)) = resolved {
                     self.broadcast("agent.resolved", json!({"pane": pane, "attention_id": aid}));
                     if !quiet {

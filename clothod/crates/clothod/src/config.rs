@@ -22,6 +22,10 @@ pub const MAX_SCROLLBACK: usize = 50_000;
 /// rather than `passive` (feature `alerts.v2`).
 pub const DEFAULT_MIN_TURN_SECS: u64 = 30;
 pub const MAX_MIN_TURN_SECS: u64 = 3600;
+/// Seconds a hooked agent may stay `running` with no tool event and no PTY output before raising
+/// a stalled `action` alert (`0` disables; feature `agent.rich`).
+pub const DEFAULT_STALL_TIMEOUT_SECS: u64 = 600;
+pub const MAX_STALL_TIMEOUT_SECS: u64 = 86_400;
 
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CLOTHOD_CONFIG").filter(|p| !p.is_empty()) {
@@ -111,6 +115,33 @@ pub fn set_min_turn_secs(n: u64) -> Result<PathBuf, String> {
         return Err(format!("min_turn_secs must be 0..={MAX_MIN_TURN_SECS}"));
     }
     set_value("min_turn_secs", toml_edit::value(n as i64))
+}
+
+/// `stall_timeout_secs` (default 600; 0 disables): seconds a hooked agent may stay `running`
+/// with neither tool events nor PTY output before raising a stalled `action` alert.
+pub fn stall_timeout_secs() -> u64 {
+    let Some(path) = path() else { return DEFAULT_STALL_TIMEOUT_SECS };
+    let Ok(text) = std::fs::read_to_string(&path) else { return DEFAULT_STALL_TIMEOUT_SECS };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return DEFAULT_STALL_TIMEOUT_SECS };
+    match doc.get("stall_timeout_secs").map(|v| v.as_integer()) {
+        None => DEFAULT_STALL_TIMEOUT_SECS,
+        Some(Some(n)) if (0..=MAX_STALL_TIMEOUT_SECS as i64).contains(&n) => n as u64,
+        Some(Some(n)) if n > MAX_STALL_TIMEOUT_SECS as i64 => {
+            eprintln!("clothod: {}: stall_timeout_secs {n} is over the limit; using {MAX_STALL_TIMEOUT_SECS}", path.display());
+            MAX_STALL_TIMEOUT_SECS
+        }
+        Some(_) => {
+            eprintln!("clothod: {}: stall_timeout_secs must be an integer 0..={MAX_STALL_TIMEOUT_SECS}; using {DEFAULT_STALL_TIMEOUT_SECS}", path.display());
+            DEFAULT_STALL_TIMEOUT_SECS
+        }
+    }
+}
+
+pub fn set_stall_timeout_secs(n: u64) -> Result<PathBuf, String> {
+    if n > MAX_STALL_TIMEOUT_SECS {
+        return Err(format!("stall_timeout_secs must be 0..={MAX_STALL_TIMEOUT_SECS}"));
+    }
+    set_value("stall_timeout_secs", toml_edit::value(n as i64))
 }
 
 /// Machine-level `notify_mode` (default `Smart`).

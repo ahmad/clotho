@@ -204,6 +204,7 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
             let reply = v["last-assistant-message"].as_str();
             message = reply.map(|m| one_line(m, RESULT_MAX));
             extra.extend(reply.and_then(reply_tail).map(|t| ("tail", t)));
+            extra.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
             // The user's messages in this turn, oldest first: the last one is what they asked.
             let asked = v["input-messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str).map(user_prompt);
             extra.extend(asked.map(|q| ("prompt", q)));
@@ -331,7 +332,7 @@ fn claude_hook_state(v: &Value) -> Option<&'static str> {
         // must not clear a raised attention for the next reminder to raise it again.
         "SessionStart" if v["source"] == "compact" => return None,
         "SessionStart" => "starting",
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => "running",
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => "running",
         // Only a prompt the user must answer waits: permission and elicitation dialogs (and
         // types newer than this build, to be safe). `idle_prompt` repeats, a minute later, a turn
         // end the user was already told about; `auth_success` needs nothing.
@@ -518,11 +519,38 @@ fn claude_hook_context(v: &Value) -> (Option<String>, Vec<(&'static str, String)
     match v["hook_event_name"].as_str().unwrap_or("") {
         "UserPromptSubmit" => (None, vec![("prompt", v["prompt"].as_str().map(user_prompt).unwrap_or_default()), ("retire", "all".into())]),
         // The call ran: the user allowed it (here or in the terminal), so its request is done.
-        "PostToolUse" => (None, v["tool_name"].as_str().map(|t| vec![("retire", tool_key(t, &v["tool_input"]))]).unwrap_or_default()),
+        "PostToolUse" => {
+            let mut e = Vec::new();
+            if let Some(name) = v["tool_name"].as_str() {
+                e.push(("retire", tool_key(name, &v["tool_input"])));
+                e.push(("tool", name.chars().take(64).collect()));
+                e.extend(tool_input(name, &v["tool_input"]).map(|i| ("tool_input", i)));
+            }
+            e.push(("tool_event", "post".into()));
+            (None, e)
+        }
+        "PostToolUseFailure" => {
+            let mut e = Vec::new();
+            if let Some(name) = v["tool_name"].as_str() {
+                e.push(("retire", tool_key(name, &v["tool_input"])));
+                e.push(("tool", name.chars().take(64).collect()));
+                e.extend(tool_input(name, &v["tool_input"]).map(|i| ("tool_input", i)));
+            }
+            let err_text = v["error"]
+                .as_str()
+                .or_else(|| v["message"].as_str())
+                .or_else(|| v["tool_response"].as_str())
+                .map(|m| one_line(m, RESULT_MAX))
+                .filter(|m| !m.is_empty());
+            e.extend(err_text.map(|m| ("tool_error", m)));
+            e.push(("tool_event", "fail".into()));
+            (None, e)
+        }
         "PreToolUse" => {
             let Some(name) = v["tool_name"].as_str() else { return (None, vec![]) };
             let mut e = vec![("tool", name.chars().take(64).collect())];
             e.extend(tool_input(name, &v["tool_input"]).map(|i| ("tool_input", i)));
+            e.push(("tool_event", "pre".into()));
             (None, e)
         }
         // Only a permission prompt is about the tool in use: any other wait (a question)
@@ -532,6 +560,7 @@ fn claude_hook_context(v: &Value) -> (Option<String>, Vec<(&'static str, String)
             let reply = v["last_assistant_message"].as_str();
             let mut e = vec![("retire", "all".into())];
             e.extend(reply.and_then(reply_tail).map(|t| ("tail", t)));
+            e.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
             (reply.map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), e)
         }
         _ => (None, vec![]),
@@ -562,14 +591,24 @@ fn gemini_hook(v: &Value) -> Option<(&'static str, Option<String>, Vec<(&'static
             if let Some(name) = v["tool_name"].as_str() {
                 e.push(("tool", name.chars().take(64).collect()));
                 e.extend(tool_input(name, &v["tool_input"]).map(|i| ("tool_input", i)));
+                e.push(("tool_event", "pre".into()));
             }
             ("running", None, e)
         }
         // The tool ran: a wait for its permission is over.
-        "AfterTool" => ("running", None, vec![]),
+        "AfterTool" => {
+            let mut e = Vec::new();
+            if let Some(name) = v["tool_name"].as_str() {
+                e.push(("tool", name.chars().take(64).collect()));
+                e.extend(tool_input(name, &v["tool_input"]).map(|i| ("tool_input", i)));
+            }
+            e.push(("tool_event", "post".into()));
+            ("running", None, e)
+        }
         "AfterAgent" => {
             let reply = v["prompt_response"].as_str();
-            let e = reply.and_then(reply_tail).map(|t| ("tail", t)).into_iter().collect();
+            let mut e: Vec<(&'static str, String)> = reply.and_then(reply_tail).map(|t| ("tail", t)).into_iter().collect();
+            e.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
             ("done", reply.map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), e)
         }
         "Notification" => ("waiting", v["message"].as_str().map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), vec![]),
@@ -707,11 +746,12 @@ fn codex_config() -> Result<PathBuf> {
 }
 
 /// Claude Code events and their matcher (tool events need one).
-const CLAUDE_EVENTS: [(&str, Option<&str>); 8] = [
+const CLAUDE_EVENTS: [(&str, Option<&str>); 9] = [
     ("SessionStart", None),
     ("UserPromptSubmit", None),
     ("PreToolUse", Some("*")),
     ("PostToolUse", Some("*")),
+    ("PostToolUseFailure", Some("*")),
     ("PermissionRequest", Some("*")),
     ("Notification", None),
     ("Stop", None),
@@ -1409,9 +1449,28 @@ mod tests {
         // A call that ran retires its permission request (same name and input as the request);
         // the turn's end retires them all.
         let post = ctx(r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"npm test"}}"#).1;
-        assert_eq!(post, vec![("retire", tool_key("Bash", &json!({"command": "npm test"})))]);
+        assert_eq!(
+            post,
+            vec![
+                ("retire", tool_key("Bash", &json!({"command": "npm test"}))),
+                ("tool", "Bash".to_string()),
+                ("tool_input", "npm test".to_string()),
+                ("tool_event", "post".to_string()),
+            ]
+        );
+        let fail = ctx(r#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"false"},"error":"exit 1"}"#).1;
+        assert_eq!(
+            fail,
+            vec![
+                ("retire", tool_key("Bash", &json!({"command": "false"}))),
+                ("tool", "Bash".to_string()),
+                ("tool_input", "false".to_string()),
+                ("tool_error", "exit 1".to_string()),
+                ("tool_event", "fail".to_string()),
+            ]
+        );
         assert_ne!(tool_key("Bash", &json!({"command": "npm test"})), tool_key("Bash", &json!({"command": "npm test "})));
-        assert_eq!(ctx(r#"{"hook_event_name":"Stop","last_assistant_message":"ok"}"#).1, vec![("retire", "all".to_string())]);
+        assert_eq!(ctx(r#"{"hook_event_name":"Stop","last_assistant_message":"ok"}"#).1, vec![("retire", "all".to_string()), ("full_reply", "ok".to_string())]);
         assert_eq!(user_prompt(&"é".repeat(500)).chars().count(), PROMPT_MAX);
         for injected in ["Another Claude session sent a message:\n<cross-session-message from=\"x\">hi</cross-session-message>", "<task-notification>\n<task-id>b1</task-id>", "<command-name>/compact</command-name>"] {
             assert_eq!(user_prompt(injected), "", "{injected}");
@@ -1423,7 +1482,10 @@ mod tests {
         assert_eq!(tool("Edit", r#"{"file_path":"/a/b.rs","old_string":"x"}"#).as_deref(), Some("/a/b.rs"));
         assert_eq!(tool("mcp__ember__send", r#"{"text":"hello"}"#).as_deref(), Some("hello"));
         assert_eq!(tool("Bash", "{}"), None);
-        assert_eq!(ctx(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm test"}}"#).1, vec![("tool", "Bash".to_string()), ("tool_input", "npm test".to_string())]);
+        assert_eq!(
+            ctx(r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm test"}}"#).1,
+            vec![("tool", "Bash".to_string()), ("tool_input", "npm test".to_string()), ("tool_event", "pre".to_string())]
+        );
         // The reply a turn ended with, on one line, at most RESULT_MAX chars.
         let (m, _) = ctx(r#"{"hook_event_name":"Stop","last_assistant_message":"Done.\n\n- one\n- two"}"#);
         assert_eq!(m.as_deref(), Some("Done. - one - two"));
@@ -1469,6 +1531,7 @@ mod tests {
         assert_eq!(state(&ev(r#""hook_event_name":"SessionStart","source":"clear""#)), Some("starting"));
         assert_eq!(state(&ev(r#""hook_event_name":"UserPromptSubmit","prompt_id":"2816","permission_mode":"auto","prompt":"Reply with just: ok""#)), Some("running"));
         assert_eq!(state(&ev(r#""hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"touch x"}"#)), Some("running"));
+        assert_eq!(state(&ev(r#""hook_event_name":"PostToolUseFailure","tool_name":"Bash","error":"failed""#)), Some("running"));
         assert_eq!(state(&ev(r#""hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"ok","background_tasks":[]"#)), Some("done"));
         assert_eq!(state(&ev(r#""hook_event_name":"SessionEnd","reason":"prompt_input_exit""#)), Some("clear"));
         // Needs the user: a permission or elicitation prompt, and a type this build doesn't know.
@@ -1604,10 +1667,16 @@ mod tests {
         assert_eq!(hook(&ev(r#""hook_event_name":"BeforeAgent","prompt":"\n fix the build\nand test""#)), Some(("running", None, vec![("prompt", "fix the build".to_string())])));
         assert_eq!(
             hook(&ev(r#""hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"description":"Run","command":"npm  test"}"#)),
-            Some(("running", None, vec![("tool", "run_shell_command".to_string()), ("tool_input", "npm test".to_string())]))
+            Some(("running", None, vec![("tool", "run_shell_command".to_string()), ("tool_input", "npm test".to_string()), ("tool_event", "pre".to_string())]))
         );
-        assert_eq!(hook(&ev(r#""hook_event_name":"AfterTool","tool_name":"read_file","tool_input":{},"tool_response":{}"#)), Some(("running", None, vec![])));
-        assert_eq!(hook(&ev(r#""hook_event_name":"AfterAgent","prompt":"hi","prompt_response":"Done.\n\n- one","stop_hook_active":false"#)), Some(("done", Some("Done. - one".to_string()), vec![])));
+        assert_eq!(
+            hook(&ev(r#""hook_event_name":"AfterTool","tool_name":"read_file","tool_input":{},"tool_response":{}"#)),
+            Some(("running", None, vec![("tool", "read_file".to_string()), ("tool_event", "post".to_string())]))
+        );
+        assert_eq!(
+            hook(&ev(r#""hook_event_name":"AfterAgent","prompt":"hi","prompt_response":"Done.\n\n- one","stop_hook_active":false"#)),
+            Some(("done", Some("Done. - one".to_string()), vec![("full_reply", "Done.\n\n- one".to_string())]))
+        );
         let long = hook(&ev(&format!(r#""hook_event_name":"AfterAgent","prompt_response":"{}Push it?""#, "word ".repeat(200)))).unwrap();
         assert_eq!(long.1.unwrap().chars().count(), RESULT_MAX);
         assert!(long.2[0].0 == "tail" && long.2[0].1.ends_with("Push it?"));

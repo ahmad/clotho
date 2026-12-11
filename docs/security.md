@@ -251,21 +251,35 @@ agent just built. What that text can and can't do:
   text (see For client authors): no link is made from it, and nothing in it is a button or an
   action. OSC 99's action, button and icon keys are ignored.
 - **It is never sent to the model.** The rewrite that turns an agent's reply into a
-  notification (docs/protocol.md, "Notification text") is skipped wherever the text came from
-  the pane's output: for source `osc`, and for a detected agent (an unhooked `claude`,
-  `gemini`, …) that took a notification or kept one from the `osc` agent it replaced. The
+  notification (docs/protocol.md, "Notification text") — whether through `claude`, fallback `codex`
+  or `gemini` CLI adapters — is skipped wherever the text came from the pane's output: for source
+  `osc` (including OSC 133 long-command alerts), and for a detected agent (an unhooked `claude`,
+  `gemini`, …) that took a notification or kept one from the `osc` agent it replaced. Fallback CLI
+  adapters run inside the same private `0o700` empty scratch directory with stripped environment,
+  read-only non-interactive flags, output/time caps, and are never invoked under `--ephemeral`. The
   agent remembers where its message came from, not only its source, so a file or tool output
-  with an OSC 9 in it, shown in a detected agent's pane, alerts with that text and runs
-  nothing. Text any program can print never becomes a prompt for the user's Claude login, so
+  with an OSC 9 or OSC 133 sequence in it, shown in a detected agent's pane, alerts with that text
+  and runs nothing. Text any program can print never becomes a prompt for the user's AI logins, so
   it can't be used for prompt injection or to spend the user's quota
   (`a_detected_agents_notification_never_reaches_the_model` runs a fake summarizer and counts
   zero runs). What the model can be sent is an agent's `kind`, `state`, `message`, `prompt`,
   `tool`, `tool_input` and `tail`. From pane output only `message` can come (a notification's
-  text, an OSC 7501 `msg`), and that is what the flag covers; an OSC 7501 `app` becomes the
+  text, an OSC 7501 `msg`, or an OSC 133 command summary), and that is what the flag covers; an OSC 7501 `app` becomes the
   `kind` of an `osc` agent only, which is never sent; `title` (OSC 0/2 and OSC 7501's), `cwd`
   and `progress` are not part of it; a BEL carries no text; `prompt`, `tool`, `tool_input` and
   `tail` come only from `agent.report` (a process in the pane running `clothod report`, which
   is code the user ran, not output).
+- **OSC 133 shell marks (`pane.commands`):** parsed through `OscGuard` (4,096 B cap), replay-gated
+  so restarts/reconnects never alert, bounded to 500 marks per pane, and `pane.command_output`
+  extracts control-stripped plain text capped at 64 KiB. Long-command auto-alerts only fire when no
+  hooked agent is active in the pane, are rate-limited through the same per-pane `OscLimit` bucket
+  (so a loop printing fake `133;C`/`133;D` markers cannot flood alerts), and are always marked
+  `source: "osc"` / `message_from_output: true` (never Markdown-parsed and never sent to any
+  summarizer).
+- **Structured turn timelines (`agent.turns`):** stored in private `0o700` `<state_dir>/turns/`
+  files (`0o600`), bounded to 50 turns, 16 KiB `full_reply`, and 256 KiB per pane, recorded only
+  for hooked agents (never `osc` or guessed `detected` output), deleted asynchronously on pane
+  exit/close, and orphan-pruned on recovery.
 - **It is rate-limited per pane:** three alerts, then one every 20 s; the same text again
   while the alert is up does nothing; other text changes the message at most 3 times in 30 s;
   OSC 7501 state flips at most 10 in 10 s; progress events one a second. A file full of
@@ -530,12 +544,18 @@ regular files only, non-blocking (a FIFO can't hang it), at most 1 MiB each.
   form (the pointer file).
 - **Partial clones** are refused, not completed: a comparison that needs an object the clone
   doesn't have fails (`partial_clone`), and nothing is fetched.
-- **Worktree creation is hardened the same way**, which changes what the user gets: LFS files
-  in the new worktree are pointer files until `git lfs pull`, and `post-checkout` (and every
+- **Worktree creation and removal are hardened the same way**, which changes what the user gets:
+  LFS files in a new worktree are pointer files until `git lfs pull`, and `post-checkout` (and every
   other hook) does not run, so a repository that relies on one to set up a checkout isn't set
-  up. This is the price of creating a worktree from a client's request without running the
-  repository's code. The daemon never deletes a worktree or a branch it didn't just create, and
-  what it just created it removes only through git.
+  up. This is the price of operating on worktrees from a client's request without running the
+  repository's code. `worktree.list` and `worktree.remove` run strictly through `gitrun` under the
+  worktree lock: `worktree.remove` verifies the target is a linked worktree listed by `git worktree
+  list --porcelain` (refusing non-worktree paths with `not_a_worktree` and the main/bare worktree
+  with `main_worktree`), refuses dirty (`worktree_dirty`), locked (`worktree_locked`), or unmerged
+  (`worktree_unmerged`) worktrees unless `force: true`, and removes worktrees exclusively through
+  `git worktree remove` (never `fs::remove_dir_all`). Likewise `git.commits` passes only validated
+  commit SHAs to `git log` through `gitrun` and sanitizes commit subjects and authors to printable
+  text.
 - **Reftable** repositories are refused (`git_unsupported`): the daemon reads HEAD and refs
   from files, and there are none to read. **SHA-256** repositories and **sparse checkouts**
   are not refused and not tested.

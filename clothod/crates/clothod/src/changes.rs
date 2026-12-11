@@ -23,6 +23,9 @@ pub const MAX_LIMIT: usize = 2000;
 /// The context lines `git.diff` gives when the request names none, and the most.
 pub const DEFAULT_CONTEXT: u64 = 3;
 pub const MAX_CONTEXT: u64 = 20;
+/// The commits `git.commits` returns when the request names no limit, and the most.
+pub const DEFAULT_COMMITS_LIMIT: usize = 20;
+pub const MAX_COMMITS_LIMIT: usize = 50;
 
 /// The total time one summary, list or diff may spend in git.
 const BUDGET: Duration = Duration::from_secs(6);
@@ -1037,6 +1040,197 @@ async fn patch_of(run: &Run<'_>, args: &[&OsStr]) -> Result<Option<Patch>, (&'st
     Ok(parse_patch(&run.whole(out).map_err(Fail::error)?, false))
 }
 
+/// Snapshot of a work tree at `turn_started`, for computing a turn's net `diff_delta` at `done`.
+#[derive(Debug, Clone, Default)]
+pub struct TurnSnapshot {
+    pub head: Option<String>,
+    pub token: Option<String>,
+    /// `shown(path) -> (added, removed, status, stamp)` where `stamp` is `(size, mtime, mtime_nsec)`.
+    pub files: HashMap<String, (u64, u64, &'static str, Option<(u64, i64, i64)>)>,
+}
+
+fn file_stamp(root: &Path, rel: &[u8]) -> Option<(u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(root.join(OsStr::from_bytes(rel))).ok()?;
+    Some((m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// Capture the work tree's uncommitted baseline (with a short budget so hooks stay fast).
+pub async fn turn_snapshot(repo: &Repo, head: Option<&str>, base: Option<&Base>) -> Option<TurnSnapshot> {
+    let opts = Opts { budget: Duration::from_millis(1500), status_cap: STATUS_CAP };
+    let run = Run::new(repo, opts);
+    let (entries, _counted, token) = uncommitted(&run, head, base).await.ok()?;
+    let root = repo.root().to_path_buf();
+    let files = tokio::task::spawn_blocking(move || {
+        entries
+            .into_iter()
+            .map(|e| {
+                let st = file_stamp(&root, &e.path);
+                (shown(&e.path), (e.added.unwrap_or(0), e.removed.unwrap_or(0), e.status, st))
+            })
+            .collect()
+    })
+    .await
+    .ok()?;
+    Some(TurnSnapshot { head: head.map(String::from), token: Some(token), files })
+}
+
+/// Compute net changed files & lines produced since `before` (including both newly committed
+/// changes if `HEAD` moved and uncommitted work-tree edits since `before`).
+pub async fn turn_diff_delta(
+    repo: &Repo,
+    before: &TurnSnapshot,
+    head: Option<&str>,
+    base: Option<&Base>,
+    max_paths: usize,
+) -> Option<crate::turns::TurnDiffDelta> {
+    let opts = Opts { budget: Duration::from_millis(2000), status_cap: STATUS_CAP };
+    let run = Run::new(repo, opts);
+    let after = turn_snapshot(repo, head, base).await?;
+    let mut added: u64 = 0;
+    let mut removed: u64 = 0;
+    let mut paths: HashSet<String> = HashSet::new();
+
+    // If HEAD moved during the turn, include commits between before.head and current head.
+    let head_moved = before.head.as_deref() != head;
+    if head_moved {
+        if let (Some(b_sha), Some(a_sha)) = (before.head.as_deref().filter(|s| is_sha(s)), head.filter(|s| is_sha(s))) {
+            let args = [&["diff-tree", "-r", "--raw", "--numstat", "-z", "-M"][..], &DIFF_FLAGS[..], &[b_sha, a_sha][..]].concat();
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            if let Ok(out) = run.ok(&args, TREE_CAP).await {
+                for e in parse_tree(&out) {
+                    added = added.saturating_add(e.added.unwrap_or(0));
+                    removed = removed.saturating_add(e.removed.unwrap_or(0));
+                    paths.insert(shown(&e.path));
+                }
+            }
+        }
+    }
+
+    for (path, (a, r, status, stamp)) in &after.files {
+        match before.files.get(path) {
+            None => {
+                added = added.saturating_add(*a);
+                removed = removed.saturating_add(*r);
+                paths.insert(path.clone());
+            }
+            Some((ba, br, bs, bstamp)) => {
+                if head_moved {
+                    // File stayed dirty after a commit: count only if modified since baseline.
+                    if stamp != bstamp || status != bs {
+                        added = added.saturating_add(*a);
+                        removed = removed.saturating_add(*r);
+                        paths.insert(path.clone());
+                    }
+                } else if (a, r, status, stamp) != (ba, br, bs, bstamp) {
+                    added = added.saturating_add(a.saturating_sub(*ba));
+                    removed = removed.saturating_add(r.saturating_sub(*br));
+                    paths.insert(path.clone());
+                }
+            }
+        }
+    }
+
+    if paths.is_empty() && added == 0 && removed == 0 {
+        return None;
+    }
+    let total_files = paths.len() as u64;
+    let mut sorted: Vec<String> = paths.into_iter().collect();
+    sorted.sort();
+    sorted.truncate(max_paths);
+    Some(crate::turns::TurnDiffDelta { files: total_files, added, removed, paths: sorted })
+}
+
+/// Parse `git log --format=%H%x1f%h%x1f%s%x1f%an%x1f%at%x1e` records.
+fn parse_commits(out: &[u8]) -> Vec<Value> {
+    let mut commits = Vec::new();
+    for rec in out.split(|b| *b == 0x1e) {
+        let rec = rec.strip_prefix(b"\n").unwrap_or(rec);
+        if rec.is_empty() {
+            continue;
+        }
+        let mut fields = rec.splitn(5, |b| *b == 0x1f);
+        let (Some(sha), Some(short_sha), Some(subject), Some(author), Some(authored_at)) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let sha_s = String::from_utf8_lossy(sha).trim().to_string();
+        if !is_sha(&sha_s) {
+            continue;
+        }
+        let short_s = clotho_vt::printable(String::from_utf8_lossy(short_sha).trim(), 16);
+        let subject_s = clotho_vt::printable(&String::from_utf8_lossy(subject), 200);
+        let author_s = clotho_vt::printable(&String::from_utf8_lossy(author), 100);
+        let ts = String::from_utf8_lossy(authored_at).trim().parse::<i64>().unwrap_or(0);
+        commits.push(json!({
+            "sha": sha_s,
+            "short_sha": short_s,
+            "subject": subject_s,
+            "author": author_s,
+            "authored_at": ts,
+        }));
+    }
+    commits
+}
+
+/// Read-only branch commit log for `git.commits` (feature `git.v2`).
+/// Uses hardened `gitrun.rs` with validated commit SHAs only (never ref names).
+/// When on a branch ahead of `base`, returns branch commits (`merge_base..head`); otherwise
+/// returns recent commits reachable from `head`.
+pub async fn commits(repo: &Repo, head: Option<&str>, base: Option<&Base>, limit: usize) -> Result<Value, (&'static str, String)> {
+    let limit = limit.clamp(1, MAX_COMMITS_LIMIT);
+    let Some(head_sha) = head.filter(|s| is_sha(s)) else {
+        return Ok(json!({
+            "base": base.map(|b| clotho_vt::printable(&b.name, NAME_MAX)),
+            "merge_base": Value::Null,
+            "branch_only": false,
+            "commits": [],
+            "truncated": false,
+        }));
+    };
+    let run = Run::new(repo, Opts::default());
+    let mb = match merge_base(&run, Some(head_sha), base).await {
+        Ok(Ok(sha)) => Some(sha),
+        Ok(Err(_)) => None,
+        Err(fail) => return Err(fail.error()),
+    };
+    let fetch = (limit + 1).to_string();
+    let fmt = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at%x1e";
+    let (mut rows, branch_only) = if let Some(ref mb_sha) = mb {
+        let range = format!("{mb_sha}..{head_sha}");
+        let out = run
+            .ok(&["log", "--no-color", fmt, "-n", &fetch, &range].map(OsStr::new), TREE_CAP)
+            .await
+            .map_err(Fail::error)?;
+        let branch_rows = parse_commits(&out);
+        if !branch_rows.is_empty() {
+            (branch_rows, true)
+        } else {
+            let out = run
+                .ok(&["log", "--no-color", fmt, "-n", &fetch, head_sha].map(OsStr::new), TREE_CAP)
+                .await
+                .map_err(Fail::error)?;
+            (parse_commits(&out), false)
+        }
+    } else {
+        let out = run
+            .ok(&["log", "--no-color", fmt, "-n", &fetch, head_sha].map(OsStr::new), TREE_CAP)
+            .await
+            .map_err(Fail::error)?;
+        (parse_commits(&out), false)
+    };
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(json!({
+        "base": base.map(|b| clotho_vt::printable(&b.name, NAME_MAX)),
+        "merge_base": mb.as_deref().map(short),
+        "branch_only": branch_only,
+        "commits": rows,
+        "truncated": truncated,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1990,5 +2184,45 @@ index 1111111..2222222 100644\n\
         assert_eq!(summary(&repo, Some(&head), None).await.changes.unwrap()["uncommitted"], json!({"files": 1, "added": 0, "removed": 2}));
         assert_eq!(list(&repo, Some(&head), None, DEFAULT_LIMIT).await.unwrap()["uncommitted"]["total"], json!(1));
         assert_eq!(diff(&repo, Some(&head), None, "uncommitted", "a.txt", None, DEFAULT_CONTEXT).await.unwrap()["removed"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn commits_and_turn_diff_delta_work_cleanly() {
+        let tmp = tmp();
+        let (root, base_sha) = fixture(tmp.path());
+        // Pre-existing dirty file before turn starts: must NOT appear in turn diff_delta if untouched!
+        write(&root.join("pre_dirty.txt"), "before\n");
+
+        let repo = open(&root).await;
+        let before = turn_snapshot(&repo, Some(&base_sha), None).await.unwrap();
+        // Edit tracked file and add a new untracked file during the turn.
+        write(&root.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n");
+        write(&root.join("added_in_turn.txt"), "hello\nworld\n");
+        let delta = turn_diff_delta(&repo, &before, Some(&base_sha), None, 50).await.unwrap();
+        assert_eq!(delta.files, 2, "{delta:?}");
+        assert_eq!(delta.added, 4, "{delta:?}");
+        assert_eq!(delta.removed, 0, "{delta:?}");
+        assert_eq!(delta.paths, vec!["a.txt", "added_in_turn.txt"]);
+
+        // Now test `commits`: branch off main with 3 commits.
+        git(&root, &["checkout", "-b", "feat/log"]);
+        for i in 1..=3 {
+            write(&root.join(format!("c{i}.txt")), &format!("line {i}\n"));
+            git(&root, &["add", &format!("c{i}.txt")]);
+            git(&root, &["commit", "-m", &format!("feat: commit {i}")]);
+        }
+        let head_sha = git(&root, &["rev-parse", "HEAD"]);
+        let base = Base { name: "main".into(), sha: base_sha.clone() };
+        let res = commits(&repo, Some(&head_sha), Some(&base), 2).await.unwrap();
+        assert_eq!(res["branch_only"], true);
+        assert_eq!(res["truncated"], true);
+        let list = res["commits"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["subject"], "feat: commit 3");
+        assert_eq!(list[1]["subject"], "feat: commit 2");
+
+        // Turn diff_delta across a commit (HEAD moved from base_sha -> head_sha) captures committed files too.
+        let delta_committed = turn_diff_delta(&repo, &before, Some(&head_sha), Some(&base), 50).await.unwrap();
+        assert!(delta_committed.paths.contains(&"c3.txt".to_string()), "{delta_committed:?}");
     }
 }

@@ -67,6 +67,16 @@ pub enum PspState {
     Clear,
 }
 
+/// OSC 133 shell integration mark (`A` prompt start, `B` command start, `C` output start,
+/// `D[;exit]` command end).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMarkKind {
+    PromptStart,
+    CommandStart,
+    OutputStart,
+    CommandEnd { exit_code: Option<i32> },
+}
+
 /// What [`parse`] read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Osc {
@@ -76,6 +86,8 @@ pub enum Osc {
     Status(Psp),
     /// One OSC 99 escape code: a piece of a notification, which [`Pending`] puts together.
     Kitty(KittyChunk),
+    /// One OSC 133 shell integration marker (FinalTerm / iTerm2 / VSCode / Ghostty).
+    Shell(ShellMarkKind),
 }
 
 /// One OSC 99 escape code.
@@ -113,6 +125,7 @@ pub fn parse(raw_osc: &[u8]) -> Option<Osc> {
     match num {
         b"9" => parse_9(rest),
         b"99" => parse_99(rest).map(Osc::Kitty),
+        b"133" => parse_133(rest).map(Osc::Shell),
         b"777" => parse_777(rest),
         b"7501" => parse_7501(rest).map(Osc::Status),
         _ => None,
@@ -180,6 +193,26 @@ fn percent(s: &[u8]) -> Option<u8> {
     }
     // More digits than fit are still over 100.
     Some(std::str::from_utf8(s).ok()?.parse::<u32>().unwrap_or(u32::MAX).min(100) as u8)
+}
+
+/// OSC 133: `A` (prompt start), `B` (command input start), `C` (command output start),
+/// `D[;exit_code[;key=val...]]` (command end). Unknown markers are ignored.
+fn parse_133(rest: &[u8]) -> Option<ShellMarkKind> {
+    let mut parts = rest.split(|&b| b == b';');
+    match parts.next()? {
+        b"A" => Some(ShellMarkKind::PromptStart),
+        b"B" => Some(ShellMarkKind::CommandStart),
+        b"C" => Some(ShellMarkKind::OutputStart),
+        b"D" => {
+            let exit_code = parts
+                .next()
+                .filter(|s| !s.is_empty() && !s.contains(&b'='))
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| s.parse::<i32>().ok());
+            Some(ShellMarkKind::CommandEnd { exit_code })
+        }
+        _ => None,
+    }
 }
 
 /// OSC 777: only `notify;title;body`, the body being everything after the title's `;`.

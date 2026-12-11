@@ -4270,7 +4270,7 @@ fn hooks_from_an_older_build_are_outdated_and_reinstall_replaces_them() {
     let all: Vec<&str> = s["hooks"].as_object().unwrap().values().flat_map(|g| g.as_array().unwrap()).flat_map(|g| g["hooks"].as_array().unwrap()).map(|h| h["command"].as_str().unwrap()).collect();
     assert!(all.contains(&"echo mine"), "user hook kept");
     assert!(!all.iter().any(|c| c.contains(r#"c="${CLOTHOD_REPORT"#)), "no old command left: {all:?}");
-    assert_eq!(all.iter().filter(|c| c.contains(marker)).count(), 8, "one of ours per event");
+    assert_eq!(all.iter().filter(|c| c.contains(marker)).count(), 9, "one of ours per event");
     let doc: toml_edit::DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
     let notify: Vec<String> = doc["notify"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert_eq!(notify.len(), 6, "{notify:?}");
@@ -7542,6 +7542,10 @@ async fn peek_follows_output_at_most_once_a_second() {
     let eight: Vec<String> = (13..=20).map(|i| format!("two-{i}")).collect();
     assert_eq!(r["peeks"][0], json!({"pane": a, "lines": eight}));
     assert!(no_controls(&r["peeks"][0]));
+    let r = pk.request("peek.subscribe", json!({"lines": 12})).await.unwrap();
+    let twelve: Vec<String> = (9..=20).map(|i| format!("two-{i}")).collect();
+    assert_eq!(r["peeks"][0], json!({"pane": a, "lines": twelve}));
+    assert!(no_controls(&r["peeks"][0]));
 
     // Only the panes named.
     let r = pk.request("peek.subscribe", json!({"panes": [b]})).await.unwrap();
@@ -7571,7 +7575,7 @@ async fn peek_follows_output_at_most_once_a_second() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(c.request("state.get", json!({})).await.unwrap()["rev"], rev);
 
-    for bad in [json!({"lines": 0}), json!({"lines": 9}), json!({"lines": "two"}), json!({"panes": "all"}), json!({"panes": ["a"]}), json!({"panes": [-1]})] {
+    for bad in [json!({"lines": 0}), json!({"lines": 13}), json!({"lines": "two"}), json!({"panes": "all"}), json!({"panes": ["a"]}), json!({"panes": [-1]})] {
         assert_eq!(err_code(&pk, "peek.subscribe", bad.clone()).await, "bad_request", "{bad}");
     }
     assert!(!r_log_has(&env, "panicked"));
@@ -9459,4 +9463,420 @@ async fn phase1_rewrite_downgrade_respects_policy_and_significance_gate() {
     let a = wait_agent(&c, p, "focused downgraded quiet", |a| a["summary_pending"] == false).await;
     assert_eq!((a["tier"].as_str(), a["attention"].as_bool(), a["quiet"].as_bool()), (Some("review"), Some(true), Some(true)), "{a}");
     relay.none_for(Duration::from_millis(450));
+}
+
+/// Phase 2: Structured Turn Timeline (`agent.turns` + lightweight `agent.turn` event), tool
+/// call tracking (`ok: true/false` + `ms`), git `diff_delta`, JSONL persistence across serve
+/// restarts, and disk cleanup when the pane closes.
+#[tokio::test]
+async fn phase2_turn_timeline_tools_diff_delta_persistence_and_cleanup() {
+    let mut env = Env::empty();
+    let (root, _) = git_repo(&env);
+    start_git(&mut env, &[]);
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    assert!(c.hello["features"].as_array().unwrap().contains(&json!("agent.turns")));
+
+    let p = new_pane(&c, json!({"command": ["/bin/sh"], "cwd": dir(&root), "cols": 80, "rows": 24})).await;
+    events(&mut ev);
+
+    // Start a turn with a prompt, run a tool (ok), fail a tool (ok=false), edit a repo file, then Stop.
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "session": "sess-p2", "prompt": "fix a.txt"})).await.unwrap();
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Read", "tool_input": "a.txt", "tool_event": "pre"})).await.unwrap();
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Read", "tool_input": "a.txt", "tool_event": "post"})).await.unwrap();
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": "pre"})).await.unwrap();
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": "fail", "tool_error": "exit 1"})).await.unwrap();
+
+    // Edit a tracked file and add a new file during the turn.
+    put(&root.join("a.txt"), "one\ntwo\nthree\nfour\n");
+    put(&root.join("added.txt"), "brand new\n");
+
+    let full_body = "# Done\n\nUpdated `a.txt` and added `added.txt`.\n- Tests pass.";
+    c.request("agent.report", json!({
+        "pane": p,
+        "state": "done",
+        "kind": "claude",
+        "message": "Updated a.txt and added added.txt.",
+        "full_reply": full_body,
+    })).await.unwrap();
+
+    // Lightweight `agent.turn` event omits `full_reply` but signals `has_full_reply: true`.
+    let deadline = Instant::now() + T;
+    let mut turn_ev = None;
+    while turn_ev.is_none() && Instant::now() < deadline {
+        for (name, data) in events(&mut ev) {
+            if name == "agent.turn" && data["pane"] == p {
+                turn_ev = Some(data);
+                break;
+            }
+        }
+        if turn_ev.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let turn_ev = turn_ev.expect("expected agent.turn event");
+    assert_eq!(turn_ev["turn"]["turn_id"], 1, "{turn_ev}");
+    assert_eq!(turn_ev["turn"]["state"], "done");
+    assert_eq!(turn_ev["turn"]["has_full_reply"], true);
+    assert!(turn_ev["turn"].get("full_reply").is_none(), "event must be lightweight: {turn_ev}");
+    assert_eq!(turn_ev["turn"]["diff_delta"]["files"], 2, "{turn_ev}");
+
+    // `agent.turns` returns the full record including `full_reply`, `tools`, and `diff_delta`.
+    let res = c.request("agent.turns", json!({"pane": p})).await.unwrap();
+    let turns = res["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{res}");
+    let t = &turns[0];
+    assert_eq!(t["turn_id"], 1);
+    assert_eq!(t["session"], "sess-p2");
+    assert_eq!(t["prompt"], "fix a.txt");
+    assert_eq!(t["full_reply"], full_body);
+    let tools = t["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2, "{t}");
+    assert_eq!((tools[0]["name"].as_str(), tools[0]["ok"].as_bool()), (Some("Read"), Some(true)));
+    assert_eq!((tools[1]["name"].as_str(), tools[1]["ok"].as_bool()), (Some("Bash"), Some(false)));
+    assert!(tools[0]["ms"].is_u64() && tools[1]["ms"].is_u64());
+    assert_eq!(t["diff_delta"]["files"], 2);
+    assert_eq!(t["diff_delta"]["paths"], json!(["a.txt", "added.txt"]));
+
+    // Wait for async JSONL file on disk (ephemeral daemons keep turns inside `env.path()/turns`),
+    // then restart serve and verify turns reload intact.
+    let turn_file = env.path().join("turns").join(format!("pane-{p}.jsonl"));
+    let deadline = Instant::now() + T;
+    while !turn_file.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(turn_file.exists(), "expected JSONL file at {}", turn_file.display());
+
+    drop(ev);
+    drop(c);
+    env.kill();
+    start_git(&mut env, &[]);
+    let c2 = env.client().await;
+    let res2 = c2.request("agent.turns", json!({"pane": p})).await.unwrap();
+    assert_eq!(res2["turns"].as_array().unwrap().len(), 1, "{res2}");
+    assert_eq!(res2["turns"][0]["full_reply"], full_body);
+    assert_eq!(res2["turns"][0]["diff_delta"]["paths"], json!(["a.txt", "added.txt"]));
+    assert_eq!(c2.request("agent.turns", json!({"pane": p, "since_turn": 1})).await.unwrap()["turns"], json!([]));
+
+    // Closing the pane removes its JSONL file from disk cleanly.
+    c2.request("pane.close", json!({"pane": p})).await.unwrap();
+    let deadline = Instant::now() + T;
+    while turn_file.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!turn_file.exists(), "pane JSONL file must be cleaned up on pane.close");
+}
+
+/// Phase 2: 3+ consecutive `PostToolUseFailure` events escalate to `error`/`action`; configurable
+/// stall detection (`stall_timeout_secs` + `CLOTHOD_TEST_STALL_MS`) raises `stalled: true` once,
+/// does not re-fire repeatedly, and clears when PTY output resumes.
+#[tokio::test]
+async fn phase2_post_tool_failure_escalation_and_stall_detection() {
+    let mut env = Env::empty();
+    env.start_with(&test_bin(), &[("CLOTHOD_TEST_STALL_MS", "350")]);
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    let p = new_pane(&c, sh()).await;
+
+    // Settings expose `stall_timeout_secs` with default 600 and max 86400.
+    let st = c.request("settings.get", json!({})).await.unwrap();
+    assert_eq!(st["stall_timeout_secs"], 600);
+    assert_eq!(st["limits"]["stall_timeout_secs"]["default"], 600);
+
+    // 1. Two consecutive tool failures stay `running`; a `post` resets the streak; 3 consecutive
+    //    failures escalate to `state: "error"`, `tier: "action"`, `attention: true`.
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude"})).await.unwrap();
+    for _ in 0..2 {
+        c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_event": "fail", "tool_error": "boom"})).await.unwrap();
+    }
+    let a = c.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].clone();
+    assert_eq!((a["state"].as_str(), a["attention"].as_bool()), (Some("running"), Some(false)), "{a}");
+
+    // A successful PostToolUse resets consecutive failures.
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_event": "post"})).await.unwrap();
+    for _ in 0..2 {
+        c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_event": "fail", "tool_error": "boom"})).await.unwrap();
+    }
+    let a = c.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].clone();
+    assert_eq!(a["state"], "running", "streak should have reset after post: {a}");
+
+    // 3rd consecutive failure escalates immediately.
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_event": "fail", "tool_error": "exit 1"})).await.unwrap();
+    let a = wait_agent(&c, p, "escalated error", |a| a["state"] == "error" && a["attention"] == true).await;
+    assert_eq!(a["tier"], "action");
+    assert!(a["message"].as_str().unwrap_or("").contains("Repeated tool failure (3x)"), "{a}");
+
+    // 2. Stall detection: agent resumes `running` then goes completely silent for >= 350ms.
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "prompt": "long task"})).await.unwrap();
+    let stalled = wait_agent(&c, p, "stalled alert", |a| a["stalled"] == true && a["attention"] == true).await;
+    assert_eq!(stalled["tier"], "action", "{stalled}");
+
+    // Resuming PTY output clears `stalled`, restores `running`, and emits `agent.resolved`.
+    events(&mut ev);
+    c.input(p, b"echo alive\r");
+    let resumed = wait_agent(&c, p, "resumed running", |a| a["state"] == "running" && a["attention"] == false).await;
+    assert!(resumed.get("stalled").is_none(), "{resumed}");
+    let evs = events(&mut ev);
+    assert!(evs.iter().any(|(n, d)| n == "agent.resolved" && d["pane"] == p), "missing agent.resolved: {evs:?}");
+
+    // Wait for stall again, then ack: must NOT re-fire repeatedly while still silent.
+    wait_agent(&c, p, "stalled again", |a| a["stalled"] == true && a["attention"] == true).await;
+    c.request("agent.ack", json!({"pane": p})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after_ack = c.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].clone();
+    assert_eq!(after_ack["attention"], false, "stall must not re-fire repeatedly after ack: {after_ack}");
+
+    // Setting `stall_timeout_secs: 0` persists and disables stall alerts.
+    let updated = c.request("settings.set", json!({"stall_timeout_secs": 0})).await.unwrap();
+    assert_eq!(updated["stall_timeout_secs"], 0);
+    c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude"})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let still_running = c.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].clone();
+    assert_eq!((still_running["state"].as_str(), still_running["attention"].as_bool()), (Some("running"), Some(false)), "{still_running}");
+}
+
+/// Phase 2: Completed `rewrite` text AND unsent pushes waiting inside the rewrite window survive
+/// a `serve` restart cleanly without losing the rewrite or dropping the push (STATUS.md).
+#[tokio::test]
+async fn phase2_rewrite_and_pending_push_survive_serve_restart() {
+    let relay = FakeRelay::start();
+    // 1. Completed rewrite persists in holder meta across serve restart without re-running model.
+    let mut env = summary_env(&[], |e| fake_summarizer(e, "rw", "echo DONE; echo 'Saved rewrite text.'"));
+    let rw_path = env.dir.path().join("rw").display().to_string();
+    let c = env.client().await;
+    // Run a foreground child process inside the pane (like a real agent CLI) so the hooked
+    // agent has a live process-group `pid` that survives a `serve` restart.
+    let p = new_pane(&c, sh()).await;
+    c.input(p, b"sleep 600\r");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Raw markdown **original** text.").await;
+    let a = wait_agent(&c, p, "rewritten", |a| a["summary"] == "Saved rewrite text." && a["summary_pending"] == false).await;
+    assert_eq!(a["summary"], "Saved rewrite text.");
+    assert_eq!(runs(&env, "rw"), 1);
+    // Give persist_soon a brief beat to flush holder meta.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(c);
+    env.kill();
+    env.start_with(&test_bin(), &[("CLOTHOD_TEST_PUSH_FAST", "1"), ("CLOTHOD_SUMMARIZER", &rw_path)]);
+    let c2 = env.client().await;
+    let restored = c2.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].clone();
+    assert_eq!(restored["summary"], "Saved rewrite text.", "rewrite lost on restart: {restored}");
+    assert_eq!(runs(&env, "rw"), 1, "completed rewrite should not re-run after restart");
+
+    // 2. Push waiting inside a slow 4s rewrite window when serve restarts mid-wait is NOT lost.
+    let slow = fake_summarizer(&env, "slow", "sleep 4; echo DONE; echo 'Late rewrite.'");
+    let fast = fake_summarizer(&env, "fast", "echo DONE; echo 'Recovered rewrite.'");
+    drop(c2);
+    env.kill();
+    env.start_with(&test_bin(), &[("CLOTHOD_TEST_PUSH_FAST", "1"), ("CLOTHOD_SUMMARIZER", &slow), ("CLOTHOD_SUMMARY_WAIT_MS", "5000")]);
+    let c3 = env.client().await;
+    register(&c3, "phone", &relay.url).await;
+    report(&c3, p, "running", "").await;
+    report(&c3, p, "done", "Needs delivery across restart?").await;
+    // Allow `persist_soon` to record `push_pending: true` while rewrite is still sleeping (4s).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    relay.none_for(Duration::from_millis(100));
+    drop(c3);
+    env.kill();
+
+    // Restart with a fast summarizer: pending push resumes and delivers to relay!
+    env.start_with(&test_bin(), &[("CLOTHOD_TEST_PUSH_FAST", "1"), ("CLOTHOD_SUMMARIZER", &fast), ("CLOTHOD_SUMMARY_WAIT_MS", "2000")]);
+    let rec = opened(&relay.next().1);
+    assert_eq!(rec["p"], p, "pending push lost across restart: {rec}");
+    assert_eq!(rec["sm"], "Recovered rewrite.", "{rec}");
+}
+
+/// Phase 2: Opt-in OSC 133 shell integration (`clothod shell-init`, `pane.commands`,
+/// `pane.command_output`, long non-agent command auto-alerts, replay gating, zero summarizer
+/// exposure, and `OSC 7501;?` remains unanswered).
+#[tokio::test]
+async fn phase2_osc133_commands_output_alerts_replay_and_security() {
+    // 1. CLI `clothod shell-init zsh|bash|fish`.
+    for sh_name in ["zsh", "bash", "fish"] {
+        let out = Command::new(test_bin()).args(["shell-init", sh_name]).output().unwrap();
+        assert!(out.status.success(), "{sh_name}: {}", String::from_utf8_lossy(&out.stderr));
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert!(body.contains("133;A") && body.contains("133;B") && body.contains("133;C") && body.contains("133;D"), "{sh_name}: {body}");
+    }
+    let bad = Command::new(test_bin()).args(["shell-init", "unknown"]).output().unwrap();
+    assert!(!bad.status.success());
+
+    // 2. Pane with fake summarizer + `min_turn_ms = 5000` (so short commands don't alert unless watch_once).
+    let mut env = summary_env(&[("CLOTHOD_TEST_MIN_TURN_MS", "5000")], |e| {
+        fake_summarizer(e, "never", "echo SHOULD_NEVER_RUN")
+    });
+    let never_path = env.dir.path().join("never").display().to_string();
+    let c = env.client().await;
+    assert!(c.hello["features"].as_array().unwrap().contains(&json!("pane.commands")));
+    let p = new_pane(&c, sh()).await;
+
+    // Emit OSC 133 command #1 (short, exit 0 -> recorded, no alert because < 5s and !watch_once).
+    c.input(p, b"printf '\\033]133;A\\007$ \\033]133;B\\007echo hello\\r\\n\\033]133;C\\007hello line 1\\r\\nhello line 2\\r\\n\\033]133;D;0\\007'\r");
+    let deadline = Instant::now() + T;
+    let mut cmds = Value::Null;
+    while Instant::now() < deadline {
+        cmds = c.request("pane.commands", json!({"pane": p})).await.unwrap();
+        if cmds["commands"].as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let list = cmds["commands"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{cmds}");
+    assert_eq!(list[0]["index"], 1);
+    assert_eq!(list[0]["command"], "echo hello");
+    assert_eq!(list[0]["exit_code"], 0);
+
+    let out = c.request("pane.command_output", json!({"pane": p})).await.unwrap();
+    assert_eq!(out["index"], 1);
+    assert_eq!(out["output"], "hello line 1\nhello line 2");
+    assert_eq!(out["truncated"], false);
+    assert_eq!(out["evicted"], false);
+
+    // No alert was raised for the short command.
+    assert!(c.request("state.get", json!({})).await.unwrap()["panes"][0]["agent"].is_null());
+
+    // Arm `watch_once`: even a fast command exiting 0 raises `tier: "review"` (`source: "osc"`)
+    // and auto-disarms `watch_once`!
+    c.request("notify.set", json!({"scope": "pane", "id": p, "watch_once": true})).await.unwrap();
+    c.input(p, b"printf '\\033]133;A\\007$ \\033]133;B\\007build **project**\\r\\n\\033]133;C\\007ok\\r\\n\\033]133;D;0\\007'\r");
+    let a = wait_agent(&c, p, "osc133 watch_once review", |a| a["source"] == "osc" && a["state"] == "done" && a["attention"] == true).await;
+    assert_eq!(a["tier"], "review", "{a}");
+    assert_eq!(a["summary"], "build **project** finished", "untrusted OSC 133 must NOT strip markdown: {a}");
+    assert_eq!(c.request("state.get", json!({})).await.unwrap()["panes"][0]["watch_once"], false, "watch_once must auto-disarm");
+
+    // Non-zero exit with `watch_once` raises `state: "error"`, `tier: "action"`.
+    c.request("notify.set", json!({"scope": "pane", "id": p, "watch_once": true})).await.unwrap();
+    c.input(p, b"printf '\\033]133;A\\007$ \\033]133;B\\007make deploy\\r\\n\\033]133;C\\007failed!\\r\\n\\033]133;D;2\\007'\r");
+    let a = wait_agent(&c, p, "osc133 error", |a| a["source"] == "osc" && a["state"] == "error" && a["attention"] == true).await;
+    assert_eq!(a["tier"], "action", "{a}");
+    assert!(a["message"].as_str().unwrap_or("").contains("exited with code 2"), "{a}");
+
+    // Query older command by explicit `index: 1`.
+    let out1 = c.request("pane.command_output", json!({"pane": p, "index": 1})).await.unwrap();
+    assert_eq!(out1["output"], "hello line 1\nhello line 2");
+    assert_eq!(err_code(&c, "pane.command_output", json!({"pane": p, "index": 999})).await, "not_found");
+
+    // Security guardrails:
+    // 1. Summarizer NEVER ran for untrusted OSC 133 output.
+    assert_eq!(runs(&env, "never"), 0, "OSC 133 output must NEVER reach Summarizer");
+    // 2. OSC 7501;? query is NEVER answered outside CLOTHOD_TEST_PSP_ANSWER=1.
+    c.input(p, b"printf '\\033]7501;?\\007'; echo psp-checked\r");
+    wait_for_text(&c, p, T, |l| has_line(l, "psp-checked")).await.unwrap();
+    assert!(!daemon_text(&c, p).await.0.iter().any(|l| l.contains("states=idle")), "OSC 7501;? must stay unanswered");
+
+    // 3. Replay gating: ack the alert, restart serve, and verify replayed OSC 133 does NOT re-alert!
+    c.request("agent.ack", json!({"pane": p})).await.unwrap();
+    drop(c);
+    env.kill();
+    env.start_with(&test_bin(), &[("CLOTHOD_TEST_PUSH_FAST", "1"), ("CLOTHOD_SUMMARIZER", &never_path), ("CLOTHOD_TEST_MIN_TURN_MS", "0")]);
+    let c2 = env.client().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pane_after = &c2.request("state.get", json!({})).await.unwrap()["panes"][0];
+    assert!(pane_after["agent"].is_null() || pane_after["agent"]["attention"] == false, "replay must not re-alert: {pane_after}");
+    assert_eq!(runs(&env, "never"), 0);
+}
+
+/// Phase 2: `git.commits`, `worktree.list`, `worktree.remove` (including hostile repo safety
+/// and refusal codes), and `pane.search_all` across panes with 200ms budget & `truncated`.
+#[tokio::test]
+async fn phase2_git_v2_worktree_lifecycle_and_pane_search_all() {
+    let mut env = Env::empty();
+    let (root, _) = git_repo(&env);
+    // Create a feature branch with 3 commits BEFORE installing the hostile hooks/fsmonitor trap.
+    git_do(&root, &["checkout", "-q", "-b", "feat/commits"]);
+    for i in 1..=3 {
+        put(&root.join(format!("f{i}.txt")), &format!("content {i}\n"));
+        git_commit(&root, &format!("commit number {i}"));
+    }
+
+    // Now install hostile hooks & fsmonitor so we verify clothod's `git.commits` / `worktree.*`
+    // NEVER execute repository hooks or fsmonitor.
+    let trap_hit = env.dir.path().join("trap-hit");
+    let trap = env.dir.path().join("trap.sh");
+    script_file(&trap, &format!("#!/bin/sh\necho hit >> '{}'\n", trap_hit.display()));
+    git_do(&root, &["config", "core.fsmonitor", trap.to_str().unwrap()]);
+    git_do(&root, &["config", "core.hooksPath", env.dir.path().to_str().unwrap()]);
+    script_file(&env.dir.path().join("post-checkout"), &format!("#!/bin/sh\necho hook >> '{}'\n", trap_hit.display()));
+    assert!(!trap_hit.exists());
+
+    start_git(&mut env, &[]);
+    let c = env.client().await;
+    let feats = c.hello["features"].as_array().unwrap();
+    assert!(feats.contains(&json!("git.v2")) && feats.contains(&json!("search.all")), "{feats:?}");
+
+    let p1 = new_pane(&c, json!({"command": ["/bin/sh"], "cwd": dir(&root), "cols": 80, "rows": 24})).await;
+    let p2 = new_pane(&c, sh()).await;
+
+    // 1. `git.commits` returns branch commits with limit/truncation and triggers zero traps.
+    let cm = c.request("git.commits", json!({"pane": p1, "limit": 2})).await.unwrap();
+    assert_eq!(cm["branch"], "feat/commits");
+    assert_eq!(cm["branch_only"], true);
+    assert_eq!(cm["truncated"], true);
+    let rows = cm["commits"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{cm}");
+    assert_eq!(rows[0]["subject"], "commit number 3");
+    assert_eq!(rows[1]["subject"], "commit number 2");
+    assert_eq!(err_code(&c, "git.commits", json!({"pane": p1, "limit": 0})).await, "bad_request");
+
+    // 2. `worktree.list` & `worktree.remove` via hardened `gitrun.rs`.
+    let created = c.request("tab.create", json!({
+        "workspace": 1,
+        "cwd": dir(&root),
+        "command": ["/bin/sh"],
+        "worktree": {"name": "wt-p2"},
+    })).await.unwrap();
+    let wt_path = created["worktree"]["path"].as_str().unwrap().to_string();
+    let wt_pane = created["pane"].as_u64().unwrap();
+
+    let listed = c.request("worktree.list", json!({"pane": p1})).await.unwrap();
+    let wts = listed["worktrees"].as_array().unwrap();
+    assert_eq!(wts.len(), 2, "{listed}");
+    assert_eq!(wts[0]["is_main"], true);
+    assert_eq!(wts[1]["is_main"], false);
+    assert_eq!(wts[1]["path"], wt_path);
+
+    // Refusals: non-worktree path, main worktree, dirty worktree.
+    let outside = env.dir.path().join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert_eq!(err_code(&c, "worktree.remove", json!({"pane": p1, "path": dir(&outside), "force": true})).await, "not_a_worktree");
+    assert!(outside.exists());
+    assert_eq!(err_code(&c, "worktree.remove", json!({"pane": p1, "path": dir(&root), "force": true})).await, "main_worktree");
+    put(&PathBuf::from(&wt_path).join("dirty.txt"), "unsaved\n");
+    assert_eq!(err_code(&c, "worktree.remove", json!({"pane": p1, "path": &wt_path})).await, "worktree_dirty");
+
+    // Force remove succeeds and leaves only main worktree.
+    c.request("pane.close", json!({"pane": wt_pane})).await.unwrap();
+    let rm = c.request("worktree.remove", json!({"pane": p1, "path": &wt_path, "force": true})).await.unwrap();
+    assert_eq!(rm["removed"], true);
+    assert!(!PathBuf::from(&wt_path).exists());
+    assert_eq!(c.request("worktree.list", json!({"pane": p1})).await.unwrap()["worktrees"].as_array().unwrap().len(), 1);
+    assert!(!trap_hit.exists(), "hostile repo trap must never execute!");
+
+    // 3. `pane.search_all` across panes.
+    c.input(p1, b"echo NEEDLE_ALPHA_ONE\r");
+    c.input(p2, b"echo NEEDLE_BETA_TWO\r");
+    wait_for_text(&c, p1, T, |l| has_line(l, "NEEDLE_ALPHA_ONE")).await.unwrap();
+    wait_for_text(&c, p2, T, |l| has_line(l, "NEEDLE_BETA_TWO")).await.unwrap();
+
+    let found = c.request("pane.search_all", json!({"query": "NEEDLE_", "limit": 50})).await.unwrap();
+    assert_eq!(found["truncated"], false, "{found}");
+    let ms = found["matches"].as_array().unwrap();
+    assert!(ms.iter().any(|m| m["pane"] == p1 && m["line_text"].as_str().unwrap_or("").contains("NEEDLE_ALPHA_ONE")), "{found}");
+    assert!(ms.iter().any(|m| m["pane"] == p2 && m["line_text"].as_str().unwrap_or("").contains("NEEDLE_BETA_TWO")), "{found}");
+
+    // Bad regex and empty query return bad_request.
+    assert_eq!(err_code(&c, "pane.search_all", json!({"query": ""})).await, "bad_request");
+    assert_eq!(err_code(&c, "pane.search_all", json!({"query": "[unclosed", "regex": true})).await, "bad_request");
+
+    // Tight budget (0ms) sets `truncated: true`.
+    let mut b_env = Env::empty();
+    b_env.start_with(&test_bin(), &[("CLOTHOD_TEST_SEARCH_BUDGET_MS", "0")]);
+    let bc = b_env.client().await;
+    let bp = new_pane(&bc, sh()).await;
+    bc.input(bp, b"echo BUDGET_CHECK\r");
+    wait_for_text(&bc, bp, T, |l| has_line(l, "BUDGET_CHECK")).await.unwrap();
+    let tight = bc.request("pane.search_all", json!({"query": "BUDGET_CHECK"})).await.unwrap();
+    assert_eq!(tight["truncated"], true, "{tight}");
 }

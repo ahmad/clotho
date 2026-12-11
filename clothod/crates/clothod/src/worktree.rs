@@ -19,6 +19,26 @@ pub struct Created {
     pub head: String,
 }
 
+/// One worktree from `git worktree list --porcelain` (`worktree.list`, feature `git.v2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub is_main: bool,
+}
+
+/// Result of `worktree.remove`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+}
+
 /// An error code of the protocol and a message for the user.
 pub type Failure = (&'static str, String);
 
@@ -209,6 +229,175 @@ async fn checkout(path: &Path) -> Result<(), Failure> {
         Ok(out) => Err(("git_failed", git_says(&out))),
         Err(e) => Err(failure(&e)),
     }
+}
+
+/// Parse `git worktree list --porcelain` output. The first stanza is always the main worktree.
+fn parse_worktree_list(out: &[u8]) -> Vec<WorktreeInfo> {
+    let text = String::from_utf8_lossy(out);
+    let mut list = Vec::new();
+    let mut cur: Option<WorktreeInfo> = None;
+    let finish = |list: &mut Vec<WorktreeInfo>, mut wt: WorktreeInfo| {
+        wt.is_main = list.is_empty();
+        if let Ok(canon) = std::fs::canonicalize(&wt.path) {
+            wt.path = canon;
+        }
+        list.push(wt);
+    };
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if let Some(wt) = cur.take() {
+                finish(&mut list, wt);
+            }
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if let Some(wt) = cur.take() {
+                finish(&mut list, wt);
+            }
+            cur = Some(WorktreeInfo {
+                path: PathBuf::from(p),
+                head: None,
+                branch: None,
+                detached: false,
+                bare: false,
+                locked: false,
+                prunable: false,
+                is_main: false,
+            });
+        } else if let Some(wt) = cur.as_mut() {
+            if let Some(h) = line.strip_prefix("HEAD ") {
+                let h = h.trim();
+                if is_sha(h) {
+                    wt.head = Some(h.to_string());
+                }
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                let b = b.trim();
+                wt.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            } else if line == "detached" {
+                wt.detached = true;
+            } else if line == "bare" {
+                wt.bare = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                wt.locked = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                wt.prunable = true;
+            }
+        }
+    }
+    if let Some(wt) = cur.take() {
+        finish(&mut list, wt);
+    }
+    list
+}
+
+async fn list_in(repo: &Repo) -> Result<Vec<WorktreeInfo>, Failure> {
+    const LIST: Limits = Limits { timeout: Duration::from_secs(10), max_stdout: 256 << 10 };
+    let out = run(repo, &["worktree", "list", "--porcelain"].map(OsStr::new), LIST).await.map_err(|e| failure(&e))?;
+    if out.code != Some(0) || out.truncated {
+        return Err(("git_failed", git_says(&out)));
+    }
+    Ok(parse_worktree_list(&out.stdout))
+}
+
+/// List all worktrees of the repository `cwd` is in (`worktree.list`, feature `git.v2`).
+pub async fn list(cwd: &Path) -> Result<Vec<WorktreeInfo>, Failure> {
+    let not_a_repo = || ("not_a_repo", "that folder is not in a git repository".to_string());
+    if !cwd.is_absolute() {
+        return Err(not_a_repo());
+    }
+    let loc = git::locate(cwd).ok_or_else(not_a_repo)?;
+    let open_at = git::main_root(&loc.commondir).0.unwrap_or(loc.root);
+    let repo = Repo::open(&open_at).await.map_err(|e| failure(&e))?;
+    list_in(&repo).await
+}
+
+/// Remove a linked worktree strictly via hardened `gitrun.rs` (`worktree.remove`, feature `git.v2`):
+/// - refuses paths not belonging to this repository's worktree list (`not_a_worktree`)
+/// - refuses the main or bare worktree (`main_worktree`)
+/// - refuses dirty (`worktree_dirty`) or unmerged (`worktree_unmerged`) worktrees unless `force == true`
+/// - never calls `fs::remove_dir_all`: removal goes solely through `git worktree remove`.
+pub async fn remove(cwd: &Path, target: &Path, force: bool) -> Result<Removed, Failure> {
+    let not_a_repo = || ("not_a_repo", "that folder is not in a git repository".to_string());
+    if !cwd.is_absolute() {
+        return Err(not_a_repo());
+    }
+    if !target.is_absolute() {
+        return Err(("bad_request", "path must be an absolute path".to_string()));
+    }
+    let loc = git::locate(cwd).ok_or_else(not_a_repo)?;
+    let main_root = git::main_root(&loc.commondir).0.unwrap_or_else(|| loc.root.clone());
+    let repo = Repo::open(&main_root).await.map_err(|e| failure(&e))?;
+
+    let _one_at_a_time = LOCK.lock().await;
+    let worktrees = list_in(&repo).await?;
+    let canon_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let wt = worktrees
+        .iter()
+        .find(|w| w.path == canon_target || w.path == target)
+        .cloned()
+        .ok_or_else(|| ("not_a_worktree", format!("{} is not a worktree of this repository", clotho_vt::printable(&target.to_string_lossy(), MESSAGE_MAX))))?;
+
+    if wt.is_main || wt.bare {
+        return Err(("main_worktree", "cannot remove the main repository worktree".to_string()));
+    }
+
+    if !force {
+        if wt.locked {
+            return Err(("worktree_locked", "worktree is locked; pass force: true to remove anyway".to_string()));
+        }
+        // Check dirty status (staged, unstaged, conflicted, or untracked files).
+        if wt.path.is_dir() {
+            let wt_repo = Repo::open(&wt.path).await.map_err(|e| failure(&e))?;
+            const STATUS: Limits = Limits { timeout: Duration::from_secs(10), max_stdout: 64 << 10 };
+            let out = run(&wt_repo, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all"].map(OsStr::new), STATUS)
+                .await
+                .map_err(|e| failure(&e))?;
+            if out.code != Some(0) {
+                return Err(("git_failed", git_says(&out)));
+            }
+            if out.truncated || !out.stdout.is_empty() {
+                return Err(("worktree_dirty", "worktree has uncommitted changes; pass force: true to remove anyway".to_string()));
+            }
+        }
+        // Check merged status against base ref or main worktree HEAD.
+        if let Some(wt_head) = wt.head.as_deref().filter(|s| is_sha(s)) {
+            let base = git::base_ref(&loc.commondir, wt.branch.as_deref())
+                .or_else(|| worktrees.first().and_then(|m| m.head.clone()).map(|sha| ("main worktree HEAD".to_string(), sha)));
+            if let Some((base_name, base_sha)) = base {
+                if is_sha(&base_sha) {
+                    let out = run(&repo, &["merge-base", "--is-ancestor", wt_head, &base_sha].map(OsStr::new), QUICK)
+                        .await
+                        .map_err(|e| failure(&e))?;
+                    match out.code {
+                        Some(0) => {}
+                        Some(1) => {
+                            return Err((
+                                "worktree_unmerged",
+                                format!("worktree has commits not merged into {}; pass force: true to remove anyway", clotho_vt::printable(&base_name, 100)),
+                            ));
+                        }
+                        _ => return Err(("git_failed", git_says(&out))),
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rm_args: Vec<&OsStr> = vec!["worktree".as_ref(), "remove".as_ref()];
+    if force {
+        rm_args.push("--force".as_ref());
+        if wt.locked {
+            rm_args.push("--force".as_ref());
+        }
+    }
+    rm_args.push("--".as_ref());
+    rm_args.push(wt.path.as_os_str());
+    let out = run(&repo, &rm_args, UNDO).await.map_err(|e| failure(&e))?;
+    if out.code != Some(0) || out.truncated {
+        return Err(("git_failed", git_says(&out)));
+    }
+    Ok(Removed { path: wt.path, branch: wt.branch })
 }
 
 #[cfg(test)]
@@ -575,5 +764,55 @@ mod tests {
         assert_eq!(undo(&repo, &path, "half", &second).await, None);
         assert_eq!(state(&root), before);
         assert!(!path.exists() && !root.join(".git/worktrees/proj-half").exists());
+    }
+
+    #[tokio::test]
+    async fn list_and_remove_enforce_safety_refusals() {
+        let tmp = tmp();
+        let (root, _, _) = repo(tmp.path());
+        let made = create(&root, "feat/wt", None).await.unwrap();
+
+        let items = list(&root).await.unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items[0].is_main && items[0].branch.as_deref() == Some("main"));
+        assert!(!items[1].is_main && items[1].branch.as_deref() == Some("feat/wt"));
+        assert_eq!(items[1].path, made.path);
+
+        // 1. Arbitrary folder outside the repo's worktrees is refused and left untouched.
+        let bystander = tmp.path().join("bystander");
+        write(&bystander.join("keep.txt"), "precious\n");
+        assert_eq!(remove(&root, &bystander, true).await.unwrap_err().0, "not_a_worktree");
+        assert!(bystander.join("keep.txt").exists(), "bystander must never be deleted");
+
+        // 2. Main worktree is always refused (even with force: true).
+        assert_eq!(remove(&root, &root, true).await.unwrap_err().0, "main_worktree");
+        assert!(root.join("a.txt").exists());
+
+        // 3. Dirty linked worktree is refused unless force: true.
+        write(&made.path.join("untracked.txt"), "dirty\n");
+        assert_eq!(remove(&root, &made.path, false).await.unwrap_err().0, "worktree_dirty");
+        assert!(made.path.exists());
+        std::fs::remove_file(made.path.join("untracked.txt")).unwrap();
+
+        // 4. Unmerged commit on linked worktree is refused unless force: true.
+        write(&made.path.join("new.txt"), "unmerged\n");
+        git_ok(&made.path, &["add", "new.txt"]);
+        git_ok(&made.path, &["commit", "-m", "unmerged work"]);
+        assert_eq!(remove(&root, &made.path, false).await.unwrap_err().0, "worktree_unmerged");
+        assert!(made.path.exists());
+
+        // 5. Force removes dirty + unmerged linked worktree cleanly via git.
+        write(&made.path.join("dirty2.txt"), "x\n");
+        let rm = remove(&root, &made.path, true).await.unwrap();
+        assert_eq!(rm.path, made.path);
+        assert_eq!(rm.branch.as_deref(), Some("feat/wt"));
+        assert!(!made.path.exists());
+        assert_eq!(list(&root).await.unwrap().len(), 1);
+
+        // 6. Clean, merged worktree removes cleanly with force: false.
+        let clean = create(&root, "feat/clean", None).await.unwrap();
+        let rm2 = remove(&root, &clean.path, false).await.unwrap();
+        assert_eq!(rm2.path, clean.path);
+        assert!(!clean.path.exists());
     }
 }

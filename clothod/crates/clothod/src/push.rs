@@ -214,6 +214,9 @@ struct PaneState {
     /// The current rise's push has not gone out yet: it is held, waits for its rewrite, or
     /// waits out the per-pane interval. Until it goes, [`Push::refresh`] can replace its alert.
     pending: bool,
+    /// `true` while an unheld push was announced to `hold_changed` so holder meta persists
+    /// `push_pending` (and clears it once sent or dropped).
+    persisted_pending: bool,
 }
 
 /// A Live Activity following one pane's agent on one phone (`push.activity`).
@@ -1002,6 +1005,32 @@ impl Push {
         self.rise(pane, true, Some(alert), false, None, Some(left), Some("restored"));
     }
 
+    /// After a restart: the pane's push was waiting in its rewrite window or review coalesce batch
+    /// when `serve` restarted ([`Push::is_pending_unsent`]), and its attention is still up.
+    /// Resumes delivery cleanly (waiting for a fresh rewrite if supplied, else sending at once).
+    pub fn restore_pending(
+        self: &Arc<Self>,
+        pane: u64,
+        alert: Alert,
+        rewrite: Option<tokio::sync::watch::Receiver<Option<crate::summary::Rewrite>>>,
+    ) {
+        self.rise(pane, true, Some(alert), false, rewrite, None, None);
+    }
+
+    /// Whether `pane` has an unsent, unheld push currently waiting (e.g. inside the 6 s rewrite
+    /// window, per-pane interval, or workspace review coalesce batch) so holder meta can persist
+    /// it across a `serve` restart.
+    pub fn is_pending_unsent(&self, pane: u64) -> bool {
+        let g = self.inner.lock().unwrap();
+        if g.regs.is_empty() {
+            return false;
+        }
+        let in_batch = g.review_batches.values().any(|items| items.iter().any(|(p, _, _)| *p == pane));
+        g.panes
+            .get(&pane)
+            .is_some_and(|ps| ps.attention && !ps.quiet && ps.held.is_none() && (ps.pending || in_batch))
+    }
+
     /// When the hold of the pane's push ends (unix seconds), if one is held: what the daemon
     /// stores with the pane, to hold it again after a restart.
     pub fn held_until(&self, pane: u64) -> Option<f64> {
@@ -1186,9 +1215,13 @@ impl Push {
             let Some(ps) = g.panes.get_mut(&pane) else { return false };
             let already_sent = ps.attention && !ps.pending && !ps.quiet;
             let had_pending = ps.pending || self.unhold(ps);
+            let clear_pp = std::mem::take(&mut ps.persisted_pending);
             ps.attention = false;
             ps.pending = false;
             ps.quiet = true;
+            if clear_pp {
+                self.hold_changed();
+            }
             (already_sent, had_pending.then(|| ps.alert.clone()).flatten())
         };
         if let Some(a) = dropped_alert {
@@ -1233,6 +1266,9 @@ impl Push {
             let mut dropped_alert = None;
             if !on {
                 ps.pending = false;
+                if std::mem::take(&mut ps.persisted_pending) {
+                    self.hold_changed();
+                }
                 if self.unhold(ps) {
                     dropped_alert = ps.alert.clone();
                 }
@@ -1273,6 +1309,14 @@ impl Push {
         if rewrite.is_none() && hold.is_none() {
             self.schedule(&mut g, pane);
             return;
+        }
+        // Waiting in the rewrite window (unheld): notify daemon to persist `push_pending` right
+        // away so a `serve` restart before the rewrite finishes doesn't lose this push.
+        if hold.is_none() && !g.regs.is_empty() {
+            if let Some(ps) = g.panes.get_mut(&pane) {
+                ps.persisted_pending = true;
+            }
+            self.hold_changed();
         }
         drop(g);
         let me = self.clone();
@@ -1433,10 +1477,13 @@ impl Push {
     /// Send the pane's current alert (or enqueue into its workspace's 5s Tier-2 `review`
     /// coalescing window).
     fn dispatch(self: &Arc<Self>, g: &mut Inner, pane: u64) {
-        let Some(ps) = g.panes.get_mut(&pane) else { return };
-        ps.pending = false;
-        let Some(alert) = ps.alert.clone() else { return };
-        let rise = ps.rise;
+        let notify_clear = {
+            let Some(ps) = g.panes.get_mut(&pane) else { return };
+            ps.pending = false;
+            std::mem::take(&mut ps.persisted_pending)
+        };
+        let Some(alert) = g.panes.get(&pane).and_then(|ps| ps.alert.clone()) else { return };
+        let rise = g.panes.get(&pane).map(|ps| ps.rise).unwrap_or(0);
         let coalesce = timing().review_coalesce;
         if !coalesce.is_zero() && alert.tier == Some(AlertTier::Review) && !alert.active_review {
             if let Some(wid) = alert.workspace_id {
@@ -1449,6 +1496,17 @@ impl Push {
                 if removed == 0 {
                     self.batched.fetch_add(1, Ordering::Relaxed);
                 }
+                if !notify_clear && !g.regs.is_empty() {
+                    if let Some(ps) = g.panes.get_mut(&pane) {
+                        ps.persisted_pending = true;
+                    }
+                    self.hold_changed();
+                } else if notify_clear {
+                    // Still pending inside the batch; keep `persisted_pending` armed until flush.
+                    if let Some(ps) = g.panes.get_mut(&pane) {
+                        ps.persisted_pending = true;
+                    }
+                }
                 if arm {
                     let me = self.clone();
                     tokio::spawn(async move {
@@ -1460,6 +1518,9 @@ impl Push {
             }
         }
         self.send_alert(g, pane, rise, alert);
+        if notify_clear {
+            self.hold_changed();
+        }
     }
 
     fn flush_review_batch(self: &Arc<Self>, wid: u64) {
@@ -1468,16 +1529,28 @@ impl Push {
         if !items.is_empty() {
             self.batched.fetch_sub(items.len(), Ordering::Relaxed);
         }
+        let mut notify_clear = false;
+        for (p, _, _) in &items {
+            if let Some(ps) = g.panes.get_mut(p) {
+                notify_clear |= std::mem::take(&mut ps.persisted_pending);
+            }
+        }
         let live: Vec<(u64, u64, Alert)> = items
             .into_iter()
             .filter(|(p, rise, _)| g.panes.get(p).is_some_and(|ps| ps.attention && !ps.quiet && ps.rise == *rise))
             .collect();
         if live.is_empty() {
+            if notify_clear {
+                self.hold_changed();
+            }
             return;
         }
         if live.len() == 1 {
             let (pane, rise, alert) = live.into_iter().next().unwrap();
             self.send_alert(&mut g, pane, rise, alert);
+            if notify_clear {
+                self.hold_changed();
+            }
             return;
         }
         let batch: Vec<BatchItem> = live
@@ -1493,6 +1566,9 @@ impl Push {
         let (pane, rise, mut primary) = live.into_iter().next().unwrap();
         primary.batch = batch;
         self.send_alert(&mut g, pane, rise, primary);
+        if notify_clear {
+            self.hold_changed();
+        }
     }
 
     /// Send `alert` for `pane` to every eligible registered phone, within each one's hourly budget.

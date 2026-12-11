@@ -72,6 +72,20 @@ pub enum VtEvent {
     /// whether the terminal speaks the protocol: the terminal never replies itself, the daemon
     /// decides.
     Status(Psp),
+    /// An OSC 133 shell integration marker with its monotonic absolute row and column at the
+    /// moment it arrived. For `OutputStart` (`133;C`), `command` carries the command line read
+    /// between the preceding `133;B` and this `133;C` (untrusted terminal text, never sent to a
+    /// summarizer).
+    ShellMark(ShellMark),
+}
+
+/// One OSC 133 marker captured at its exact terminal position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellMark {
+    pub kind: ShellMarkKind,
+    pub abs_row: u64,
+    pub col: usize,
+    pub command: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -141,6 +155,8 @@ impl Tracker {
             notify::Osc::Progress(p) => Some(VtEvent::Progress(p)),
             notify::Osc::Status(s) => Some(VtEvent::Status(s)),
             notify::Osc::Kitty(chunk) => self.notes.add(chunk).map(|(title, body)| VtEvent::Notify { title, body }),
+            // Handled directly by `Vt::feed` so exact cursor row/col and command text are captured.
+            notify::Osc::Shell(_) => None,
         }
     }
 }
@@ -431,6 +447,11 @@ pub struct Vt {
     guard: OscGuard,
     title: Option<String>,
     scrollback: usize,
+    /// Monotonic count of lines scrolled into history (keeps `abs_row` stable as output scrolls).
+    scrolled_total: u64,
+    /// Position of the most recent OSC 133 `B` (command start), for reading the typed command
+    /// when `133;C` arrives.
+    pending_cmd_start: Option<(u64, usize)>,
     /// The colors to report to applications that query ones they haven't set (OSC 4/10/11/12):
     /// those of the client the user is using the pane from. None: [`default_color`].
     palette: Option<Arc<Palette>>,
@@ -492,6 +513,8 @@ impl Vt {
             guard: OscGuard::default(),
             title: None,
             scrollback,
+            scrolled_total: 0,
+            pending_cmd_start: None,
         }
     }
 
@@ -636,6 +659,177 @@ impl Vt {
         (flipped && self.tracker.palette_updates).then(|| color_scheme_report(dark))
     }
 
+    /// Current cursor position as a monotonic absolute row (`scrolled_total + cursor_line`) and
+    /// 0-based column.
+    pub fn abs_cursor(&self) -> (u64, usize) {
+        let p = self.term.grid().cursor.point;
+        (self.scrolled_total.saturating_add(p.line.0.max(0) as u64), p.column.0)
+    }
+
+    /// Plain text of grid rows `[row_start, row_end)` (monotonic absolute row indices), joining
+    /// soft-wrapped lines, stripping control characters, and capping output at `max_bytes`.
+    /// Returns `Some((text, truncated))`, or `None` if the requested range has completely scrolled
+    /// out of retained scrollback.
+    pub fn extract_lines(&self, row_start: u64, row_end: u64, max_bytes: usize) -> Option<(String, bool)> {
+        if row_end <= row_start {
+            return Some((String::new(), false));
+        }
+        let grid = self.term.grid();
+        let hist = grid.history_size() as u64;
+        let screen = grid.screen_lines() as u64;
+        let min_abs = self.scrolled_total.saturating_sub(hist);
+        let max_abs = self.scrolled_total.saturating_add(screen);
+        if row_end <= min_abs || row_start >= max_abs {
+            return None;
+        }
+        let mut truncated = row_start < min_abs;
+        let start = row_start.max(min_abs);
+        let end = row_end.min(max_abs);
+        let cols = grid.columns();
+        let mut out = String::new();
+        let mut cur = start;
+        while cur < end {
+            let line_idx = (cur as i64 - self.scrolled_total as i64) as i32;
+            let row = &grid[Line(line_idx)];
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let mut row_text = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                if !cell.c.is_control() {
+                    row_text.push(cell.c);
+                }
+                for z in cell.zerowidth().unwrap_or(&[]) {
+                    if !z.is_control() {
+                        row_text.push(*z);
+                    }
+                }
+            }
+            let piece = if wraps { row_text.as_str() } else { row_text.trim_end_matches([' ', '\0']) };
+            if cur > start {
+                let prev_idx = ((cur - 1) as i64 - self.scrolled_total as i64) as i32;
+                let prev_wrapped = grid[Line(prev_idx)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                if !prev_wrapped {
+                    if out.len() + 1 > max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                    out.push('\n');
+                }
+            }
+            for ch in piece.chars() {
+                if out.len() + ch.len_utf8() > max_bytes {
+                    truncated = true;
+                    break;
+                }
+                out.push(ch);
+            }
+            if truncated && out.len() >= max_bytes {
+                break;
+            }
+            cur += 1;
+        }
+        Some((out, truncated))
+    }
+
+    /// Read text between `(b_row, b_col)` and `(c_row, c_col)` for OSC 133 command extraction.
+    fn extract_command(&self, b_row: u64, b_col: usize, c_row: u64, c_col: usize) -> Option<String> {
+        let grid = self.term.grid();
+        let hist = grid.history_size() as u64;
+        let screen = grid.screen_lines() as u64;
+        let min_abs = self.scrolled_total.saturating_sub(hist);
+        let max_abs = self.scrolled_total.saturating_add(screen);
+        if b_row < min_abs || b_row >= max_abs || c_row < b_row {
+            return None;
+        }
+        let last_row = if c_row > b_row && c_col == 0 { c_row - 1 } else { c_row }.min(max_abs.saturating_sub(1));
+        let cols = grid.columns();
+        let mut raw = String::new();
+        for r in b_row..=last_row {
+            let line_idx = (r as i64 - self.scrolled_total as i64) as i32;
+            let row = &grid[Line(line_idx)];
+            let start_c = if r == b_row { b_col.min(cols) } else { 0 };
+            let end_c = if r == c_row && c_col > 0 { c_col.min(cols) } else { cols };
+            let mut seg = String::new();
+            for col in start_c..end_c {
+                let cell = &row[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                seg.push(cell.c);
+                for z in cell.zerowidth().unwrap_or(&[]) {
+                    seg.push(*z);
+                }
+            }
+            let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let piece = if wraps { seg.as_str() } else { seg.trim_end_matches([' ', '\0']) };
+            if !raw.is_empty() && r > b_row {
+                let prev_idx = ((r - 1) as i64 - self.scrolled_total as i64) as i32;
+                if !grid[Line(prev_idx)][Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                    raw.push(' ');
+                }
+            }
+            raw.push_str(piece);
+            if raw.chars().count() >= 512 {
+                break;
+            }
+        }
+        let clean = printable(raw.trim(), 512);
+        (!clean.is_empty()).then_some(clean)
+    }
+
+    fn advance_with_scroll_tracking(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let before_hist = self.term.grid().history_size();
+        // Fast path: history isn't full yet, so `after_hist - before_hist` is exact.
+        if self.scrollback == 0 || before_hist < self.scrollback || self.tracker.alt {
+            self.parser.advance(&mut self.tracker, bytes);
+            self.processor.advance(&mut self.term, bytes);
+            let after_hist = self.term.grid().history_size();
+            if after_hist > before_hist {
+                self.scrolled_total = self.scrolled_total.saturating_add((after_hist - before_hist) as u64);
+            }
+            return;
+        }
+        // History is at capacity (`scrollback` lines): step around linefeeds so we count lines
+        // scrolling off the bottom of the screen into the full scrollback ring accurately.
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let next_lf = memchr::memchr(b'\n', &bytes[pos..]).map(|i| pos + i);
+            let end = next_lf.map_or(bytes.len(), |i| i + 1);
+            let chunk = &bytes[pos..end];
+            let at_bottom_before_lf = next_lf.is_some()
+                && !self.tracker.alt
+                && self.tracker.region.is_none_or(|(top, _)| top == 0)
+                && {
+                    let bottom = self.tracker.region.map_or(self.term.screen_lines().saturating_sub(1), |(_, b)| b.saturating_sub(1));
+                    let pre = &bytes[pos..next_lf.unwrap()];
+                    if !pre.is_empty() {
+                        self.parser.advance(&mut self.tracker, pre);
+                        self.processor.advance(&mut self.term, pre);
+                    }
+                    let line = self.term.grid().cursor.point.line.0.max(0) as usize;
+                    line >= bottom
+                };
+            if let Some(lf_idx) = next_lf {
+                let lf = &bytes[lf_idx..lf_idx + 1];
+                self.parser.advance(&mut self.tracker, lf);
+                self.processor.advance(&mut self.term, lf);
+                if at_bottom_before_lf {
+                    self.scrolled_total = self.scrolled_total.saturating_add(1);
+                }
+            } else {
+                self.parser.advance(&mut self.tracker, chunk);
+                self.processor.advance(&mut self.term, chunk);
+            }
+            pos = end;
+        }
+    }
+
     /// Feed PTY output. Returns replies for the application and other notable events.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<VtEvent> {
         let cwd_before = self.tracker.cwd.clone();
@@ -644,7 +838,30 @@ impl Vt {
             let b = match &piece {
                 Piece::Input(b) => b,
                 Piece::Owned(b) => {
-                    noted.extend(self.tracker.osc_event(b));
+                    if let Some(notify::Osc::Shell(kind)) = notify::parse(b) {
+                        let (abs_row, col) = self.abs_cursor();
+                        let command = match kind {
+                            ShellMarkKind::PromptStart => {
+                                self.pending_cmd_start = None;
+                                None
+                            }
+                            ShellMarkKind::CommandStart => {
+                                self.pending_cmd_start = Some((abs_row, col));
+                                None
+                            }
+                            ShellMarkKind::OutputStart => self
+                                .pending_cmd_start
+                                .take()
+                                .and_then(|(br, bc)| self.extract_command(br, bc, abs_row, col)),
+                            ShellMarkKind::CommandEnd { .. } => {
+                                self.pending_cmd_start = None;
+                                None
+                            }
+                        };
+                        noted.push(VtEvent::ShellMark(ShellMark { kind, abs_row, col, command }));
+                    } else {
+                        noted.extend(self.tracker.osc_event(b));
+                    }
                     &b[..]
                 }
             };
@@ -652,15 +869,13 @@ impl Vt {
             // where it matters, the two go a sequence at a time, so its answers and its state
             // line up with the terminal's replies.
             if memchr::memmem::find(b, b"2031").is_none() && memchr::memmem::find(b, b"996").is_none() {
-                self.parser.advance(&mut self.tracker, b);
-                self.processor.advance(&mut self.term, b);
+                self.advance_with_scroll_tracking(b);
                 continue;
             }
             let mut start = 0;
             while start < b.len() {
                 let end = memchr::memchr(0x1b, &b[start + 1..]).map_or(b.len(), |i| start + 1 + i);
-                self.parser.advance(&mut self.tracker, &b[start..end]);
-                self.processor.advance(&mut self.term, &b[start..end]);
+                self.advance_with_scroll_tracking(&b[start..end]);
                 self.answer_2031_queries();
                 start = end;
             }
@@ -1367,7 +1582,7 @@ fn is_blank(cell: &Cell) -> bool {
 
 pub mod keys;
 pub mod notify;
-pub use notify::{Progress, ProgressState, Psp, PspState, MAX_NOTIFY_BODY, MAX_NOTIFY_TITLE};
+pub use notify::{Progress, ProgressState, Psp, PspState, ShellMarkKind, MAX_NOTIFY_BODY, MAX_NOTIFY_TITLE};
 pub use keys::{encode_key, encode_text, InputModes};
 
 #[cfg(test)]

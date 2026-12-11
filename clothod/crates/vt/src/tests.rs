@@ -846,3 +846,60 @@ fn notifications_do_not_disturb_titles_cwd_or_clipboard() {
     // A notification's own BEL terminator is not a bell.
     assert_eq!(vt.feed(b"\x1b]9;quiet\x07"), vec![note(None, Some("quiet"))]);
 }
+
+#[test]
+fn osc133_command_marks_and_output_extraction_survive_scrolling() {
+    let mut vt = Vt::with_scrollback(20, 4, 8);
+    // Standard zsh/bash sequence: A -> prompt -> B -> command -> \r\n -> C -> output -> D;0
+    let ev = vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hello\r\n\x1b]133;C\x07line 1\r\nline 2\r\n\x1b]133;D;0\x07");
+    let marks: Vec<&ShellMark> = ev.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(marks.len(), 4, "{ev:?}");
+    assert_eq!(marks[0].kind, ShellMarkKind::PromptStart);
+    assert_eq!(marks[1].kind, ShellMarkKind::CommandStart);
+    assert_eq!(marks[2].kind, ShellMarkKind::OutputStart);
+    assert_eq!(marks[2].command.as_deref(), Some("echo hello"));
+    assert_eq!(marks[3].kind, ShellMarkKind::CommandEnd { exit_code: Some(0) });
+
+    let row_start = marks[2].abs_row;
+    let row_end = marks[3].abs_row;
+    assert_eq!(vt.extract_lines(row_start, row_end, 64 * 1024), Some(("line 1\nline 2".into(), false)));
+
+    // Command with no trailing newline + non-zero exit + extra key=val options on D.
+    let ev2 = vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07printf nope\r\n\x1b]133;C\x07nope\x1b]133;D;42;aid=9\x07\r\n");
+    let marks2: Vec<&ShellMark> = ev2.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(marks2[2].command.as_deref(), Some("printf nope"));
+    assert_eq!(marks2[3].kind, ShellMarkKind::CommandEnd { exit_code: Some(42) });
+    let r2_start = marks2[2].abs_row;
+    let r2_end = marks2[3].abs_row + 1; // col > 0
+    assert_eq!(vt.extract_lines(r2_start, r2_end, 64 * 1024), Some(("nope".into(), false)));
+
+    // Scroll 6 more lines (still within scrollback=8): first command's output stays exact!
+    vt.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n");
+    assert_eq!(vt.extract_lines(row_start, row_end, 64 * 1024), Some(("line 1\nline 2".into(), false)));
+
+    // Byte cap truncates cleanly.
+    let (capped, trunc) = vt.extract_lines(row_start, row_end, 6).unwrap();
+    assert_eq!(capped, "line 1");
+    assert!(trunc);
+
+    // Scroll far past scrollback=8: first command is evicted cleanly (None), while a new command
+    // after full scrollback STILL extracts accurately!
+    for i in 0..20 {
+        vt.feed(format!("fill {i}\r\n").as_bytes());
+    }
+    assert_eq!(vt.extract_lines(row_start, row_end, 64 * 1024), None);
+
+    let ev3 = vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07after full\r\n\x1b]133;C\x07fresh out 1\r\nfresh out 2\r\n\x1b]133;D;0\x07");
+    let marks3: Vec<&ShellMark> = ev3.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(marks3[2].command.as_deref(), Some("after full"));
+    assert_eq!(vt.extract_lines(marks3[2].abs_row, marks3[3].abs_row, 64 * 1024), Some(("fresh out 1\nfresh out 2".into(), false)));
+}

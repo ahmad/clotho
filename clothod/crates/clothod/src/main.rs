@@ -47,6 +47,8 @@ with no clients and no panes, or when its last client disconnects (exit).
   hooks print|install|uninstall claude|codex|gemini|copilot, hooks status
              agent status hooks in ~/.claude/settings.json, ~/.codex/config.toml,
              ~/.gemini/settings.json and ~/.copilot/hooks/clotho.json
+  shell-init zsh|bash|fish
+             print an opt-in OSC 133 shell integration script (eval \"$(clothod shell-init zsh)\")
   service install|uninstall|status
              start the daemon at login: a LaunchAgent (macOS) or systemd user unit (Linux) that
              runs `<install dir>/current/clothod start` once per login and never restarts it.
@@ -84,6 +86,9 @@ fn run() -> Result<()> {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().map(String::as_str) == Some("report") {
         std::process::exit(clothod::agents::report(&all[1..]));
+    }
+    if all.first().map(String::as_str) == Some("shell-init") {
+        return clothod::shell::cli(&all[1..]);
     }
     if all.first().map(String::as_str) == Some("hooks") {
         let dir = platform::runtime_dir();

@@ -360,35 +360,53 @@ impl Summarizer {
         }
     }
 
-    /// Start a rewrite, if it is on and there is a program to run. The receiver gets
-    /// `Some(rewrite)` when it succeeds; on failure (or the time limit) its sender is dropped
-    /// (the reason is in the health, and logged when it changes).
+    /// Start a rewrite, if it is on and there is a backend to run. Tries backends in order
+    /// (Claude -> Codex -> Gemini; or `$CLOTHOD_SUMMARIZER` + optional test fallback). The
+    /// receiver gets `Some(rewrite)` when one succeeds; on failure (or the time limit) its sender
+    /// is dropped (the reason is in the health, and logged when it changes).
     pub fn start(self: &Arc<Self>, input: Input) -> Option<watch::Receiver<Option<Rewrite>>> {
         if !self.enabled() || !input.useful() {
             return None;
         }
-        let program = program()?;
+        let chain = backends();
+        if chain.is_empty() {
+            return None;
+        }
         let (tx, rx) = watch::channel(None);
         let me = self.clone();
         tokio::spawn(async move {
-            if let Ok(r) = me.rewrite(&program, &input).await {
+            if let Ok(r) = me.rewrite_chain(&chain, &input).await {
                 let _ = tx.send(Some(r));
             }
         });
         Some(rx)
     }
 
-    /// Rewrite `input` with `program` (cached by input), within the time limit. The error is
-    /// the reason, as the health reports it.
+    /// Rewrite `input` with a single Claude-compatible `program` (cached by input), within the
+    /// time limit. The error is the reason, as the health reports it.
     pub async fn rewrite(&self, program: &Path, input: &Input) -> Result<Rewrite, String> {
+        let chain = [Backend { adapter: Adapter::Claude, program: program.to_path_buf() }];
+        self.rewrite_chain(&chain, input).await
+    }
+
+    /// Rewrite `input` by trying `chain` in order until one backend succeeds (cached by input),
+    /// within the time limit.
+    pub async fn rewrite_chain(&self, chain: &[Backend], input: &Input) -> Result<Rewrite, String> {
         let key = input.prompt_text();
         if let Some(r) = self.cache.lock().unwrap().0.get(&key) {
             return Ok(r.clone());
         }
         let result = tokio::time::timeout(self.limit, async {
             let _slot = self.slots.acquire().await.map_err(|_| "closed".to_string())?;
-            self.runs.fetch_add(1, Ordering::Relaxed);
-            self.run(program, &key, input.labelled()).await
+            let mut last_err = "no summarizer available".to_string();
+            for backend in chain {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                match self.run_backend(backend, &key, input.labelled()).await {
+                    Ok(r) => return Ok(r),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
         })
         .await
         .unwrap_or_else(|_| Err(format!("no answer within {:?}", self.limit)));
@@ -409,6 +427,13 @@ impl Summarizer {
         Ok(text)
     }
 
+    async fn run_backend(&self, backend: &Backend, prompt: &str, labelled: bool) -> Result<Rewrite, String> {
+        match backend.adapter {
+            Adapter::Claude => self.run(&backend.program, prompt, labelled).await,
+            Adapter::Codex | Adapter::Gemini => self.run_fallback(backend, prompt, labelled).await,
+        }
+    }
+
     /// One rewrite. A `claude` that turns out not to know `--safe-mode` is run again, once,
     /// with the earlier arguments, and from then on only with those.
     async fn run(&self, program: &Path, prompt: &str, labelled: bool) -> Result<Rewrite, String> {
@@ -422,13 +447,30 @@ impl Summarizer {
     }
 
     async fn run_once(&self, program: &Path, prompt: &str, labelled: bool, legacy: bool) -> Result<Rewrite, String> {
+        self.spawn_and_parse(program, &args(legacy), prompt, labelled, Adapter::Claude).await
+    }
+
+    async fn run_fallback(&self, backend: &Backend, prompt: &str, labelled: bool) -> Result<Rewrite, String> {
+        let full_prompt = format!("{SYSTEM}\n\n{prompt}");
+        let cli_args = fallback_args(backend.adapter);
+        self.spawn_and_parse(&backend.program, &cli_args, &full_prompt, labelled, backend.adapter).await
+    }
+
+    async fn spawn_and_parse(
+        &self,
+        program: &Path,
+        cli_args: &[String],
+        stdin_text: &str,
+        labelled: bool,
+        adapter: Adapter,
+    ) -> Result<Rewrite, String> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let cwd = Scratch::new(self.dir.join(format!("summary-{}-{n}", std::process::id()))).map_err(|e| format!("no scratch dir: {e}"))?;
         let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args(legacy))
+        cmd.args(cli_args)
             .current_dir(&cwd.0)
             .env_clear()
-            .envs(environment(program))
+            .envs(environment_for(program, adapter))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -436,7 +478,7 @@ impl Summarizer {
             .process_group(0);
         let mut child = cmd.spawn().map_err(|e| format!("can't run {}: {e}", program.display()))?;
         let mut stdin = child.stdin.take().unwrap();
-        let prompt = prompt.to_string();
+        let prompt = stdin_text.to_string();
         let writer = tokio::spawn(async move {
             let _ = stdin.write_all(prompt.as_bytes()).await;
         });
@@ -465,7 +507,7 @@ impl Summarizer {
                 None => exit,
             });
         }
-        // `claude -p` prints its errors (not logged in, out of credit) as its answer.
+        // `claude -p` (and fallback CLIs) may print errors at exit 0 instead of a rewrite.
         if let Some(why) = error_answer(&text, labelled) {
             return Err(why.to_string());
         }
@@ -525,47 +567,141 @@ fn args(legacy: bool) -> Vec<String> {
     sources.iter().chain(rest.iter()).map(|s| s.to_string()).collect()
 }
 
-/// A clean environment: what `claude` needs to find its login, nothing from panes
-/// (CLOTHO_*), no API keys or ANTHROPIC_* from the daemon's environment (the login comes from
-/// the user settings' `env` block, or the credentials file or keychain).
+/// Summarizer CLI adapter. Primary is `Claude`; if unavailable or failing, falls back to
+/// `Codex` or `Gemini` in non-interactive read-only mode inside a private empty scratch directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adapter {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backend {
+    pub adapter: Adapter,
+    pub program: PathBuf,
+}
+
+fn fallback_args(adapter: Adapter) -> Vec<String> {
+    match adapter {
+        Adapter::Claude => args(false),
+        Adapter::Codex => [
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "-c",
+            "approval_policy=\"never\"",
+            "-",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        Adapter::Gemini => ["--output-format", "text"].into_iter().map(String::from).collect(),
+    }
+}
+
+/// A clean environment: what the summarizer needs to find its login, nothing from panes
+/// (CLOTHO_*), no API keys or ANTHROPIC_* from the daemon's environment.
+#[cfg(test)]
 fn environment(program: &Path) -> Vec<(String, String)> {
+    environment_for(program, Adapter::Claude)
+}
+
+fn environment_for(program: &Path, adapter: Adapter) -> Vec<(String, String)> {
     const KEEP: &[&str] = &[
         "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
-        "CLAUDE_CONFIG_DIR",
     ];
     let mut env: Vec<(String, String)> = KEEP.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
+    let extra_key = match adapter {
+        Adapter::Claude => Some("CLAUDE_CONFIG_DIR"),
+        Adapter::Codex => Some("CODEX_HOME"),
+        Adapter::Gemini => Some("GEMINI_CLI_HOME"),
+    };
+    if let Some(k) = extra_key {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
     let mut path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     if let Some(d) = program.parent() {
         path = format!("{}:{path}", d.display());
     }
     env.push(("PATH".into(), path));
-    // No auto-updates, telemetry or other side traffic from a background helper.
-    env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
+    if adapter == Adapter::Claude {
+        // No auto-updates, telemetry or other side traffic from a background helper.
+        env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
+    }
     env
 }
 
-/// The program to run: `$CLOTHOD_SUMMARIZER` if set (tests: a fake), else, outside ephemeral
-/// instances, the user's `claude` (on PATH, or where its installers put it).
-pub fn program() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CLOTHOD_SUMMARIZER").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
+fn parse_test_fallback(raw: &str) -> Backend {
+    if let Some(p) = raw.strip_prefix("gemini:") {
+        Backend { adapter: Adapter::Gemini, program: PathBuf::from(p) }
+    } else if let Some(p) = raw.strip_prefix("claude:") {
+        Backend { adapter: Adapter::Claude, program: PathBuf::from(p) }
+    } else if let Some(p) = raw.strip_prefix("codex:") {
+        Backend { adapter: Adapter::Codex, program: PathBuf::from(p) }
+    } else {
+        Backend { adapter: Adapter::Codex, program: PathBuf::from(raw) }
+    }
+}
+
+/// Ordered summarizer backends to try:
+/// - `$CLOTHOD_SUMMARIZER` (+ optional `$CLOTHOD_TEST_FALLBACK_SUMMARIZER`) when set (tests);
+/// - never real CLIs in ephemeral instances (only `$CLOTHOD_TEST_FALLBACK_SUMMARIZER` if set);
+/// - otherwise `claude`, then `codex`, then `gemini` if present on PATH or standard install dirs.
+pub fn backends() -> Vec<Backend> {
+    let mut out = Vec::new();
+    let explicit = std::env::var_os("CLOTHOD_SUMMARIZER").filter(|p| !p.is_empty());
+    let test_fb = std::env::var("CLOTHOD_TEST_FALLBACK_SUMMARIZER").ok().filter(|p| !p.is_empty());
+    if let Some(p) = explicit {
+        out.push(Backend { adapter: Adapter::Claude, program: PathBuf::from(p) });
+        if let Some(fb) = test_fb {
+            out.push(parse_test_fallback(&fb));
+        }
+        return out;
     }
     if clotho_proto::platform::ephemeral().is_some() {
-        return None;
+        if let Some(fb) = test_fb {
+            out.push(parse_test_fallback(&fb));
+        }
+        return out;
     }
-    find_claude()
+    if let Some(p) = find_claude() {
+        out.push(Backend { adapter: Adapter::Claude, program: p });
+    }
+    if let Some(p) = find_bin("codex", &[".local/bin", ".npm-global/bin"]) {
+        out.push(Backend { adapter: Adapter::Codex, program: p });
+    }
+    if let Some(p) = find_bin("gemini", &[".local/bin", ".npm-global/bin"]) {
+        out.push(Backend { adapter: Adapter::Gemini, program: p });
+    }
+    out
+}
+
+/// The primary program to run: `$CLOTHOD_SUMMARIZER` if set (tests: a fake), else, outside
+/// ephemeral instances, the first available CLI (`claude`, `codex`, `gemini`).
+pub fn program() -> Option<PathBuf> {
+    backends().into_iter().next().map(|b| b.program)
 }
 
 fn find_claude() -> Option<PathBuf> {
+    find_bin("claude", &[".local/bin", ".claude/local"])
+}
+
+fn find_bin(name: &str, home_rel: &[&str]) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     if let Some(h) = &home {
-        dirs.push(h.join(".local/bin"));
-        dirs.push(h.join(".claude/local"));
+        for rel in home_rel {
+            dirs.push(h.join(rel));
+        }
     }
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    dirs.into_iter().map(|d| d.join("claude")).find(|p| is_executable(p))
+    dirs.into_iter().map(|d| d.join(name)).find(|p| is_executable(p))
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -1147,5 +1283,41 @@ mod tests {
             most = most.max(now);
         }
         assert_eq!(most, 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_adapter_runs_when_primary_fails_in_clean_scratch_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = fake(tmp.path(), "claude-fail", "cat > /dev/null; echo 'Not logged in' >&2; exit 1");
+        let args_log = tmp.path().join("fb-args");
+        let env_log = tmp.path().join("fb-env");
+        let cwd_log = tmp.path().join("fb-cwd");
+        let fb = fake(
+            tmp.path(),
+            "codex-ok",
+            &format!(
+                "printf '%s\\n' \"$@\" > {0}; env > {1}; pwd > {2}; ls -A >> {2}; cat > /dev/null; echo DONE; echo 'Tests passed via fallback.'",
+                args_log.display(),
+                env_log.display(),
+                cwd_log.display()
+            ),
+        );
+        let s = Summarizer::new(tmp.path(), true);
+        let chain = [
+            Backend { adapter: Adapter::Claude, program: primary },
+            Backend { adapter: Adapter::Codex, program: fb },
+        ];
+        let r = s.rewrite_chain(&chain, &input("All 42 tests passed.")).await.unwrap();
+        assert_eq!(r.text, "Tests passed via fallback.");
+        assert_eq!(r.needs_user, Some(false));
+        assert_eq!(s.health(), Health::Ok);
+
+        let args_used = std::fs::read_to_string(&args_log).unwrap();
+        assert!(args_used.contains("exec") && args_used.contains("read-only") && args_used.contains("--ephemeral"), "{args_used}");
+        let env_used = std::fs::read_to_string(&env_log).unwrap();
+        assert!(!env_used.contains("CLOTHO_PANE") && !env_used.contains("ANTHROPIC_API_KEY"), "{env_used}");
+        let cwd_lines: Vec<String> = std::fs::read_to_string(&cwd_log).unwrap().lines().map(String::from).collect();
+        assert_eq!(cwd_lines.len(), 1, "scratch dir must be empty: {cwd_lines:?}");
+        assert!(!Path::new(&cwd_lines[0]).exists(), "scratch dir removed on drop");
     }
 }

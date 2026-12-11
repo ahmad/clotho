@@ -167,6 +167,13 @@ The first request on a connection must be `hello`. Any other request gets `hands
   `tool_input` details and `choices` for `AskUserQuestion`, `ExitPlanMode`, `Edit`/`Write`), and
   `hooks` (`hooks.status`, `hooks.install`, `hooks.uninstall` RPCs and `hooks` event, see
   [Hooks RPC](#hooks-rpc)).
+  Since Phase 2: `agent.turns` (bounded per-pane structured Turn timeline, `agent.turns` RPC,
+  lightweight `agent.turn` event, `PostToolUseFailure` + stall detection, and fallback
+  summarizers, see [Structured Turn Timeline](#structured-turn-timeline)), `pane.commands`
+  (opt-in OSC 133 shell integration, `clothod shell-init`, `pane.commands`, `pane.command_output`,
+  and long non-agent command auto-alerts, see [Shell commands (OSC 133)](#shell-commands-osc-133)),
+  `git.v2` (`git.commits`, `worktree.list`, `worktree.remove`), and `search.all` (`pane.search_all`
+  across all panes within a 200 ms budget, plus 12-line `peek.subscribe`).
   Builds share version numbers, so check
   `features` rather than `version`, and treat a missing list as none of them.
 - `protocol` is an integer. The daemon accepts protocol versions in `[protocol_min,
@@ -864,10 +871,16 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `pane.keys` | `pane`, `text?`, `keys?` (list of key names) | `{}`: input encoded for the pane's current modes (see below). Counts as input like an INPUT frame |
 | `pane.dismiss_restored` | `pane` | `{}`: clears the pane's `restored` for every client (a `pane` event). Idempotent; `not_found` for an unknown pane. See [Restore after restart](#restore-after-restart) |
 | `pane.search` | `pane`, `query`; optional `regex`, `case_sensitive` (both default false), `limit` (1–1000, default 100), `before` (`{line, col}`) | matches in the scrollback and screen, newest first; see [Searching scrollback](#searching-scrollback) |
+| `pane.search_all` | `query`; optional `regex`, `case_sensitive` (both default false), `limit` (1–1000, default 100) | `{"matches": [{"pane", "start", "end", "text", "line_text"}], "truncated": bool}`: machine-wide search across all panes within a 200 ms wall-clock budget (feature `search.all`) |
+| `pane.commands` | `pane`, `limit?` (1–500, default 50) | `{"pane", "commands": [{"index", "command", "started_at", "ended_at", "exit_code", "row_start", "row_end"}], "max": 500}` (feature `pane.commands`) |
+| `pane.command_output` | `pane`, `index?` (defaults to latest completed command) | `{"pane", "index", "command", "exit_code", "output", "truncated", "evicted"}`: plain text of command output capped at 64 KiB (feature `pane.commands`) |
 | `pane.text` | `pane` | `{"lines": [..], "cursor": [col, row], "cols", "rows", "seq", "modes": {"kitty_flags", "bracketed_paste", "app_cursor", "app_keypad"}}`: plain text of the visible screen, plus the input modes the application set (debugging and tests) |
 | `git.changes` | `pane`, `limit?` | the changed files of the pane's work tree, in two groups; see [Changes](#changes) (since 0.1.32, feature `git.changes`) |
 | `git.diff` | `pane`, `path`, `group` (`"uncommitted"` or `"branch"`), `old_path?`, `context?` | one file's diff as hunks; see [Changes](#changes) |
-| `peek.subscribe` | `panes?` (ids; all panes when left out), `lines?` (1–8, default 2) | `{"peeks": [{"pane", "lines": [..]}]}`, then `peek` events; see [Peek](#peek) (since 0.1.32, feature `peek`) |
+| `git.commits` | `pane`, `limit?` (1–50, default 20) | `{"root", "branch", "head", "base", "merge_base", "branch_only", "commits": [{"sha", "short_sha", "subject", "author", "authored_at"}], "truncated"}` (feature `git.v2`) |
+| `worktree.list` | `pane` | `{"worktrees": [{"path", "head", "branch", "detached", "bare", "locked", "prunable", "is_main"}]}` (feature `git.v2`) |
+| `worktree.remove` | `pane`, `path` (absolute), `force?` (bool, default false) | `{"removed": true, "path", "branch"}` via hardened `git worktree remove`; refuses `not_a_worktree`, `main_worktree`, `worktree_dirty`, `worktree_unmerged`, `worktree_locked` unless `force: true` (feature `git.v2`) |
+| `peek.subscribe` | `panes?` (ids; all panes when left out), `lines?` (1–12, default 2) | `{"peeks": [{"pane", "lines": [..]}]}`, then `peek` events; see [Peek](#peek) (since 0.1.32, feature `peek`; 12-line cap since Phase 2) |
 | `peek.unsubscribe` | – | `{}` |
 | `client.active` | – | `{}`: backwards-compat alias to `client.presence {state: "focused", focused_panes: []}` for a Mac app (since 0.1.31, feature `alerts`) |
 | `client.presence` | `state` (`"focused" \| "present" \| "away"`), `focused_panes?` (`[u64]`), `device_id?` (`string \| null`) | `{}`: explicit cross-device presence from Mac, iOS, and iPad clients (feature `presence`); see [Presence-aware arbitration](#presence-aware-arbitration) |
@@ -878,7 +891,7 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `hooks.install` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (only call after explicit user confirmation; feature `hooks`) |
 | `hooks.uninstall` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (feature `hooks`) |
 | `settings.get` | – | the settings object; see [Settings](#settings) |
-| `settings.set` | any settings to change, e.g. `scrollback_lines`, `notification_rewrite`, `min_turn_secs` | the settings object, plus `applied_panes`; see [Settings](#settings) |
+| `settings.set` | any settings to change, e.g. `scrollback_lines`, `notification_rewrite`, `min_turn_secs`, `stall_timeout_secs` | the settings object, plus `applied_panes`; see [Settings](#settings) |
 | `service.status` | – | the service object; see [Start at login](#start-at-login) |
 | `service.install` | – | the service object, after the login unit is written and registered |
 | `service.uninstall` | – | the service object, after the login unit is removed (the daemon keeps running) |
@@ -903,9 +916,10 @@ frame.
 
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
 | `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `choices?` (`[string]`, at most 6, 80 chars each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `choices?` (`[string]`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
+| `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
 | `agent.mute` | `pane`, `muted` (bool) | `{"agent": <agent>}`: mutes or unmutes the pane's agent; see [Agents](#agents). `not_found` if the pane has no agent |
 
 File access (`fs.*`) is described in [Files](#files).
@@ -977,6 +991,7 @@ it:
 | `bell` | `{"pane"}` | BEL from the pane |
 | `agent` | `{"pane", "agent": <agent or null>, "from": <previous state or null>}` | an agent appeared, changed `state`, rose `attention`, promoted the next queued permission request, or went away (`agent: null`); see [Agents](#agents) |
 | `agent.resolved` | `{"pane", "attention_id": <u64 or null>}` | an attention rise was resolved (clear, `agent.ack`, `agent.decide` on head request, `agent.mute`, agent resuming `running`/`starting`, or pane close/exit); clients should remove delivered local notifications for `pane` (feature `alerts.v2`) |
+| `agent.turn` | `{"pane", "turn": <lightweight Turn>}` | a hooked agent turn finalized (`done` or `error`); omits `full_reply` and sets `"has_full_reply": true` when available via `agent.turns` (feature `agent.turns`) |
 | `pane.resized` | `{"pane", "cols", "rows", "seq"}` | the pane's PTY size changed; see [Resize](#resize) |
 | `pane.resync` | `{"pane"}` | the client fell behind on this pane, and a SNAPSHOT follows; see [Output](#output) |
 | `pane.clipboard` | `{"pane", "target", "text"}` | the pane's application copied text with OSC 52; see [Clipboard](#clipboard-osc-52) |
@@ -985,7 +1000,7 @@ it:
 | `hooks` | `{"results": [...], "agents": [...]}` (the `hooks.install`/`uninstall` reply object) | a client installed or uninstalled agent hooks (`hooks.install`/`hooks.uninstall`); see [Hooks RPC](#hooks-rpc) |
 | `peek` | `{"pane", "lines": [..]}` | the last lines of a pane changed; only to connections with a peek subscription; see [Peek](#peek) |
 
-`state`, `pane`, `bell`, `agent`, `agent.resolved`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,
+`state`, `pane`, `bell`, `agent`, `agent.resolved`, `agent.turn`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,
 `pane.resync` and `pane.clipboard` are part of a pane's data stream: they go to every subscriber of that pane,
 whether or not it subscribed to events, in order with that pane's OUTPUT and SNAPSHOT frames.
 
@@ -1010,7 +1025,7 @@ for showing what a pane is doing without subscribing to it (a sidebar row, an ov
 
 - `peek.subscribe` sets the connection's one peek subscription, replacing any earlier one.
   `panes` lists the panes wanted; left out (or `null`), it is every pane, also ones created
-  later. `lines` is how many lines of each: 1 to 8, 2 when left out. Other values are
+  later. `lines` is how many lines of each: 1 to 12, 2 when left out. Other values are
   `bad_request`. The reply has each wanted pane's lines as they are now (ids that name no pane
   are skipped), and no `peek` event of the new subscription comes before it.
 - `lines` are the last non-empty rows of the visible screen (the alternate screen while an
@@ -1038,12 +1053,14 @@ them per machine, like "Start at login".
      "notification_rewrite": true,
      "notification_rewrite_health": {"state": "ok", "reason": null, "at": 1763900000.5},
      "min_turn_secs": 30,
+     "stall_timeout_secs": 600,
      "notify_mode": "smart",
      "watch_once": false,
      "snooze_until": null,
      "limits": {
        "scrollback_lines": {"min": 0, "max": 50000, "default": 2000},
-       "min_turn_secs": {"min": 0, "max": 3600, "default": 30}
+       "min_turn_secs": {"min": 0, "max": 3600, "default": 30},
+       "stall_timeout_secs": {"min": 0, "max": 86400, "default": 600}
      },
      "config": "/home/me/.config/clothod/config.toml"}}
 
@@ -1108,6 +1125,10 @@ them per machine, like "Start at login".
 - **`min_turn_secs`** (feature `alerts.v2`): minimum turn duration in seconds (`0..=3600`, default
   `30`, persisted in `config.toml`) for a plain `done` turn with `needs_user: false` and zero git
   changes delta to classify as `review` instead of `passive`. Configurable via `settings.set`.
+- **`stall_timeout_secs`** (feature `agent.rich`): seconds (`0..=86400`, default `600`, `0`
+  disables, persisted in `config.toml`) a hooked agent may stay `running` with no hook/tool event
+  and no PTY output before raising a `tier: "action"` stalled alert (`stalled: true` on `Agent`).
+  Configurable via `settings.set`.
 - **`notify_mode`, `watch_once`, `snooze_until`** (feature `alerts.v2`): machine-level defaults
   for notification policy (read-only in `settings.get` and `settings` events; updated via
   `notify.set {scope: "machine", ...}`). `notify_mode` and `snooze_until` persist in `config.toml`
@@ -2649,3 +2670,76 @@ All additions are additive under protocol v1 and gated by `hello.features`:
   `Write`, `MultiEdit`, and `ExitPlanMode` carry richer `tool_input` summaries.
 - **`hooks`:** `hooks.status`, `hooks.install`, `hooks.uninstall` RPCs (and `hooks` event) allow
   explicit user-confirmed hook setup on local and remote machines with atomic `.bak` backups.
+
+### Structured Turn Timeline
+
+Feature `agent.turns`. For every hooked agent pane, `clothod` maintains a bounded timeline of
+structured turns, persisted asynchronously as private (`0600`) JSONL files under
+`<state_dir>/turns/pane-<id>.jsonl` (removed automatically when the pane exits or closes, and
+orphan-pruned on recovery):
+
+- **Bounds:** at most `50` turns per pane, `full_reply` capped at `16 KiB` (preserving `\n` and
+  `\t`, stripping all other control characters), `<= 64` tool records per turn, `<= 50` diff paths,
+  and `<= 256 KiB` total serialized size per pane (evicting oldest turns first).
+- **Turn record:**
+  `{turn_id, session?, prompt?, started_at, ended_at?, state, tier, summary?, full_reply?, tools: [{name, input?, ok, ms?}], diff_delta?: {files, added, removed, paths}}`.
+- **Git diff delta:** when a hooked turn starts in a git repository, `clothod` snapshots `HEAD`,
+  `changes.token`, and uncommitted file stats via hardened `gitrun`, then computes net `diff_delta`
+  when the turn finalizes (covering both new commits and uncommitted edits produced in that turn).
+- **RPC & event:** `agent.turns {pane, limit?, since_turn?}` returns finalized turns (including
+  `full_reply`) plus `"active"` (in-progress turn snapshot or `null`). On finalization, subscribed
+  clients receive a lightweight `agent.turn {pane, turn}` event omitting `full_reply` (with
+  `"has_full_reply": true` when present).
+- **Hooks:** Claude `Stop`, Codex `agent-turn-complete`, and Gemini `AfterAgent` send `full_reply`
+  alongside `message` and `tail`. Claude `PreToolUse`/`PostToolUse`/`PostToolUseFailure` and Gemini
+  `BeforeTool`/`AfterTool` send `tool_event` (`"pre" | "post" | "fail"`).
+- **Repeated tool failures & stall detection:** `PostToolUseFailure` is included in Claude hooks
+  (9 events total) and records `{ok: false}` in the active turn's `tools`. Three or more consecutive
+  failures (`>= 3`) escalate to `state: "error"`, `tier: "action"`, `attention: true`. If a hooked
+  agent stays `running` with no PTY output and no hook/tool event for `>= stall_timeout_secs`,
+  `clothod` raises a `tier: "action"` stalled alert (`stalled: true`), cleared automatically when
+  output or hook activity resumes (never re-firing repeatedly for the same silence window).
+- **Fallback summarizers & restart persistence:** when `claude` CLI is unavailable or failing,
+  `Summarizer` tries `codex` and `gemini` CLIs in read-only non-interactive mode inside an empty
+  private scratch directory with stripped environment before falling back to local Markdown-stripped
+  heuristics (never invoked under `--ephemeral`, never fed untrusted `osc` / OSC 133 output).
+  Completed `rewrite` text and unsent `push_pending` state (e.g. a push inside its 6 s rewrite
+  window) are persisted in holder metadata so `serve` restarts neither lose rewrites nor drop
+  pending pushes.
+
+### Shell commands (OSC 133)
+
+Feature `pane.commands`. Opt-in shell integration via `clothod shell-init zsh|bash|fish` emits
+standard OSC 133 markers (`A` prompt start, `B` command start, `C` output start, `D;exit` command
+end) when `$CLOTHO_PANE` is set.
+
+- **Replay-gated & bounded:** replayed OSC 133 markers after a restart or reconnect never fire
+  alerts or fabricate timestamps. At most `500` completed command marks are retained per pane.
+- **`pane.commands {pane, limit?}`:** returns recent marks (`index`, `command`, `started_at`,
+  `ended_at`, `exit_code`, `row_start`, `row_end`).
+- **`pane.command_output {pane, index?}`:** extracts plain text between `row_start..row_end`
+  (soft-wraps joined, control characters stripped, capped at `64 KiB`, `evicted: true` if scrolled
+  out of scrollback).
+- **Long non-agent command auto-alerts:** when a pane has NO active hooked agent and an OSC 133
+  command completes after `>= min_turn_secs` (or any duration if `watch_once` is armed), `clothod`
+  raises a rate-limited, untrusted `source: "osc"` alert (`state: "error"` / `tier: "action"` on
+  non-zero exit; `state: "done"` / `tier: "review"` on exit `0`). Command text is strictly
+  untrusted (`untrusted_text() == true`) and is **never** sent to any summarizer or parsed as
+  Markdown. Respects `notify_mode`, `snooze_until`, and `watch_once` auto-disarm.
+
+### What changes for clients in Phase 2 (`agent.turns`, `pane.commands`, `git.v2`, `search.all`)
+
+All additions are additive under protocol v1 and gated by `hello.features`:
+
+- **`agent.turns`:** `agent.turns {pane, limit?, since_turn?}` and lightweight `agent.turn` events
+  expose per-pane structured turns (`tools`, `diff_delta`, `full_reply`). `Agent` may set
+  `"stalled": true` on stalled-agent alerts; `settings.get`/`set` adds `stall_timeout_secs`.
+- **`pane.commands`:** `pane.commands` and `pane.command_output` (up to 64 KiB) power command
+  history and 1-tap "Copy last command output" when users opt in with `clothod shell-init`.
+- **`git.v2`:** `git.commits {pane, limit?}` returns read-only commit history (default 20, max 50);
+  `worktree.list {pane}` and `worktree.remove {pane, path, force?}` expose hardened worktree
+  lifecycle management.
+- **`search.all`:** `pane.search_all {query, regex?, case_sensitive?, limit?}` searches across all
+  panes on a machine within a 200 ms wall-clock budget (returning `truncated: bool`).
+- **12-line Peek:** `peek.subscribe` accepts `lines` from `1..=12` (still defaulting to `2` when
+  omitted for backwards compatibility).
