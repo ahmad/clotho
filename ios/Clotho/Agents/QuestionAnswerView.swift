@@ -492,6 +492,31 @@ struct PlanDecisionView: View {
     }
 }
 
+/// Offline-queued question answer bound strictly to the `requestID` the user actually reviewed, so
+/// reconnecting never submits stale answers against a newly arrived question or fires a redundant RPC.
+struct PendingQuestionSubmission: Equatable, Sendable {
+    let requestID: String
+    let answers: [String: String]
+
+    enum ReconcileOutcome: Equatable, Sendable {
+        case wait
+        case submit(requestID: String, answers: [String: String])
+        case clearedRemotely
+        case superseded(message: String)
+    }
+
+    static let supersededMessage = "The previous question already moved on. Review the new question below."
+
+    func reconcile(isLiveConnected: Bool, hasSyncedModel: Bool, liveRequestID: String?) -> ReconcileOutcome {
+        guard isLiveConnected, hasSyncedModel else { return .wait }
+        guard let liveRequestID else { return .clearedRemotely }
+        if liveRequestID == requestID {
+            return .submit(requestID: requestID, answers: answers)
+        }
+        return .superseded(message: Self.supersededMessage)
+    }
+}
+
 /// Instant answer sheet presented immediately when tapping a question notification (populated from
 /// decrypted `PushPayload` v2 `qs` before SSH even finishes reconnecting!) or when expanding a question
 /// from `InPaneAgentBar`.
@@ -503,7 +528,7 @@ struct QuestionAnswerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @StateObject private var guardModel = DecisionGuardModel()
-    @State private var pendingAnswers: [String: String]?
+    @State private var pendingSubmission: PendingQuestionSubmission?
     @State private var sending = false
     @State private var statusMessage: String?
     @State private var answeredDone = false
@@ -614,13 +639,13 @@ struct QuestionAnswerSheet: View {
                                 questions: activeQuestions,
                                 guardModel: guardModel,
                                 compact: false,
-                                allowImmediateSubmit: !sending && pendingAnswers == nil,
+                                allowImmediateSubmit: !sending && pendingSubmission == nil,
                                 onSubmit: { answers in
                                     submit(requestID: reqID, answers: answers)
                                 }
                             )
 
-                            if pendingAnswers != nil && !isLiveConnected {
+                            if pendingSubmission != nil {
                                 HStack(spacing: 8) {
                                     ProgressView().controlSize(.small)
                                     Text("Connecting to \(target.machineName) to send your answer…")
@@ -691,14 +716,34 @@ struct QuestionAnswerSheet: View {
         .onChange(of: activeRequestID) { _, newID in
             guardModel.sync(requestID: newID, scopeKey: "\(target.machineID.uuidString)/\(target.pane)")
         }
-        .onChange(of: isLiveConnected) { _, live in
-            if live, let queued = pendingAnswers, let reqID = activeRequestID {
-                pendingAnswers = nil
-                sendNow(requestID: reqID, answers: queued)
-            }
+        .onChange(of: isLiveConnected) { _, _ in
+            reconcilePendingSubmission()
+        }
+        .onChange(of: store.state) { _, _ in
+            reconcilePendingSubmission()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             guardModel.becameActive()
+        }
+    }
+
+    private func reconcilePendingSubmission() {
+        guard let queued = pendingSubmission else { return }
+        switch queued.reconcile(
+            isLiveConnected: isLiveConnected,
+            hasSyncedModel: store.state != ModelState(),
+            liveRequestID: liveRequest?.id
+        ) {
+        case .wait:
+            return
+        case .submit(let requestID, let answers):
+            pendingSubmission = nil
+            sendNow(requestID: requestID, answers: answers)
+        case .clearedRemotely:
+            pendingSubmission = nil
+        case .superseded(let message):
+            pendingSubmission = nil
+            statusMessage = message
         }
     }
 
@@ -706,7 +751,7 @@ struct QuestionAnswerSheet: View {
         guard !answers.isEmpty else { return }
         if !isLiveConnected {
             guard guardModel.canDecide(requestID: requestID) else { return }
-            pendingAnswers = answers
+            pendingSubmission = PendingQuestionSubmission(requestID: requestID, answers: answers)
             statusMessage = nil
             connection.connect()
             if connection.cantReach { connection.reconnect("question-submit") }

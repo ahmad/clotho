@@ -349,20 +349,28 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         }
     }
 
-    private func flushDeferredSelectionOutput() {
-        if let snap = deferredSelectionSnapshot {
-            deferredSelectionSnapshot = nil
+    private func appendDeferredSelection(_ bytes: Data) {
+        guard !bytes.isEmpty else { return }
+        if !deferredSelectionOverflowed && deferredSelectionOutput.count + bytes.count <= Self.maxSelectionBufferBytes {
+            deferredSelectionOutput.append(bytes)
+        } else {
+            deferredSelectionOverflowed = true
             deferredSelectionOutput.removeAll(keepingCapacity: false)
-            deferredSelectionOverflowed = false
-            applySnapshotNow(seq: snap.seq, cols: snap.cols, rows: snap.rows, bytes: snap.bytes)
-            return
         }
+    }
+
+    private func flushDeferredSelectionOutput() {
         if deferredSelectionOverflowed {
+            deferredSelectionSnapshot = nil
             deferredSelectionOutput.removeAll(keepingCapacity: false)
             deferredSelectionOverflowed = false
             haveSeq = nil
             resyncAfterSelectionOverflow()
             return
+        }
+        if let snap = deferredSelectionSnapshot {
+            deferredSelectionSnapshot = nil
+            applySnapshotNow(seq: snap.seq, cols: snap.cols, rows: snap.rows, bytes: snap.bytes)
         }
         guard !deferredSelectionOutput.isEmpty else { return }
         let bytes = deferredSelectionOutput
@@ -582,13 +590,18 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
 
     func paneOutput(seq: UInt64, bytes: Data) {
         if isOutputFrozenForSelection {
-            if haveSeq == nil { haveSeq = seq }
-            if !deferredSelectionOverflowed && deferredSelectionOutput.count + bytes.count <= Self.maxSelectionBufferBytes {
-                deferredSelectionOutput.append(bytes)
-            } else {
-                deferredSelectionOverflowed = true
-                deferredSelectionOutput.removeAll(keepingCapacity: false)
+            if !pending.isEmpty || flushScheduled {
+                cancelScheduledFlush()
+                if !pending.isEmpty {
+                    let drained = pending
+                    pending = Data()
+                    appendDeferredSelection(drained)
+                }
             }
+            if deferredSelectionSnapshot == nil && haveSeq == nil {
+                haveSeq = seq
+            }
+            appendDeferredSelection(bytes)
             return
         }
         if !deferredSelectionOutput.isEmpty || deferredSelectionOverflowed || deferredSelectionSnapshot != nil {
@@ -680,13 +693,9 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         cancelScheduledFlush()
         guard !pending.isEmpty else { return }
         if isOutputFrozenForSelection {
-            if !deferredSelectionOverflowed && deferredSelectionOutput.count + pending.count <= Self.maxSelectionBufferBytes {
-                deferredSelectionOutput.append(pending)
-            } else {
-                deferredSelectionOverflowed = true
-                deferredSelectionOutput.removeAll(keepingCapacity: false)
-            }
+            let drained = pending
             pending = Data()
+            appendDeferredSelection(drained)
             return
         }
         let bytes = pending

@@ -359,6 +359,24 @@ final class Phase4Tests: XCTestCase {
         XCTAssertEqual(TerminalBufferExtractor.trimTrailingEmptyLines(["a", "b", "  ", ""]), ["a", "b"])
     }
 
+    func testPendingQuestionSubmissionReconcilesRequestIDSafely() {
+        let queued = PendingQuestionSubmission(requestID: "req-A", answers: ["DB?": "PostgreSQL"])
+        XCTAssertEqual(queued.reconcile(isLiveConnected: false, hasSyncedModel: true, liveRequestID: "req-A"), .wait)
+        XCTAssertEqual(queued.reconcile(isLiveConnected: true, hasSyncedModel: false, liveRequestID: nil), .wait)
+        XCTAssertEqual(
+            queued.reconcile(isLiveConnected: true, hasSyncedModel: true, liveRequestID: "req-A"),
+            .submit(requestID: "req-A", answers: ["DB?": "PostgreSQL"])
+        )
+        XCTAssertEqual(
+            queued.reconcile(isLiveConnected: true, hasSyncedModel: true, liveRequestID: nil),
+            .clearedRemotely
+        )
+        XCTAssertEqual(
+            queued.reconcile(isLiveConnected: true, hasSyncedModel: true, liveRequestID: "req-B"),
+            .superseded(message: PendingQuestionSubmission.supersededMessage)
+        )
+    }
+
     @MainActor
     func testPaneHostViewFreezesOutputDuringSelectionAndCapsAt512KiB() {
         let backend = ClothodBackend(configuration: .init(transport: Phase4StubTransport()))
@@ -396,6 +414,65 @@ final class Phase4Tests: XCTestCase {
         XCTAssertEqual(host.deferredSelectionByteCount, 0)
         host.setSelectionFrozenForTesting(false)
         XCTAssertFalse(host.deferredSelectionOverflowed)
+    }
+
+    @MainActor
+    func testPaneHostViewSelectionFreezePreservesPendingOrder() {
+        let backend = ClothodBackend(configuration: .init(transport: Phase4StubTransport()))
+        let store = ModelStore(backend: backend)
+        let host = PaneHostView(pane: Pane(id: 11, cols: 80, rows: 24), store: store)
+
+        host.paneSnapshot(seq: 100, cols: 80, rows: 24, bytes: Data("INIT\r\n".utf8))
+        // Queue pending output (not yet flushed on main runloop).
+        let first = Data("FIRST-".utf8)
+        let second = Data("SECOND\r\n".utf8)
+        host.paneOutput(seq: 100, bytes: first)
+        // Activate selection freeze BEFORE the scheduled flush runs, then receive newer output.
+        host.setSelectionFrozenForTesting(true)
+        host.paneOutput(seq: 100 + UInt64(first.count), bytes: second)
+        XCTAssertEqual(host.deferredSelectionByteCount, first.count + second.count)
+
+        // End selection and verify FIRST- precedes SECOND in exact order without interleaving.
+        host.setSelectionFrozenForTesting(false)
+        XCTAssertEqual(host.haveSeq, 100 + UInt64(first.count + second.count))
+        let screen = host.readAllBufferText()
+        XCTAssertTrue(screen.contains("FIRST-SECOND"), "expected FIRST-SECOND in order, got:\n\(screen)")
+        XCTAssertFalse(screen.contains("SECOND\nFIRST-") || screen.contains("SECONDFIRST-"))
+    }
+
+    @MainActor
+    func testPaneHostViewSelectionFreezeSnapshotPlusDeltaAndOverflow() {
+        let backend = ClothodBackend(configuration: .init(transport: Phase4StubTransport()))
+        let store = ModelStore(backend: backend)
+        let host = PaneHostView(pane: Pane(id: 12, cols: 80, rows: 24), store: store)
+
+        // 1. Snapshot + post-snapshot delta during selection must apply BOTH in order and advance haveSeq.
+        host.setSelectionFrozenForTesting(true)
+        host.paneSnapshot(seq: 500, cols: 80, rows: 24, bytes: Data("SNAP_BASE\r\n".utf8))
+        let delta = Data("POST_SNAP_DELTA\r\n".utf8)
+        host.paneOutput(seq: 500, bytes: delta)
+        XCTAssertEqual(host.deferredSelectionByteCount, delta.count)
+        XCTAssertFalse(host.deferredSelectionOverflowed)
+
+        host.setSelectionFrozenForTesting(false)
+        XCTAssertEqual(host.haveSeq, 500 + UInt64(delta.count))
+        let screen = host.readAllBufferText()
+        XCTAssertTrue(screen.contains("SNAP_BASE"), "missing snapshot base:\n\(screen)")
+        XCTAssertTrue(screen.contains("POST_SNAP_DELTA"), "missing post-snapshot delta:\n\(screen)")
+
+        // 2. Snapshot + post-snapshot overflow (>512 KiB) must clear snapshot & buffer and reset haveSeq for resync.
+        host.setSelectionFrozenForTesting(true)
+        host.paneSnapshot(seq: 900, cols: 80, rows: 24, bytes: Data("STALE_SNAP\r\n".utf8))
+        let big = Data(repeating: 0x42, count: 300 * 1024)
+        host.paneOutput(seq: 900, bytes: big)
+        host.paneOutput(seq: 900 + UInt64(big.count), bytes: big)
+        XCTAssertTrue(host.deferredSelectionOverflowed)
+        XCTAssertEqual(host.deferredSelectionByteCount, 0)
+
+        host.setSelectionFrozenForTesting(false)
+        XCTAssertFalse(host.deferredSelectionOverflowed)
+        XCTAssertNil(host.haveSeq, "overflow after snapshot must reset haveSeq for resync instead of applying stale snapshot")
+        XCTAssertFalse(host.readAllBufferText().contains("STALE_SNAP"))
     }
 
     // MARK: - 4. Fast Image Paste, Text Paste Router, Paste History, Trackpad Scrub & Command Jump

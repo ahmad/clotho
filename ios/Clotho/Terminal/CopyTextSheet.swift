@@ -403,7 +403,7 @@ struct CopyTextSheet: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    copy(block.code, label: block.language.map { "Copied \($0) block" } ?? "Copied code block")
+                    copy(block.code, label: block.language.map { "Copied \(DiffText.display($0)) block" } ?? "Copied code block")
                     copiedBlockID = block.id
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         if copiedBlockID == block.id { copiedBlockID = nil }
