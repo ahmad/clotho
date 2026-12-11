@@ -869,6 +869,8 @@ struct Pane {
     /// Per-pane asynchronous FIFO paste queue (`pane.paste` / `pane.paste_file`).
     paste_tx: Option<mpsc::Sender<Vec<u8>>>,
     paste_pending: usize,
+    /// True once `hang_up` has started closing the pane (stops new/in-flight pastes immediately).
+    closing: bool,
 }
 
 /// One completed shell command captured from OSC 133 (`A/B/C/D;exit`).
@@ -1255,6 +1257,7 @@ impl Pane {
             active_command: None,
             paste_tx: None,
             paste_pending: 0,
+            closing: false,
         }
     }
 
@@ -3299,6 +3302,8 @@ impl Daemon {
             let mut p = p.lock().unwrap();
             let resolved = p.agent.as_ref().filter(|a| a.attention).map(|a| (a.attention_id, a.quiet));
             p.exited = Some(status);
+            p.paste_tx = None;
+            p.paste_pending = 0;
             self.pane_event(&p);
             resolved
         };
@@ -3452,6 +3457,9 @@ impl Daemon {
         self.push.seen(pane);
         let seen = {
             let mut p = pp.lock().unwrap();
+            if p.exited.is_some() || p.closing {
+                return Err(err("not_found", format!("pane {pane} is closed")));
+            }
             p.last_input_at = Some(Instant::now());
             p.last_input_client = Some(client.id);
             self.use_colors_of(&mut p, client.id);
@@ -3470,8 +3478,8 @@ impl Daemon {
                         p.paste_tx = Some(tx);
                         let daemon = self.me.get().cloned().unwrap_or_default();
                         let holder = self.holder.clone();
-                        let pane_arc = pp.clone();
-                        tokio::spawn(run_paste_worker(daemon, holder, pane, pane_arc, rx));
+                        let pane_weak = Arc::downgrade(&pp);
+                        tokio::spawn(run_paste_worker(daemon, holder, pane, pane_weak, rx));
                     }
                     let tx = p.paste_tx.as_ref().unwrap();
                     match tx.try_send(payload.take().unwrap()) {
@@ -6156,14 +6164,14 @@ impl Daemon {
                 crate::paste::validate_paste_name(name).map_err(|m| err("bad_request", m))?;
                 let decoded = crate::paste::decode_paste_base64(data_base64).map_err(|m| err("bad_request", m))?;
                 let bytes = decoded.len();
-                let dir = crate::paste::paste_dir().map_err(|(c, m)| err(c, m))?;
+                let home = crate::paste::paste_home().map_err(|(c, m)| err(c, m))?;
                 let name_owned = name.to_string();
-                let dir_for_write = dir.clone();
-                let path = tokio::task::spawn_blocking(move || crate::paste::write_paste_file_in(&dir_for_write, &name_owned, &decoded))
+                let home_for_write = home.clone();
+                let path = tokio::task::spawn_blocking(move || crate::paste::write_paste_file_under_home(&home_for_write, &name_owned, &decoded))
                     .await
                     .map_err(|e| err("internal", e.to_string()))?
                     .map_err(|(c, m)| err(c, m))?;
-                crate::paste::maybe_prune_background(dir);
+                crate::paste::maybe_prune_background(home);
                 let path_str = path.to_string_lossy().into_owned();
                 if paste_path {
                     let bracketed = pp.lock().unwrap().vt.input_modes().bracketed_paste;
@@ -6755,6 +6763,9 @@ impl Daemon {
             if let Some(pp) = self.pane(pane) {
                 let resolved = {
                     let mut p = pp.lock().unwrap();
+                    p.closing = true;
+                    p.paste_tx = None;
+                    p.paste_pending = 0;
                     let r = p.agent.as_ref().filter(|a| a.attention).map(|a| (a.attention_id, a.quiet));
                     if let Some(a) = p.agent.as_mut() {
                         a.attention = false;
@@ -6927,12 +6938,13 @@ async fn ticker(d: Arc<Daemon>) {
 
 /// Streams multi-chunk `pane.paste` payloads to the holder in paced 4 KiB chunks in strict
 /// per-pane FIFO order, yielding and respecting holder queue backpressure so interactive
-/// keystrokes and the client event loop are never blocked.
+/// keystrokes and the client event loop are never blocked. Holds only a `Weak<Mutex<Pane>>`
+/// so closing/exiting panes never leak a strong `Arc` cycle or parked worker task.
 async fn run_paste_worker(
     daemon: std::sync::Weak<Daemon>,
     holder: HolderTx,
     pane_id: u64,
-    pane_arc: Arc<Mutex<Pane>>,
+    pane_weak: std::sync::Weak<Mutex<Pane>>,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) {
     while let Some(payload) = rx.recv().await {
@@ -6941,9 +6953,12 @@ async fn run_paste_worker(
             let alive = daemon
                 .upgrade()
                 .and_then(|d| d.pane(pane_id))
-                .is_some_and(|p| p.lock().unwrap().exited.is_none());
+                .is_some_and(|p| {
+                    let g = p.lock().unwrap();
+                    g.exited.is_none() && !g.closing && g.paste_tx.is_some()
+                });
             if !alive {
-                break;
+                return;
             }
             if !first {
                 tokio::task::yield_now().await;
@@ -6956,9 +6971,12 @@ async fn run_paste_worker(
             }
             first = false;
             if holder.send(Frame::Input { pane: pane_id, data: chunk.to_vec() }.encode()).is_err() {
-                break;
+                return;
             }
         }
+        let Some(pane_arc) = pane_weak.upgrade() else {
+            return;
+        };
         let mut p = pane_arc.lock().unwrap();
         p.paste_pending = p.paste_pending.saturating_sub(1);
     }
@@ -7071,5 +7089,50 @@ mod tests {
             too_many.insert(format!("Q{i}"), json!("A"));
         }
         assert!(parse_answers(&json!({"answers": too_many})).is_err());
+    }
+
+    #[test]
+    fn paste_worker_holds_weak_pane_stops_on_close_and_drops_pane_cleanly() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let info = PaneInfo {
+                pane: 42,
+                pid: 1,
+                command: vec!["/bin/sh".into()],
+                cols: 80,
+                rows: 24,
+                seq_start: 0,
+                seq_end: 0,
+                resizes: vec![],
+                exited: None,
+            };
+            let pane = Arc::new(Mutex::new(Pane::new(&info, 100, false, 64 << 10)));
+            let weak = Arc::downgrade(&pane);
+            let (holder_tx, mut holder_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let holder = HolderTx { tx: holder_tx, queued: Arc::new(AtomicUsize::new(0)) };
+            let (tx, rx) = mpsc::channel(crate::paste::PASTE_QUEUE_CAP);
+            pane.lock().unwrap().paste_tx = Some(tx.clone());
+            pane.lock().unwrap().paste_pending = 1;
+
+            let handle = tokio::spawn(run_paste_worker(std::sync::Weak::new(), holder, 42, weak.clone(), rx));
+            // Worker holds only a Weak reference — never inflates Arc::strong_count!
+            assert_eq!(Arc::strong_count(&pane), 1);
+
+            // Simulate pane close (`hang_up`): clearing paste_tx and setting closing stops worker immediately.
+            {
+                let mut g = pane.lock().unwrap();
+                g.closing = true;
+                g.paste_tx = None;
+                g.paste_pending = 0;
+            }
+            tx.send(vec![b'x'; 32 * 1024]).await.unwrap();
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(1), handle).await.expect("worker must exit promptly").unwrap();
+            assert!(holder_rx.try_recv().is_err(), "closed pane must not stream chunks");
+
+            // Dropping the sole Arc drops Pane completely (zero Arc cycle leak).
+            drop(pane);
+            assert!(weak.upgrade().is_none(), "Pane must be deallocated cleanly");
+        });
     }
 }

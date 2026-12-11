@@ -1,8 +1,10 @@
 //! Chunked terminal paste (`pane.paste`) and one-shot paste-to-file (`pane.paste_file`,
 //! feature `pane.paste`, docs/protocol.md).
 
+use std::ffi::{CStr, CString};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,22 +38,10 @@ pub const ALLOWED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "
 static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Strip embedded bracketed-paste start/end markers (`ESC[200~`, `ESC[201~`, and 8-bit C1 CSI
-/// equivalents) to a fixed point so nested sequences like `\x1b[20\x1b[201~1~` can never
-/// reassemble a breakout sequence after a single pass.
+/// Strip embedded bracketed-paste start/end markers (`ESC[201~`, `ESC[200~`, and 8-bit C1 CSI
+/// equivalents) in a single linear O(N) pass to a fixed point.
 pub fn strip_bracketed_paste_markers(text: &str) -> String {
-    let mut s = text.to_string();
-    loop {
-        let next = s
-            .replace("\x1b[201~", "")
-            .replace("\x1b[200~", "")
-            .replace("\u{009b}201~", "")
-            .replace("\u{009b}200~", "");
-        if next.len() == s.len() {
-            return next;
-        }
-        s = next;
-    }
+    clotho_vt::strip_bracketed_paste_markers(text)
 }
 
 /// Normalize CRLF and LF line endings to CR (`\r`), matching standard terminal paste behavior.
@@ -62,8 +52,8 @@ pub fn normalize_paste_newlines(text: &str) -> String {
 /// Encode UTF-8 text for pasting into a PTY.
 /// - Empty text returns an empty byte vector.
 /// - Normalizes `\r\n` and `\n` to `\r`.
-/// - When `bracketed` is true, strips any embedded bracketed-paste breakout markers to a fixed
-///   point and wraps in `ESC[200~ ... ESC[201~`.
+/// - When `bracketed` is true, strips any embedded bracketed-paste breakout markers in O(N)
+///   time to a fixed point and wraps in `ESC[200~ ... ESC[201~`.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if text.is_empty() {
         return Vec::new();
@@ -142,8 +132,8 @@ pub fn shell_escape_path(path: &str) -> String {
     out
 }
 
-/// Resolve `~/.cache/clotho/paste` safely from `$HOME`.
-pub fn paste_dir() -> Result<PathBuf, (&'static str, String)> {
+/// Resolve safe `$HOME` for `~/.cache/clotho/paste`.
+pub fn paste_home() -> Result<PathBuf, (&'static str, String)> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -151,56 +141,101 @@ pub fn paste_dir() -> Result<PathBuf, (&'static str, String)> {
     if !home.is_absolute() {
         return Err(("io_error", "HOME must be an absolute path".to_string()));
     }
+    if home.as_os_str().as_bytes().contains(&0) {
+        return Err(("io_error", "HOME contains NUL byte".to_string()));
+    }
     if let Some(s) = home.to_str() {
         if s.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}') {
             return Err(("io_error", "HOME contains control characters".to_string()));
         }
     }
-    Ok(home.join(".cache").join("clotho").join("paste"))
+    Ok(home)
 }
 
-/// Create `dir` (`~/.cache/clotho/paste`) and its `clotho` parent with `0700` permissions,
-/// refusing symlinks on either `clotho` or `paste`.
-pub fn ensure_paste_dir(dir: &Path) -> Result<(), (&'static str, String)> {
-    let parent = dir.parent().ok_or(("io_error", "invalid paste directory".to_string()))?;
-    if let Some(grand) = parent.parent() {
-        std::fs::create_dir_all(grand).map_err(|e| ("io_error", format!("{}: {e}", grand.display())))?;
+/// Open (and optionally create) a single directory component beneath `parent_fd` with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifying via `fstat` on the open fd that it is a
+/// real directory owned by `current_uid()`, and tightening mode to `0700` via `fchmod` when
+/// `require_private_0700` is true (zero path TOCTOU).
+fn open_dir_nofollow_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    create_mode: Option<libc::mode_t>,
+    require_private_0700: bool,
+) -> Result<OwnedFd, (&'static str, String)> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let label = name.to_string_lossy();
+    let mut fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            if let Some(mode) = create_mode {
+                let rc = unsafe { libc::mkdirat(parent_fd, name.as_ptr(), mode) };
+                if rc != 0 {
+                    let me = std::io::Error::last_os_error();
+                    if me.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(("io_error", format!("mkdir {label}: {me}")));
+                    }
+                }
+                fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+            }
+        }
     }
-    ensure_private_dir(parent)?;
-    ensure_private_dir(dir)?;
-    Ok(())
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let code = match err.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR | libc::EACCES | libc::EPERM) => "permission_denied",
+            Some(libc::ENOENT) => "not_found",
+            _ => "io_error",
+        };
+        return Err((code, format!("{label}: {err}")));
+    }
+    // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(("io_error", format!("fstat {label}: {err}")));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(("permission_denied", format!("{label} must be a directory")));
+    }
+    let me_uid = clotho_proto::platform::current_uid();
+    if st.st_uid != me_uid {
+        return Err(("permission_denied", format!("{label} is owned by uid {}, expected {me_uid}", st.st_uid)));
+    }
+    if require_private_0700 && (st.st_mode & 0o077) != 0 {
+        if unsafe { libc::fchmod(owned.as_raw_fd(), 0o700) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(("io_error", format!("fchmod {label}: {err}")));
+        }
+    }
+    Ok(owned)
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), (&'static str, String)> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(("permission_denied", format!("{} must be a private directory, not a symlink", dir.display())));
-            }
-            if meta.mode() & 0o077 != 0 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| ("io_error", format!("{}: {e}", dir.display())))?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => {}
-                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(ce) => return Err(("io_error", format!("{}: {ce}", dir.display()))),
-            }
-            let meta = std::fs::symlink_metadata(dir).map_err(|e| ("io_error", format!("{}: {e}", dir.display())))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(("permission_denied", format!("{} must be a private directory, not a symlink", dir.display())));
-            }
-            if meta.mode() & 0o077 != 0 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| ("io_error", format!("{}: {e}", dir.display())))?;
-            }
-            Ok(())
-        }
-        Err(e) => Err(("io_error", format!("{}: {e}", dir.display()))),
+/// Open `<home>/.cache/clotho/paste` by walking each of the three Clotho-managed segments
+/// (`.cache`, `clotho`, `paste`) with `O_DIRECTORY | O_NOFOLLOW` + `fstat` uid verification
+/// (never rejecting OS symlinks above `$HOME` such as macOS `/var -> /private/var`, never
+/// chmodding `~/.cache`, and enforcing `0700` via `fchmod` on `clotho` and `paste`).
+fn open_verified_paste_dir(home: &Path, create: bool) -> Result<OwnedFd, (&'static str, String)> {
+    let c_home = CString::new(home.as_os_str().as_bytes())
+        .map_err(|_| ("io_error", "HOME contains NUL byte".to_string()))?;
+    let home_raw = unsafe { libc::open(c_home.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if home_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        let code = if err.raw_os_error() == Some(libc::ENOENT) { "not_found" } else { "io_error" };
+        return Err((code, format!("{}: {err}", home.display())));
     }
+    // SAFETY: `home_raw` is a freshly opened valid descriptor owned exclusively here.
+    let home_fd = unsafe { OwnedFd::from_raw_fd(home_raw) };
+
+    let c_cache = CString::new(".cache").unwrap();
+    let c_clotho = CString::new("clotho").unwrap();
+    let c_paste = CString::new("paste").unwrap();
+
+    let cache_fd = open_dir_nofollow_at(home_fd.as_raw_fd(), &c_cache, create.then_some(0o755), false)?;
+    let clotho_fd = open_dir_nofollow_at(cache_fd.as_raw_fd(), &c_clotho, create.then_some(0o700), true)?;
+    let paste_fd = open_dir_nofollow_at(clotho_fd.as_raw_fd(), &c_paste, create.then_some(0o700), true)?;
+    Ok(paste_fd)
 }
 
 fn rand_hex8() -> String {
@@ -213,97 +248,141 @@ fn rand_hex8() -> String {
     format!("{:08x}", (h.finish() & 0xffff_ffff) as u32)
 }
 
-struct RemoveOnDrop(Option<PathBuf>);
-impl Drop for RemoveOnDrop {
+struct UnlinkAtOnDrop {
+    dir_fd: RawFd,
+    name: Option<CString>,
+}
+
+impl Drop for UnlinkAtOnDrop {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+        if let Some(name) = self.name.take() {
+            unsafe {
+                libc::unlinkat(self.dir_fd, name.as_ptr(), 0);
+            }
         }
     }
 }
 
-/// Atomically write `data` into `dir` under `name` (or `<stem>-<hex8>.<ext>` if `name` already
-/// exists) with `0600` permissions, never following symlinks and never clobbering existing files.
-pub fn write_paste_file_in(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, (&'static str, String)> {
+/// Atomically write `data` into `<home>/.cache/clotho/paste/` under `name` (or
+/// `<stem>-<hex8>.<ext>` if `name` already exists) with `0600` permissions via verified dirfd
+/// `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `fchmod` + `linkat`/`unlinkat` (zero path TOCTOU,
+/// refusing symlinks on `.cache`, `clotho`, and `paste`, and never clobbering existing files).
+pub fn write_paste_file_under_home(home: &Path, name: &str, data: &[u8]) -> Result<PathBuf, (&'static str, String)> {
     let (stem, ext) = validate_paste_name(name).map_err(|m| ("bad_request", m))?;
-    ensure_paste_dir(dir)?;
+    let paste_fd = open_verified_paste_dir(home, true)?;
+    let dir_path = home.join(".cache").join("clotho").join("paste");
 
     let tmp_name = format!(".tmp-{}-{}", std::process::id(), rand_hex8());
-    let tmp_path = dir.join(tmp_name);
-    let mut guard = RemoveOnDrop(Some(tmp_path.clone()));
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| ("io_error", "invalid temp name".to_string()))?;
+
+    let raw_file = unsafe {
+        libc::openat(
+            paste_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_file < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(("io_error", format!("create temp file: {err}")));
+    }
+    let mut guard = UnlinkAtOnDrop { dir_fd: paste_fd.as_raw_fd(), name: Some(c_tmp.clone()) };
     {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)
-            .map_err(|e| ("io_error", format!("{}: {e}", tmp_path.display())))?;
-        f.write_all(data).map_err(|e| ("io_error", format!("{}: {e}", tmp_path.display())))?;
-        f.flush().map_err(|e| ("io_error", format!("{}: {e}", tmp_path.display())))?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| ("io_error", format!("{}: {e}", tmp_path.display())))?;
+        // SAFETY: `raw_file` is a freshly opened exclusive file descriptor.
+        let mut f = unsafe { std::fs::File::from_raw_fd(raw_file) };
+        f.write_all(data).map_err(|e| ("io_error", format!("write paste file: {e}")))?;
+        f.flush().map_err(|e| ("io_error", format!("flush paste file: {e}")))?;
+        if unsafe { libc::fchmod(f.as_raw_fd(), 0o600) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(("io_error", format!("fchmod paste file: {err}")));
+        }
     }
 
-    // Expose atomically without clobbering existing files or following symlinks at destination.
+    // Expose atomically via linkat on the verified dirfd (never overwrites existing files or
+    // follows symlinks at the destination).
     for attempt in 0..8 {
-        let candidate = if attempt == 0 {
-            dir.join(name)
+        let cand_name = if attempt == 0 {
+            name.to_string()
         } else {
-            dir.join(format!("{stem}-{}.{ext}", rand_hex8()))
+            format!("{stem}-{}.{ext}", rand_hex8())
         };
-        match std::fs::hard_link(&tmp_path, &candidate) {
-            Ok(()) => {
-                // Temp link removed cleanly when `guard` drops.
-                return Ok(candidate);
+        let c_cand = CString::new(cand_name.as_bytes()).map_err(|_| ("bad_request", "invalid name".to_string()))?;
+        let rc = unsafe {
+            libc::linkat(
+                paste_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                paste_fd.as_raw_fd(),
+                c_cand.as_ptr(),
+                0,
+            )
+        };
+        if rc == 0 {
+            // `guard` unlinks `tmp_name` via `unlinkat` before `paste_fd` drops.
+            return Ok(dir_path.join(cand_name));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EEXIST) => continue,
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM) => {
+                // Filesystem without hard links: renameat to a freshly randomized name.
+                let fallback_name = format!("{stem}-{}.{ext}", rand_hex8());
+                let c_fb = CString::new(fallback_name.as_bytes()).map_err(|_| ("io_error", "invalid fallback name".to_string()))?;
+                if unsafe { libc::renameat(paste_fd.as_raw_fd(), c_tmp.as_ptr(), paste_fd.as_raw_fd(), c_fb.as_ptr()) } != 0 {
+                    let re = std::io::Error::last_os_error();
+                    return Err(("io_error", format!("rename paste file: {re}")));
+                }
+                guard.name = None;
+                return Ok(dir_path.join(fallback_name));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM)
-                ) =>
-            {
-                // Filesystem without hard links: rename to a freshly randomized non-colliding name.
-                let fallback = dir.join(format!("{stem}-{}.{ext}", rand_hex8()));
-                std::fs::rename(&tmp_path, &fallback)
-                    .map_err(|re| ("io_error", format!("{}: {re}", fallback.display())))?;
-                guard.0 = None;
-                return Ok(fallback);
-            }
-            Err(e) => return Err(("io_error", format!("{}: {e}", candidate.display()))),
+            _ => return Err(("io_error", format!("link paste file: {err}"))),
         }
     }
     Err(("io_error", "could not allocate unique paste file name".into()))
 }
 
-/// Remove regular files in `dir` whose modification time is older than `ttl`.
-/// Never follows symlinks or deletes subdirectories.
-pub fn prune_expired_in(dir: &Path, ttl: Duration) {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return;
-    }
-    let now = SystemTime::now();
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+/// Remove regular files in `<home>/.cache/clotho/paste/` whose modification time is older than
+/// `ttl`. Walks `.cache`/`clotho`/`paste` with `O_DIRECTORY | O_NOFOLLOW` + uid checks and
+/// performs every `fstatat(AT_SYMLINK_NOFOLLOW)` and `unlinkat` strictly against the verified
+/// directory descriptor (never following symlinks, never removing subdirectories, and only
+/// unlinking regular files owned by `current_uid()`).
+pub fn prune_expired_under_home(home: &Path, ttl: Duration) {
+    let Ok(paste_fd) = open_verified_paste_dir(home, false) else { return };
+    let dir_path = home.join(".cache").join("clotho").join("paste");
+    let Ok(entries) = std::fs::read_dir(&dir_path) else { return };
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let me_uid = clotho_proto::platform::current_uid();
+
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
-        if !m.file_type().is_file() {
+        let os_name = entry.file_name();
+        let bytes = os_name.as_bytes();
+        if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
             continue;
         }
-        let Ok(modified) = m.modified() else { continue };
-        let Ok(age) = now.duration_since(modified) else { continue };
-        let is_tmp = entry.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-"));
-        let cutoff = if is_tmp { ttl.min(Duration::from_secs(3600)) } else { ttl };
-        if age >= cutoff {
-            let _ = std::fs::remove_file(&path);
+        let Ok(c_name) = CString::new(bytes) else { continue };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(paste_fd.as_raw_fd(), c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != me_uid {
+            continue;
+        }
+        if st.st_mtime < 0 {
+            continue;
+        }
+        let age_secs = now_secs.saturating_sub(st.st_mtime as u64);
+        let is_tmp = os_name.to_str().is_some_and(|n| n.starts_with(".tmp-"));
+        let cutoff = if is_tmp { ttl.as_secs().min(3600) } else { ttl.as_secs() };
+        if age_secs >= cutoff {
+            unsafe {
+                libc::unlinkat(paste_fd.as_raw_fd(), c_name.as_ptr(), 0);
+            }
         }
     }
 }
 
 /// Trigger a throttled, non-blocking background prune of expired paste files (> 7 days old).
-pub fn maybe_prune_background(dir: PathBuf) {
+pub fn maybe_prune_background(home: PathBuf) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let last = LAST_PRUNE_SECS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < PRUNE_INTERVAL_SECS {
@@ -313,16 +392,17 @@ pub fn maybe_prune_background(dir: PathBuf) {
         .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
         .is_ok()
     {
-        tokio::task::spawn_blocking(move || prune_expired_in(&dir, PASTE_TTL));
+        tokio::task::spawn_blocking(move || prune_expired_under_home(&home, PASTE_TTL));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn bracketed_paste_strips_embedded_and_nested_breakouts() {
+    fn bracketed_paste_strips_embedded_and_nested_breakouts_in_linear_time() {
         // Basic breakout attempts: end marker, start marker, and C1 CSI.
         assert_eq!(
             encode_paste("safe\x1b[201~evil\x1b[200~more", true),
@@ -339,6 +419,16 @@ mod tests {
         assert_eq!(out, b"\x1b[200~prerm -rf /\x1b[201~");
         assert!(!String::from_utf8_lossy(body).contains("\x1b[201~"));
         assert!(!String::from_utf8_lossy(body).contains("\x1b[200~"));
+
+        // 50,000 nested breakout levels must run in linear time (< 1s) and strip completely.
+        let t0 = std::time::Instant::now();
+        let deep = format!("start{}{}end", "\x1b[20".repeat(50_000), "1~".repeat(50_000));
+        let deep_out = encode_paste(&deep, true);
+        assert_eq!(deep_out, b"\x1b[200~startend\x1b[201~");
+        assert!(t0.elapsed() < Duration::from_secs(1), "O(N) stripper took {:?}", t0.elapsed());
+
+        // UTF-8 preserved around C1 CSI markers.
+        assert_eq!(encode_paste("héllo\u{009b}201~🚀", true), "\x1b[200~héllo🚀\x1b[201~".as_bytes());
 
         // CRLF and LF normalize to CR inside both bracketed and unbracketed paste.
         assert_eq!(encode_paste("a\r\nb\nc", true), b"\x1b[200~a\rb\rc\x1b[201~");
@@ -417,44 +507,72 @@ mod tests {
     }
 
     #[test]
-    fn write_paste_file_sets_0600_and_0700_and_avoids_overwrite_and_symlinks() {
+    fn write_paste_file_hardens_modes_avoids_overwrite_and_refuses_all_three_symlink_segments() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".cache").join("clotho").join("paste");
+        let home = tmp.path();
+        let cache = home.join(".cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = cache.join("clotho").join("paste");
 
-        let p1 = write_paste_file_in(&dir, "shot.png", b"png-1").unwrap();
+        let p1 = write_paste_file_under_home(home, "shot.png", b"png-1").unwrap();
         assert_eq!(p1, dir.join("shot.png"));
         assert_eq!(std::fs::read(&p1).unwrap(), b"png-1");
         assert_eq!(std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::metadata(dir.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        // Existing ~/.cache permissions are NOT overwritten.
+        assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o755);
 
         // Second write with the same name allocates a unique non-clobbering file.
-        let p2 = write_paste_file_in(&dir, "shot.png", b"png-2").unwrap();
+        let p2 = write_paste_file_under_home(home, "shot.png", b"png-2").unwrap();
         assert_ne!(p1, p2);
-        assert!(p2.extension().and_then(|e| e.to_str()) == Some("png"));
+        assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("png"));
         assert_eq!(std::fs::read(&p1).unwrap(), b"png-1");
         assert_eq!(std::fs::read(&p2).unwrap(), b"png-2");
         assert_eq!(std::fs::metadata(&p2).unwrap().permissions().mode() & 0o777, 0o600);
 
-        // Symlinked paste dir is refused.
-        let sym_root = tempfile::tempdir().unwrap();
-        let target = sym_root.path().join("real");
-        std::fs::create_dir_all(&target).unwrap();
-        let link_parent = sym_root.path().join(".cache").join("clotho");
-        std::fs::create_dir_all(&link_parent).unwrap();
-        let link_dir = link_parent.join("paste");
-        std::os::unix::fs::symlink(&target, &link_dir).unwrap();
-        let err = write_paste_file_in(&link_dir, "shot.png", b"x").unwrap_err();
-        assert_eq!(err.0, "permission_denied");
+        // 1. Symlinked `.cache` is refused.
+        let s1 = tempfile::tempdir().unwrap();
+        let target1 = s1.path().join("real");
+        std::fs::create_dir_all(&target1).unwrap();
+        std::os::unix::fs::symlink(&target1, s1.path().join(".cache")).unwrap();
+        assert_eq!(write_paste_file_under_home(s1.path(), "shot.png", b"x").unwrap_err().0, "permission_denied");
+
+        // 2. Symlinked `.cache/clotho` is refused.
+        let s2 = tempfile::tempdir().unwrap();
+        let target2 = s2.path().join("real");
+        std::fs::create_dir_all(&target2).unwrap();
+        std::fs::create_dir_all(s2.path().join(".cache")).unwrap();
+        std::os::unix::fs::symlink(&target2, s2.path().join(".cache").join("clotho")).unwrap();
+        assert_eq!(write_paste_file_under_home(s2.path(), "shot.png", b"x").unwrap_err().0, "permission_denied");
+
+        // 3. Symlinked `.cache/clotho/paste` is refused.
+        let s3 = tempfile::tempdir().unwrap();
+        let target3 = s3.path().join("real");
+        std::fs::create_dir_all(&target3).unwrap();
+        std::fs::create_dir_all(s3.path().join(".cache").join("clotho")).unwrap();
+        std::os::unix::fs::symlink(&target3, s3.path().join(".cache").join("clotho").join("paste")).unwrap();
+        assert_eq!(write_paste_file_under_home(s3.path(), "shot.png", b"x").unwrap_err().0, "permission_denied");
     }
 
     #[test]
-    fn prune_expired_removes_old_files_only() {
+    fn prune_expired_removes_old_regular_files_and_preserves_symlinks_and_subdirs() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".cache").join("clotho").join("paste");
-        let old = write_paste_file_in(&dir, "old.png", b"old").unwrap();
-        let fresh = write_paste_file_in(&dir, "fresh.png", b"fresh").unwrap();
-        // Set mtime of `old` to 8 days ago via utimensat.
+        let home = tmp.path();
+        let dir = home.join(".cache").join("clotho").join("paste");
+        let old = write_paste_file_under_home(home, "old.png", b"old").unwrap();
+        let fresh = write_paste_file_under_home(home, "fresh.png", b"fresh").unwrap();
+
+        // Create an outside target file, a symlink inside paste dir pointing to it, and a subdir.
+        let outside = tmp.path().join("outside-keep.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        let symlink_in_paste = dir.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &symlink_in_paste).unwrap();
+        let subdir = dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+
+        // Backdate `old`, `outside`, and `subdir` to 8 days ago.
         let eight_days_ago = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -464,11 +582,19 @@ mod tests {
             libc::timespec { tv_sec: eight_days_ago, tv_nsec: 0 },
             libc::timespec { tv_sec: eight_days_ago, tv_nsec: 0 },
         ];
-        let c_path = std::ffi::CString::new(old.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) }, 0);
+        for p in [&old, &outside, &subdir] {
+            let c_path = CString::new(p.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) }, 0);
+        }
+        // Also backdate the symlink itself (AT_SYMLINK_NOFOLLOW).
+        let c_link = CString::new(symlink_in_paste.to_str().unwrap()).unwrap();
+        let _ = unsafe { libc::utimensat(libc::AT_FDCWD, c_link.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
 
-        prune_expired_in(&dir, PASTE_TTL);
-        assert!(!old.exists(), "expired file must be removed");
-        assert!(fresh.exists(), "fresh file must remain");
+        prune_expired_under_home(home, PASTE_TTL);
+        assert!(!old.exists(), "expired regular file must be removed");
+        assert!(fresh.exists(), "fresh regular file must remain");
+        assert!(std::fs::symlink_metadata(&symlink_in_paste).is_ok(), "symlink inside paste dir must not be removed");
+        assert!(outside.exists(), "symlink target outside paste dir must not be touched");
+        assert!(subdir.is_dir(), "subdirectory must not be removed");
     }
 }

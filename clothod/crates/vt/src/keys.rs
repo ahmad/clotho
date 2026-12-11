@@ -19,24 +19,37 @@ pub struct InputModes {
 const DISAMBIGUATE: u8 = 1;
 const ALL_AS_ESCAPES: u8 = 8;
 
+/// Strip embedded bracketed-paste start/end markers (`ESC[201~`, `ESC[200~`, and 8-bit C1 CSI
+/// equivalents `U+009B 201~` / `U+009B 200~`) in a single O(N) pass to a fixed point, so nested
+/// payloads such as `"\x1b[20".repeat(N) + "1~".repeat(N)` can neither escape bracketed paste
+/// nor trigger quadratic CPU/memory behavior.
+pub fn strip_bracketed_paste_markers(text: &str) -> String {
+    const MARKERS: [&[u8]; 4] = [
+        b"\x1b[201~",
+        b"\x1b[200~",
+        "\u{009b}201~".as_bytes(),
+        "\u{009b}200~".as_bytes(),
+    ];
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(b);
+        if b == b'~' {
+            while let Some(m) = MARKERS.iter().find(|m| out.ends_with(m)) {
+                out.truncate(out.len() - m.len());
+            }
+        }
+    }
+    // Every marker is an exact sequence of whole UTF-8 codepoints (ASCII or 2-byte U+009B),
+    // so stripping them from valid UTF-8 always produces valid UTF-8.
+    String::from_utf8(out).expect("valid UTF-8 after stripping bracketed-paste markers")
+}
+
 /// Text as the application should receive it (typed or pasted). `paste` wraps it when the
 /// application asked for bracketed paste.
 pub fn encode_text(modes: InputModes, text: &str, paste: bool) -> Vec<u8> {
     if paste && modes.bracketed_paste {
-        // Strip embedded start/end markers to a fixed point so nested payloads like
-        // `\x1b[20\x1b[201~1~` cannot reassemble a breakout sequence.
-        let mut clean = text.to_string();
-        loop {
-            let next = clean
-                .replace("\x1b[201~", "")
-                .replace("\x1b[200~", "")
-                .replace("\u{009b}201~", "")
-                .replace("\u{009b}200~", "");
-            if next.len() == clean.len() {
-                break;
-            }
-            clean = next;
-        }
+        let clean = strip_bracketed_paste_markers(text);
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
         text.as_bytes().to_vec()
@@ -218,6 +231,9 @@ mod tests {
         assert_eq!(encode_text(m, "x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~");
         assert_eq!(encode_text(m, "x\x1b[200~y\x1b[20\x1b[201~1~z", true), b"\x1b[200~xyz\x1b[201~");
         assert_eq!(encode_text(m, "x\u{009b}201~y\u{009b}200~z", true), b"\x1b[200~xyz\x1b[201~");
+        // Deeply nested breakout payload must complete in linear time with zero markers left.
+        let deep = format!("A{}{}B", "\x1b[20".repeat(50_000), "1~".repeat(50_000));
+        assert_eq!(encode_text(m, &deep, true), b"\x1b[200~AB\x1b[201~");
         assert_eq!(encode_text(InputModes::default(), "a\nb", true), b"a\nb");
         assert_eq!(encode_text(m, "abc", false), b"abc");
     }

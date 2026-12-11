@@ -591,12 +591,12 @@ regular files only, non-blocking (a FIFO can't hang it), at most 1 MiB each.
 
 - **Bracketed paste breakout prevention (`pane.paste`, `pane.keys`):** When pasting with bracketed
   paste enabled (`?2004`), clothod strips embedded `\x1b[201~`, `\x1b[200~`, and 8-bit C1 CSI
-  equivalents (`\u{009b}201~`, `\u{009b}200~`) in a fixed-point loop before wrapping in
-  `\x1b[200~...\x1b[201~`. Fixed-point stripping prevents nested payloads such as
-  `\x1b[20\x1b[201~1~` from reassembling an end marker after a single pass. `pane.paste` caps UTF-8
-  text at `2 MiB` and queues at most `16` multi-chunk pastes per pane, streaming in paced 4 KiB
-  chunks with holder queue backpressure so a large paste cannot exhaust memory, block the client
-  event loop, or starve interactive keystrokes (`Ctrl-C` and other panes stay responsive).
+  equivalents (`\u{009b}201~`, `\u{009b}200~`) in a single linear-time `O(N)` stack pass to a fixed
+  point before wrapping in `\x1b[200~...\x1b[201~`. Single-pass fixed-point stripping prevents both
+  nested breakout payloads (`\x1b[20\x1b[201~1~`) and quadratic CPU/memory DoS on large nested
+  inputs. `pane.paste` caps UTF-8 text at `2 MiB` and queues at most `16` multi-chunk pastes per
+  pane, streaming in paced 4 KiB chunks with holder queue backpressure via a `Weak<Mutex<Pane>>`
+  worker that aborts immediately when a pane closes or exits.
 - **Hardened paste-to-file (`pane.paste_file`):**
   - **Filename & extension allowlist:** `name` must be `1..=128` bytes, contain zero `/`, `\`,
     `..`, control characters, or Unicode line separators, not start with `.` or `-`, have a
@@ -604,16 +604,21 @@ regular files only, non-blocking (a FIFO can't hang it), at most 1 MiB each.
     `.gif`, `.txt`, `.md`, `.json`, `.log`, case-insensitive).
   - **Size caps:** Base64 input is rejected *before* decoding if it could exceed `4 MiB`, and
     decoded bytes are capped at `4 MiB` (`4,194,304` bytes).
-  - **Directory & file permissions, symlink refusal, atomic exposure:** `$HOME` must be absolute
-    and free of control characters. `~/.cache/clotho` and `~/.cache/clotho/paste` are created/held
-    at `0700` and refused if either is a symlink. Files are written to a unique `.tmp-*` file with
-    `O_CREAT | O_EXCL | O_NOFOLLOW` and `0600` permissions, then atomically exposed via
-    `hard_link` (allocating a unique `<stem>-<hex8>.<ext>` name on collision so existing files are
-    never overwritten and destination symlinks are never followed).
-  - **Shell-safe path pasting & safe pruning:** When `paste_path` is true, control characters are
-    stripped and shell metacharacters are backslash-escaped before pasting (wrapped in bracketed
-    paste when `?2004` is active). Background pruning deletes only regular files (`symlink_metadata`
-    `is_file()`) older than 7 days, never following symlinks or deleting subdirectories.
+  - **Dirfd-anchored permissions, uid checks, symlink refusal, and atomic exposure:** `$HOME` must
+    be absolute and free of control characters/NUL. Each of the three Clotho-managed segments
+    beneath `$HOME` (`.cache`, `clotho`, `paste`) is opened with `openat(..., O_RDONLY |
+    O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and verified via `fstat` to be a real directory owned by
+    `current_uid()` (tightening `clotho` and `paste` to `0700` via `fchmod` on the open fd without
+    chmodding `~/.cache`). Files are created via `openat(paste_fd, tmp, O_WRONLY | O_CREAT |
+    O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)` + `fchmod(0600)`, then atomically exposed via
+    `linkat` on the verified `paste_fd` (allocating a unique `<stem>-<hex8>.<ext>` on `EEXIST` so
+    existing files are never overwritten and destination symlinks are never followed) and unlinked
+    via `unlinkat`.
+  - **Shell-safe path pasting & dirfd-anchored pruning:** When `paste_path` is true, control
+    characters are stripped and shell metacharacters are backslash-escaped before pasting (wrapped
+    in bracketed paste when `?2004` is active). Background pruning walks the verified `paste_fd`
+    with `fstatat(AT_SYMLINK_NOFOLLOW)` and unlinks via `unlinkat` only regular files (`S_IFREG`)
+    owned by `current_uid()` older than 7 days, never following symlinks or deleting subdirectories.
 - **Structured `agent.decide` `answers` & push privacy:** `answers` is capped at `8` entries with
   non-empty keys `<= 300` chars (control characters stripped) and string-only values `<= 512` chars
   (control characters other than `\n`/`\t` stripped). Answer text is never written to `clothod.log`

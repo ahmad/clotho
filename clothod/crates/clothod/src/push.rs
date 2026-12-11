@@ -121,33 +121,59 @@ pub struct PushQuestion {
 }
 
 impl PushQuestion {
+    /// Convert structured `AgentQuestion`s into compact push `qs`.
+    /// Never truncates question keys (`q`) or option labels (`l`), and never emits a partial
+    /// subset: if counts exceed caps or any `q`/`l` exceeds its byte cap (e.g. long multi-byte
+    /// UTF-8), returns an empty `Vec` so `qs` is omitted whole and clients fall back to `choices`
+    /// or full RPC fetch. Display-only `h` and `d` are safely trimmed to their caps.
     pub fn from_agent_questions(questions: &[crate::agents::AgentQuestion]) -> Vec<PushQuestion> {
-        questions
-            .iter()
-            .take(crate::agents::MAX_QUESTIONS)
-            .filter_map(|q| {
-                let text = cut_to(&q.question, MAX_QS_Q);
-                if text.is_empty() {
-                    return None;
+        if questions.is_empty() || questions.len() > crate::agents::MAX_QUESTIONS {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(questions.len());
+        for q in questions {
+            if q.question.is_empty() || q.question.len() > MAX_QS_Q || q.options.len() > crate::agents::MAX_QUESTION_OPTIONS {
+                return Vec::new();
+            }
+            let h = q.header.as_deref().map(|h| cut_to(h, MAX_QS_H)).filter(|h| !h.is_empty());
+            let mut o = Vec::with_capacity(q.options.len());
+            for opt in &q.options {
+                if opt.label.is_empty() || opt.label.len() > MAX_QS_L {
+                    return Vec::new();
                 }
-                let h = q.header.as_deref().map(|h| cut_to(h, MAX_QS_H)).filter(|h| !h.is_empty());
-                let o: Vec<PushQuestionOption> = q
-                    .options
-                    .iter()
-                    .take(crate::agents::MAX_QUESTION_OPTIONS)
-                    .filter_map(|opt| {
-                        let l = cut_to(&opt.label, MAX_QS_L);
-                        if l.is_empty() {
-                            return None;
-                        }
-                        let d = opt.description.as_deref().map(|d| cut_to(d, MAX_QS_D)).filter(|d| !d.is_empty());
-                        Some(PushQuestionOption { l, d })
-                    })
-                    .collect();
-                Some(PushQuestion { q: text, h, ms: q.multi_select, o })
-            })
-            .collect()
+                let d = opt.description.as_deref().map(|d| cut_to(d, MAX_QS_D)).filter(|d| !d.is_empty());
+                o.push(PushQuestionOption { l: opt.label.clone(), d });
+            }
+            out.push(PushQuestion { q: q.question.clone(), h, ms: q.multi_select, o });
+        }
+        out
     }
+}
+
+/// Validate and trim display-only fields (`h`, `d`) on `PushQuestion`s without ever truncating
+/// exact-match question keys (`q`) or option labels (`l`). Returns empty (omitting `qs` whole)
+/// if any question/option exceeds bounds.
+fn sanitize_push_questions(questions: &[PushQuestion]) -> Vec<PushQuestion> {
+    if questions.is_empty() || questions.len() > crate::agents::MAX_QUESTIONS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(questions.len());
+    for q in questions {
+        if q.q.is_empty() || q.q.len() > MAX_QS_Q || q.o.len() > crate::agents::MAX_QUESTION_OPTIONS {
+            return Vec::new();
+        }
+        let h = q.h.as_deref().map(|h| cut_to(h, MAX_QS_H)).filter(|h| !h.is_empty());
+        let mut o = Vec::with_capacity(q.o.len());
+        for opt in &q.o {
+            if opt.l.is_empty() || opt.l.len() > MAX_QS_L {
+                return Vec::new();
+            }
+            let d = opt.d.as_deref().map(|d| cut_to(d, MAX_QS_D)).filter(|d| !d.is_empty());
+            o.push(PushQuestionOption { l: opt.l.clone(), d });
+        }
+        out.push(PushQuestion { q: q.q.clone(), h, ms: q.ms, o });
+    }
+    out
 }
 
 pub struct Error {
@@ -595,32 +621,7 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         ("w", capped(&a.workspace, MAX_NAME)),
     ];
     let mut choices: Vec<String> = a.choices.iter().take(crate::agents::MAX_CHOICES).map(|c| cut(c, 120)).filter(|c| !c.is_empty()).collect();
-    let mut qs: Vec<PushQuestion> = a
-        .questions
-        .iter()
-        .take(crate::agents::MAX_QUESTIONS)
-        .filter_map(|q| {
-            let text = cut(&q.q, MAX_QS_Q);
-            if text.is_empty() {
-                return None;
-            }
-            let h = q.h.as_deref().map(|h| cut(h, MAX_QS_H)).filter(|h| !h.is_empty());
-            let o: Vec<PushQuestionOption> = q
-                .o
-                .iter()
-                .take(crate::agents::MAX_QUESTION_OPTIONS)
-                .filter_map(|opt| {
-                    let l = cut(&opt.l, MAX_QS_L);
-                    if l.is_empty() {
-                        return None;
-                    }
-                    let d = opt.d.as_deref().map(|d| cut(d, MAX_QS_D)).filter(|d| !d.is_empty());
-                    Some(PushQuestionOption { l, d })
-                })
-                .collect();
-            Some(PushQuestion { q: text, h, ms: q.ms, o })
-        })
-        .collect();
+    let mut qs: Vec<PushQuestion> = sanitize_push_questions(&a.questions);
     let mut batch: Vec<BatchItem> = a
         .batch
         .iter()
@@ -2900,7 +2901,7 @@ mod tests {
                     .collect(),
             })
             .collect();
-        let extreme = Alert { questions: huge_qs, ..a };
+        let extreme = Alert { questions: huge_qs, ..a.clone() };
         let rec_ext = plaintext(LABEL, 7, &extreme);
         assert!(rec_ext.len() <= MAX_RECORD && rec_ext.len() % PAD_TO == 0, "{}", rec_ext.len());
         assert!(seal(PK, &rec_ext, b"cid").unwrap().len() <= 3000);
@@ -2908,5 +2909,53 @@ mod tests {
         assert_eq!(ve["rk"], "q");
         assert!(ve.get("qs").is_none(), "oversized qs omitted cleanly rather than partial");
         assert_eq!(ve["choices"], json!(["PostgreSQL", "SQLite"]));
+
+        // 5. Multi-byte UTF-8 question key (> 360 bytes even though <= 300 chars) or option label
+        //    (> 140 bytes even though <= 120 chars) omits `qs` whole rather than truncating keys/labels.
+        let wide_q = "日".repeat(150); // 150 chars (<= 300), 450 bytes (> 360)
+        assert!(wide_q.chars().count() <= crate::agents::QUESTION_MAX && wide_q.len() > MAX_QS_Q);
+        let wide_agent_qs = vec![crate::agents::AgentQuestion {
+            question: wide_q.clone(),
+            header: Some("DB".into()),
+            multi_select: false,
+            options: vec![crate::agents::QuestionOption { label: "Yes".into(), description: None }],
+        }];
+        assert!(PushQuestion::from_agent_questions(&wide_agent_qs).is_empty(), "oversized UTF-8 question key must omit qs whole");
+        let wide_alert = Alert {
+            questions: vec![PushQuestion {
+                q: wide_q,
+                h: None,
+                ms: false,
+                o: vec![PushQuestionOption { l: "Yes".into(), d: None }],
+            }],
+            ..a.clone()
+        };
+        let vw: Value = serde_json::from_slice(&plaintext(LABEL, 7, &wide_alert)).unwrap();
+        assert_eq!(vw["rk"], "q");
+        assert!(vw.get("qs").is_none(), "plaintext must omit qs when multi-byte UTF-8 q exceeds MAX_QS_Q");
+        assert_eq!(vw["choices"], json!(["PostgreSQL", "SQLite"]));
+
+        let wide_label = "é".repeat(80); // 80 chars (<= 120), 160 bytes (> 140)
+        assert!(wide_label.chars().count() <= crate::agents::OPTION_LABEL_MAX && wide_label.len() > MAX_QS_L);
+        let wide_label_qs = vec![crate::agents::AgentQuestion {
+            question: "Pick?".into(),
+            header: None,
+            multi_select: false,
+            options: vec![crate::agents::QuestionOption { label: wide_label, description: None }],
+        }];
+        assert!(PushQuestion::from_agent_questions(&wide_label_qs).is_empty(), "oversized UTF-8 option label must omit qs whole");
+
+        // Multi-byte UTF-8 within byte cap stays verbatim (never truncated).
+        let ok_wide = "é".repeat(100); // 200 bytes <= 360
+        let ok_qs = vec![crate::agents::AgentQuestion {
+            question: ok_wide.clone(),
+            header: Some("é".repeat(40)), // 80 bytes > 64 -> display-only h is trimmed
+            multi_select: false,
+            options: vec![crate::agents::QuestionOption { label: "é".repeat(50), description: Some("é".repeat(100)) }],
+        }];
+        let built = PushQuestion::from_agent_questions(&ok_qs);
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].q, ok_wide);
+        assert_eq!(built[0].o[0].l, "é".repeat(50));
     }
 }

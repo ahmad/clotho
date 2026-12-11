@@ -10682,6 +10682,14 @@ async fn pane_paste_chunked_non_blocking_and_breakout_safe() {
     assert!(e.to_string().contains("bad_request"), "{e}");
     let e = c.request("pane.paste", json!({"pane": 999_999, "text": "hi"})).await.unwrap_err();
     assert!(e.to_string().contains("not_found"), "{e}");
+
+    // 4. Closing a pane mid-paste stops streaming immediately and refuses subsequent pastes.
+    let big_cancel = "z".repeat(512 * 1024);
+    c.request("pane.paste", json!({"pane": p, "text": big_cancel})).await.unwrap();
+    c.request("pane.close", json!({"pane": p})).await.unwrap();
+    let e = c.request("pane.paste", json!({"pane": p, "text": "after-close"})).await.unwrap_err();
+    assert!(e.to_string().contains("not_found"), "closed pane must reject paste: {e}");
+    c.request("ping", json!({})).await.unwrap();
 }
 
 /// Phase 4 (`pane.paste_file`): one-shot hardened upload into `~/.cache/clotho/paste/` with

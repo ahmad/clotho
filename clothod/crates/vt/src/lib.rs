@@ -1611,7 +1611,7 @@ fn is_blank(cell: &Cell) -> bool {
 pub mod keys;
 pub mod notify;
 pub use notify::{Progress, ProgressState, Psp, PspState, ShellMarkKind, MAX_NOTIFY_BODY, MAX_NOTIFY_TITLE};
-pub use keys::{encode_key, encode_text, InputModes};
+pub use keys::{encode_key, encode_text, strip_bracketed_paste_markers, InputModes};
 
 #[cfg(test)]
 mod tests;
