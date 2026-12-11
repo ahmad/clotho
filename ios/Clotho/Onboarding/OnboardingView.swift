@@ -134,7 +134,7 @@ struct OnboardingView: View {
             case .hostKey:
                 HostKeyPage(
                     machine: machine,
-                    expectedFingerprint: activeInvite?.profile.hostKeyFingerprint,
+                    expectedFingerprint: PairingPrefill.expectedFingerprint(for: machine, invite: activeInvite),
                     back: { step = .machine }
                 ) { stage = .logIn }
             case .logIn: LogInPage(machine: machine, back: { step = .machine }) { save(); stage = .install }
@@ -540,6 +540,12 @@ private struct HostKeyPage: View {
     let next: () -> Void
     @State private var presented: String?
     @State private var error: String?
+    @State private var confirmingMismatchTrust = false
+
+    private var hasMismatch: Bool {
+        guard let presented, let expectedFingerprint, !expectedFingerprint.isEmpty else { return false }
+        return !PairingPrefill.fingerprintMatches(presentedOpenSSH: presented, expected: expectedFingerprint)
+    }
 
     var body: some View {
         PageHeader(symbol: "checkmark.shield", title: "Check the machine's identity",
@@ -582,11 +588,35 @@ private struct HostKeyPage: View {
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
             Text("To compare, run this on the machine: ssh-keygen -lf /etc/ssh/ssh_host_\(Self.keyFile(presented))_key.pub (on a Mac too). The SHA256 values should match.")
                 .font(.callout).foregroundStyle(.secondary)
-            PrimaryButton(title: "Trust This Machine") {
-                TrustedHostKeys.shared.set(presented, for: machine.id)
-                next()
+            if hasMismatch {
+                PrimaryButton(title: "Go Back", action: back)
+                    .accessibilityIdentifier("hostKeyMismatchBack")
+                Button("Trust Mismatched Key Anyway…", role: .destructive) {
+                    confirmingMismatchTrust = true
+                }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("trustMismatchedHostKey")
+                .confirmationDialog(
+                    "Trust mismatched host key?",
+                    isPresented: $confirmingMismatchTrust,
+                    titleVisibility: .visible
+                ) {
+                    Button("Trust Mismatched Key", role: .destructive) {
+                        TrustedHostKeys.shared.set(presented, for: machine.id)
+                        next()
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The key presented by \(machine.host):\(machine.port) does NOT match the fingerprint from your pairing QR code. This could mean someone is intercepting the connection. Only continue if you know the machine's SSH host key was regenerated.")
+                }
+            } else {
+                PrimaryButton(title: "Trust This Machine") {
+                    TrustedHostKeys.shared.set(presented, for: machine.id)
+                    next()
+                }
+                .accessibilityIdentifier("trustHostKey")
             }
-            .accessibilityIdentifier("trustHostKey")
         } else if let error {
             ErrorNote(text: error)
             HStack {

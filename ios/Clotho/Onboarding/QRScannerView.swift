@@ -15,6 +15,16 @@ enum PairingPrefill {
         machine.name = invite.profile.label
     }
 
+    /// Returns `invite.profile.hostKeyFingerprint` ONLY when `machine` still targets the exact host & port
+    /// from `invite` (so manual edits after scanning don't compare against a stale machine's fingerprint).
+    static func expectedFingerprint(for machine: Machine, invite: PairingInvite?) -> String? {
+        guard let invite,
+              let fp = invite.profile.hostKeyFingerprint, !fp.isEmpty,
+              machine.host == invite.profile.host,
+              machine.port == invite.profile.port else { return nil }
+        return fp
+    }
+
     /// Compares the SSH host key presented during TOFU (`openSSH` line) against an optional SHA-256
     /// fingerprint from a `PairingInvite` (`SHA256:<base64>`, tolerating trailing `=` padding differences).
     static func fingerprintMatches(presentedOpenSSH: String, expected: String) -> Bool {
@@ -324,8 +334,12 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "clotho.qr.capture")
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    /// Accessed strictly on `sessionQueue`.
     private var configured = false
-    private var paused = false
+    /// Accessed strictly on `sessionQueue`.
+    private var sessionPaused = false
+    /// Accessed strictly on the main thread (mirrors `isPaused` for `metadataOutput`).
+    private var mainPaused = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -335,7 +349,29 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         previewLayer = preview
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
         configureAndStart()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        let captureSession = session
+        sessionQueue.async {
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -348,12 +384,25 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         stopSession()
     }
 
+    @objc private func appDidEnterBackground() {
+        stopSession()
+    }
+
+    @objc private func appWillEnterForeground() {
+        guard !mainPaused, view.window != nil else { return }
+        startSession()
+    }
+
     func setPaused(_ value: Bool) {
-        paused = value
-        if value {
-            stopSession()
-        } else {
-            startSession()
+        mainPaused = value
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.sessionPaused = value
+            if value {
+                if self.session.isRunning { self.session.stopRunning() }
+            } else if self.configured, !self.session.isRunning {
+                self.session.startRunning()
+            }
         }
     }
 
@@ -362,19 +411,24 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
             guard let self, !self.configured else { return }
             self.configured = true
             self.session.beginConfiguration()
-            defer { self.session.commitConfiguration() }
-            guard let device = AVCaptureDevice.default(for: .video),
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  self.session.canAddInput(input) else { return }
-            self.session.addInput(input)
-            let output = AVCaptureMetadataOutput()
-            guard self.session.canAddOutput(output) else { return }
-            self.session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            if output.availableMetadataObjectTypes.contains(.qr) {
-                output.metadataObjectTypes = [.qr]
+            var ready = false
+            if let device = AVCaptureDevice.default(for: .video),
+               let input = try? AVCaptureDeviceInput(device: device),
+               self.session.canAddInput(input) {
+                self.session.addInput(input)
+                let output = AVCaptureMetadataOutput()
+                if self.session.canAddOutput(output) {
+                    self.session.addOutput(output)
+                    output.setMetadataObjectsDelegate(self, queue: .main)
+                    if output.availableMetadataObjectTypes.contains(.qr) {
+                        output.metadataObjectTypes = [.qr]
+                    }
+                    ready = true
+                }
             }
-            if !self.paused {
+            // Always commit configuration BEFORE starting the capture session.
+            self.session.commitConfiguration()
+            if ready && !self.sessionPaused && !self.session.isRunning {
                 self.session.startRunning()
             }
         }
@@ -382,7 +436,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     private func startSession() {
         sessionQueue.async { [weak self] in
-            guard let self, self.configured, !self.session.isRunning else { return }
+            guard let self, self.configured, !self.sessionPaused, !self.session.isRunning else { return }
             self.session.startRunning()
         }
     }
@@ -399,7 +453,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !paused,
+        guard !mainPaused,
               let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               readable.type == .qr,
               let value = readable.stringValue, !value.isEmpty else { return }

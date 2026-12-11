@@ -278,6 +278,14 @@ final class Phase23Tests: XCTestCase {
             presentedOpenSSH: "ssh-ed25519 \(Data(repeating: 0x99, count: 32).base64EncodedString()) wrong",
             expected: expectedFP
         ))
+        // Expected fingerprint applies only while host & port still match the scanned invite.
+        XCTAssertEqual(PairingPrefill.expectedFingerprint(for: machine, invite: invite), expectedFP)
+        var editedHost = machine
+        editedHost.host = "other.example.test"
+        XCTAssertNil(PairingPrefill.expectedFingerprint(for: editedHost, invite: invite))
+        var editedPort = machine
+        editedPort.port = 22
+        XCTAssertNil(PairingPrefill.expectedFingerprint(for: editedPort, invite: invite))
     }
 
     func testDaemonHealthFormatting() {
