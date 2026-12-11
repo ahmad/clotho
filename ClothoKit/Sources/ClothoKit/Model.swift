@@ -190,13 +190,14 @@ public struct NotifyPolicyResult: Codable, Equatable, Sendable {
 public struct PushDecisionEntry: Codable, Equatable, Sendable {
     /// Unix timestamp in seconds.
     public var at: Double
-    /// e.g. "sent", "suppressed", "deferred", "batched", "clear_sent".
+    /// e.g. "sent", "cleared", "suppressed", "dropped", "held", "deferred", "batched".
     public var decision: String
     public var pane: PaneID
     public var agent: String
     public var state: String
     public var tier: String
-    /// Short human-readable target label (workspace/tab), never private payloads.
+    /// Privacy-safe classification label emitted by clothod ("needs-you", "done", or "unknown") —
+    /// never workspace/tab names or private payloads.
     public var label: String
     public var silent: Bool?
     public var devices: Int?
@@ -233,6 +234,9 @@ public struct PushDecisionLog: Codable, Equatable, Sendable {
 
 /// One agent's hook installation status (`hooks.status`, `hooks.install`, `hooks.uninstall`, clothod 0.1.34).
 public struct AgentHookStatus: Codable, Equatable, Sendable, Identifiable {
+    /// Canonical list of coding agents supported by `clothod hooks` (`hooks.install` / `hooks.uninstall`).
+    public static let supportedAgents: [String] = ["claude", "codex", "gemini", "copilot"]
+
     public enum Status: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
         case installed
         case outdated

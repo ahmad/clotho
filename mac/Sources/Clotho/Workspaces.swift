@@ -182,6 +182,7 @@ extension AppDelegate {
                 }
             }
         }
+        syncUserPresenceIfNeeded()
     }
 
     /// A focus change this long after a key or mouse event (or after the app came forward) is the user's:

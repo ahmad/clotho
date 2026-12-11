@@ -171,14 +171,14 @@ final class PushLogWindowController: NSWindowController, NSWindowDelegate, NSTab
             field.textColor = Self.decisionColor(entry.decision)
             return field
         case "tier":
-            let field = NSTextField(labelWithString: entry.tier)
+            let tierText = (entry.tier.isEmpty || entry.tier == "unknown") ? "—" : entry.tier
+            let field = NSTextField(labelWithString: tierText)
             field.font = .systemFont(ofSize: 11)
             field.textColor = .secondaryLabelColor
             return field
         case "target":
-            let agentName = AgentInfo.shortName(ofKind: entry.agent)
-            let text = [entry.label.isEmpty ? "Pane \(entry.pane)" : entry.label, "\(agentName) (\(entry.state))"]
-                .joined(separator: " · ")
+            let store = selectedMachineKey.flatMap { app?.connections[$0]?.store }
+            let text = Self.formatTarget(entry, in: store)
             let field = NSTextField(labelWithString: text)
             field.font = .systemFont(ofSize: 11.5)
             field.lineBreakMode = .byTruncatingTail
@@ -197,12 +197,30 @@ final class PushLogWindowController: NSWindowController, NSWindowDelegate, NSTab
     static func formatDecision(_ entry: PushDecisionEntry) -> String {
         switch entry.decision {
         case "sent": return entry.silent == true ? "Sent (silent)" : "Sent"
-        case "clear_sent": return "Cleared"
+        case "cleared", "clear_sent": return "Cleared"
         case "suppressed", "dropped": return "Suppressed"
         case "deferred", "held": return "Deferred"
         case "batched": return "Batched"
         default: return entry.decision.replacingOccurrences(of: "_", with: " ").capitalized
         }
+    }
+
+    /// Formats the target column using local Workspace › Tab resolution when the pane still exists
+    /// in `store`, falling back to `Pane <id>`, plus agent/state/label classification metadata.
+    static func formatTarget(_ entry: PushDecisionEntry, in store: ModelStore?) -> String {
+        let place: String
+        if let store, let loc = store.state.location(of: entry.pane) {
+            place = "\(loc.workspace.name) › \(store.displayTitle(of: loc.tab))"
+        } else {
+            place = "Pane \(entry.pane)"
+        }
+        if entry.agent == "-" || entry.agent.isEmpty {
+            return entry.state == "clear" || entry.state.isEmpty ? place : "\(place) · \(entry.state)"
+        }
+        let agentName = AgentInfo.shortName(ofKind: entry.agent)
+        let showLabel = !entry.label.isEmpty && entry.label != "unknown" && entry.label != entry.state
+        let status = showLabel ? "\(entry.state), \(entry.label)" : entry.state
+        return "\(place) · \(agentName) (\(status))"
     }
 
     static func formatReason(_ entry: PushDecisionEntry) -> String {
@@ -214,10 +232,10 @@ final class PushLogWindowController: NSWindowController, NSWindowDelegate, NSTab
         return parts.joined(separator: " · ")
     }
 
-    private static func decisionColor(_ decision: String) -> NSColor {
+    static func decisionColor(_ decision: String) -> NSColor {
         switch decision {
         case "sent": return Theme.success
-        case "clear_sent": return Theme.accent
+        case "cleared", "clear_sent": return Theme.accent
         case "suppressed", "dropped": return Theme.dimText
         case "deferred", "held", "batched": return Theme.caution
         default: return Theme.foreground

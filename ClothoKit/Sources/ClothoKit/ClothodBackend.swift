@@ -565,13 +565,13 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     }
 
     public func hooksInstall(agents: [String]? = nil) async throws -> HooksMutationResult {
-        let params: [String: Any]? = agents.map { ["agents": $0] }
-        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.install", params))
+        let targets = agents ?? AgentHookStatus.supportedAgents
+        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.install", ["agents": targets]))
     }
 
     public func hooksUninstall(agents: [String]? = nil) async throws -> HooksMutationResult {
-        let params: [String: Any]? = agents.map { ["agents": $0] }
-        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.uninstall", params))
+        let targets = agents ?? AgentHookStatus.supportedAgents
+        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.uninstall", ["agents": targets]))
     }
 
     public func setViewport(_ pane: PaneID, _ size: Size) async throws {

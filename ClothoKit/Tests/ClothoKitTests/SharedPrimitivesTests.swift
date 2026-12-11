@@ -73,21 +73,36 @@ final class SharedPrimitivesTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 500)
         let machine = DaemonSettings(scrollbackLines: 2000, limits: .init(scrollbackLines: .init(min: 0, max: 50000, default: 2000)),
                                      minTurnSecs: 30, notifyMode: .smart)
-        // 20s turn < minTurnSecs 30s -> suppressed to passive in smart mode
-        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, machine: machine, now: now), .passive)
-        // Watch once overrides minTurnSecs for done turns
+
+        // Authoritative clothod 0.1.34 `agent.tier == .review` (e.g., short turn elevated by git_delta > 0
+        // or by a watch_once that clothod auto-disarmed on rise) is trusted in smart mode.
+        let disarmedPane = Pane(id: 10, cols: 80, rows: 24, watchOnce: false)
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, pane: disarmedPane, machine: machine, now: now), .review)
+        // Authoritative clothod 0.1.34 `agent.tier == .passive` stays passive.
+        let daemonPassiveDone = AgentInfo(kind: "claude", state: .done, since: 110, attention: true,
+                                          turnStarted: 100, needsUser: false, tier: .passive)
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: daemonPassiveDone, machine: machine, now: now), .passive)
+
+        // Legacy daemon (`agent.tier == nil`): 20s turn < minTurnSecs 30s -> suppressed to passive in smart mode.
+        let legacyShortDone = AgentInfo(kind: "claude", state: .done, since: 120, attention: true,
+                                        turnStarted: 100, needsUser: false, tier: nil)
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: legacyShortDone, machine: machine, now: now), .passive)
+        // Watch once overrides minTurnSecs for legacy done turns.
         let watchedPane = Pane(id: 1, cols: 80, rows: 24, watchOnce: true)
-        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, pane: watchedPane, machine: machine, now: now), .review)
-        // notify_done mode overrides minTurnSecs
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: legacyShortDone, pane: watchedPane, machine: machine, now: now), .review)
+        // notify_done mode overrides minTurnSecs.
         let notifyDoneWs = Workspace(id: 1, name: "W", tabs: [], notifyMode: .notifyDone)
-        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, workspace: notifyDoneWs, machine: machine, now: now), .review)
-        // action_only suppresses review but keeps action
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: legacyShortDone, workspace: notifyDoneWs, machine: machine, now: now), .review)
+        // action_only suppresses authoritative review too, while keeping action.
         let actionOnlyPane = Pane(id: 2, cols: 80, rows: 24, notifyMode: .actionOnly)
         XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, pane: actionOnlyPane, workspace: notifyDoneWs, machine: machine, now: now), .passive)
         XCTAssertEqual(AlertCoordinator.effectiveTier(for: actionWait, pane: actionOnlyPane, workspace: notifyDoneWs, machine: machine, now: now), .action)
-        // muted or snoozed suppresses everything
+        // muted or snoozed suppresses everything (including authoritative review & action).
+        let mutedPane = Pane(id: 4, cols: 80, rows: 24, notifyMode: .muted)
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, pane: mutedPane, machine: machine, now: now), .passive)
         let snoozedPane = Pane(id: 3, cols: 80, rows: 24, snoozeUntil: 900)
         XCTAssertEqual(AlertCoordinator.effectiveTier(for: actionWait, pane: snoozedPane, machine: machine, now: now), .passive)
+        XCTAssertEqual(AlertCoordinator.effectiveTier(for: reviewDone, pane: snoozedPane, machine: machine, now: now), .passive)
     }
 
     func testEnrichedNoticeSubtitleWithAgentShortNameAndGitDelta() {

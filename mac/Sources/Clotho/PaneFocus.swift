@@ -111,6 +111,7 @@ extension AppDelegate {
             Task { @MainActor in
                 do { try await store.focusPane(key.pane) } catch { log("pane.focus \(key.pane) on \(key.machine) failed: \(error)") }
             }
+            UserPresence.shared?.check()
         }
         paneFocusReporter = reporter
         installUserPresence()

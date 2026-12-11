@@ -460,6 +460,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var onboarding: OnboardingController?
     /// Saved layout state while Zen / Focus Mode (`⇧⌘Z`) is active.
     var zenRestore: (sidebarHidden: Bool, inspectorShown: Bool, tabKey: TabKey?, previousMaximized: PaneID?)?
+    /// Last focus/connection snapshot sent through `UserPresence` (`UserPresence.swift`).
+    var lastPresenceSync: PresenceSyncState?
     /// Delivered-notification removal hook (overridden in tests).
     var removeDeliveredNotifications: ([String]) -> Void = { ids in
         guard !ids.isEmpty, Bundle.main.bundleURL.pathExtension == "app" else { return }

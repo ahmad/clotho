@@ -208,26 +208,38 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         return !requestID.isEmpty
     }
 
-    /// Canonical notification identifier matching macOS & iOS (`"agent.<machine>.<pane>"`).
-    public var notificationIdentifier: String {
-        AlertCoordinator.notificationIdentifier(machine: machine, pane: pane)
+    /// Parsed `(machineID, machineName)` from `machine` (`"<UUID> <displayName>"` as registered by iOS,
+    /// falling back to `(machine, machine)` for plain labels).
+    public var parsedLabel: (machineID: String, machineName: String) {
+        PushEnvelope.parseMachineLabel(machine)
     }
 
-    /// Canonical thread identifier (`"<machine>/<workspaceID>"` or `"<machine>"`).
+    /// Canonical machine identifier parsed from `machine` (UUID string for iOS labels, else `machine`).
+    public var machineID: String { parsedLabel.machineID }
+
+    /// Human-readable machine display name parsed from `machine`.
+    public var machineName: String { parsedLabel.machineName }
+
+    /// Canonical notification identifier matching macOS & iOS (`"agent.<machineID>.<pane>"`).
+    public var notificationIdentifier: String {
+        AlertCoordinator.notificationIdentifier(machine: machineID, pane: pane)
+    }
+
+    /// Canonical thread identifier (`"<machineID>/<workspaceID>"` or `"<machineID>"`).
     public var threadIdentifier: String {
-        AlertCoordinator.threadIdentifier(machine: machine, workspaceID: workspaceID)
+        AlertCoordinator.threadIdentifier(machine: machineID, workspaceID: workspaceID)
     }
 
     /// Canonical notification category (`agent.permission`, `agent.question`, `agent.review`, or `nil`).
     public var category: AlertNotificationCategory? {
         if hasPermissionRequest { return .permission }
-        guard canReply, !isOscSourced, AgentKind.of(kind).isCodingAgent else { return nil }
+        guard canReply else { return nil }
         return tier == .review ? .review : .question
     }
 
     /// Renders this push payload into a unified `AgentNotice` (title, enriched subtitle, body).
     public func notice(machineName: String? = nil) -> AgentNotice {
-        let displayMachine = machineName ?? machine
+        let displayMachine = machineName ?? self.machineName
         let usedPlaceTitle = tab != nil
             && AgentNotice.placeTitle(state: state, needsUser: needsUser, workspace: workspace, tab: tab) != nil
         var rendered = AgentNotice(
@@ -248,14 +260,16 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
             gitChanges: gitChanges,
             includeAgentInSubtitle: usedPlaceTitle
         )
-        if let batch, !batch.isEmpty {
-            let extra = batch.count
-            if rendered.body.isEmpty {
-                rendered.body = extra == 1 ? "1 more finished" : "\(extra) more finished"
-            } else {
-                let suffix = extra == 1 ? " (+1 more finished)" : " (+\(extra) more finished)"
-                let room = max(0, AgentNotice.bodyLimit - suffix.count)
-                rendered.body = AgentNotice.clip(rendered.body, to: room) + suffix
+        if let batch {
+            let extra = batch.filter { $0.pane != pane }.count
+            if extra > 0 {
+                if rendered.body.isEmpty {
+                    rendered.body = extra == 1 ? "1 more finished" : "\(extra) more finished"
+                } else {
+                    let suffix = extra == 1 ? " (+1 more finished)" : " (+\(extra) more finished)"
+                    let room = max(0, AgentNotice.bodyLimit - suffix.count)
+                    rendered.body = AgentNotice.clip(rendered.body, to: room) + suffix
+                }
             }
         }
         return rendered
@@ -303,9 +317,21 @@ public struct PushClearPayload: Codable, Equatable, Sendable {
         pad = try c.decodeIfPresent(String.self, forKey: .pad)
     }
 
+    /// Parsed `(machineID, machineName)` from `machine` (`"<UUID> <displayName>"` as registered by iOS,
+    /// falling back to `(machine, machine)` for plain labels).
+    public var parsedLabel: (machineID: String, machineName: String) {
+        PushEnvelope.parseMachineLabel(machine)
+    }
+
+    /// Canonical machine identifier parsed from `machine` (UUID string for iOS labels, else `machine`).
+    public var machineID: String { parsedLabel.machineID }
+
+    /// Human-readable machine display name parsed from `machine`.
+    public var machineName: String { parsedLabel.machineName }
+
     /// Canonical delivered-notification identifiers to remove from `UNUserNotificationCenter`.
     public var clearedIdentifiers: [String] {
-        cleared.map { AlertCoordinator.notificationIdentifier(machine: machine, pane: $0) }
+        cleared.map { AlertCoordinator.notificationIdentifier(machine: machineID, pane: $0) }
     }
 }
 
@@ -316,6 +342,17 @@ public enum PushEnvelope: Equatable, Sendable {
 
     private struct OpProbe: Decodable {
         var op: String?
+    }
+
+    /// Splits an iOS push registration label (`"<UUID> <displayName>"`) into `(machineID, machineName)`.
+    /// Non-UUID labels fall back to `(label, label)`.
+    public static func parseMachineLabel(_ label: String) -> (machineID: String, machineName: String) {
+        if let space = label.firstIndex(of: " "),
+           let uuid = UUID(uuidString: String(label[..<space])) {
+            let name = String(label[label.index(after: space)...])
+            return (uuid.uuidString, name.isEmpty ? uuid.uuidString : name)
+        }
+        return (label, label)
     }
 
     public static func decode(from data: Data) throws -> PushEnvelope {

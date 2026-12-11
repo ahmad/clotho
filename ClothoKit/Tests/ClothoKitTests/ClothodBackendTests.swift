@@ -22,6 +22,7 @@ final class ClothodBackendTests: XCTestCase {
         let prefix = ProcessInfo.processInfo.environment["CLOTHOKIT_RUNTIME_PREFIX"] ?? "/tmp/ckt-"
         runtimeDir = "\(prefix)\(getpid())-\(UUID().uuidString.prefix(6))"
         if daemonEnvironment["CLOTHOD_TEST_SETTLE_MS"] == nil { daemonEnvironment["CLOTHOD_TEST_SETTLE_MS"] = "300" }
+        if daemonEnvironment["CLOTHOD_TEST_MIN_TURN_MS"] == nil { daemonEnvironment["CLOTHOD_TEST_MIN_TURN_MS"] = "0" }
     }
 
     override func tearDown() {
@@ -237,6 +238,58 @@ final class ClothodBackendTests: XCTestCase {
         XCTAssertEqual(rise.needsUser, false, "a plain finished turn")
         XCTAssertFalse(rise.playsSound)
         XCTAssertTrue(AgentNotice(info: rise, machine: "m").title.hasPrefix("Claude is done"), AgentNotice(info: rise, machine: "m").title)
+    }
+
+    /// Live-daemon check for `clothod 0.1.34` features (`presence`, `alerts.v2`, `hooks`): presence,
+    /// notify policy, push decision log, hooks status, and `agent.resolved` wire compatibility.
+    func testProtocolV2LiveDaemonRPCsAndEvents() async throws {
+        let backend = makeBackend()
+        let collector = FakeBackendTests.Collector()
+        let reader = Task { for await event in backend.events { collector.add(event) } }
+        defer { backend.stop(); reader.cancel() }
+        try await backend.start()
+        try await waitFor("hello") { backend.lastHello != nil }
+        let features = backend.lastHello?.features ?? []
+        try XCTSkipUnless(features.contains(.presence) && features.contains(.alertsV2) && features.contains(.hooks),
+                          "this clothod predates 0.1.34 v2 features")
+
+        let created = try await backend.createWorkspace(name: "v2", spawn: SpawnOptions(command: ["/bin/sh"], cwd: "/tmp"))
+        try await backend.sendPresence(state: .focused, focusedPanes: [created.pane], deviceID: "kit-test-device")
+        try await backend.sendPresence(state: .away, focusedPanes: [], deviceID: "kit-test-device")
+
+        let setPolicy = try await backend.setNotifyPolicy(scope: .pane, id: created.pane, mode: .some(.actionOnly),
+                                                          watchOnce: true, snoozeUntil: .some(nil))
+        XCTAssertEqual(setPolicy.scope, .pane)
+        XCTAssertEqual(setPolicy.id, created.pane)
+        XCTAssertEqual(setPolicy.notifyMode, .actionOnly)
+        XCTAssertTrue(setPolicy.watchOnce)
+
+        let clearedPolicy = try await backend.setNotifyPolicy(scope: .pane, id: created.pane, mode: .some(nil),
+                                                              watchOnce: false, snoozeUntil: .some(nil))
+        XCTAssertNil(clearedPolicy.notifyMode)
+        XCTAssertFalse(clearedPolicy.watchOnce)
+
+        let log = try await backend.pushLog(limit: 20)
+        XCTAssertGreaterThan(log.max, 0)
+
+        let hooks = try await backend.hooksStatus()
+        XCTAssertEqual(Set(hooks.map(\.agent)), Set(AgentHookStatus.supportedAgents))
+
+        // Raise attention and ack -> verifies `agent.resolved` event arrives on the wire.
+        _ = try await backend.request("agent.report", ["pane": created.pane, "state": "waiting", "kind": "claude", "message": "Need input"])
+        try await waitFor("waiting attention") {
+            collector.all.contains { event in
+                if case .agent(created.pane, let info) = event { return info?.needsAttention == true }
+                return false
+            }
+        }
+        try await backend.ackAgent(created.pane)
+        try await waitFor("agent.resolved") {
+            collector.all.contains { event in
+                if case .agentResolved(created.pane, _) = event { return true }
+                return false
+            }
+        }
     }
 
     /// service.status on a test instance: it reports, but this test never installs (on macOS that loads a

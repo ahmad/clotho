@@ -104,6 +104,10 @@ public enum AlertCoordinator {
             return base
         case .smart:
             if base == .action { return .action }
+            // When clothod 0.1.34+ (`alerts.v2`) computed `agent.tier`, it has already evaluated
+            // `min_turn_secs`, `git_delta`, and `watch_once` (and auto-disarmed `watch_once` on rise).
+            // Trust its authoritative `.review` tier rather than re-gating short turns client-side.
+            if agent.tier != nil { return base }
             if isWatchOnce(pane: pane, workspace: workspace, machine: machine) { return .review }
             if let minSecs = machine?.minTurnSecs, minSecs > 0,
                let duration = agent.turnDuration, duration < TimeInterval(minSecs) {

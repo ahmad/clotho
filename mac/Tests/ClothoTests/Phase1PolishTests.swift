@@ -177,6 +177,90 @@ final class Phase1PolishTests: XCTestCase {
         XCTAssertEqual(calls.last?.2, [])
     }
 
+    func testUserPresenceUpdatesImmediatelyOnPaneAndMachineSwitch() async throws {
+        saved = ChangesFixture.prepare(features: "presence,alerts.v2")
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a live pane") { app.store.phase == .live && app.store.isConnected && app.store.focusedPane != nil }
+        let localFake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane1 = try XCTUnwrap(app.store.focusedPane?.id)
+
+        // Wire real AppDelegate presence with deterministic front/unlocked/non-idle overrides.
+        app.installUserPresence()
+        let presence = try XCTUnwrap(UserPresence.shared)
+        presence.isFront = { true }
+        presence.idleSeconds = { 0 }
+        presence.isScreenLocked = { false }
+        presence.check()
+        try await ChangesFixture.wait("initial presence on pane1") {
+            localFake.presenceCalls.last?.focusedPanes == [pane1] && localFake.presenceCalls.last?.state == .focused
+        }
+
+        // Switching splits updates `focused_panes` immediately without waiting for the 60 s timer.
+        let split = try await localFake.split(pane1, direction: .right)
+        try await ChangesFixture.wait("split pane exists") { app.store.state.pane(split.pane) != nil }
+        app.focusNow(.pane(split.pane), on: AppDelegate.localKey, trace: "test-split")
+        try await ChangesFixture.wait("presence updated to split pane") {
+            localFake.presenceCalls.last?.focusedPanes == [split.pane]
+        }
+
+        // Connect a second remote machine with `.presence` and switch to it.
+        let remoteFake = FakeBackend(extraFeatures: ["presence", "alerts.v2"])
+        let remoteMachine = Machine(id: "remote-1", label: "Studio", target: "studio.invalid", isEnabled: true)
+        let remoteConn = MachineConnection(machine: remoteMachine, backend: remoteFake)
+        app.addSession(remoteConn)
+        defer { remoteConn.store.stop() }
+        try await remoteConn.store.start()
+        let remoteWS = try await remoteFake.createWorkspace(name: "RemoteWork")
+        try await ChangesFixture.wait("remote pane ready") {
+            remoteConn.store.isConnected && remoteConn.store.focusedPane?.id == remoteWS.pane
+        }
+        // Connecting the new machine sends its initial presence immediately.
+        try await ChangesFixture.wait("initial remote presence") { !remoteFake.presenceCalls.isEmpty }
+        XCTAssertEqual(remoteFake.presenceCalls.last?.focusedPanes, [])
+
+        // Switching focus to the remote machine clears local `focused_panes` and focuses the remote pane.
+        app.focus(machine: remoteMachine.key)
+        try await ChangesFixture.wait("presence swapped on machine switch") {
+            localFake.presenceCalls.last?.focusedPanes == [] && remoteFake.presenceCalls.last?.focusedPanes == [remoteWS.pane]
+        }
+    }
+
+    func testPushLogFormattingMatchesClothodV2Schema() async throws {
+        saved = ChangesFixture.prepare(features: "alerts.v2")
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a live pane") { app.store.phase == .live && app.store.isConnected && app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        let wsID = try XCTUnwrap(app.store.focusedWorkspace?.id)
+        let tabID = try XCTUnwrap(app.store.focusedTab?.id)
+        try await fake.renameWorkspace(wsID, name: "Platform")
+        try await fake.renameTab(tabID, title: "tests")
+        try await ChangesFixture.wait("renamed workspace & tab") {
+            app.store.focusedWorkspace?.name == "Platform" && app.store.focusedTab?.title == "tests"
+        }
+
+        // `clothod 0.1.34` emits `decision: "cleared"` with `agent: "-"`, `state: "clear"`, `label: "unknown"`.
+        let cleared = PushDecisionEntry(at: 100, decision: "cleared", pane: 99, agent: "-", state: "clear",
+                                        tier: "unknown", label: "unknown", devices: 1)
+        XCTAssertEqual(PushLogWindowController.formatDecision(cleared), "Cleared")
+        XCTAssertEqual(PushLogWindowController.decisionColor(cleared.decision), Theme.accent)
+        XCTAssertEqual(PushLogWindowController.formatTarget(cleared, in: app.store), "Pane 99")
+
+        // Exited pane with `label: "done"` still shows `Pane <id>`, never replacing it with `"done"`.
+        let exitedDone = PushDecisionEntry(at: 101, decision: "dropped", pane: 88, agent: "claude", state: "done",
+                                           tier: "passive", label: "done", reason: "turn shorter than 30s")
+        XCTAssertEqual(PushLogWindowController.formatDecision(exitedDone), "Suppressed")
+        XCTAssertEqual(PushLogWindowController.formatTarget(exitedDone, in: app.store), "Pane 88 · Claude (done)")
+
+        // Live pane resolves locally to `Workspace › Tab` and surfaces `needs-you` classification cleanly.
+        let liveNeedsYou = PushDecisionEntry(at: 102, decision: "sent", pane: pane, agent: "claude", state: "done",
+                                             tier: "action", label: "needs-you", devices: 1)
+        XCTAssertEqual(PushLogWindowController.formatDecision(liveNeedsYou), "Sent")
+        XCTAssertEqual(PushLogWindowController.formatTarget(liveNeedsYou, in: app.store), "Platform › tests · Claude (done, needs-you)")
+    }
+
     func testMuteGatedBell() async throws {
         saved = ChangesFixture.prepare(features: "alerts.v2,agent.mute")
         let app = ChangesFixture.launch()

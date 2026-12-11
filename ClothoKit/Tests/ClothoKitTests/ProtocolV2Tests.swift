@@ -178,39 +178,81 @@ final class ProtocolV2Tests: XCTestCase {
         XCTAssertEqual(v1.notificationIdentifier, "agent.devbox.3")
         XCTAssertEqual(v1.threadIdentifier, "devbox")
 
+        let uuid = "550E8400-E29B-41D4-A716-446655440000"
         let v2JSON = """
         {
-          "v": 2, "m": "devbox", "p": 4, "k": "claude", "s": "done", "msg": "Finished refactor.", "t": 1700000200,
+          "v": 2, "m": "\(uuid) My Studio", "p": 4, "k": "claude", "s": "done", "msg": "Finished refactor.", "t": 1700000200,
           "w": "Platform", "wid": 11, "tb": "refactor", "pj": "clotho", "d": 180, "sm": "Refactored parser.",
           "nu": false, "tr": "r", "src": "hook", "replyable": true, "gc": "+128 −32 · 6f",
           "choices": ["Merge", "Rebase"], "ny": [3],
-          "batch": [{"p": 5, "tb": "docs", "k": "codex", "sm": "Updated README"}]
+          "batch": [
+            {"p": 4, "tb": "refactor", "k": "claude", "sm": "Refactored parser."},
+            {"p": 5, "tb": "docs", "k": "codex", "sm": "Updated README"}
+          ]
         }
         """
         guard case .alert(let v2) = try PushEnvelope.decode(from: Data(v2JSON.utf8)) else {
             return XCTFail("expected v2 alert envelope")
         }
         XCTAssertEqual(v2.tier, .review)
-        XCTAssertEqual(v2.threadIdentifier, "devbox/11")
+        XCTAssertEqual(v2.machineID, uuid)
+        XCTAssertEqual(v2.machineName, "My Studio")
+        XCTAssertEqual(v2.notificationIdentifier, "agent.\(uuid).4")
+        XCTAssertEqual(v2.threadIdentifier, "\(uuid)/11")
         XCTAssertEqual(v2.category, .review)
         XCTAssertEqual(v2.needsYouPanes, [3])
         XCTAssertEqual(v2.choices, ["Merge", "Rebase"])
-        XCTAssertEqual(v2.batch?.count, 1)
+        XCTAssertEqual(v2.batch?.count, 2)
 
-        let notice = v2.notice(machineName: "Dev Box")
-        XCTAssertEqual(notice.title, "Done · Platform › refactor")
-        XCTAssertEqual(notice.subtitle, "Claude · Dev Box · clotho · 3m · +128 −32 · 6f")
-        XCTAssertEqual(notice.body, "Refactored parser. (+1 more finished)")
+        // Default machineName uses parsed display name (without UUID prefix), and batch excludes primary pane 4.
+        let defaultNotice = v2.notice()
+        XCTAssertEqual(defaultNotice.title, "Done · Platform › refactor")
+        XCTAssertEqual(defaultNotice.subtitle, "Claude · My Studio · clotho · 3m · +128 −32 · 6f")
+        XCTAssertEqual(defaultNotice.body, "Refactored parser. (+1 more finished)")
+
+        // Batch containing only the primary pane adds no "(+N more finished)" suffix.
+        var singleBatch = v2
+        singleBatch.batch = [PushBatchItem(pane: 4, tab: "refactor", kind: "claude", summary: "Refactored parser.")]
+        XCTAssertEqual(singleBatch.notice().body, "Refactored parser.")
+
+        // Explicit `replyable: true` yields a replyable category even for custom/unknown agent kinds;
+        // explicit `replyable: false` suppresses reply category even for coding agents.
+        var customReplyable = v2
+        customReplyable.kind = "custom-runner"
+        customReplyable.tierCode = "a"
+        customReplyable.replyable = true
+        XCTAssertEqual(customReplyable.category, .question)
+        var nonReplyable = v2
+        nonReplyable.replyable = false
+        XCTAssertNil(nonReplyable.category)
 
         let clearJSON = """
-        {"v": 2, "op": "clear", "m": "devbox", "cleared": [3, 4], "ny": [9], "pad": "xxxx"}
+        {"v": 2, "op": "clear", "m": "\(uuid) My Studio", "cleared": [3, 4], "ny": [9], "pad": "xxxx"}
         """
         guard case .clear(let clear) = try PushEnvelope.decode(from: Data(clearJSON.utf8)) else {
             return XCTFail("expected clear envelope")
         }
+        XCTAssertEqual(clear.machineID, uuid)
+        XCTAssertEqual(clear.machineName, "My Studio")
         XCTAssertEqual(clear.cleared, [3, 4])
         XCTAssertEqual(clear.needsYouPanes, [9])
-        XCTAssertEqual(clear.clearedIdentifiers, ["agent.devbox.3", "agent.devbox.4"])
+        XCTAssertEqual(clear.clearedIdentifiers, ["agent.\(uuid).3", "agent.\(uuid).4"])
+    }
+
+    func testClothodBackendHooksNilAgentsSendsAllSupportedAgents() async throws {
+        let daemon = ScriptedDaemon(features: ["hooks"])
+        let backend = ClothodBackend(configuration: .init(transport: daemon, clientName: "test"))
+        try await backend.start()
+        defer { backend.stop() }
+        try await daemon.waitFor { $0.contains { $0.method == "events.subscribe" } }
+
+        _ = try await backend.hooksInstall(agents: nil)
+        _ = try await backend.hooksUninstall(agents: nil)
+
+        let installCall = try XCTUnwrap(daemon.calls.first { $0.method == "hooks.install" })
+        let uninstallCall = try XCTUnwrap(daemon.calls.first { $0.method == "hooks.uninstall" })
+        XCTAssertEqual(installCall.params?["agents"] as? [String], AgentHookStatus.supportedAgents)
+        XCTAssertEqual(uninstallCall.params?["agents"] as? [String], AgentHookStatus.supportedAgents)
     }
 
     @MainActor

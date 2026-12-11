@@ -234,15 +234,24 @@ final class UserPresence {
     }
 }
 
+/// Snapshot of focus & connection state used to trigger immediate `client.presence` updates on transitions.
+struct PresenceSyncState: Equatable {
+    var focusedMachine: MachineKey
+    var focusedPane: PaneID?
+    var connected: Set<MachineKey>
+}
+
 extension AppDelegate {
     /// Starts telling the daemons the user's presence state (called from `installPaneFocusReporting`).
     func installUserPresence() {
         UserPresence.shared?.stop()
+        lastPresenceSync = nil
         let deviceID = UserPresence.deviceID
         let presence = UserPresence(
             isFront: { [weak self] in NSApp.isActive && self?.window.isKeyWindow == true },
             focusedPanes: { [weak self] key in
-                guard let self, key == focusedMachine, let pane = store.focusedPane?.id else { return [] }
+                guard let self, key == focusedMachine,
+                      let pane = (connections[focusedMachine] ?? connections[Self.localKey])?.store.focusedPane?.id else { return [] }
                 return [pane]
             },
             machines: { [weak self] in
@@ -272,5 +281,22 @@ extension AppDelegate {
             })
         UserPresence.shared = presence
         presence.start()
+        syncUserPresenceIfNeeded()
+    }
+
+    /// Re-checks `UserPresence` whenever focused pane, focused machine, or connected machines change,
+    /// so `clothod`'s `focused_panes` updates immediately on split/tab/workspace/machine switches and
+    /// reconnects instead of waiting up to 60 s for the periodic timer.
+    func syncUserPresenceIfNeeded() {
+        guard let presence = UserPresence.shared else { return }
+        let focusedStore = (connections[focusedMachine] ?? connections[Self.localKey])?.store
+        let snapshot = PresenceSyncState(
+            focusedMachine: focusedMachine,
+            focusedPane: focusedStore?.focusedPane?.id,
+            connected: Set(connections.compactMap { $0.value.store.isConnected ? $0.key : nil })
+        )
+        guard snapshot != lastPresenceSync else { return }
+        lastPresenceSync = snapshot
+        presence.check()
     }
 }
