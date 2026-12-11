@@ -672,6 +672,98 @@ final class Phase4MacTests: XCTestCase {
         XCTAssertFalse(labels.joined(separator: " ").lowercased().contains("session"))
     }
 
+    func testQuickLookRebuildsStructuredQuestionWhenSwitchingCardsOrRequestsWhileEditingOtherField() throws {
+        let now = Date(timeIntervalSince1970: 3_100_000)
+        let win = FramelessWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 600),
+                                  styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+
+        let drawer = OverviewQuickLookDrawer()
+        drawer.frame = win.contentView!.bounds
+        win.contentView!.addSubview(drawer)
+
+        func makeDetail(pane: PaneID, reqID: String, question: String, options: [String]) throws -> OverviewQuickLookDetail {
+            let req = PermissionRequest(
+                id: reqID,
+                tool: "AskUserQuestion",
+                reqKind: .question,
+                questions: [
+                    AskQuestion(question: question, multiSelect: false, options: options.map { AskQuestionOption(label: $0) })
+                ]
+            )
+            let agent = AgentInfo(kind: "claude", state: .waiting, source: "hook", attention: true, requests: [req], needsUser: true)
+            let entry = AgentEntry(machine: "local", machineName: "Mac", pane: pane, workspace: nil, tab: nil,
+                                   paneTitle: "p\(pane)", tabTitle: "t\(pane)", info: agent, canReply: true)
+            let card = try XCTUnwrap(OverviewCard(entry))
+            return OverviewQuickLookDetail(card: card, agent: agent, canDecide: true, canReply: true, peekLines: [], changedFiles: [])
+        }
+
+        var received: [(PaneKey, String, [String: String])] = []
+        drawer.onAnswer = { key, reqID, answers in received.append((key, reqID, answers)) }
+
+        // 1. Focus "Other…" on Card A (pane 1, req-A) and start typing (proving field editor is active).
+        let detailA = try makeDetail(pane: 1, reqID: "req-A", question: "Question A?", options: ["Alpha", "Beta"])
+        drawer.update(detailA, now: now)
+        let fieldA = try XCTUnwrap(drawer.structuredOtherField)
+        XCTAssertTrue(win.makeFirstResponder(fieldA))
+        XCTAssertNotNil(fieldA.currentEditor(), "fieldA must have an active field editor before card switch")
+        fieldA.stringValue = "Draft for A"
+
+        // 2. While fieldA is STILL first responder, switch to Card B (pane 2, req-B) — must rebuild immediately!
+        let switchTime = now.addingTimeInterval(0.6)
+        let detailB = try makeDetail(pane: 2, reqID: "req-B", question: "Question B?", options: ["Gamma", "Delta"])
+        drawer.update(detailB, now: switchTime)
+        let fieldB = try XCTUnwrap(drawer.structuredOtherField)
+        XCTAssertFalse(fieldB === fieldA, "switching cards while editing Other must rebuild structured UI")
+        XCTAssertEqual(fieldB.stringValue, "", "new card Other field must start empty")
+        XCTAssertFalse(drawer.decisionGuard.canDecide(requestID: "req-B", at: switchTime),
+                       "new card must restart DecisionGuard 0.5s settle delay")
+
+        // Verify the rendered buttons belong to Card B.
+        func allButtons(in view: NSView) -> [NSButton] {
+            var out: [NSButton] = []
+            if let b = view as? NSButton { out.append(b) }
+            for sub in view.subviews { out.append(contentsOf: allButtons(in: sub)) }
+            return out
+        }
+        let buttonsB = allButtons(in: drawer)
+        XCTAssertFalse(buttonsB.contains { $0.title == "Alpha" }, "Card A options must be gone")
+        let gammaBtn = try XCTUnwrap(buttonsB.first { $0.title == "Gamma" })
+        XCTAssertFalse(gammaBtn.isEnabled, "option button must be disabled during settle guard")
+
+        // Settle guard elapses on Card B, user starts editing fieldB, then switches to Card C (pane 3)
+        // which happens to reuse the SAME request ID ("req-B") while fieldB has an active field editor!
+        let afterSettleB = switchTime.addingTimeInterval(0.6)
+        drawer.refreshDecisionButtons(requestID: "req-B", now: afterSettleB)
+        XCTAssertTrue(gammaBtn.isEnabled)
+        XCTAssertTrue(win.makeFirstResponder(fieldB))
+        XCTAssertNotNil(fieldB.currentEditor(), "fieldB must have an active field editor before pane switch")
+        fieldB.stringValue = "Custom for B"
+
+        let switchSameIDTime = afterSettleB.addingTimeInterval(0.2)
+        let detailC = try makeDetail(pane: 3, reqID: "req-B", question: "Question C?", options: ["Epsilon"])
+        drawer.update(detailC, now: switchSameIDTime)
+        let fieldC = try XCTUnwrap(drawer.structuredOtherField)
+        XCTAssertFalse(fieldC === fieldB, "switching panes with identical request ID must still rebuild")
+        XCTAssertFalse(drawer.decisionGuard.canDecide(requestID: "req-B", at: switchSameIDTime),
+                       "pane change with identical request ID must reset DecisionGuard settle window")
+        let buttonsC = allButtons(in: drawer)
+        let epsilonBtn = try XCTUnwrap(buttonsC.first { $0.title == "Epsilon" })
+        XCTAssertFalse(buttonsC.contains { $0.title == "Gamma" })
+        XCTAssertFalse(epsilonBtn.isEnabled)
+
+        // Click Card C's actual rendered button after settle to verify its closure binds Card C's question key & pane!
+        let afterSettleC = switchSameIDTime.addingTimeInterval(0.6)
+        drawer.refreshDecisionButtons(requestID: "req-B", now: afterSettleC)
+        XCTAssertTrue(epsilonBtn.isEnabled)
+        epsilonBtn.performClick(nil)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].0, PaneKey(machine: "local", pane: 3))
+        XCTAssertEqual(received[0].1, "req-B")
+        XCTAssertEqual(received[0].2, ["Question C?": "Epsilon"])
+    }
+
     func testSeedCachedScreenSanitizesRawVTEscapesAndContextMenuTargetsRightClickedPane() async throws {
         let backend = FakeBackend(extraFeatures: ["pane.paste"])
         let app = AppDelegate()

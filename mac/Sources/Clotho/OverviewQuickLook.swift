@@ -328,6 +328,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     /// Updates Quick Look with the latest card state, permission request, 12-line peek, and changed files.
     func update(_ detail: OverviewQuickLookDetail, now: Date = Date()) {
         let prevRequestID = currentDetail?.agent?.pendingRequests.first?.id
+        let prevPaneKey = currentDetail?.card.key
         currentDetail = detail
 
         titleLabel.stringValue = detail.card.place
@@ -336,7 +337,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         let request = detail.canDecide ? detail.agent?.pendingRequests.first : nil
         if let request {
             askContainer.isHidden = false
-            if request.id != prevRequestID {
+            let paneChanged = detail.card.key != prevPaneKey
+            let requestChanged = request.id != prevRequestID || paneChanged
+            if requestChanged {
                 retryTimer?.invalidate()
                 retryTimer = nil
                 showingReasonInput = false
@@ -345,6 +348,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
                 questionStep = 0
                 questionAnswers.removeAll()
                 questionMulti.removeAll()
+                if paneChanged {
+                    decisionGuard.reset()
+                }
                 decisionGuard.show(requestID: request.id, now: now)
                 scheduleSettleRefresh(now: now)
             }
@@ -359,14 +365,14 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
                 choicesStack.isHidden = true
                 buttonsRow?.isHidden = true
                 structuredQuestionStack.isHidden = false
-                let needsRebuild = request.id != prevRequestID
-                    || renderedStructuredQuestions != request.questions
+                let contentChanged = renderedStructuredQuestions != request.questions
                     || structuredQuestionStack.arrangedSubviews.isEmpty
-                if needsRebuild && !isEditingStructuredOtherField {
+                if requestChanged || (contentChanged && !isEditingStructuredOtherField) {
                     rebuildStructuredQuestions(for: request, now: now)
                 }
 
             case .plan:
+                if let oldField = structuredOtherField { window?.endEditing(for: oldField) }
                 structuredQuestionStack.isHidden = true
                 renderedStructuredQuestions = nil
                 structuredActionButtons.removeAll()
@@ -385,6 +391,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
                 reasonField.placeholderString = "Changes requested for the plan… (↩ sends)"
 
             case .permission, .question:
+                if let oldField = structuredOtherField { window?.endEditing(for: oldField) }
                 structuredQuestionStack.isHidden = true
                 renderedStructuredQuestions = nil
                 structuredActionButtons.removeAll()
@@ -421,6 +428,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             }
             refreshDecisionButtons(requestID: request.id, now: now)
         } else {
+            if let oldField = structuredOtherField { window?.endEditing(for: oldField) }
             askContainer.isHidden = true
             structuredQuestionStack.isHidden = true
             renderedStructuredQuestions = nil
@@ -499,6 +507,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     }
 
     private func rebuildStructuredQuestions(for request: PermissionRequest, now: Date) {
+        if let oldField = structuredOtherField { window?.endEditing(for: oldField) }
         for view in structuredQuestionStack.arrangedSubviews {
             structuredQuestionStack.removeArrangedSubview(view)
             view.removeFromSuperview()
