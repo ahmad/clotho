@@ -35,9 +35,15 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
 
     public static let protocolVersion = 1
     static let maxFrame = 16 << 20
+    /// Wire frame type constant for `SNAPSHOT_ZSTD` (`T_SNAPSHOT_ZSTD = 6`, clothod 0.1.36).
+    public static let snapshotZstdFrameType: UInt8 = 6
+    /// Client opt-in features advertised in `hello`.
+    /// `sync.delta` is enabled; `snapshot.zstd` is intentionally omitted because Apple's Foundation /
+    /// Compression SDKs do not ship a standard RFC 8878 zstd decoder without adding external dependencies.
+    public static let clientHelloFeatures: [String] = [Hello.Feature.syncDelta.rawValue]
 
     enum FrameType: UInt8 {
-        case json = 1, output = 2, input = 3, snapshot = 4, fileData = 5
+        case json = 1, output = 2, input = 3, snapshot = 4, fileData = 5, snapshotZstd = 6
     }
 
     /// Where clothod listens: `$CLOTHOD_RUNTIME_DIR/clothod.sock`, else `$TMPDIR/clothod/clothod.sock`,
@@ -231,7 +237,11 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         })
         if let interval = transport.heartbeatInterval { startHeartbeat(for: stream, every: interval) }
 
-        let reply = try await request("hello", ["protocol": Self.protocolVersion, "client": configuration.clientName])
+        let reply = try await request("hello", [
+            "protocol": Self.protocolVersion,
+            "client": configuration.clientName,
+            "features": Self.clientHelloFeatures,
+        ])
         let hello = try Self.decode(Hello.self, from: reply)
         let resubscribe: [(PaneID, UInt64?, Int?, Size?)] = locked {
             if instance != hello.instance {
@@ -503,11 +513,25 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     }
 
     public func focus(_ target: FocusTarget) async throws {
+        _ = try await focus(target, clientOnly: false)
+    }
+
+    @discardableResult
+    public func focus(_ target: FocusTarget, clientOnly: Bool) async throws -> Focus? {
+        var params: [String: Any]
         switch target {
-        case .pane(let id): _ = try await request("focus", ["pane": id])
-        case .tab(let id): _ = try await request("focus", ["tab": id])
-        case .workspace(let id): _ = try await request("focus", ["workspace": id])
+        case .pane(let id): params = ["pane": id]
+        case .tab(let id): params = ["tab": id]
+        case .workspace(let id): params = ["workspace": id]
         }
+        if clientOnly { params["client_only"] = true }
+        let reply = try await request("focus", params)
+        guard clientOnly else { return nil }
+        return try? Self.decode(Focus.self, from: reply)
+    }
+
+    public func daemonHealth() async throws -> DaemonHealth {
+        try Self.decode(DaemonHealth.self, from: try await request("daemon.health", nil))
     }
 
     public func subscribe(_ pane: PaneID, haveSeq: UInt64?, scrollback: Int?, viewport: Size?) async throws -> Subscription {
@@ -836,6 +860,9 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
             let stream = body.readBigEndian(UInt64.self, at: 0), offset = body.readBigEndian(UInt64.self, at: 8)
             let fin = body[body.startIndex + 16] & 1 != 0
             handleFileData(stream: stream, offset: offset, fin: fin, bytes: body.subdata(in: body.startIndex + 17 ..< body.endIndex))
+        case .snapshotZstd:
+            // Client does not advertise `snapshot.zstd`; ignore safely if a peer ever emits frame type 6.
+            configuration.log?("ignoring unexpected SNAPSHOT_ZSTD frame (\(body.count)B; zstd not negotiated)")
         case .input, nil:
             // Unknown frame types are ignored.
             break
@@ -871,6 +898,24 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         switch name {
         case "state":
             event = (try? Self.decode(ModelState.self, from: data)).map { .state($0) }
+        case "focus.changed":
+            let rev = (data["rev"] as? NSNumber)?.uint64Value ?? 0
+            let focus = Focus(
+                workspace: (data["workspace"] as? NSNumber)?.uint64Value,
+                tab: (data["tab"] as? NSNumber)?.uint64Value,
+                pane: (data["pane"] as? NSNumber)?.uint64Value
+            )
+            event = .focusChanged(rev: rev, focus: focus)
+        case "layout.delta":
+            if let rev = (data["rev"] as? NSNumber)?.uint64Value,
+               let ws = (data["workspace"] as? NSNumber)?.uint64Value,
+               let tab = (data["tab"] as? NSNumber)?.uint64Value,
+               let rawLayout = data["layout"],
+               let layout = try? Self.decode(Layout.self, from: rawLayout) {
+                event = .layoutDelta(rev: rev, workspace: ws, tab: tab, layout: layout)
+            } else {
+                event = nil
+            }
         case "pane":
             let rev = (data["rev"] as? NSNumber)?.uint64Value ?? 0
             event = (try? Self.decode(Pane.self, from: data)).map { .pane($0, rev: rev) }

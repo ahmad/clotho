@@ -73,6 +73,9 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     private var cannedCommits: [PaneID: GitCommitsResult] = [:]
     private var cannedWorktrees: [PaneID: [WorktreeInfo]] = [:]
     private var cannedSearchAll: SearchAllResult = SearchAllResult(matches: [], truncated: false)
+    private var cannedHealth: DaemonHealth?
+    public var clientOnlyFocusCalls: [FocusTarget] { locked { recordedClientOnlyFocus } }
+    private var recordedClientOnlyFocus: [FocusTarget] = []
     private var nextAttentionID: UInt64 = 1
 
     /// `extraFeatures`: more names for hello's `features` ("settings", "summary", "alerts", "peek"), for
@@ -251,7 +254,17 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
                 for t in state.workspaces[w].tabs.indices {
                     if let layout = state.workspaces[w].tabs[t].layout.settingRatio(of: split, to: r) {
                         state.workspaces[w].tabs[t].layout = layout
-                        publishState()
+                        if extraFeatures.contains("sync.delta") {
+                            state.rev += 1
+                            continuation.yield(.layoutDelta(
+                                rev: state.rev,
+                                workspace: state.workspaces[w].id,
+                                tab: state.workspaces[w].tabs[t].id,
+                                layout: layout
+                            ))
+                        } else {
+                            publishState()
+                        }
                         return
                     }
                 }
@@ -264,25 +277,74 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     public var focusDelay: TimeInterval = 0
 
     public func focus(_ target: FocusTarget) async throws {
+        _ = try await focus(target, clientOnly: false)
+    }
+
+    @discardableResult
+    public func focus(_ target: FocusTarget, clientOnly: Bool) async throws -> Focus? {
         if focusDelay > 0 { try await Task.sleep(nanoseconds: UInt64(focusDelay * 1e9)) }
-        try locked {
+        return try locked {
+            let resolved: ClothoKit.Focus
             switch target {
             case .pane(let pane):
                 guard let (w, t) = indexOfTab(containing: pane) else { throw notFound("pane \(pane)") }
-                state.workspaces[w].tabs[t].activePane = pane
-                state.focus = ClothoKit.Focus(workspace: state.workspaces[w].id, tab: state.workspaces[w].tabs[t].id, pane: pane)
+                resolved = ClothoKit.Focus(workspace: state.workspaces[w].id, tab: state.workspaces[w].tabs[t].id, pane: pane)
+                if !clientOnly {
+                    state.workspaces[w].tabs[t].activePane = pane
+                    state.workspaces[w].activeTab = state.workspaces[w].tabs[t].id
+                }
             case .tab(let tab):
                 let (w, t) = try tabIndex(tab)
                 let found = state.workspaces[w].tabs[t]
-                state.focus = ClothoKit.Focus(workspace: state.workspaces[w].id, tab: tab, pane: found.activePane)
+                resolved = ClothoKit.Focus(workspace: state.workspaces[w].id, tab: tab, pane: found.activePane)
+                if !clientOnly {
+                    state.workspaces[w].activeTab = tab
+                }
             case .workspace(let workspace):
                 let w = try workspaceIndex(workspace)
-                // Back to the workspace's last-focused tab.
                 let tabs = state.workspaces[w].tabs
                 let tab = tabs.first { $0.id == state.workspaces[w].activeTab } ?? tabs.first
-                state.focus = ClothoKit.Focus(workspace: workspace, tab: tab?.id, pane: tab?.activePane)
+                resolved = ClothoKit.Focus(workspace: workspace, tab: tab?.id, pane: tab?.activePane)
+                if !clientOnly {
+                    state.workspaces[w].activeTab = tab?.id
+                }
             }
-            publishState()
+            if clientOnly {
+                recordedClientOnlyFocus.append(target)
+                return resolved
+            }
+            state.focus = resolved
+            if extraFeatures.contains("sync.delta") {
+                state.rev += 1
+                continuation.yield(.focusChanged(rev: state.rev, focus: resolved))
+            } else {
+                publishState()
+            }
+            return nil
+        }
+    }
+
+    public func setDaemonHealth(_ health: DaemonHealth) {
+        locked { cannedHealth = health }
+    }
+
+    public func daemonHealth() async throws -> DaemonHealth {
+        try locked {
+            guard extraFeatures.contains("daemon.health") || cannedHealth != nil else {
+                throw BackendError(code: "unknown_method", message: "daemon.health not enabled on FakeBackend")
+            }
+            if let cannedHealth { return cannedHealth }
+            return DaemonHealth(
+                version: "0.1.36-fake",
+                buildId: "0.1.36-fake",
+                uptimeSecs: 42,
+                panes: state.panes.count,
+                clients: 1,
+                serveRssBytes: 12_582_912,
+                holderRssBytes: 6_291_456,
+                pushDevices: 0,
+                rewriteHealth: DaemonHealth.SanitizedRewriteHealth(state: .ok, at: nil)
+            )
         }
     }
 

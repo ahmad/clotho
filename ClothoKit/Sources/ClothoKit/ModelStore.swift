@@ -66,6 +66,8 @@ public final class ModelStore: ObservableObject {
     /// The last lines of a pane's screen arrived (`SessionEvent.peek`, after `backend.peekSubscribe`).
     /// Peeks aren't model: `state` doesn't change and `onChange` isn't called.
     public var onPeek: ((PaneID, [String]) -> Void)?
+    /// Privacy-safe daemon telemetry as last fetched (`loadHealth()`, clothod 0.1.36).
+    @Published public private(set) var health: DaemonHealth?
 
     /// Whether `state` is the live model, or a saved one shown until the daemon sends its own.
     public enum Phase: Equatable, Sendable { case saved, live }
@@ -76,7 +78,7 @@ public final class ModelStore: ObservableObject {
     /// When the connection last dropped; nil while it's up or before it ever was.
     private var lostAt: Date?
 
-    private var sinks: [PaneID: WeakSink] = [:]
+    private var sinks: [PaneID: [ObjectIdentifier: WeakSink]] = [:]
     private var task: Task<Void, Never>?
 
     /// A focus shown before the daemon confirmed it (`focus(_:)`): re-applied to the daemon's states until
@@ -222,6 +224,14 @@ public final class ModelStore: ObservableObject {
         try await backend.searchAllPanes(query: query, regex: regex, caseSensitive: caseSensitive, limit: limit)
     }
 
+    /// Fetches privacy-safe daemon telemetry (`daemon.health`, clothod 0.1.36) into `health`.
+    @discardableResult
+    public func loadHealth() async throws -> DaemonHealth {
+        let loaded = try await backend.daemonHealth()
+        health = loaded
+        return loaded
+    }
+
     public func stop() {
         task?.cancel()
         task = nil
@@ -268,6 +278,17 @@ public final class ModelStore: ObservableObject {
     public func focus(_ target: FocusTarget) async throws {
         showFocus(target)
         try await sendFocus(target)
+    }
+
+    /// Focuses `target`. When `clientOnly` is true (`sync.delta`, clothod 0.1.36), updates only this
+    /// client's decoupled focus on the daemon without mutating shared `state.focus`.
+    @discardableResult
+    public func focus(_ target: FocusTarget, clientOnly: Bool) async throws -> Focus? {
+        if clientOnly {
+            return try await backend.focus(target, clientOnly: true)
+        }
+        try await focus(target)
+        return state.focus
     }
 
     /// The local half of `focus(_:)`: `state` shows the focus at once (synchronously, with `onChange`).
@@ -362,8 +383,42 @@ public final class ModelStore: ObservableObject {
         Dictionary(state.workspaces.map { ($0.id, $0.activeTab) }, uniquingKeysWith: { a, _ in a })
     }
 
-    public func register(_ sink: PaneDataSink, for pane: PaneID) { sinks[pane] = WeakSink(sink) }
+    public func register(_ sink: PaneDataSink, for pane: PaneID) {
+        var list = sinks[pane] ?? [:]
+        list[ObjectIdentifier(sink)] = WeakSink(sink)
+        sinks[pane] = list
+    }
+
     public func unregister(_ pane: PaneID) { sinks[pane] = nil }
+
+    /// Unregisters one specific sink for `pane` (preserving any other window's sink viewing the same pane).
+    public func unregister(_ sink: PaneDataSink, for pane: PaneID) {
+        guard var list = sinks[pane] else { return }
+        list.removeValue(forKey: ObjectIdentifier(sink))
+        sinks[pane] = list.isEmpty ? nil : list
+    }
+
+    private func notifySinks(for pane: PaneID, _ body: (PaneDataSink) -> Void) {
+        guard var list = sinks[pane] else { return }
+        var dead: [ObjectIdentifier] = []
+        for (id, weakSink) in list {
+            if let sink = weakSink.sink {
+                body(sink)
+            } else {
+                dead.append(id)
+            }
+        }
+        if !dead.isEmpty {
+            for id in dead { list.removeValue(forKey: id) }
+            sinks[pane] = list.isEmpty ? nil : list
+        }
+    }
+
+    private func notifyAllSinks(_ body: (PaneDataSink) -> Void) {
+        for pane in Array(sinks.keys) {
+            notifySinks(for: pane, body)
+        }
+    }
 
     func apply(_ event: SessionEvent) {
         switch event {
@@ -371,7 +426,7 @@ public final class ModelStore: ObservableObject {
             // A new holder means new shells; pane IDs may be reused, so every sink starts over. That
             // includes panes shown from a saved model of another instance.
             if let previous = hello?.instance ?? (phase == .saved ? saved?.instance : nil), previous != newHello.instance {
-                sinks.values.forEach { $0.sink?.paneReset() }
+                notifyAllSinks { $0.paneReset() }
             }
             hello = newHello
             connection = .connected
@@ -414,6 +469,36 @@ public final class ModelStore: ObservableObject {
                 saved = nil
             }
             onChange?()
+        case .focusChanged(let rev, let focus):
+            guard phase == .live, rev >= state.rev else { return }
+            if var ds = daemonState {
+                Self.applyFocusDelta(focus, rev: rev, to: &ds)
+                daemonState = ds
+            }
+            var updated = state
+            Self.applyFocusDelta(focus, rev: rev, to: &updated)
+            if let local = localFocus {
+                daemonFocus = (focus, Self.activeTabs(daemonState ?? updated))
+                if focus == local.focus || Date() >= local.until {
+                    localFocus = nil
+                } else if let shown = updated.focusing(local.target) {
+                    updated = shown
+                } else {
+                    localFocus = nil
+                }
+            }
+            state = updated
+            onChange?()
+        case .layoutDelta(let rev, let workspaceID, let tabID, let layout):
+            guard phase == .live, rev >= state.rev else { return }
+            if var ds = daemonState {
+                Self.applyLayoutDelta(workspace: workspaceID, tab: tabID, layout: layout, rev: rev, to: &ds)
+                daemonState = ds
+            }
+            var updated = state
+            Self.applyLayoutDelta(workspace: workspaceID, tab: tabID, layout: layout, rev: rev, to: &updated)
+            state = updated
+            onChange?()
         case .pane(let pane, let rev):
             // While a saved model shows, changes to the live one it doesn't have yet are dropped: the
             // daemon's whole state follows.
@@ -436,17 +521,17 @@ public final class ModelStore: ObservableObject {
             service = new
             onService?(new)
         case .clipboard(let pane, let text, let selection):
-            sinks[pane]?.sink?.paneClipboard(text: text, selection: selection)
+            notifySinks(for: pane) { $0.paneClipboard(text: text, selection: selection) }
         case .subscribed(let pane, let subscription):
-            sinks[pane]?.sink?.paneSubscribed(subscription)
+            notifySinks(for: pane) { $0.paneSubscribed(subscription) }
         case .output(let pane, let seq, let bytes):
-            sinks[pane]?.sink?.paneOutput(seq: seq, bytes: bytes)
+            notifySinks(for: pane) { $0.paneOutput(seq: seq, bytes: bytes) }
         case .snapshot(let pane, let seq, let cols, let rows, let bytes):
-            sinks[pane]?.sink?.paneSnapshot(seq: seq, cols: cols, rows: rows, bytes: bytes)
+            notifySinks(for: pane) { $0.paneSnapshot(seq: seq, cols: cols, rows: rows, bytes: bytes) }
         case .resized(let pane, let cols, let rows, let seq):
-            sinks[pane]?.sink?.paneResized(cols: cols, rows: rows, seq: seq)
+            notifySinks(for: pane) { $0.paneResized(cols: cols, rows: rows, seq: seq) }
         case .resync(let pane):
-            sinks[pane]?.sink?.paneResync()
+            notifySinks(for: pane) { $0.paneResync() }
         case .agent(let pane, let agent):
             guard phase == .live else { return }
             guard let index = state.panes.firstIndex(where: { $0.id == pane }), state.panes[index].agent != agent else { return }
@@ -466,6 +551,28 @@ public final class ModelStore: ObservableObject {
         case .peek(let pane, let lines):
             onPeek?(pane, lines)
         }
+    }
+
+    private static func applyFocusDelta(_ focus: Focus, rev: UInt64, to model: inout ModelState) {
+        model.focus = focus
+        if let wsID = focus.workspace, let w = model.workspaces.firstIndex(where: { $0.id == wsID }) {
+            if let tabID = focus.tab {
+                model.workspaces[w].activeTab = tabID
+                if let paneID = focus.pane, let t = model.workspaces[w].tabs.firstIndex(where: { $0.id == tabID }) {
+                    model.workspaces[w].tabs[t].activePane = paneID
+                }
+            }
+        }
+        model.rev = max(model.rev, rev)
+    }
+
+    private static func applyLayoutDelta(workspace workspaceID: WorkspaceID, tab tabID: TabID, layout: Layout,
+                                         rev: UInt64, to model: inout ModelState) {
+        if let w = model.workspaces.firstIndex(where: { $0.id == workspaceID }),
+           let t = model.workspaces[w].tabs.firstIndex(where: { $0.id == tabID }) {
+            model.workspaces[w].tabs[t].layout = layout
+        }
+        model.rev = max(model.rev, rev)
     }
 
     // MARK: Lookups

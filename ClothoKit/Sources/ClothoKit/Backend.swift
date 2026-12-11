@@ -148,6 +148,14 @@ public struct Hello: Codable, Equatable, Sendable {
         case gitV2 = "git.v2"
         /// Machine-wide bounded scrollback search (`pane.search_all`, 0.1.35).
         case searchAll = "search.all"
+        /// Opt-in lightweight `focus.changed` / `layout.delta` events and decoupled per-client focus
+        /// (`focus {client_only: true}`, 0.1.36).
+        case syncDelta = "sync.delta"
+        /// Privacy-safe daemon telemetry RPC (`daemon.health`, 0.1.36).
+        case daemonHealth = "daemon.health"
+        /// Optional zstd-compressed `SNAPSHOT_ZSTD` (type 6) frames (0.1.36). Defined for protocol
+        /// parity; clients only advertise it when a bounded RFC 8878 zstd decoder is linked.
+        case snapshotZstd = "snapshot.zstd"
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -316,6 +324,10 @@ public enum SessionEvent: Sendable {
     // Model events (after `events.subscribe`).
     /// Replaces the whole model.
     case state(ModelState)
+    /// Shared focus changed (`focus.changed`, feature `sync.delta`, clothod 0.1.36).
+    case focusChanged(rev: UInt64, focus: Focus)
+    /// A split's ratio changed (`layout.delta`, feature `sync.delta`, clothod 0.1.36).
+    case layoutDelta(rev: UInt64, workspace: WorkspaceID, tab: TabID, layout: Layout)
     /// Replaces one pane.
     case pane(Pane, rev: UInt64)
     case bell(PaneID)
@@ -612,6 +624,15 @@ public protocol SessionBackend: AnyObject, Sendable {
     func worktreeRemove(_ pane: PaneID, path: String, force: Bool) async throws -> WorktreeRemoveResult
     /// Machine-wide scrollback search across all panes (`pane.search_all`, clothod 0.1.35).
     func searchAllPanes(query: String, regex: Bool, caseSensitive: Bool, limit: Int?) async throws -> SearchAllResult
+
+    /// Focuses `target`. When `clientOnly` is true (feature `sync.delta`, clothod 0.1.36), updates
+    /// only this client's per-client focus without touching shared `Model.focus` or notifying other
+    /// clients, and returns the resolved `Focus`.
+    @discardableResult
+    func focus(_ target: FocusTarget, clientOnly: Bool) async throws -> Focus?
+
+    /// Privacy-safe daemon telemetry (`daemon.health`, clothod 0.1.36) when `features` contains `.daemonHealth`.
+    func daemonHealth() async throws -> DaemonHealth
 }
 
 public extension SessionBackend {
@@ -773,6 +794,19 @@ public extension SessionBackend {
 
     func split(_ pane: PaneID, direction: Direction, spawn: SpawnOptions = SpawnOptions()) async throws -> CreatedSplit {
         try await split(pane, direction: direction, ratio: nil, spawn: spawn)
+    }
+
+    @discardableResult
+    func focus(_ target: FocusTarget, clientOnly: Bool) async throws -> Focus? {
+        if clientOnly {
+            throw BackendError(code: "unknown_method", message: "this backend doesn't support client_only focus")
+        }
+        try await focus(target)
+        return nil
+    }
+
+    func daemonHealth() async throws -> DaemonHealth {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't report daemon health")
     }
 }
 
@@ -1108,5 +1142,69 @@ public struct DaemonService: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case supported, manager, label, file, installed, loaded, upToDate = "up_to_date", command, linger, needs, message
+    }
+}
+
+/// Privacy-safe telemetry returned by `daemon.health` (`clothod 0.1.36`, feature `daemon.health`).
+/// Deliberately omits filesystem paths, hostnames, CLI stderr/reasons, and push secrets.
+public struct DaemonHealth: Codable, Equatable, Sendable {
+    /// Sanitized notification rewrite health: strictly `state` and `at` (never raw `reason`).
+    public struct SanitizedRewriteHealth: Codable, Equatable, Sendable {
+        public var state: DaemonSettings.RewriteHealth.State
+        public var at: Double?
+
+        public init(state: DaemonSettings.RewriteHealth.State, at: Double? = nil) {
+            self.state = state
+            self.at = at
+        }
+    }
+
+    public var version: String
+    public var buildId: String?
+    public var uptimeSecs: UInt64
+    public var panes: Int
+    public var clients: Int
+    public var serveRssBytes: UInt64?
+    public var holderRssBytes: UInt64?
+    public var pushDevices: Int
+    public var rewriteHealth: SanitizedRewriteHealth?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case buildId = "build_id"
+        case uptimeSecs = "uptime_secs"
+        case panes
+        case clients
+        case serveRssBytes = "serve_rss_bytes"
+        case holderRssBytes = "holder_rss_bytes"
+        case pushDevices = "push_devices"
+        case rewriteHealth = "rewrite_health"
+    }
+
+    public init(version: String, buildId: String? = nil, uptimeSecs: UInt64, panes: Int, clients: Int,
+                serveRssBytes: UInt64? = nil, holderRssBytes: UInt64? = nil, pushDevices: Int = 0,
+                rewriteHealth: SanitizedRewriteHealth? = nil) {
+        self.version = version
+        self.buildId = buildId
+        self.uptimeSecs = uptimeSecs
+        self.panes = panes
+        self.clients = clients
+        self.serveRssBytes = serveRssBytes
+        self.holderRssBytes = holderRssBytes
+        self.pushDevices = pushDevices
+        self.rewriteHealth = rewriteHealth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        buildId = try c.decodeIfPresent(String.self, forKey: .buildId)
+        uptimeSecs = try c.decodeIfPresent(UInt64.self, forKey: .uptimeSecs) ?? 0
+        panes = try c.decodeIfPresent(Int.self, forKey: .panes) ?? 0
+        clients = try c.decodeIfPresent(Int.self, forKey: .clients) ?? 0
+        serveRssBytes = try c.decodeIfPresent(UInt64.self, forKey: .serveRssBytes)
+        holderRssBytes = try c.decodeIfPresent(UInt64.self, forKey: .holderRssBytes)
+        pushDevices = try c.decodeIfPresent(Int.self, forKey: .pushDevices) ?? 0
+        rewriteHealth = try c.decodeIfPresent(SanitizedRewriteHealth.self, forKey: .rewriteHealth)
     }
 }
