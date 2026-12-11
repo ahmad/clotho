@@ -106,13 +106,19 @@ extension AppDelegate {
         // Something above it (the command bar, a sheet's field) may hold the keyboard: it keeps it.
         let hadKeyboard = overview.hasKeyboard || window.firstResponder == nil || window.firstResponder === window
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && NSClassFromString("XCTestCase") == nil
-        endOverviewPeeks()
-        overviewQuickLookFiles.removeAll()
-        overviewQuickLookGitSnapshot.removeAll()
-        overviewQuickLookInFlight.removeAll()
+        let keepSecondary = !activeSecondaryOverviews.isEmpty
+        if !keepSecondary {
+            endOverviewPeeks()
+            overviewQuickLookFiles.removeAll()
+            overviewQuickLookGitSnapshot.removeAll()
+            overviewQuickLookInFlight.removeAll()
+        } else {
+            overview.clearPeeks()
+        }
         overview.didHide()
         if animate {
             overviewClosing = true
+            if keepSecondary { syncOverviewPeeks() }
             updateCoveredAccessibility()
             if restoreKeyboard, hadKeyboard { returnKeyboardToPanes() }
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -131,6 +137,7 @@ extension AppDelegate {
             overviewClosing = false
             overview.isHidden = true
             overview.alphaValue = 1
+            if keepSecondary { syncOverviewPeeks() }
             updateCoveredAccessibility()
             if restoreKeyboard, hadKeyboard { returnKeyboardToPanes() }
         }
@@ -167,7 +174,7 @@ extension AppDelegate {
         }
     }
 
-    private var hasAnyOverviewShown: Bool { isOverviewShown || !activeSecondaryOverviews.isEmpty }
+    var hasAnyOverviewShown: Bool { isOverviewShown || !activeSecondaryOverviews.isEmpty }
 
     /// Populates the Spacebar Quick Look drawer for `key` in `targetOverview` (defaulting to the primary Overview).
     /// Fetches `git.changes` only when opening/switching (`fetchFiles: true`) or when `pane.git` changes,

@@ -114,8 +114,11 @@ final class Phase3MacTests: XCTestCase {
     }
 
     func testSecondaryWindowsWireAskBarDecisionsAndOverviewQuickLook() async throws {
-        let saved = ChangesFixture.prepare(features: "sync.delta,agent.decide,pane.keys,agents")
+        let saved = ChangesFixture.prepare(features: "sync.delta,agent.decide,pane.keys,agents,peek")
         defer { ChangesFixture.restore(saved) }
+        let savedSeen = AppDelegate.windowIsSeen
+        AppDelegate.windowIsSeen = { _ in true }
+        defer { AppDelegate.windowIsSeen = savedSeen }
         let app = ChangesFixture.launch()
         defer { ChangesFixture.quit(app) }
         try await ChangesFixture.wait("initial workspace") { app.store.focusedWorkspace != nil }
@@ -154,14 +157,29 @@ final class Phase3MacTests: XCTestCase {
             fake.decisions.contains { $0.pane == created.pane && $0.request == "req-sec-1" && $0.decision == .allow }
         }
 
-        // Secondary Overview window must wire Quick Look drawer + open changed file callbacks.
+        // Secondary Overview window must wire Quick Look drawer + open changed file + live onPeek while primary Overview is closed.
         let ovController = app.openOverviewInNewWindow()
         defer { ovController.closeThisWindow() }
+        XCTAssertFalse(app.isOverviewShown)
+        XCTAssertTrue(app.hasAnyOverviewShown)
         XCTAssertNotNil(ovController.overviewView.onQuickLookChange)
         XCTAssertNotNil(ovController.overviewView.quickLookDrawer.onOpenChangedFile)
         XCTAssertNotNil(ovController.overviewView.onOpenBeside)
-        ovController.overviewView.onQuickLookChange?(paneKey)
+        ovController.overviewView.openQuickLook(for: paneKey)
         XCTAssertEqual(ovController.overviewView.quickLookDrawer.currentDetail?.card.key, paneKey)
+        // Verify live onPeek reaches secondary Overview while primary Overview is hidden.
+        try await ChangesFixture.wait("secondary overview peek subscribed") {
+            app.overviewPeeks[AppDelegate.localKey]?.panes.contains(created.pane) == true
+        }
+        app.store.onPeek?(created.pane, ["compiling Clotho..."])
+        XCTAssertEqual(ovController.overviewView.quickLookDrawer.currentDetail?.peekLines, ["compiling Clotho..."])
+        // Closing primary Overview while secondary Overview is open must preserve secondary peeks.
+        app.showOverview()
+        app.closeOverview()
+        XCTAssertTrue(app.hasAnyOverviewShown)
+        XCTAssertTrue(app.overviewPeeks[AppDelegate.localKey]?.panes.contains(created.pane) == true)
+        app.store.onPeek?(created.pane, ["compiling Clotho... done"])
+        XCTAssertEqual(ovController.overviewView.quickLookDrawer.currentDetail?.peekLines, ["compiling Clotho... done"])
     }
 
     // MARK: 2. Semantic Terminal Links (URL & file:line:col + strict scheme safety)
