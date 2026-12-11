@@ -12,17 +12,13 @@ final class Phase23UITests: XCTestCase {
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES"]
         app.launch()
 
-        // Open Local Mac (dev) so Back lands on MachineView where our newly created tab stays marked selected.
-        let machineRow = app.staticTexts["Local Mac (dev)"].firstMatch
-        XCTAssertTrue(machineRow.waitForExistence(timeout: 30))
-        machineRow.tap()
-
         let newWorkspace = app.buttons["New Workspace"].firstMatch
         XCTAssertTrue(newWorkspace.waitForExistence(timeout: 30))
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 30)
-        newWorkspace.tap()
+        newWorkspace.tapWhenSettled()
 
         let actions = app.buttons["Pane actions"]
+        if !actions.waitForExistence(timeout: 10) { newWorkspace.tapWhenSettled() }
         XCTAssertTrue(actions.waitForExistence(timeout: 30))
 
         // Split 4 times -> 5 panes in the tab so FakeAgents synthesizes 2+ Needs You rows (waiting + error + odd done).
@@ -44,20 +40,18 @@ final class Phase23UITests: XCTestCase {
 
         XCTAssertTrue(app.descendants(matching: .any)["triageDeckAsk"].waitForExistence(timeout: 5), "Triage Deck card should appear")
         let skipButton = app.buttons["triageDeckSkip"]
-        XCTAssertTrue(skipButton.exists)
+        XCTAssertTrue(skipButton.waitForExistence(timeout: 5), "Skip button missing on Triage Deck")
         skipButton.tap()
 
         app.buttons["triageDeckDone"].tap()
         XCTAssertTrue(triageButton.waitForExistence(timeout: 5))
 
-        // Clean up the exact 5-pane tab we created: Machines tab is still on MachineView where our newly
-        // created tab is marked selected, so reopening it guarantees we never close an unrelated row.
+        // Clean up the exact 5-pane workspace we created via HomeView's newestWorkspaceRow() (same pattern
+        // as PaneActionsUITests & PermissionUITests), leaving zero leaked fake agents for TabsUITests.
         app.showTab("Machines")
-        let selectedTab = app.buttons.matching(NSPredicate(format: "identifier == 'machineTabRow' AND isSelected == true")).firstMatch
-        for _ in 0..<6 where !(selectedTab.exists && selectedTab.isHittable) { app.swipeUp() }
-        XCTAssertTrue(selectedTab.waitForExistence(timeout: 10), "newly created selected tab not found on Machines")
-        selectedTab.tap()
-        XCTAssertTrue(actions.waitForExistence(timeout: 10), "failed to reopen created 5-pane tab for cleanup")
+        let createdWorkspace = app.newestWorkspaceRow()
+        createdWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 15), "failed to reopen created 5-pane workspace for cleanup")
         actions.tap()
         app.buttons["Close tab"].tapWhenSettled()
         XCTAssertTrue(actions.waitForNonExistence(timeout: 10), "Close tab did not close the 5-pane tab")
@@ -72,9 +66,10 @@ final class Phase23UITests: XCTestCase {
         let newWorkspace = app.buttons["New Workspace"].firstMatch
         XCTAssertTrue(newWorkspace.waitForExistence(timeout: 30))
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 30)
-        newWorkspace.tap()
+        newWorkspace.tapWhenSettled()
 
         let actions = app.buttons["Pane actions"]
+        if !actions.waitForExistence(timeout: 10) { newWorkspace.tapWhenSettled() }
         XCTAssertTrue(actions.waitForExistence(timeout: 30))
         sleep(2)
 
@@ -101,14 +96,19 @@ final class Phase23UITests: XCTestCase {
         XCTAssertTrue(fileButton.waitForExistence(timeout: 15), "changed file app.swift did not list")
         fileButton.tap()
         XCTAssertTrue(app.descendants(matching: .any)["gitDiffContent"].waitForExistence(timeout: 10), "diff viewer did not load")
-        app.navigationBars.buttons["Done"].tap()
+        // Pop diff detail back to the Changes list, then dismiss the Changes sheet.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let doneButton = app.navigationBars.buttons["Done"]
+        XCTAssertTrue(doneButton.waitForExistence(timeout: 5))
+        doneButton.tap()
 
         // Switch to Briefing mode via 1-tap toggle and verify PromptComposerBar.
         let modeToggle = app.segmentedControls["paneModeToggle"]
         XCTAssertTrue(modeToggle.waitForExistence(timeout: 15), "Briefing/Terminal toggle missing on agent pane")
         modeToggle.buttons["Briefing"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["paneBriefingView"].waitForExistence(timeout: 5), "Briefing view did not appear")
-        XCTAssertTrue(app.descendants(matching: .any)["promptComposerBar"].waitForExistence(timeout: 5), "PromptComposerBar did not appear")
+        XCTAssertTrue(app.descendants(matching: .any)["briefingComposerField"].waitForExistence(timeout: 5), "PromptComposerBar composer field did not appear")
+        XCTAssertTrue(app.buttons["briefingComposerSend"].exists, "PromptComposerBar send button did not appear")
 
         // Switch back to Terminal mode, wait for terminal focus to settle, then leave repo and close tab.
         modeToggle.buttons["Terminal"].tap()
@@ -131,6 +131,7 @@ final class Phase23UITests: XCTestCase {
 
         app.showTab("Settings")
         let picker = app.buttons["themePicker"]
+        for _ in 0..<4 where !(picker.exists && picker.isHittable) { app.swipeUp() }
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "Terminal Theme picker missing in Settings")
         picker.tap()
         let tokyo = app.buttons["Tokyo Night"]
@@ -138,6 +139,7 @@ final class Phase23UITests: XCTestCase {
         tokyo.tapWhenSettled()
 
         // Reset back to Follow Appearance so AppearanceUITests starts clean.
+        for _ in 0..<4 where !(picker.exists && picker.isHittable) { app.swipeUp() }
         picker.tap()
         let follow = app.buttons["Follow Appearance"]
         XCTAssertTrue(follow.waitForExistence(timeout: 5))

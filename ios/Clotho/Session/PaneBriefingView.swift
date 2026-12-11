@@ -186,6 +186,7 @@ struct PaneBriefingView: View {
                 showToast("Comment sent to agent")
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("paneBriefingView")
         .onAppear {
             configureInlineChanges()
@@ -363,6 +364,7 @@ struct PaneBriefingView: View {
         }
         .padding(12)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("briefingChangedFiles")
     }
 

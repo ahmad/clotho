@@ -91,6 +91,7 @@ struct AgentTriageDeckSheet: View {
                     QuickReplySheet(row: row, connection: connection)
                 }
             }
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("agentTriageDeck")
         }
     }

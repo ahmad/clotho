@@ -61,7 +61,6 @@ struct MachineView: View {
                     } else {
                         Button { show(tab.id) } label: { TabRow(store: store, tab: tab) }
                             .tint(.primary)
-                            .accessibilityIdentifier("machineTabRow")
                             .accessibilityValue(store.tabProgress(tab)?.spokenText ?? "")
                     }
                 }

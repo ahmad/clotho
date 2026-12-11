@@ -193,7 +193,7 @@ final class Phase23Tests: XCTestCase {
         // 2x2 split grid:
         // [ 1 | 2 ]
         // [ 3 | 4 ]
-        let layout: Layout = .split(
+        let layout: ClothoKit.Layout = .split(
             id: 10,
             axis: .vertical,
             ratio: 0.5,

@@ -8,7 +8,7 @@ enum SplitPaneMath {
 
     /// Applies any in-flight drag ratios on top of `layout` so split dividers drag smoothly at 60fps
     /// before the daemon's `state` echo arrives.
-    static func applying(overrides: [SplitID: Double], to layout: Layout) -> Layout {
+    static func applying(overrides: [SplitID: Double], to layout: ClothoKit.Layout) -> ClothoKit.Layout {
         guard !overrides.isEmpty else { return layout }
         switch layout {
         case .pane:
@@ -25,10 +25,10 @@ enum SplitPaneMath {
     }
 
     /// Computes the neighbor pane in `direction` from `current` inside `layout`.
-    static func neighbor(of current: PaneID, toward direction: Direction, in layout: Layout,
+    static func neighbor(of current: PaneID, toward direction: Direction, in layout: ClothoKit.Layout,
                          bounds: CGRect = CGRect(x: 0, y: 0, width: 1000, height: 1000)) -> PaneID? {
         let frames = layout.frames(in: bounds, divider: dividerThickness).panes
-        return Layout.neighbor(of: current, toward: direction, in: frames)
+        return ClothoKit.Layout.neighbor(of: current, toward: direction, in: frames)
     }
 }
 
@@ -36,7 +36,7 @@ enum SplitPaneMath {
 /// `Layout.frames(in:divider:)`, supports live draggable split dividers (`split.set_ratio`), highlights the
 /// focused leaf, and lets tapping any leaf focus it cleanly without stealing superviews.
 struct SplitPaneContainer: UIViewRepresentable {
-    let layout: Layout
+    let layout: ClothoKit.Layout
     let focusedPane: PaneID?
     let hosts: [PaneID: PaneHostView]
     let interactivePanes: Set<PaneID>
@@ -78,8 +78,8 @@ struct SplitPaneContainer: UIViewRepresentable {
 
 /// UIKit container laying out simultaneous `PaneHostView` leaves and interactive `SplitDividerView` handles.
 final class SplitPaneHostView: UIView {
-    private var layout: Layout?
-    private var lastDaemonLayout: Layout?
+    private var layout: ClothoKit.Layout?
+    private var lastDaemonLayout: ClothoKit.Layout?
     private var focusedPane: PaneID?
     private var prevFocusedPane: PaneID?
     private var hosts: [PaneID: PaneHostView] = [:]
@@ -108,7 +108,7 @@ final class SplitPaneHostView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(layout: Layout, focusedPane: PaneID?, hosts: [PaneID: PaneHostView], interactivePanes: Set<PaneID>) {
+    func update(layout: ClothoKit.Layout, focusedPane: PaneID?, hosts: [PaneID: PaneHostView], interactivePanes: Set<PaneID>) {
         self.layout = layout
         let focusChanged = focusedPane != prevFocusedPane
         self.focusedPane = focusedPane
@@ -235,7 +235,7 @@ final class SplitPaneHostView: UIView {
 
     private func handleDividerDrag(split: SplitID, phase: UIGestureRecognizer.State, location: CGPoint) {
         guard canResize, let dividerView = dividers[split], let item = dividerView.dividerFrame else { return }
-        let ratio = Layout.ratio(at: location, in: item.container, axis: item.axis, divider: SplitPaneMath.dividerThickness)
+        let ratio = ClothoKit.Layout.ratio(at: location, in: item.container, axis: item.axis, divider: SplitPaneMath.dividerThickness)
         switch phase {
         case .began:
             draggingSplit = split
@@ -267,7 +267,7 @@ private final class LeafFrameView: UIView {
     let paneID: PaneID
     var onTap: ((PaneID) -> Void)?
     private let borderLayer = CAShapeLayer()
-    private var focused = false
+    private var isPaneFocused = false
 
     init(paneID: PaneID) {
         self.paneID = paneID
@@ -309,7 +309,7 @@ private final class LeafFrameView: UIView {
     }
 
     func setFocused(_ isFocused: Bool) {
-        focused = isFocused
+        isPaneFocused = isFocused
         updateBorder()
     }
 
@@ -323,10 +323,10 @@ private final class LeafFrameView: UIView {
 
     private func updateBorder() {
         let palette = TerminalPalette.current(traitCollection)
-        borderLayer.strokeColor = focused
+        borderLayer.strokeColor = isPaneFocused
             ? UIColor(hex: palette.accent).cgColor
             : UIColor(hex: palette.divider).withAlphaComponent(0.55).cgColor
-        borderLayer.lineWidth = focused ? 2.0 : 0.75
+        borderLayer.lineWidth = isPaneFocused ? 2.0 : 0.75
     }
 
     @objc private func handleTap() {
