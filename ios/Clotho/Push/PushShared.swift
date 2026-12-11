@@ -401,11 +401,14 @@ enum PushLabel {
 enum DeliveredAlertMatcher {
     /// Returns identifiers of delivered notifications on `machine` whose pane is NOT in `keepPanes`
     /// (excluding `exceptPane` when a fresh alert for that pane is arriving).
+    /// When `tier1Only` is true (NSE `ny` piggyback reconciliation, where `ny` only carries Tier-1 action
+    /// panes), delivered Tier-2 `review` notifications on other panes are preserved.
     static func staleIdentifiers(
         delivered: [(identifier: String, userInfo: [AnyHashable: Any])],
         machine: UUID,
         keepPanes: Set<UInt64>,
-        exceptPane: UInt64? = nil
+        exceptPane: UInt64? = nil,
+        tier1Only: Bool = false
     ) -> [String] {
         let machineID = machine.uuidString
         return delivered.compactMap { item in
@@ -413,11 +416,13 @@ enum DeliveredAlertMatcher {
                let pane = (item.userInfo["pane"] as? NSNumber)?.uint64Value {
                 guard itemMachine == machineID else { return nil }
                 if let exceptPane, pane == exceptPane { return nil }
+                if tier1Only && (item.userInfo["tier"] as? String) == AlertTier.review.rawValue { return nil }
                 return keepPanes.contains(pane) ? nil : item.identifier
             }
             if let key = AlertCoordinator.parseNotificationIdentifier(item.identifier),
                key.machine == machineID {
                 if let exceptPane, key.pane == exceptPane { return nil }
+                if tier1Only && (item.userInfo["tier"] as? String) == AlertTier.review.rawValue { return nil }
                 return keepPanes.contains(key.pane) ? nil : item.identifier
             }
             return nil
@@ -525,9 +530,9 @@ enum AlertActions {
         let allowAction = UNNotificationAction(identifier: allow, title: "Allow", options: [.authenticationRequired])
         let denyAction = UNNotificationAction(identifier: deny, title: "Deny", options: [.destructive])
         let reasonAction = UNTextInputNotificationAction(identifier: denyWithReason, title: "Deny with Reason…",
-                                                         options: [.destructive], textInputButtonTitle: "Deny",
+                                                         options: [.destructive, .authenticationRequired], textInputButtonTitle: "Deny",
                                                          textInputPlaceholder: "Tell the agent why")
-        let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply…", options: [],
+        let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply…", options: [.authenticationRequired],
                                                         textInputButtonTitle: "Send", textInputPlaceholder: "Message")
         let resolveAction = UNNotificationAction(identifier: resolve, title: "Resolve", options: [])
         let snoozeAction = UNNotificationAction(identifier: snooze15m, title: "Snooze 15m", options: [])

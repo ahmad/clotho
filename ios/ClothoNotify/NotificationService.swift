@@ -77,7 +77,8 @@ final class NotificationService: UNNotificationServiceExtension {
                 delivered: items,
                 machine: target.machine,
                 keepPanes: keep,
-                exceptPane: payload.pane
+                exceptPane: payload.pane,
+                tier1Only: true
             )
             if !stale.isEmpty {
                 center.removeDeliveredNotifications(withIdentifiers: stale)

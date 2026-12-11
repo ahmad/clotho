@@ -128,11 +128,21 @@ final class Phase1Tests: XCTestCase {
         let withDone = reconciled.reconciling(machine: machineA, needsYouPanes: [2, 3], adding: done4, now: 140)
         XCTAssertEqual(withDone.totalBadgeCount, 3)
 
+        // When a fresh Tier-1 action arrives on pane 2 with ny=[2], stale Tier-1 pane 3 IS pruned while
+        // unread Tier-2 review (plain done) on pane 4 MUST survive!
+        let freshAction = AgentsSummary.Agent(machine: machineA, machineName: "devbox", pane: 2, workspace: "W", kind: "claude", state: "waiting", since: 145, needsUser: true)
+        let afterNextAction = withDone.reconciling(machine: machineA, needsYouPanes: [2], adding: freshAction, now: 145)
+        XCTAssertTrue(afterNextAction.agents.contains { $0.machine == machineA && $0.pane == 4 },
+                      "unread Tier-2 review entry on pane 4 must survive ny=[2] reconciliation")
+        XCTAssertFalse(afterNextAction.agents.contains { $0.machine == machineA && $0.pane == 3 },
+                       "stale Tier-1 entry on pane 3 must be pruned when absent from ny")
+        XCTAssertEqual(afterNextAction.totalBadgeCount, 2, "1 Tier-1 on machine A + 1 on machine B (review excluded)")
+
         // Removing plain Done does NOT decrement Tier-1 count; removing waiting pane 2 DOES decrement it.
-        let afterRemoveDone = withDone.removing(machine: machineA, pane: 4, now: 141)
-        XCTAssertEqual(afterRemoveDone.totalBadgeCount, 3)
-        let afterRemoveAction = afterRemoveDone.removing(machine: machineA, pane: 2, now: 142)
-        XCTAssertEqual(afterRemoveAction.totalBadgeCount, 2)
+        let afterRemoveDone = afterNextAction.removing(machine: machineA, pane: 4, now: 146)
+        XCTAssertEqual(afterRemoveDone.totalBadgeCount, 2)
+        let afterRemoveAction = afterRemoveDone.removing(machine: machineA, pane: 2, now: 147)
+        XCTAssertEqual(afterRemoveAction.totalBadgeCount, 1)
     }
 
     func testDeliveredAlertMatcherStaleAndClearIdentifiers() {
@@ -144,8 +154,21 @@ final class Phase1Tests: XCTestCase {
             (AlertCoordinator.notificationIdentifier(machine: machineA.uuidString, pane: 4), [:]),
         ]
 
+        // Full live attention reconciliation (`tier1Only: false`) removes any pane not in keepPanes except exceptPane.
         let stale = Set(DeliveredAlertMatcher.staleIdentifiers(delivered: delivered, machine: machineA, keepPanes: [2], exceptPane: 3))
         XCTAssertEqual(stale, ["apns-uuid-1", AlertCoordinator.notificationIdentifier(machine: machineA.uuidString, pane: 4)])
+
+        // NSE `ny` piggyback reconciliation (`tier1Only: true`): an action alert arriving on pane 2 with ny=[2]
+        // prunes stale action pane 1 and canonical pane 4, while PRESERVING unread Tier-2 review alert on pane 3.
+        let staleTier1 = Set(DeliveredAlertMatcher.staleIdentifiers(
+            delivered: delivered,
+            machine: machineA,
+            keepPanes: [2],
+            exceptPane: 2,
+            tier1Only: true
+        ))
+        XCTAssertEqual(staleTier1, ["apns-uuid-1", AlertCoordinator.notificationIdentifier(machine: machineA.uuidString, pane: 4)])
+        XCTAssertFalse(staleTier1.contains("apns-uuid-review"), "unread review alert on pane 3 must survive ny=[2]")
 
         let cleared = Set(DeliveredAlertMatcher.clearIdentifiers(
             delivered: delivered,
@@ -251,13 +274,44 @@ final class Phase1Tests: XCTestCase {
         XCTAssertEqual(watchedBanner.content.interruptionLevel, .active)
         XCTAssertNotNil(watchedBanner.content.sound)
 
-        // Active-pane suppression check: matches only exact (machine, pane).
+        // Active-pane suppression check + owner-token lifecycle: overlapping appear-then-disappear must NOT
+        // wipe the newly-appeared pane's active state (e.g. iPad detail switch or Quick Open replacement).
         let prevActive = AgentNotifier.shared.activePane
         defer { AgentNotifier.shared.activePane = prevActive }
-        AgentNotifier.shared.activePane = (machineA, 7)
+        let connections = Connections()
+        let ownerA = UUID()
+        let ownerB = UUID()
+        connections.setActivePane(machine: machineA, pane: 7, owner: ownerA)
         XCTAssertTrue(AgentNotifier.shared.isShowingPane(machine: machineA, pane: 7))
         XCTAssertFalse(AgentNotifier.shared.isShowingPane(machine: machineA, pane: 8))
         XCTAssertFalse(AgentNotifier.shared.isShowingPane(machine: machineB, pane: 7))
+
+        // Pane B appears BEFORE Pane A disappears: Pane A's disappear must not clear Pane B!
+        connections.setActivePane(machine: machineA, pane: 9, owner: ownerB)
+        connections.clearActivePane(owner: ownerA)
+        XCTAssertEqual(connections.activePane?.machine, machineA)
+        XCTAssertEqual(connections.activePane?.pane, 9)
+        XCTAssertTrue(AgentNotifier.shared.isShowingPane(machine: machineA, pane: 9))
+
+        // Pane B disappears -> clears cleanly.
+        connections.clearActivePane(owner: ownerB)
+        XCTAssertNil(connections.activePane)
+        XCTAssertFalse(AgentNotifier.shared.isShowingPane(machine: machineA, pane: 9))
+    }
+
+    func testLockScreenSensitiveActionsRequireAuthentication() throws {
+        let byCategory = Dictionary(uniqueKeysWithValues: AlertActions.categories.map { ($0.identifier, $0.actions) })
+        let permission = try XCTUnwrap(byCategory[AlertActions.permissionCategory])
+        let question = try XCTUnwrap(byCategory[AlertActions.questionCategory])
+        let review = try XCTUnwrap(byCategory[AlertActions.reviewCategory])
+        let legacyReply = try XCTUnwrap(byCategory[AlertActions.replyCategory])
+
+        for actions in [permission, question, review, legacyReply] {
+            for action in actions where [AlertActions.allow, AlertActions.reply, AlertActions.denyWithReason].contains(action.identifier) {
+                XCTAssertTrue(action.options.contains(.authenticationRequired),
+                              "Lock Screen action \(action.identifier) must require authentication")
+            }
+        }
     }
 
     // MARK: - Calm Navigation, QuickReply, History & DecisionGuard
@@ -319,6 +373,15 @@ final class Phase1Tests: XCTestCase {
         try? await Task.sleep(nanoseconds: 320_000_000)
         XCTAssertFalse(guardModel.isSettling)
         XCTAssertTrue(guardModel.canDecide(requestID: "req-1"))
+
+        // Returning from background / unlocking (`becameActive`) must re-arm the accidental-tap settle window.
+        guardModel.becameActive(settleDelay: 0.25)
+        XCTAssertTrue(guardModel.isSettling)
+        XCTAssertFalse(guardModel.canDecide(requestID: "req-1"))
+        try? await Task.sleep(nanoseconds: 320_000_000)
+        XCTAssertFalse(guardModel.isSettling)
+        XCTAssertTrue(guardModel.canDecide(requestID: "req-1"))
+
         XCTAssertTrue(guardModel.begin(requestID: "req-1", decision: .allow))
         XCTAssertFalse(guardModel.canDecide(requestID: "req-1"), "single-flight lock while sending")
         guardModel.finish(requestID: "req-1", error: nil)

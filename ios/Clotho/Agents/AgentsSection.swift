@@ -778,6 +778,9 @@ struct PermissionButtons: View {
         }
         .onAppear { guardModel.sync(requestID: activeRequest?.id) }
         .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guardModel.becameActive()
+        }
         .alert("Deny with Reason", isPresented: Binding(
             get: { denyingWithReason != nil },
             set: { if !$0 { denyingWithReason = nil } }

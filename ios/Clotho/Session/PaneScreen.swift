@@ -31,6 +31,8 @@ struct PaneScreen: View {
     @State private var isScrolledBack = false
     /// Panes spawned from this phone right now (New Workspace / New Tab / Split) start interactive immediately.
     @State private var interactivePanes: Set<PaneID>
+    /// Instance ownership token so an outgoing `PaneScreen.onDisappear` cannot clear a newly-appeared pane's presence.
+    @State private var presenceToken = UUID()
 
     private let onTabChange: ((TabID) -> Void)?
     private let onTabGone: (() -> Void)?
@@ -166,14 +168,14 @@ struct PaneScreen: View {
         }
         .background { ShortcutButtons(screen: self) }
         .onAppear {
-            connections.setActivePane(machine: connection.id, pane: currentPane)
+            connections.setActivePane(machine: connection.id, pane: currentPane, owner: presenceToken)
             syncHostIndicators()
         }
         .onDisappear {
-            connections.setActivePane(machine: nil, pane: nil)
+            connections.clearActivePane(owner: presenceToken)
         }
         .onChange(of: currentPane) { _, newPane in
-            connections.setActivePane(machine: connection.id, pane: newPane)
+            connections.setActivePane(machine: connection.id, pane: newPane, owner: presenceToken)
             if finding { attachFind() }
             syncHostIndicators()
         }
@@ -657,6 +659,9 @@ struct InPaneAgentBar: View {
         .accessibilityIdentifier("paneAgentBar")
         .onAppear { guardModel.sync(requestID: activeRequest?.id) }
         .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guardModel.becameActive()
+        }
         .alert("Deny with Reason", isPresented: Binding(
             get: { denyingWithReason != nil },
             set: { if !$0 { denyingWithReason = nil } }

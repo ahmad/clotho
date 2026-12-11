@@ -603,6 +603,7 @@ final class Connections: ObservableObject {
     @Published private(set) var agentRows: [AgentRow] = []
     /// The pane currently shown in `PaneScreen`, if any (used for `client.presence` & banner suppression).
     private(set) var activePane: (machine: UUID, pane: PaneID)?
+    private var activePaneOwner: UUID?
     /// Fires after any machine's model or connection changed (on the next turn, once the change has landed).
     let modelChanged = PassthroughSubject<Void, Never>()
     private var recomputeScheduled = false
@@ -629,13 +630,28 @@ final class Connections: ObservableObject {
     }
 
     /// Updates the currently visible pane in `PaneScreen`, suppresses foreground banners for it, and reports
-    /// `client.presence` (never clears `agent.attention`).
-    func setActivePane(machine: UUID?, pane: PaneID?) {
-        let next: (machine: UUID, pane: PaneID)? = (machine != nil && pane != nil) ? (machine!, pane!) : nil
-        let changed = activePane?.machine != next?.machine || activePane?.pane != next?.pane
-        guard changed else { return }
-        activePane = next
-        AgentNotifier.shared.activePane = next
+    /// `client.presence` (never clears `agent.attention`). Tracks an owner token so an outgoing `PaneScreen`'s
+    /// `onDisappear` can never wipe a newly-appeared `PaneScreen`'s active pane (for example on iPad detail
+    /// switches or Quick Open / deep-link replacement).
+    func setActivePane(machine: UUID?, pane: PaneID?, owner: UUID) {
+        if let machine, let pane {
+            activePaneOwner = owner
+            let changed = activePane?.machine != machine || activePane?.pane != pane
+            activePane = (machine, pane)
+            AgentNotifier.shared.activePane = activePane
+            if changed { syncPresenceAll() }
+        } else {
+            clearActivePane(owner: owner)
+        }
+    }
+
+    /// Clears `activePane` only if `owner` still owns it.
+    func clearActivePane(owner: UUID) {
+        guard activePaneOwner == owner else { return }
+        activePaneOwner = nil
+        guard activePane != nil else { return }
+        activePane = nil
+        AgentNotifier.shared.activePane = nil
         syncPresenceAll()
     }
 

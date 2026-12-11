@@ -68,14 +68,15 @@ struct AgentsSummary: Codable, Equatable, Sendable {
     }
 
     /// Reconciles one machine against an encrypted v2 alert's `ny` (authoritative active Tier-1 pane IDs) and
-    /// optionally adds/replaces the arriving alert's agent. Prunes stale entries for `machine` not in `ny`.
+    /// optionally adds/replaces the arriving alert's agent. Prunes stale Tier-1 entries for `machine` not in `ny`
+    /// while preserving unread Tier-2 `review` (plain `done`) entries.
     func reconciling(machine: UUID, needsYouPanes: [UInt64]?, adding agent: Agent?, now: Double) -> AgentsSummary {
         var list = self.agents
         var counts = machineCounts ?? [:]
         if let ny = needsYouPanes {
             let active = Set(ny)
             list.removeAll { existing in
-                existing.machine == machine && !active.contains(existing.pane)
+                existing.machine == machine && existing.needsYou && !active.contains(existing.pane)
             }
             counts[machine.uuidString] = active.count
         } else {
