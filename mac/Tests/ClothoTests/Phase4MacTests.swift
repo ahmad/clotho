@@ -590,4 +590,138 @@ final class Phase4MacTests: XCTestCase {
         XCTAssertFalse(evicted.contains(2), "re-shown pane 2 must stay warm and not be evicted")
         XCTAssertEqual(Set(evicted), Set([1, 3, 4, 5, 6, 7]), "remaining parked panes expire cleanly after TTL")
     }
+
+    // MARK: 7. Review Blocker Regression Tests (Grayscale Downscale, >2 MiB Guard, QuickLook Refresh, Cached Screen Sanitization, Unfocused Context Menu)
+
+    func testGrayscaleImageDownscaleAndOversizedInlinePasteGuard() async throws {
+        // 1. Non-RGB (grayscale) 3000x1500 image downscales cleanly to 2048x1024 JPEG.
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let grayCtx = try XCTUnwrap(CGContext(
+            data: nil, width: 3000, height: 1500, bitsPerComponent: 8, bytesPerRow: 3000,
+            space: graySpace, bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        grayCtx.setFillColor(gray: 0.5, alpha: 1.0)
+        grayCtx.fill(CGRect(x: 0, y: 0, width: 3000, height: 1500))
+        let grayCG = try XCTUnwrap(grayCtx.makeImage())
+        let preparedGray = try XCTUnwrap(ImagePaste.prepareImage(cgImage: grayCG))
+        XCTAssertEqual(preparedGray.width, 2048, "grayscale >2048px image must downscale")
+        XCTAssertEqual(preparedGray.height, 1024)
+        XCTAssertEqual(preparedGray.fileExtension, "jpg")
+
+        // 2. >2 MiB inline paste is rejected upfront with toast without calling backend.pasteText.
+        let backend = FakeBackend(extraFeatures: ["pane.paste"])
+        let app = AppDelegate()
+        let session = MachineConnection(machine: .local, backend: backend)
+        app.connections[AppDelegate.localKey] = session
+        try await session.store.start()
+        defer { session.store.stop() }
+        let ws = try await backend.createWorkspace(name: "Big", spawn: SpawnOptions(command: ["/bin/sleep", "10"]))
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let host = PaneHostView(pane: session.store.state.pane(ws.pane)!, store: session.store,
+                                font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        host.terminal.machine = AppDelegate.localKey
+        let huge = String(repeating: "a", count: TerminalPaste.maxPasteTextBytes + 1)
+        app.pasteTextSmart(huge, into: host)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(host.lastToastMessage, "Paste exceeds 2 MiB inline limit — use Paste as File")
+        XCTAssertTrue(backend.pasteCalls.isEmpty, ">2 MiB inline paste must not call pane.paste")
+    }
+
+    func testQuickLookPreservesOtherFieldAcrossLiveRefreshAndKeepsEmptySubmitDisabled() throws {
+        let now = Date(timeIntervalSince1970: 3_000_000)
+        let multiReq = PermissionRequest(
+            id: "q-live",
+            tool: "AskUserQuestion",
+            reqKind: .question,
+            questions: [
+                AskQuestion(question: "Pick options?", multiSelect: true, options: [
+                    AskQuestionOption(label: "A"),
+                    AskQuestionOption(label: "B"),
+                ])
+            ]
+        )
+        let agent = AgentInfo(kind: "claude", state: .waiting, source: "hook", attention: true, requests: [multiReq], needsUser: true)
+        let entry = AgentEntry(machine: "local", machineName: "Mac", pane: 8, workspace: nil, tab: nil,
+                               paneTitle: "work", tabTitle: "work", info: agent, canReply: true)
+        let card = try XCTUnwrap(OverviewCard(entry))
+        let drawer = OverviewQuickLookDrawer()
+
+        let detail1 = OverviewQuickLookDetail(card: card, agent: agent, canDecide: true, canReply: true,
+                                              peekLines: ["line 1"], changedFiles: [])
+        drawer.update(detail1, now: now)
+        let initialField = try XCTUnwrap(drawer.structuredOtherField)
+        initialField.stringValue = "Custom typing in progress"
+
+        // Simulated live peek refresh while same request stays active MUST preserve the Other field & text.
+        let detail2 = OverviewQuickLookDetail(card: card, agent: agent, canDecide: true, canReply: true,
+                                              peekLines: ["line 1", "line 2"], changedFiles: [])
+        drawer.update(detail2, now: now.addingTimeInterval(0.6))
+        XCTAssertTrue(drawer.structuredOtherField === initialField, "live refresh must not recreate Other field")
+        XCTAssertEqual(drawer.structuredOtherField?.stringValue, "Custom typing in progress")
+
+        // Empty Submit button MUST stay disabled even after 0.5s settle delay when no answer or Other text exists.
+        initialField.stringValue = ""
+        drawer.refreshDecisionButtons(requestID: "q-live", now: now.addingTimeInterval(0.6))
+        XCTAssertEqual(drawer.structuredSubmitButton?.isEnabled, false, "Submit must remain disabled when answers are empty")
+
+        // Empty PasteHistoryPopover wording uses Workspace/Tab/Pane terminology (never "session").
+        let emptyPop = PasteHistoryPopoverController(items: [])
+        emptyPop.loadView()
+        let labels = emptyPop.view.subviews.compactMap { $0 as? NSTextField }.map(\.stringValue)
+        XCTAssertFalse(labels.joined(separator: " ").lowercased().contains("session"))
+    }
+
+    func testSeedCachedScreenSanitizesRawVTEscapesAndContextMenuTargetsRightClickedPane() async throws {
+        let backend = FakeBackend(extraFeatures: ["pane.paste"])
+        let app = AppDelegate()
+        let win = FramelessWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500), styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+        app.window = win
+
+        let session = MachineConnection(machine: .local, backend: backend)
+        app.connections[AppDelegate.localKey] = session
+        try await session.store.start()
+        defer { session.store.stop() }
+        let ws = try await backend.createWorkspace(name: "Split", spawn: SpawnOptions(command: ["/bin/sleep", "10"]))
+        let split = try await backend.split(ws.pane, direction: .right, spawn: SpawnOptions(command: ["/bin/sleep", "10"]))
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        let hostA = PaneHostView(pane: session.store.state.pane(ws.pane)!, store: session.store,
+                                 font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        let hostB = PaneHostView(pane: session.store.state.pane(split.pane)!, store: session.store,
+                                 font: .monospacedSystemFont(ofSize: 12, weight: .regular))
+        hostA.terminal.machine = AppDelegate.localKey
+        hostB.terminal.machine = AppDelegate.localKey
+        hostA.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
+        hostB.frame = NSRect(x: 400, y: 0, width: 380, height: 400)
+        win.contentView!.addSubview(hostA)
+        win.contentView!.addSubview(hostB)
+
+        let keyA = PaneKey(machine: AppDelegate.localKey, pane: ws.pane)
+        let keyB = PaneKey(machine: AppDelegate.localKey, pane: split.pane)
+        app.paneHosts[keyA] = hostA
+        app.paneHosts[keyB] = hostB
+
+        // 1. seedCachedScreen must neutralize raw ESC / OSC / C1 CSI escape sequences via DiffText.display.
+        var clipboardHijacked = false
+        hostA.terminal.writeClipboard = { _ in clipboardHijacked = true }
+        hostA.seedCachedScreen("\u{1b}]52;c;ZXZpbA==\u{07}\u{1b}[31mhello\u{9b}2J")
+        let screen = hostA.terminal.visibleScreenText()
+        XCTAssertFalse(clipboardHijacked, "cached screen must never execute OSC 52")
+        XCTAssertTrue(screen.contains("␛"), "ESC must be neutralized to visible symbol: \(screen)")
+        XCTAssertTrue(screen.contains("hello"), "printable text preserved: \(screen)")
+
+        // 2. Right-clicking unfocused pane A while pane B is focused must toggle Copy Mode on pane A!
+        try await backend.focus(.pane(split.pane))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(app.focusedPaneID, split.pane)
+
+        let menuA = try XCTUnwrap(app.paneMenu(for: keyA))
+        let copyModeItem = try XCTUnwrap(menuA.items.first { $0.title == "Copy Mode" })
+        _ = copyModeItem.target?.perform(copyModeItem.action, with: copyModeItem)
+        XCTAssertNotNil(hostA.copyMode, "right-clicked pane A must enter Copy Mode")
+        XCTAssertNil(hostB.copyMode, "focused pane B must stay untouched")
+    }
 }

@@ -725,12 +725,19 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     }
 
     /// Seeds the terminal with lightweight cached screen text on launch before SSH connects.
-    /// Cleared automatically when the live daemon snapshot arrives.
+    /// Every line is sanitized through `DiffText.display` so cached disk text can NEVER execute raw
+    /// ESC / OSC / C1 CSI escape sequences in SwiftTerm. Cleared automatically when live snapshot arrives.
     func seedCachedScreen(_ text: String) {
         guard haveSeq == nil, !hasCachedScreenSeed, !text.isEmpty else { return }
         hasCachedScreenSeed = true
-        let crlf = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
-        terminal.feedFromBackend(Data(crlf.utf8))
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let sanitized = normalized
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { DiffText.display(String($0)) }
+            .joined(separator: "\r\n")
+        terminal.feedFromBackend(Data(sanitized.utf8))
     }
 
     // MARK: PaneDataSink

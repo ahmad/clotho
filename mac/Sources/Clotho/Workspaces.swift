@@ -488,6 +488,10 @@ extension AppDelegate {
     /// Copies the active pane agent's last reply (`agent.turns`, falling back to `agent.plainMessage`).
     @objc func copyLastAgentReply(_ sender: Any?) {
         guard let host = focusedPaneHostForAction() else { return }
+        copyLastAgentReply(on: host)
+    }
+
+    func copyLastAgentReply(on host: PaneHostView) {
         let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
         guard let session = connections[key.machine] else { return }
         let fallback = session.store.state.pane(key.pane)?.agent?.plainMessage
@@ -512,6 +516,10 @@ extension AppDelegate {
     /// Copies the last OSC 133 command output (`pane.command_output`) from the active pane.
     @objc func copyLastCommandOutput(_ sender: Any?) {
         guard let host = focusedPaneHostForAction() else { return }
+        copyLastCommandOutput(on: host)
+    }
+
+    func copyLastCommandOutput(on host: PaneHostView) {
         let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
         guard let session = connections[key.machine] else { return }
 
@@ -538,6 +546,10 @@ extension AppDelegate {
     /// last command output and copies the most recent code block cleanly.
     @objc func copyLastCodeBlock(_ sender: Any?) {
         guard let host = focusedPaneHostForAction() else { return }
+        copyLastCodeBlock(on: host)
+    }
+
+    func copyLastCodeBlock(on host: PaneHostView) {
         let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
         guard let session = connections[key.machine] else { return }
         let fallbackMessage = session.store.state.pane(key.pane)?.agent?.message

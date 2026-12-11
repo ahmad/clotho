@@ -13,7 +13,7 @@ final class PasteHistoryPopoverController: NSViewController, NSTableViewDataSour
     let searchField = NSSearchField()
     let tableView = NSTableView()
     private let scrollView = NSScrollView()
-    private let emptyLabel = NSTextField(labelWithString: "No recent pastes in this session.")
+    private let emptyLabel = NSTextField(labelWithString: "No recent pastes yet.")
 
     var onPasteInline: ((PasteHistoryItem) -> Void)?
     var onPasteAsFile: ((PasteHistoryItem) -> Void)?

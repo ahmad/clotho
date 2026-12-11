@@ -58,8 +58,10 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     private(set) var questionStep: Int = 0
     private(set) var questionAnswers: [String: String] = [:]
     private(set) var questionMulti: [String: Set<String>] = [:]
+    private var renderedStructuredQuestions: [AskQuestion]?
     private var structuredActionButtons: [NSButton] = []
-    private var structuredOtherField: NSTextField?
+    private(set) var structuredSubmitButton: NSButton?
+    private(set) var structuredOtherField: NSTextField?
     private var structuredOtherSubmit: (() -> Void)?
 
     var onClose: (() -> Void)?
@@ -293,7 +295,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         questionStep = 0
         questionAnswers.removeAll()
         questionMulti.removeAll()
+        renderedStructuredQuestions = nil
         structuredActionButtons.removeAll()
+        structuredSubmitButton = nil
         structuredOtherField = nil
         structuredOtherSubmit = nil
     }
@@ -355,11 +359,18 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
                 choicesStack.isHidden = true
                 buttonsRow?.isHidden = true
                 structuredQuestionStack.isHidden = false
-                rebuildStructuredQuestions(for: request, now: now)
+                let needsRebuild = request.id != prevRequestID
+                    || renderedStructuredQuestions != request.questions
+                    || structuredQuestionStack.arrangedSubviews.isEmpty
+                if needsRebuild && !isEditingStructuredOtherField {
+                    rebuildStructuredQuestions(for: request, now: now)
+                }
 
             case .plan:
                 structuredQuestionStack.isHidden = true
+                renderedStructuredQuestions = nil
                 structuredActionButtons.removeAll()
+                structuredSubmitButton = nil
                 structuredOtherField = nil
                 structuredOtherSubmit = nil
                 askDetailScroll.isHidden = false
@@ -375,7 +386,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
 
             case .permission, .question:
                 structuredQuestionStack.isHidden = true
+                renderedStructuredQuestions = nil
                 structuredActionButtons.removeAll()
+                structuredSubmitButton = nil
                 structuredOtherField = nil
                 structuredOtherSubmit = nil
                 askDetailScroll.isHidden = false
@@ -410,7 +423,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         } else {
             askContainer.isHidden = true
             structuredQuestionStack.isHidden = true
+            renderedStructuredQuestions = nil
             structuredActionButtons.removeAll()
+            structuredSubmitButton = nil
             structuredOtherField = nil
             structuredOtherSubmit = nil
             settleTimer?.invalidate()
@@ -467,12 +482,20 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         }
     }
 
+    private var isEditingStructuredOtherField: Bool {
+        guard let field = structuredOtherField,
+              let editor = window?.firstResponder as? NSTextView else { return false }
+        return editor.delegate as AnyObject? === field
+    }
+
     func refreshDecisionButtons(requestID: String, now: Date = Date()) {
         let ready = decisionGuard.canDecide(requestID: requestID, at: now)
         allowButton.isEnabled = ready
         denyButton.isEnabled = ready
         denyReasonButton.isEnabled = ready
         structuredActionButtons.forEach { $0.isEnabled = ready }
+        let hasOtherText = !(structuredOtherField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        structuredSubmitButton?.isEnabled = ready && (!questionAnswers.isEmpty || hasOtherText)
     }
 
     private func rebuildStructuredQuestions(for request: PermissionRequest, now: Date) {
@@ -480,7 +503,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             structuredQuestionStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
+        renderedStructuredQuestions = request.questions
         structuredActionButtons.removeAll()
+        structuredSubmitButton = nil
         structuredOtherField = nil
         structuredOtherSubmit = nil
 
@@ -632,15 +657,32 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             }
             let submitBtn = ClosureButton(title: "Submit") { [weak self] in
                 guard let self else { return }
-                _ = self.submitAnswers(self.questionAnswers)
+                var finalAnswers = self.questionAnswers
+                if let custom = self.structuredOtherField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !custom.isEmpty {
+                    if q.multiSelect, let prev = finalAnswers[q.question], !prev.isEmpty {
+                        finalAnswers[q.question] = "\(prev), \(custom)"
+                    } else {
+                        finalAnswers[q.question] = custom
+                    }
+                }
+                _ = self.submitAnswers(finalAnswers)
             }
             submitBtn.bezelStyle = .rounded
             submitBtn.controlSize = .small
             submitBtn.bezelColor = .controlAccentColor
-            submitBtn.isEnabled = ready && !questionAnswers.isEmpty
-            structuredActionButtons.append(submitBtn)
+            let hasOtherText = !(structuredOtherField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            submitBtn.isEnabled = ready && (!questionAnswers.isEmpty || hasOtherText)
+            structuredSubmitButton = submitBtn
             navRow.addArrangedSubview(submitBtn)
             structuredQuestionStack.addArrangedSubview(navRow)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if (obj.object as AnyObject?) === structuredOtherField,
+           let reqID = currentDetail?.agent?.pendingRequests.first?.id {
+            refreshDecisionButtons(requestID: reqID)
         }
     }
 

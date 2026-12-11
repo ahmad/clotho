@@ -148,7 +148,9 @@ enum ImagePaste {
     }
 
     private static func resize(_ image: CGImage, width: Int, height: Int) -> CGImage? {
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let colorSpace: CGColorSpace = (image.colorSpace?.model == .rgb ? image.colorSpace : nil)
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: colorSpace, bitmapInfo: bitmapInfo) else {
@@ -268,8 +270,14 @@ extension AppDelegate {
     }
 
     /// Pastes `text` inline into `host`, using `pane.paste` when `.panePaste` is supported (otherwise SwiftTerm).
+    /// Rejects payloads exceeding `TerminalPaste.maxPasteTextBytes` (2 MiB) up front instead of dumping
+    /// megabytes synchronously into the PTY.
     func pasteTextSmart(_ text: String, into host: PaneHostView) {
         guard !text.isEmpty else { return }
+        if text.utf8.count > TerminalPaste.maxPasteTextBytes {
+            host.showToast("Paste exceeds 2 MiB inline limit — use Paste as File")
+            return
+        }
         pasteHistory.record(text)
         let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
         if let session = connections[key.machine], session.store.features.contains(.panePaste) {
@@ -280,13 +288,20 @@ extension AppDelegate {
     }
 
     private func pasteTextViaDaemon(_ text: String, pane: PaneID, session: MachineConnection, host: PaneHostView) {
+        guard text.utf8.count <= TerminalPaste.maxPasteTextBytes else {
+            host.showToast("Paste exceeds 2 MiB inline limit — use Paste as File")
+            return
+        }
         let backend = session.store.backend
         Task { @MainActor [weak host] in
             do {
                 _ = try await backend.pasteText(pane: pane, text: text, bracketed: nil)
-            } catch {
-                log("pane.paste failed on pane \(pane): \(error.localizedDescription); falling back to terminal paste")
+            } catch let error as BackendError where error.code == "unknown_method" {
+                log("pane.paste unsupported on pane \(pane); falling back to terminal paste")
                 host?.terminal.pasteText(text)
+            } catch {
+                log("pane.paste failed on pane \(pane): \(error.localizedDescription)")
+                host?.showToast("Paste failed")
             }
         }
     }
@@ -351,6 +366,10 @@ extension AppDelegate {
     /// `⌥⇧⌘V`: Pastes clipboard text directly as a file into the focused pane.
     @objc func pasteAsFileActivePane(_ sender: Any?) {
         guard let host = focusedPaneHostForAction() else { return }
+        pasteAsFile(on: host)
+    }
+
+    func pasteAsFile(on host: PaneHostView) {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
             host.showToast("Clipboard has no text")
             return
@@ -366,6 +385,14 @@ extension AppDelegate {
             if !isOverviewShown && !isChangesDiffShown { return }
         }
         guard let host = focusedPaneHostForAction() else { return }
+        showPasteHistory(on: host)
+    }
+
+    func showPasteHistory(on host: PaneHostView) {
+        if let existing = pasteHistoryPopover, existing.isShown {
+            existing.performClose(nil)
+            pasteHistoryPopover = nil
+        }
         let vc = PasteHistoryPopoverController(items: pasteHistory.items)
         let pop = NSPopover()
         pop.contentViewController = vc
