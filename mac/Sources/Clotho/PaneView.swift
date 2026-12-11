@@ -520,6 +520,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         }
         wantsSubscription = false
         subscribed = true
+        store.beginSubscription(for: paneID, by: self)
         let id = paneID, have = haveSeq, viewport = fittedSize()
         sentViewport = viewport
         Task { [backend] in
@@ -536,18 +537,20 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         guard subscribed else { return }
         subscribed = false
         flush()
+        let shouldUnsubscribe = store.endSubscription(for: paneID, by: self)
+        guard shouldUnsubscribe else { return }
         let id = paneID
         Task { [backend] in try? await backend.unsubscribe(id) }
     }
 
-    /// Called when the pane leaves the model for good.
+    /// Called when the pane leaves the model for good (or a secondary window closes).
     func detach() {
         removeLinkFlagsMonitor()
         terminal.clearHoveredLink()
+        unsubscribe()
         store.unregister(self, for: paneID)
         if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
         scaleObserver = nil
-        subscribed = false
         removeFromSuperview()
     }
 

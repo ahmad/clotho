@@ -1805,6 +1805,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Fills the entire display (including beside the camera notch), or uses native macOS full screen
     // when `FullScreenStyle.current == .native`.
     @objc func toggleFullScreen(_ sender: Any?) {
+        // Always exit native macOS full screen cleanly even if the user switched back to notchFill while in it.
+        if window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(sender)
+            return
+        }
         if FullScreenStyle.current == .native && windowedFrame == nil {
             if !window.styleMask.contains(.titled) {
                 window.styleMask.insert([.titled, .fullSizeContentView])

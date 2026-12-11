@@ -76,6 +76,8 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     private var cannedHealth: DaemonHealth?
     public var clientOnlyFocusCalls: [FocusTarget] { locked { recordedClientOnlyFocus } }
     private var recordedClientOnlyFocus: [FocusTarget] = []
+    public var unsubscribedPanes: [PaneID] { locked { recordedUnsubscribedPanes } }
+    private var recordedUnsubscribedPanes: [PaneID] = []
     private var nextAttentionID: UInt64 = 1
 
     /// `extraFeatures`: more names for hello's `features` ("settings", "summary", "alerts", "peek"), for
@@ -386,7 +388,10 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     }
 
     public func unsubscribe(_ pane: PaneID) async throws {
-        locked { panes[pane]?.subscribed = false }
+        locked {
+            panes[pane]?.subscribed = false
+            recordedUnsubscribedPanes.append(pane)
+        }
     }
 
     /// With a single client, its viewport is always the most recent one, so it becomes the PTY size.

@@ -67,13 +67,101 @@ final class Phase3MacTests: XCTestCase {
         XCTAssertTrue(app.secondaryWindows.isEmpty)
         XCTAssertTrue(wsController.paneHosts.isEmpty)
 
-        // FullScreenStyle switches window collectionBehavior cleanly.
+        // FullScreenStyle switches collectionBehavior cleanly on BOTH primary and secondary windows.
+        let fsController = app.openWorkspaceInNewWindow(machine: AppDelegate.localKey, workspace: created2.workspace)
+        defer { fsController.closeThisWindow() }
         app.setFullScreenStyle(.native)
         XCTAssertEqual(FullScreenStyle.current, .native)
         XCTAssertTrue(app.window.collectionBehavior.contains(.fullScreenPrimary))
+        XCTAssertTrue(fsController.window?.collectionBehavior.contains(.fullScreenPrimary) == true)
         app.setFullScreenStyle(.notchFill)
         XCTAssertEqual(FullScreenStyle.current, .notchFill)
         XCTAssertTrue(app.window.collectionBehavior.contains(.fullScreenNone))
+        XCTAssertTrue(fsController.window?.collectionBehavior.contains(.fullScreenNone) == true)
+    }
+
+    func testMultiWindowSubscriptionRefCountingKeepsOtherWindowLive() async throws {
+        let fake = FakeBackend()
+        let store = ModelStore(backend: fake)
+        try await store.start()
+        defer { store.stop() }
+
+        let created = try await fake.createWorkspace(name: "Shared")
+        try await ChangesFixture.wait("pane in model") { store.state.pane(created.pane) != nil }
+        let pane = try XCTUnwrap(store.state.pane(created.pane))
+        let font = AppDelegate.terminalFont(size: 13)
+
+        let hostA = PaneHostView(pane: pane, store: store, font: font)
+        let hostB = PaneHostView(pane: pane, store: store, font: font)
+        hostA.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        hostB.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        hostA.subscribe()
+        hostB.subscribe()
+        XCTAssertEqual(store.activeSubscriberCount(for: pane.id), 2)
+
+        // Detaching / unsubscribing hostB MUST NOT unsubscribe the pane on the backend while hostA stays live.
+        hostB.detach()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.activeSubscriberCount(for: pane.id), 1)
+        XCTAssertTrue(fake.unsubscribedPanes.isEmpty, "backend.unsubscribe must wait until the last subscriber leaves")
+
+        // Detaching the final host MUST unsubscribe cleanly so no server subscription leaks.
+        hostA.detach()
+        try await ChangesFixture.wait("backend unsubscribed after last host detached") {
+            fake.unsubscribedPanes == [pane.id]
+        }
+        XCTAssertEqual(store.activeSubscriberCount(for: pane.id), 0)
+    }
+
+    func testSecondaryWindowsWireAskBarDecisionsAndOverviewQuickLook() async throws {
+        let saved = ChangesFixture.prepare(features: "sync.delta,agent.decide,pane.keys,agents")
+        defer { ChangesFixture.restore(saved) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("initial workspace") { app.store.focusedWorkspace != nil }
+
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let created = try await fake.createWorkspace(name: "Agent WS")
+        try await ChangesFixture.wait("agent ws in store") { app.store.state.workspace(created.workspace) != nil }
+
+        let req = PermissionRequest(id: "req-sec-1", tool: "Bash", summary: "swift test")
+        let agent = AgentInfo(
+            kind: "claude",
+            state: .waiting,
+            message: "Run swift test?",
+            since: Date().timeIntervalSince1970,
+            attention: true,
+            requests: [req],
+            needsUser: true,
+            tier: .action
+        )
+        fake.setAgent(created.pane, agent)
+        try await ChangesFixture.wait("agent state synced") {
+            app.store.state.pane(created.pane)?.agent?.requests?.first?.id == "req-sec-1"
+        }
+
+        // Secondary Workspace window must wire AskBar onDecide / onChoose / header.onResolve.
+        let wsController = app.openWorkspaceInNewWindow(machine: AppDelegate.localKey, workspace: created.workspace)
+        defer { wsController.closeThisWindow() }
+        let paneKey = PaneKey(machine: AppDelegate.localKey, pane: created.pane)
+        let host = try XCTUnwrap(wsController.paneHosts[paneKey])
+        XCTAssertNotNil(host.onDecide)
+        XCTAssertNotNil(host.onChoose)
+        XCTAssertNotNil(host.header.onResolve)
+        XCTAssertNotNil(host.onShowChanges)
+        host.onDecide?("req-sec-1", .allow, nil)
+        try await ChangesFixture.wait("secondary window AskBar decision forwarded") {
+            fake.decisions.contains { $0.pane == created.pane && $0.request == "req-sec-1" && $0.decision == .allow }
+        }
+
+        // Secondary Overview window must wire Quick Look drawer + open changed file callbacks.
+        let ovController = app.openOverviewInNewWindow()
+        defer { ovController.closeThisWindow() }
+        XCTAssertNotNil(ovController.overviewView.onQuickLookChange)
+        XCTAssertNotNil(ovController.overviewView.quickLookDrawer.onOpenChangedFile)
+        XCTAssertNotNil(ovController.overviewView.onOpenBeside)
+        ovController.overviewView.onQuickLookChange?(paneKey)
+        XCTAssertEqual(ovController.overviewView.quickLookDrawer.currentDetail?.card.key, paneKey)
     }
 
     // MARK: 2. Semantic Terminal Links (URL & file:line:col + strict scheme safety)
@@ -125,7 +213,24 @@ final class Phase3MacTests: XCTestCase {
         // 4. Non-files like timestamps and version strings must not false-positive.
         XCTAssertTrue(TerminalLinkDetector.allMatches(in: "12:34:56 version 0.1.36 done").isEmpty)
 
-        // 5. Path resolution with cwd, home, repoRoot, and control-char rejection.
+        // 5. C1 controls and Trojan Source bidi overrides MUST be strictly rejected in URLs, file paths, and resolvePath.
+        let spoofedTokens = [
+            "https://example.com/\u{202E}txt.exe",
+            "https://example.com/\u{2066}safe\u{2069}",
+            "https://example.com/a\u{0085}b",
+            "https://example.com/a\u{009B}31m",
+            "src/main\u{202E}gpj.swift:10",
+            "src/file\u{200F}.swift:4",
+            "src/file\u{061C}.rs:1",
+            "src/file\u{0085}.swift",
+        ]
+        for spoof in spoofedTokens {
+            XCTAssertTrue(TerminalLinkDetector.allMatches(in: spoof).isEmpty, "must reject C1/bidi token: \(spoof)")
+        }
+        XCTAssertNil(TerminalLinkDetector.resolvePath("src/bad\u{202E}.swift", cwd: "/tmp", home: "/Users/dev", repoRoot: nil))
+        XCTAssertNil(TerminalLinkDetector.resolvePath("src/bad\u{009B}.swift", cwd: "/tmp", home: "/Users/dev", repoRoot: nil))
+
+        // 6. Path resolution with cwd, home, repoRoot, and control-char rejection.
         XCTAssertEqual(
             TerminalLinkDetector.resolvePath("~/src/app.swift", cwd: "/tmp", home: "/Users/dev", repoRoot: nil),
             "/Users/dev/src/app.swift"

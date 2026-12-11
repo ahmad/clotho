@@ -79,6 +79,9 @@ public final class ModelStore: ObservableObject {
     private var lostAt: Date?
 
     private var sinks: [PaneID: [ObjectIdentifier: WeakSink]] = [:]
+    /// Ref-counted active backend subscribers per pane so closing or hiding one window never unsubscribes
+    /// a pane still displayed in another window.
+    private var activeSubscribers: [PaneID: [ObjectIdentifier: WeakSink]] = [:]
     private var task: Task<Void, Never>?
 
     /// A focus shown before the daemon confirmed it (`focus(_:)`): re-applied to the daemon's states until
@@ -389,13 +392,49 @@ public final class ModelStore: ObservableObject {
         sinks[pane] = list
     }
 
-    public func unregister(_ pane: PaneID) { sinks[pane] = nil }
+    public func unregister(_ pane: PaneID) {
+        sinks[pane] = nil
+        activeSubscribers[pane] = nil
+    }
 
     /// Unregisters one specific sink for `pane` (preserving any other window's sink viewing the same pane).
     public func unregister(_ sink: PaneDataSink, for pane: PaneID) {
-        guard var list = sinks[pane] else { return }
-        list.removeValue(forKey: ObjectIdentifier(sink))
-        sinks[pane] = list.isEmpty ? nil : list
+        let id = ObjectIdentifier(sink)
+        if var list = sinks[pane] {
+            list.removeValue(forKey: id)
+            sinks[pane] = list.isEmpty ? nil : list
+        }
+        if var subs = activeSubscribers[pane] {
+            subs.removeValue(forKey: id)
+            activeSubscribers[pane] = subs.isEmpty ? nil : subs
+        }
+    }
+
+    /// Records that `sink` holds an active live backend subscription for `pane`.
+    public func beginSubscription(for pane: PaneID, by sink: PaneDataSink) {
+        var subs = activeSubscribers[pane] ?? [:]
+        subs = subs.filter { $0.value.sink != nil }
+        subs[ObjectIdentifier(sink)] = WeakSink(sink)
+        activeSubscribers[pane] = subs
+    }
+
+    /// Releases `sink`'s live backend subscription for `pane`. Returns `true` only when no other live
+    /// subscriber remains for `pane`, signalling the caller to send `backend.unsubscribe(pane)`.
+    @discardableResult
+    public func endSubscription(for pane: PaneID, by sink: PaneDataSink) -> Bool {
+        var subs = activeSubscribers[pane] ?? [:]
+        subs.removeValue(forKey: ObjectIdentifier(sink))
+        subs = subs.filter { $0.value.sink != nil }
+        activeSubscribers[pane] = subs.isEmpty ? nil : subs
+        return subs.isEmpty
+    }
+
+    /// Number of live active subscribers currently viewing `pane`.
+    public func activeSubscriberCount(for pane: PaneID) -> Int {
+        guard var subs = activeSubscribers[pane] else { return 0 }
+        subs = subs.filter { $0.value.sink != nil }
+        activeSubscribers[pane] = subs.isEmpty ? nil : subs
+        return subs.count
     }
 
     private func notifySinks(for pane: PaneID, _ body: (PaneDataSink) -> Void) {

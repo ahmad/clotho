@@ -45,6 +45,17 @@ enum TerminalLinkDetector {
         "vue", "svelte", "astro", "gradle", "cmake", "mk", "entitlements", "xcconfig", "pbxproj",
     ]
 
+    /// Rejects C0 controls, DEL, C1 controls (0x80...0x9F), and Trojan Source bidi overrides/isolates
+    /// so visually spoofed URLs or file extensions can never become clickable terminal links.
+    static func containsControlOrBidi(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            let v = s.value
+            return v < 0x20 || v == 0x7F || (0x80...0x9F).contains(v)
+                || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+                || v == 0x200E || v == 0x200F || v == 0x061C
+        }
+    }
+
     /// Returns the semantic link covering `column` (0-based character index in `line`), if any.
     static func detect(in line: String, at column: Int) -> TerminalLinkMatch? {
         guard column >= 0 else { return nil }
@@ -60,12 +71,12 @@ enum TerminalLinkDetector {
         let n = chars.count
 
         while i < n {
-            if chars[i].isWhitespace {
+            if chars[i] == " " || chars[i] == "\t" {
                 i += 1
                 continue
             }
             let tokenStart = i
-            while i < n && !chars[i].isWhitespace { i += 1 }
+            while i < n && chars[i] != " " && chars[i] != "\t" { i += 1 }
             let tokenEnd = i
 
             if let match = classifyToken(chars: chars, start: tokenStart, end: tokenEnd) {
@@ -135,6 +146,8 @@ enum TerminalLinkDetector {
         }
 
         let rawSlice = String(chars[lo..<hi])
+        // Reject C0/DEL/C1 controls and Trojan Source bidi overrides across BOTH web URLs and file paths.
+        guard !containsControlOrBidi(rawSlice) else { return nil }
         // Check for any explicit URI scheme (`scheme:...`).
         if let schemeRange = rawSlice.range(of: "://") {
             let scheme = rawSlice[..<schemeRange.lowerBound].lowercased()
@@ -170,8 +183,8 @@ enum TerminalLinkDetector {
 
     private static func parseFileReference(_ token: String) -> (path: String, line: Int?, column: Int?)? {
         guard !token.isEmpty, token.count <= 512 else { return nil }
-        // Reject control characters and bidi overrides.
-        if token.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { return nil }
+        // Reject C0/DEL/C1 control characters and Trojan Source bidi overrides.
+        guard !containsControlOrBidi(token) else { return nil }
 
         // Support compiler formats:
         //   path/file.swift:42:10
@@ -255,8 +268,7 @@ enum TerminalLinkDetector {
     /// Resolves `rawPath` (tilde, absolute, or relative) against `cwd`, `home`, and `repoRoot`.
     /// Returns a clean standardized POSIX path, or nil if invalid.
     static func resolvePath(_ rawPath: String, cwd: String?, home: String?, repoRoot: String?) -> String? {
-        guard !rawPath.isEmpty,
-              !rawPath.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+        guard !rawPath.isEmpty, !containsControlOrBidi(rawPath) else {
             return nil
         }
         let expanded: String

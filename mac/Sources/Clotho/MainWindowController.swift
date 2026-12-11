@@ -180,6 +180,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self?.app?.window?.makeKeyAndOrderFront(nil)
                 self?.app?.openAgent(machine: key.machine, pane: key.pane)
             }
+            overviewView.onOpenBeside = { [weak self] key in
+                self?.app?.window?.makeKeyAndOrderFront(nil)
+                self?.app?.overviewOpenBeside(key)
+            }
             overviewView.onResolve = { [weak self] key in
                 self?.app?.resolveAgent(machine: key.machine, pane: key.pane)
             }
@@ -190,6 +194,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 guard let self, let app = self.app else { return }
                 for key in keys { app.resolveAgent(machine: key.machine, pane: key.pane) }
             }
+            overviewView.onQuickLookChange = { [weak self] key in
+                guard let self else { return }
+                self.app?.refreshOverviewQuickLook(for: key, in: self.overviewView, fetchFiles: true)
+                self.app?.syncOverviewPeeks()
+            }
+            overviewView.onFilterChange = { [weak self] in
+                self?.app?.syncOverviewPeeks()
+            }
+            overviewView.onTick = { [weak self] in
+                self?.sync()
+            }
             overviewView.quickLookDrawer.onOpenPane = { [weak self] key in
                 self?.app?.window?.makeKeyAndOrderFront(nil)
                 self?.app?.openAgent(machine: key.machine, pane: key.pane)
@@ -199,6 +214,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             overviewView.quickLookDrawer.onReply = { [weak self] key, text in
                 self?.app?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
+            }
+            overviewView.quickLookDrawer.onOpenChangedFile = { [weak self] key, file, group in
+                self?.app?.window?.makeKeyAndOrderFront(nil)
+                self?.app?.overviewOpenChangedFile(key: key, file: file, group: group)
             }
             overviewView.didShow()
 
@@ -235,6 +254,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             overviewView.update(lanes: OverviewModel.lanes(agents, source: source))
             overviewView.setProgress(app.agentProgress(agents))
+            if let qlKey = overviewView.quickLookKey {
+                app.refreshOverviewQuickLook(for: qlKey, in: overviewView, fetchFiles: false)
+            }
+            app.syncOverviewPeeks()
 
         case .workspace(let machine, let workspaceID):
             guard let connection = app.connections[machine] else {
@@ -296,8 +319,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                         font: AppDelegate.terminalFont(size: app.terminalFontSize)
                     )
                     created.terminal.machine = machine
+                    created.terminal.onDropFiles = { [weak app] urls in app?.dropFiles(urls, on: key) }
+                    created.terminal.onPaste = { [weak app] terminal in app?.pasteImage(into: terminal, key: .command) ?? false }
                     created.terminal.onOpenLink = { [weak app] target in
                         app?.openSemanticTerminalLink(target, machine: machine, pane: paneID)
+                    }
+                    created.terminal.contextMenu = { [weak app] in app?.paneMenu(for: key) }
+                    created.onDecide = { [weak app] request, decision, message in
+                        app?.decide(machine: machine, pane: paneID, request: request, decision, message: message)
+                    }
+                    created.onChoose = { [weak app] choice in
+                        app?.reply(machine: machine, pane: paneID, text: choice, keys: ["enter"])
+                    }
+                    created.agentMenu = { [weak app, weak store] in
+                        guard let app else { return nil }
+                        let agent = store?.state.pane(paneID)?.agent
+                        let canReply = store?.hello?.features.contains(.paneKeys) == true && agent?.state == .waiting
+                            && agent?.needsAttention == true && agent?.acceptsReplies == true
+                        return app.agentMenu(machine: machine, pane: paneID, canReply: canReply)
+                    }
+                    created.header.onResolve = { [weak app] in
+                        app?.resolveAgent(machine: machine, pane: paneID)
+                    }
+                    created.header.onSplitRight = { [weak store] in
+                        guard let store else { return }
+                        Task { _ = try? await store.backend.split(paneID, direction: .right) }
+                    }
+                    created.onShowChanges = { [weak app] in
+                        app?.window?.makeKeyAndOrderFront(nil)
+                        app?.openAgent(machine: machine, pane: paneID)
+                        app?.showInspector(.changes, takeKeyboard: true)
                     }
                     created.onClose = { [weak store] in
                         guard let store else { return }
@@ -351,7 +402,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func toggleThisFullScreen() {
         guard let win = window as? FramelessWindow else { return }
-        if FullScreenStyle.current == .native && win.collectionBehavior.contains(.fullScreenPrimary) {
+        // Always exit native macOS full screen cleanly even if FullScreenStyle was switched back to notchFill.
+        if win.styleMask.contains(.fullScreen) {
+            win.toggleFullScreen(nil)
+            return
+        }
+        if FullScreenStyle.current == .native && windowedFrame == nil {
+            if !win.styleMask.contains(.titled) {
+                win.styleMask.insert([.titled, .fullSizeContentView])
+                win.titleVisibility = .hidden
+                win.titlebarAppearsTransparent = true
+                win.standardWindowButton(.closeButton)?.isHidden = true
+                win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+                win.standardWindowButton(.zoomButton)?.isHidden = true
+            }
+            win.collectionBehavior = [.fullScreenPrimary]
             win.toggleFullScreen(nil)
             return
         }
@@ -380,6 +445,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         paneHosts.removeAll()
         app?.secondaryWindows.removeAll { $0 === self }
+        if mode == .overview {
+            app?.syncOverviewPeeks()
+        }
     }
 }
 
@@ -422,6 +490,7 @@ extension AppDelegate {
         } else {
             controller.window?.orderBack(nil)
         }
+        syncOverviewPeeks()
         return controller
     }
 
@@ -432,6 +501,9 @@ extension AppDelegate {
     func setFullScreenStyle(_ style: FullScreenStyle) {
         UserDefaults.standard.set(style.rawValue, forKey: FullScreenStyle.defaultsKey)
         applyFullScreenBehavior(to: window)
+        for controller in secondaryWindows {
+            applyFullScreenBehavior(to: controller.window as? FramelessWindow)
+        }
     }
 
     func applyFullScreenBehavior(to win: FramelessWindow?) {

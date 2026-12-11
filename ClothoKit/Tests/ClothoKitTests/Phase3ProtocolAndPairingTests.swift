@@ -194,6 +194,35 @@ final class Phase3ProtocolAndPairingTests: XCTestCase {
         XCTAssertEqual(s2.outputs.count, 2)
     }
 
+    @MainActor
+    func testModelStoreSubscriptionRefCountAcrossMultipleSinks() {
+        final class DummySink: PaneDataSink {
+            func paneSubscribed(_ subscription: Subscription) {}
+            func paneOutput(seq: UInt64, bytes: Data) {}
+            func paneSnapshot(seq: UInt64, cols: Int, rows: Int, bytes: Data) {}
+            func paneResized(cols: Int, rows: Int, seq: UInt64) {}
+            func paneResync() {}
+            func paneReset() {}
+        }
+
+        let store = ModelStore(backend: FakeBackend())
+        let a = DummySink()
+        let b = DummySink()
+
+        XCTAssertEqual(store.activeSubscriberCount(for: 7), 0)
+        store.beginSubscription(for: 7, by: a)
+        store.beginSubscription(for: 7, by: b)
+        XCTAssertEqual(store.activeSubscriberCount(for: 7), 2)
+
+        // First window leaving MUST NOT trigger backend.unsubscribe while another window still views pane 7.
+        XCTAssertFalse(store.endSubscription(for: 7, by: a))
+        XCTAssertEqual(store.activeSubscriberCount(for: 7), 1)
+
+        // Second (last) window leaving MUST signal backend.unsubscribe.
+        XCTAssertTrue(store.endSubscription(for: 7, by: b))
+        XCTAssertEqual(store.activeSubscriberCount(for: 7), 0)
+    }
+
     // MARK: 4. PairingInvite & MachineProfile Codec + Security Validation
 
     func testPairingInviteURLAndJSONRoundTrip() throws {

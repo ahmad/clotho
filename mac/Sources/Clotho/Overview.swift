@@ -155,11 +155,26 @@ extension AppDelegate {
         syncOverviewPeeks()
     }
 
-    /// Populates the Spacebar Quick Look drawer for `key`.
+    /// Open secondary Overview windows (e.g. on a second monitor).
+    var activeSecondaryOverviews: [OverviewView] {
+        secondaryWindows.compactMap { $0.mode == .overview ? $0.overviewView : nil }
+    }
+
+    private var visibleSecondaryOverviews: [OverviewView] {
+        secondaryWindows.compactMap { controller in
+            guard controller.mode == .overview, let win = controller.window, Self.windowIsSeen(win) else { return nil }
+            return controller.overviewView
+        }
+    }
+
+    private var hasAnyOverviewShown: Bool { isOverviewShown || !activeSecondaryOverviews.isEmpty }
+
+    /// Populates the Spacebar Quick Look drawer for `key` in `targetOverview` (defaulting to the primary Overview).
     /// Fetches `git.changes` only when opening/switching (`fetchFiles: true`) or when `pane.git` changes,
     /// guarding against duplicate in-flight requests and never re-fetching recursively from completion.
-    func refreshOverviewQuickLook(for key: PaneKey?, fetchFiles: Bool = false) {
-        guard let key, let card = overview.shownCards.first(where: { $0.key == key }) else { return }
+    func refreshOverviewQuickLook(for key: PaneKey?, in targetOverview: OverviewView? = nil, fetchFiles: Bool = false) {
+        guard let target = targetOverview ?? overview,
+              let key, let card = target.shownCards.first(where: { $0.key == key }) else { return }
         let store = connections[key.machine]?.store
         let pane = store?.state.pane(key.pane)
         if pane?.git == nil {
@@ -174,7 +189,7 @@ extension AppDelegate {
             peekLines: overviewPeekLines[key] ?? [],
             changedFiles: overviewQuickLookFiles[key] ?? []
         )
-        overview.quickLookDrawer.update(detail)
+        target.quickLookDrawer.update(detail)
 
         guard let git = pane?.git,
               store?.features.contains(.gitChanges) == true,
@@ -198,7 +213,10 @@ extension AppDelegate {
             }
             overviewQuickLookFiles[key] = entries
             if isOverviewShown, overview.quickLookKey == key {
-                refreshOverviewQuickLook(for: key, fetchFiles: false)
+                refreshOverviewQuickLook(for: key, in: overview, fetchFiles: false)
+            }
+            for sec in activeSecondaryOverviews where sec.quickLookKey == key {
+                refreshOverviewQuickLook(for: key, in: sec, fetchFiles: false)
             }
         }
     }
@@ -285,17 +303,26 @@ extension AppDelegate {
     /// can't be seen; the next sync that finds it seen (`overviewSeenChanged`, or the Overview's tick)
     /// sends them again.
     func syncOverviewPeeks() {
-        guard isOverviewShown else { return }
-        guard Self.windowIsSeen(window) else {
+        var visibleViews: [OverviewView] = []
+        if isOverviewShown, Self.windowIsSeen(window) { visibleViews.append(overview) }
+        visibleViews.append(contentsOf: visibleSecondaryOverviews)
+        guard !visibleViews.isEmpty else {
             if !overviewPeeks.isEmpty { endOverviewPeeks() }
             return
         }
-        let wanted = OverviewModel.peekWanted(cards: overview.shownCards)
-        let quickLookMachine = overview.quickLookKey?.machine
+        var cards: [OverviewCard] = []
+        var seenKeys = Set<PaneKey>()
+        for view in visibleViews {
+            for card in view.shownCards where seenKeys.insert(card.key).inserted {
+                cards.append(card)
+            }
+        }
+        let wanted = OverviewModel.peekWanted(cards: cards)
+        let quickLookMachines = Set(visibleViews.compactMap { $0.quickLookKey?.machine })
         for (machine, panes) in wanted {
             guard let store = connections[machine]?.store else { continue }
             let instance = store.hello?.instance
-            let requestedLines = (machine == quickLookMachine) ? PeekLines.detailRequested : PeekLines.requested
+            let requestedLines = quickLookMachines.contains(machine) ? PeekLines.detailRequested : PeekLines.requested
             if let sent = overviewPeeks[machine] {
                 guard sent.panes != panes || sent.instance != instance || sent.lines != requestedLines else { continue }
                 // Another instance: what the old one sent is of other panes' screens.
@@ -348,12 +375,14 @@ extension AppDelegate {
         for machine in Array(overviewPeeks.keys) { endOverviewPeek(machine) }
         overviewPeekLines.removeAll()
         overview.clearPeeks()
+        for sec in activeSecondaryOverviews { sec.clearPeeks() }
     }
 
     private func dropOverviewPeekLines(machine: MachineKey, keeping panes: Set<PaneID>) {
         for key in Array(overviewPeekLines.keys) where key.machine == machine && !panes.contains(key.pane) {
             overviewPeekLines[key] = nil
             overview.setPeek(key, lines: [])
+            for sec in activeSecondaryOverviews { sec.setPeek(key, lines: []) }
         }
     }
 
@@ -361,13 +390,20 @@ extension AppDelegate {
     /// showing (`PeekLines.pick`: no input box, no empty prompt).
     func overviewPeek(machine: MachineKey, pane: PaneID, lines: [String]) {
         // One still on its way from a subscription since replaced.
-        guard isOverviewShown, overviewPeeks[machine]?.panes.contains(pane) == true else { return }
+        guard hasAnyOverviewShown, overviewPeeks[machine]?.panes.contains(pane) == true else { return }
         let key = PaneKey(machine: machine, pane: pane)
         guard overviewPeekLines[key] != lines else { return }
         overviewPeekLines[key] = lines
-        overview.setPeek(key, lines: PeekLines.pick(lines))
-        if overview.quickLookKey == key {
-            refreshOverviewQuickLook(for: key, fetchFiles: false)
+        let picked = PeekLines.pick(lines)
+        overview.setPeek(key, lines: picked)
+        if isOverviewShown, overview.quickLookKey == key {
+            refreshOverviewQuickLook(for: key, in: overview, fetchFiles: false)
+        }
+        for sec in activeSecondaryOverviews {
+            sec.setPeek(key, lines: picked)
+            if sec.quickLookKey == key {
+                refreshOverviewQuickLook(for: key, in: sec, fetchFiles: false)
+            }
         }
     }
 }
