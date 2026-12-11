@@ -43,6 +43,9 @@ struct AgentsTab: View {
     @AppStorage("InboxNotifCardDismissed") private var notifCardDismissed = false
     @AppStorage("InboxHooksCardDismissed") private var hooksCardDismissed = false
     @State private var hooksSetupMachine: MachineConnection?
+    @State private var showingTriageDeck = false
+
+    private var needsYouCount: Int { AgentRow.needsYouCount(connections.agentRows) }
 
     private var showContextualPrompts: Bool {
         let args = ProcessInfo.processInfo.arguments
@@ -127,8 +130,27 @@ struct AgentsTab: View {
             .navigationTitle("Agents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if needsYouCount >= 2 {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { showingTriageDeck = true } label: {
+                            Label("Triage \(needsYouCount)", systemImage: "rectangle.stack.fill")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("triageDeckButton")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button { navigator.quickOpen = true } label: { Label("Quick Open", systemImage: "magnifyingglass") }
+                }
+            }
+            .fullScreenCover(isPresented: $showingTriageDeck) {
+                AgentTriageDeckSheet(connections: connections) { row in
+                    navigator.open(.pane(row.machineID, row.tab, row.pane))
                 }
             }
             .navigationDestination(for: Route.self) { RouteDestination(route: $0) }

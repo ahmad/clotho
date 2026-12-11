@@ -35,6 +35,8 @@ final class NotificationService: UNNotificationServiceExtension {
         let now = Date().timeIntervalSince1970
         let arrivingAgent: AgentsSummary.Agent?
         if ["waiting", "done", "error"].contains(payload.state) {
+            let rawHeadline = content.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let headline = rawHeadline.isEmpty ? nil : String(DiffText.display(rawHeadline).prefix(120))
             arrivingAgent = AgentsSummary.Agent(
                 machine: target.machine,
                 machineName: target.name,
@@ -43,7 +45,10 @@ final class NotificationService: UNNotificationServiceExtension {
                 kind: payload.kind,
                 state: payload.state,
                 since: payload.timestamp > 0 ? payload.timestamp : now,
-                needsUser: payload.needsUser
+                needsUser: payload.needsUser,
+                headline: headline,
+                tabTitle: payload.tab,
+                changes: payload.gitChanges
             )
         } else {
             arrivingAgent = nil

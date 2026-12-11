@@ -15,6 +15,7 @@ targets:
       # All inside #if LIVE_ACTIVITIES (liveactivity.yml), so nothing without it.
       - Clotho/Push/AgentActivity.swift
       - path: Clotho/Push/PushShared.swift
+      - path: Clotho/Intents/ResolveAgentWidgetIntent.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: nyc.amin.clotho.widget

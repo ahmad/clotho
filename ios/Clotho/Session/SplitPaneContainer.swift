@@ -1,0 +1,371 @@
+import ClothoKit
+import SwiftUI
+import UIKit
+
+/// Pure layout helpers for `SplitPaneContainer` and hardware-keyboard `⌘⌥←→↑↓` pane navigation.
+enum SplitPaneMath {
+    static let dividerThickness: CGFloat = 6
+
+    /// Applies any in-flight drag ratios on top of `layout` so split dividers drag smoothly at 60fps
+    /// before the daemon's `state` echo arrives.
+    static func applying(overrides: [SplitID: Double], to layout: Layout) -> Layout {
+        guard !overrides.isEmpty else { return layout }
+        switch layout {
+        case .pane:
+            return layout
+        case let .split(id, axis, ratio, a, b):
+            return .split(
+                id: id,
+                axis: axis,
+                ratio: overrides[id] ?? ratio,
+                a: applying(overrides: overrides, to: a),
+                b: applying(overrides: overrides, to: b)
+            )
+        }
+    }
+
+    /// Computes the neighbor pane in `direction` from `current` inside `layout`.
+    static func neighbor(of current: PaneID, toward direction: Direction, in layout: Layout,
+                         bounds: CGRect = CGRect(x: 0, y: 0, width: 1000, height: 1000)) -> PaneID? {
+        let frames = layout.frames(in: bounds, divider: dividerThickness).panes
+        return Layout.neighbor(of: current, toward: direction, in: frames)
+    }
+}
+
+/// True iPad multi-pane split view: renders ALL leaves of `tab.layout` simultaneously using ClothoKit's
+/// `Layout.frames(in:divider:)`, supports live draggable split dividers (`split.set_ratio`), highlights the
+/// focused leaf, and lets tapping any leaf focus it cleanly without stealing superviews.
+struct SplitPaneContainer: UIViewRepresentable {
+    let layout: Layout
+    let focusedPane: PaneID?
+    let hosts: [PaneID: PaneHostView]
+    let interactivePanes: Set<PaneID>
+    let canResize: Bool
+    var onFocusPane: (PaneID) -> Void
+    var onSetRatio: (SplitID, Double) -> Void
+    var onMode: (Subscription.Mode) -> Void
+    var onCopy: () -> Void
+    var onSwipeTab: (Int) -> Void
+    var onZoom: (CGFloat) -> Void
+    var onGlanceModeChange: (PaneID, Bool) -> Void
+    var onScrolledBackChange: (PaneID, Bool) -> Void
+    var onPastePhoto: () -> Void
+
+    func makeUIView(context: Context) -> SplitPaneHostView {
+        let view = SplitPaneHostView()
+        apply(to: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: SplitPaneHostView, context: Context) {
+        apply(to: uiView)
+    }
+
+    private func apply(to view: SplitPaneHostView) {
+        view.canResize = canResize
+        view.onFocusPane = onFocusPane
+        view.onSetRatio = onSetRatio
+        view.onMode = onMode
+        view.onCopy = onCopy
+        view.onSwipeTab = onSwipeTab
+        view.onZoom = onZoom
+        view.onGlanceModeChange = onGlanceModeChange
+        view.onScrolledBackChange = onScrolledBackChange
+        view.onPastePhoto = onPastePhoto
+        view.update(layout: layout, focusedPane: focusedPane, hosts: hosts, interactivePanes: interactivePanes)
+    }
+}
+
+/// UIKit container laying out simultaneous `PaneHostView` leaves and interactive `SplitDividerView` handles.
+final class SplitPaneHostView: UIView {
+    private var layout: Layout?
+    private var lastDaemonLayout: Layout?
+    private var focusedPane: PaneID?
+    private var hosts: [PaneID: PaneHostView] = [:]
+    private var wrappers: [PaneID: LeafFrameView] = [:]
+    private var dividers: [SplitID: SplitDividerView] = [:]
+    private var liveRatios: [SplitID: Double] = [:]
+    private var draggingSplit: SplitID?
+    private var lastSentRatioAt: [SplitID: Date] = [:]
+
+    var canResize = true
+    var onFocusPane: ((PaneID) -> Void)?
+    var onSetRatio: ((SplitID, Double) -> Void)?
+    var onMode: ((Subscription.Mode) -> Void)?
+    var onCopy: (() -> Void)?
+    var onSwipeTab: ((Int) -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
+    var onGlanceModeChange: ((PaneID, Bool) -> Void)?
+    var onScrolledBackChange: ((PaneID, Bool) -> Void)?
+    var onPastePhoto: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = Theme.background
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(layout: Layout, focusedPane: PaneID?, hosts: [PaneID: PaneHostView], interactivePanes: Set<PaneID>) {
+        self.layout = layout
+        self.focusedPane = focusedPane
+        self.hosts = hosts
+        backgroundColor = Theme.background
+
+        let livePaneIDs = Set(layout.panes)
+        // Drop stale leaf wrappers.
+        for (id, wrapper) in wrappers where !livePaneIDs.contains(id) {
+            wrapper.removeFromSuperview()
+            wrappers.removeValue(forKey: id)
+        }
+        // Ensure every live leaf has a wrapper hosting its PaneHostView.
+        for id in layout.panes {
+            let wrapper: LeafFrameView
+            if let existing = wrappers[id] {
+                wrapper = existing
+            } else {
+                wrapper = LeafFrameView(paneID: id)
+                wrapper.onTap = { [weak self] tappedID in
+                    self?.onFocusPane?(tappedID)
+                }
+                addSubview(wrapper)
+                wrappers[id] = wrapper
+            }
+            let isFocused = id == focusedPane
+            wrapper.setFocused(isFocused)
+
+            if let host = hosts[id] {
+                if host.superview !== wrapper, host.window == nil || host.window === window {
+                    wrapper.install(host: host)
+                }
+                bindCallbacks(for: host, paneID: id, isFocused: isFocused)
+                if isFocused && interactivePanes.contains(id) && host.glanceMode && !host.readOnly {
+                    host.engageInteractive(showKeyboard: host.window != nil)
+                }
+            }
+        }
+
+        // Clear ratio overrides once the daemon echoes a new layout and no drag is active.
+        if draggingSplit == nil, layout != lastDaemonLayout {
+            liveRatios.removeAll()
+        }
+        lastDaemonLayout = layout
+
+        setNeedsLayout()
+    }
+
+    private func bindCallbacks(for host: PaneHostView, paneID: PaneID, isFocused: Bool) {
+        host.onTappedLeaf = { [weak self] in
+            self?.onFocusPane?(paneID)
+        }
+        host.onSwipeTab = { [weak self] delta in
+            self?.onSwipeTab?(delta)
+        }
+        host.onZoom = { [weak self] size in
+            self?.onZoom?(size)
+        }
+        host.onPastePhoto = { [weak self] in
+            self?.onPastePhoto?()
+        }
+        host.onGlanceModeChange = { [weak self] glancing in
+            self?.onGlanceModeChange?(paneID, glancing)
+        }
+        host.onScrolledBackChange = { [weak self] scrolled in
+            self?.onScrolledBackChange?(paneID, scrolled)
+        }
+        if isFocused {
+            host.onModeChange = onMode
+            host.onCopy = onCopy
+        } else {
+            host.onModeChange = nil
+            host.onCopy = nil
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let layout, bounds.width > 0, bounds.height > 0 else { return }
+        let effective = SplitPaneMath.applying(overrides: liveRatios, to: layout)
+        let frames = effective.frames(in: bounds, divider: SplitPaneMath.dividerThickness)
+
+        for (id, rect) in frames.panes {
+            guard let wrapper = wrappers[id] else { continue }
+            if wrapper.frame != rect { wrapper.frame = rect }
+        }
+
+        let activeSplits = Set(frames.dividers.map(\.split))
+        for (splitID, view) in dividers where !activeSplits.contains(splitID) {
+            view.removeFromSuperview()
+            dividers.removeValue(forKey: splitID)
+        }
+
+        for item in frames.dividers {
+            let dividerView: SplitDividerView
+            if let existing = dividers[item.split] {
+                dividerView = existing
+            } else {
+                dividerView = SplitDividerView(split: item.split, axis: item.axis)
+                dividerView.onDrag = { [weak self] splitID, phase, locationInParent in
+                    self?.handleDividerDrag(split: splitID, phase: phase, location: locationInParent)
+                }
+                addSubview(dividerView)
+                dividers[item.split] = dividerView
+            }
+            dividerView.frame = item.rect
+            dividerView.dividerFrame = item
+            dividerView.isUserInteractionEnabled = canResize
+            bringSubviewToFront(dividerView)
+        }
+    }
+
+    private func handleDividerDrag(split: SplitID, phase: UIGestureRecognizer.State, location: CGPoint) {
+        guard canResize, let dividerView = dividers[split], let item = dividerView.dividerFrame else { return }
+        let ratio = Layout.ratio(at: location, in: item.container, axis: item.axis, divider: SplitPaneMath.dividerThickness)
+        switch phase {
+        case .began:
+            draggingSplit = split
+            liveRatios[split] = ratio
+            UISelectionFeedbackGenerator().selectionChanged()
+            setNeedsLayout()
+        case .changed:
+            liveRatios[split] = ratio
+            setNeedsLayout()
+            let now = Date()
+            if now.timeIntervalSince(lastSentRatioAt[split] ?? .distantPast) >= 0.08 {
+                lastSentRatioAt[split] = now
+                onSetRatio?(split, ratio)
+            }
+        case .ended, .cancelled, .failed:
+            draggingSplit = nil
+            liveRatios[split] = ratio
+            setNeedsLayout()
+            onSetRatio?(split, ratio)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        default:
+            break
+        }
+    }
+}
+
+/// Thin visual frame wrapping one `PaneHostView` leaf with a crisp focus border and tap-to-focus.
+private final class LeafFrameView: UIView {
+    let paneID: PaneID
+    var onTap: ((PaneID) -> Void)?
+    private let borderLayer = CAShapeLayer()
+    private var focused = false
+
+    init(paneID: PaneID) {
+        self.paneID = paneID
+        super.init(frame: .zero)
+        clipsToBounds = true
+        backgroundColor = Theme.background
+
+        borderLayer.fillColor = UIColor.clear.cgColor
+        borderLayer.lineWidth = 1.5
+        layer.addSublayer(borderLayer)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        tap.cancelsTouchesInView = false
+        addGestureRecognizer(tap)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: LeafFrameView, _: UITraitCollection) in
+            self.updateBorder()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(themeChanged), name: .terminalThemeChanged, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func themeChanged() {
+        backgroundColor = Theme.background
+        updateBorder()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func install(host: PaneHostView) {
+        subviews.forEach { $0.removeFromSuperview() }
+        host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        host.frame = bounds
+        addSubview(host)
+        layer.addSublayer(borderLayer)
+    }
+
+    func setFocused(_ isFocused: Bool) {
+        focused = isFocused
+        updateBorder()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        subviews.forEach { $0.frame = bounds }
+        borderLayer.frame = bounds
+        borderLayer.path = UIBezierPath(rect: bounds.insetBy(dx: 0.75, dy: 0.75)).cgPath
+        updateBorder()
+    }
+
+    private func updateBorder() {
+        let palette = TerminalPalette.current(traitCollection)
+        borderLayer.strokeColor = focused
+            ? UIColor(hex: palette.accent).cgColor
+            : UIColor(hex: palette.divider).withAlphaComponent(0.55).cgColor
+        borderLayer.lineWidth = focused ? 2.0 : 0.75
+    }
+
+    @objc private func handleTap() {
+        onTap?(paneID)
+    }
+}
+
+/// Interactive split divider with a thin visual strip, centered pill grip, and generous 24pt touch hit area.
+private final class SplitDividerView: UIView {
+    let split: SplitID
+    let axis: ClothoKit.Axis
+    var dividerFrame: DividerFrame?
+    var onDrag: ((SplitID, UIGestureRecognizer.State, CGPoint) -> Void)?
+    private let pill = UIView()
+
+    init(split: SplitID, axis: ClothoKit.Axis) {
+        self.split = split
+        self.axis = axis
+        super.init(frame: .zero)
+        backgroundColor = UIColor.separator.withAlphaComponent(0.35)
+        pill.backgroundColor = UIColor.secondaryLabel.withAlphaComponent(0.55)
+        pill.layer.cornerRadius = 1.5
+        addSubview(pill)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        addGestureRecognizer(pan)
+        addInteraction(UIPointerInteraction(delegate: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if axis == .horizontal {
+            pill.frame = CGRect(x: (bounds.width - 3) / 2, y: (bounds.height - 28) / 2, width: 3, height: 28)
+        } else {
+            pill.frame = CGRect(x: (bounds.width - 28) / 2, y: (bounds.height - 3) / 2, width: 28, height: 3)
+        }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: axis == .horizontal ? -10 : 0, dy: axis == .vertical ? -10 : 0).contains(point)
+    }
+
+    @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+        guard let parent = superview else { return }
+        onDrag?(split, pan.state, pan.location(in: parent))
+    }
+}
+
+extension SplitDividerView: UIPointerInteractionDelegate {
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        let preview = UITargetedPreview(view: pill)
+        return UIPointerStyle(effect: .highlight(preview))
+    }
+}

@@ -18,6 +18,12 @@ struct AgentsSummary: Codable, Equatable, Sendable {
         /// The agent's `needs_user`. Optional, so a summary stored by an older app or extension still decodes;
         /// nil reads by the state, as before.
         var needsUser: Bool?
+        /// Optional sanitized 1-line headline / ask for privacy-sensitive widget display (Phase 2).
+        var headline: String? = nil
+        /// Optional tab title for widget rows & fleet board (Phase 2).
+        var tabTitle: String? = nil
+        /// Optional compact git delta ("+128 −32 · 6f") for widget rows & fleet board (Phase 2).
+        var changes: String? = nil
         var id: String { "\(machine.uuidString)/\(pane)" }
         /// False only for a turn that just finished with nothing for the user to do: it lists after the others
         /// and isn't counted.
@@ -152,6 +158,72 @@ struct AgentsSummary: Codable, Equatable, Sendable {
             if SecItemAdd(item as CFDictionary, nil) == errSecSuccess { return true }
         }
         return false
+    }
+
+    private static func baseQuery(group: String?) -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let group { q[kSecAttrAccessGroup as String] = group }
+        return q
+    }
+}
+
+/// Keychain-backed queue (zero `UserDefaults`) for inline `Resolve` actions triggered from `NeedsYouWidget`.
+/// The widget appends `(machine, pane)` and opens the app; `RootView` drains and executes `agent.ack`.
+enum PendingWidgetResolve {
+    struct Entry: Codable, Equatable, Sendable {
+        var machine: UUID
+        var pane: UInt64
+    }
+
+    private static let service = "nyc.amin.clotho.pending-resolve"
+    private static let account = "queue"
+
+    static func enqueue(machine: UUID, pane: UInt64) {
+        var items = load()
+        let entry = Entry(machine: machine, pane: pane)
+        if !items.contains(entry) {
+            items.append(entry)
+            save(items)
+        }
+    }
+
+    static func takeAll() -> [Entry] {
+        let items = load()
+        if !items.isEmpty { save([]) }
+        return items
+    }
+
+    static func load() -> [Entry] {
+        for group in [PushKey.accessGroup, nil] as [String?] {
+            var q = baseQuery(group: group)
+            q[kSecReturnData as String] = true
+            var result: CFTypeRef?
+            if SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+               let data = result as? Data,
+               let items = try? JSONDecoder().decode([Entry].self, from: data) {
+                return items
+            }
+        }
+        return []
+    }
+
+    private static func save(_ items: [Entry]) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        for group in [PushKey.accessGroup, nil] as [String?] {
+            let query = baseQuery(group: group)
+            if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess {
+                return
+            }
+            var item = query
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            item[kSecAttrSynchronizable as String] = false
+            if SecItemAdd(item as CFDictionary, nil) == errSecSuccess { return }
+        }
     }
 
     private static func baseQuery(group: String?) -> [String: Any] {

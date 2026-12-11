@@ -5,12 +5,14 @@ import Network
 import SwiftUI
 import WidgetKit
 
-/// Per-machine live 2-line peek output store for visible `Working` rows (`peek.subscribe` + `PeekLines.pick`).
-/// Isolated from `MachineConnection` so rapid peek ticks only redraw the specific row observing it, never
+/// Per-machine live peek output store (`peek.subscribe` + `PeekLines.pick`) shared by visible `Working` rows
+/// (2-line tails), `PaneBriefingView` (6-line live preview), and `AgentTriageDeck` (6-line preview).
+/// Isolated from `MachineConnection` so rapid peek ticks only redraw observers of `PeekStore`, never
 /// recomputing the entire cross-machine agent list.
 @MainActor
 final class PeekStore: ObservableObject {
     @Published private(set) var tails: [PaneID: [String]] = [:]
+    @Published private(set) var rawLines: [PaneID: [String]] = [:]
     private var refCounts: [PaneID: Int] = [:]
     private var syncTask: Task<Void, Never>?
     private weak var store: ModelStore?
@@ -19,12 +21,21 @@ final class PeekStore: ObservableObject {
         self.store = store
     }
 
-    func update(pane: PaneID, rawLines: [String]) {
+    func update(pane: PaneID, rawLines lines: [String]) {
         guard (refCounts[pane] ?? 0) > 0 else { return }
-        let picked = PeekLines.pick(rawLines, count: 2)
+        if rawLines[pane] != lines {
+            rawLines[pane] = lines
+        }
+        let picked = PeekLines.pick(lines, count: 2)
         if tails[pane] != picked {
             tails[pane] = picked
         }
+    }
+
+    /// Returns up to `count` sanitized-ready content lines (`PeekLines.pick`) for detail cards (Briefing, Triage Deck).
+    func detailLines(for pane: PaneID, count: Int = 6) -> [String] {
+        guard let lines = rawLines[pane] else { return [] }
+        return PeekLines.pick(lines, count: count)
     }
 
     func retain(pane: PaneID) {
@@ -39,6 +50,7 @@ final class PeekStore: ObservableObject {
         if prev <= 1 {
             refCounts.removeValue(forKey: pane)
             tails.removeValue(forKey: pane)
+            rawLines.removeValue(forKey: pane)
             scheduleSync()
         } else {
             refCounts[pane] = prev - 1
@@ -54,6 +66,7 @@ final class PeekStore: ObservableObject {
         syncTask?.cancel()
         syncTask = nil
         tails.removeAll()
+        rawLines.removeAll()
     }
 
     private func scheduleSync() {
@@ -65,11 +78,12 @@ final class PeekStore: ObservableObject {
                   let store = self.store, store.isConnected, !store.isSaved, store.features.contains(.peek) else { return }
             let panes = Array(self.refCounts.keys).sorted()
             let backend = store.backend
+            let lineCount = store.features.contains(.agentTurns) ? PeekLines.detailRequested : PeekLines.requested
             if panes.isEmpty {
                 try? await backend.peekUnsubscribe()
             } else {
                 do {
-                    let snapshots = try await backend.peekSubscribe(panes: panes, lines: PeekLines.requested)
+                    let snapshots = try await backend.peekSubscribe(panes: panes, lines: lineCount)
                     guard !Task.isCancelled else { return }
                     for snapshot in snapshots {
                         self.update(pane: snapshot.pane, rawLines: snapshot.lines)
@@ -185,6 +199,8 @@ final class MachineConnection: ObservableObject, Identifiable {
 
     /// Fired when this machine becomes live so `Connections` can immediately sync `client.presence`.
     var onBecameConnected: (() -> Void)?
+    /// Live `agent.turn` events for `PaneBriefingView` subscribers.
+    let agentTurnEvents = PassthroughSubject<(pane: PaneID, turn: AgentTurn), Never>()
 
     private var panes: [PaneID: PaneHostView] = [:]
     private var hostKeyObserver: NSObjectProtocol?
@@ -255,6 +271,9 @@ final class MachineConnection: ObservableObject, Identifiable {
         }
         store.onPeek = { [weak self] pane, lines in
             self?.peeks.update(pane: pane, rawLines: lines)
+        }
+        store.onAgentTurn = { [weak self] pane, turn in
+            self?.agentTurnEvents.send((pane: pane, turn: turn))
         }
         let id = machine.id
         hostKeyObserver = NotificationCenter.default.addObserver(forName: .hostKeyChanged, object: nil, queue: .main) { [weak self] note in
@@ -716,10 +735,21 @@ final class Connections: ObservableObject {
         let existing = AgentsSummary.load()
         let kept = existing.agents.filter { !live.contains($0.machine) }
         let now = Date().timeIntervalSince1970
-        let current = rows.filter { $0.wantsAttention && live.contains($0.machineID) }.map {
-            AgentsSummary.Agent(machine: $0.machineID, machineName: $0.machineName, pane: $0.pane, workspace: $0.workspace,
-                                kind: $0.info.kind, state: $0.info.state.rawValue, since: $0.info.since ?? now,
-                                needsUser: $0.info.needsUser)
+        let current = rows.filter { $0.wantsAttention && live.contains($0.machineID) }.map { row -> AgentsSummary.Agent in
+            let headline = row.summary.map { String(DiffText.display($0).prefix(120)) }
+            return AgentsSummary.Agent(
+                machine: row.machineID,
+                machineName: row.machineName,
+                pane: row.pane,
+                workspace: row.workspace,
+                kind: row.info.kind,
+                state: row.info.state.rawValue,
+                since: row.info.since ?? now,
+                needsUser: row.info.needsUser,
+                headline: headline,
+                tabTitle: row.title.isEmpty ? nil : row.title,
+                changes: ChangeCountText.compact(row.changes)
+            )
         }
         // Keep authoritative counts for offline machines; compute exact Tier-1 counts for live machines.
         var counts = existing.machineCounts ?? [:]

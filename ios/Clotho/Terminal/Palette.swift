@@ -6,9 +6,54 @@ import UIKit
 /// The terminal's colours in each appearance: ClothoKit's ClothoPalette, shared with the Mac app.
 typealias TerminalPalette = ClothoPalette
 
+extension Notification.Name {
+    static let terminalThemeChanged = Notification.Name("clotho.terminalThemeChanged")
+}
+
+/// Curated terminal color theme choice (`ClothoKit.ClothoTheme`), defaulting to `.followAppearance` so Light/Dark
+/// system and `AppearanceChoice` picks map directly to Clotho Light (#F7F7F5) and Clotho Dark (#1D2022).
+enum ThemeChoice: String, CaseIterable, Identifiable {
+    case followAppearance = "follow_appearance"
+    case clothoDark = "clotho_dark"
+    case clothoLight = "clotho_light"
+    case tokyoNight = "tokyo_night"
+    case catppuccinMocha = "catppuccin_mocha"
+    case solarizedDark = "solarized_dark"
+    case highContrast = "high_contrast"
+
+    static let storageKey = "TerminalTheme"
+
+    var id: String { rawValue }
+
+    var themeID: ClothoThemeID? {
+        self == .followAppearance ? nil : ClothoThemeID(rawValue: rawValue)
+    }
+
+    var title: String {
+        if let id = themeID { return ClothoTheme.theme(for: id).name }
+        return "Follow Appearance"
+    }
+
+    var previewPalette: ClothoPalette? {
+        themeID.map { ClothoTheme.theme(for: $0).palette }
+    }
+
+    static var saved: ThemeChoice {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(ThemeChoice.init(rawValue:)) ?? .followAppearance
+    }
+
+    static func resolveTheme(for traits: UITraitCollection, choice: ThemeChoice = saved) -> ClothoTheme {
+        ClothoTheme.resolve(id: choice.themeID, systemIsDark: traits.userInterfaceStyle != .light)
+    }
+
+    static func notifyChanged() {
+        NotificationCenter.default.post(name: .terminalThemeChanged, object: nil)
+    }
+}
+
 extension ClothoPalette {
     static func current(_ traits: UITraitCollection) -> ClothoPalette {
-        traits.userInterfaceStyle == .light ? .light : .dark
+        ThemeChoice.resolveTheme(for: traits).palette
     }
 
     /// SwiftTerm's selection colour, put back when leaving light.

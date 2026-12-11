@@ -1,5 +1,6 @@
 import ClothoKit
 import SwiftUI
+import UIKit
 
 /// The iPhone's tabs: the agents (and their panes), the machines (and theirs), and the app's settings.
 enum AppTab: String, Hashable, CaseIterable {
@@ -161,6 +162,7 @@ struct RootView: View {
     @EnvironmentObject private var connections: Connections
     @Environment(\.horizontalSizeClass) private var sizeClass
     @StateObject private var navigator = Navigator()
+    @ObservedObject private var intentRouter = ClothoIntentRouter.shared
     @State private var staging: DeepLinkTarget?
 
     var body: some View {
@@ -218,15 +220,30 @@ struct RootView: View {
                 .keyboardShortcut("p", modifiers: .command)
                 .hidden()
         }
-        // From the widget: clotho://pane/<machine>/<pane> opens or stages that pane; anything else, Home.
+        // From the widget, Siri/Action Button intents, or URL links (`clotho://pane/...`, `resolve/...`, `agents`, `pinned`).
         .onOpenURL { url in
-            let parts = url.pathComponents.filter { $0 != "/" }
-            if url.host == "pane", parts.count == 2, let machine = UUID(uuidString: parts[0]), let pane = PaneID(parts[1]) {
-                let preview = Self.cachedPreview(machine: machine, pane: pane)
-                openPane(machine: machine, pane: pane, preview: preview)
+            if let action = ClothoAppAction.parse(url: url) {
+                handleAppAction(action)
             } else {
                 navigator.path = []
             }
+        }
+        .onReceive(intentRouter.$pending.compactMap { $0 }) { _ in
+            if let action = intentRouter.consume() {
+                handleAppAction(action)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("clotho.pendingWidgetResolve"))) { _ in
+            drainPendingWidgetResolves()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            drainPendingWidgetResolves()
+        }
+        .onAppear {
+            if let action = intentRouter.consume() {
+                handleAppAction(action)
+            }
+            drainPendingWidgetResolves()
         }
         .task {
             log("launch: guide done \(Onboarding.isDone), \(machines.machines.count) saved machines")
@@ -247,6 +264,45 @@ struct RootView: View {
         .environmentObject(machines)
         .environmentObject(connections)
         .onAppear { AgentNotifier.shared.deferPrompt = true }
+    }
+
+    /// Handles Siri / Action Button `AppIntents` and `clotho://` URL actions cleanly.
+    private func handleAppAction(_ action: ClothoAppAction) {
+        switch action {
+        case .checkAgents:
+            if navigator.regular {
+                navigator.selection = nil
+            } else {
+                navigator.tab = .agents
+                navigator.agentsPath = []
+            }
+        case .openPinnedAgent:
+            let rows = connections.agentRows
+            let split = AgentPins.shared.split(rows)
+            if let target = split.pinned.first ?? AgentRow.groups(rows).needsYou.first ?? rows.first {
+                navigator.open(.pane(target.machineID, target.tab, target.pane))
+            } else if let cached = AgentsSummary.load().agents.first {
+                let preview = Self.cachedPreview(machine: cached.machine, pane: cached.pane)
+                openPane(machine: cached.machine, pane: cached.pane, preview: preview)
+            } else {
+                handleAppAction(.checkAgents)
+            }
+        case let .openPane(machine, pane):
+            let preview = Self.cachedPreview(machine: machine, pane: pane)
+            openPane(machine: machine, pane: pane, preview: preview)
+        case let .resolveAgent(machine, pane):
+            let action = AlertAction(machine: machine, pane: pane, request: nil, kind: .resolve)
+            Task { await AlertActionRunner.run(action, machines: machines, connections: connections) }
+        }
+    }
+
+    private func drainPendingWidgetResolves() {
+        let entries = PendingWidgetResolve.takeAll()
+        guard !entries.isEmpty else { return }
+        for entry in entries {
+            let action = AlertAction(machine: entry.machine, pane: entry.pane, request: nil, kind: .resolve)
+            Task { await AlertActionRunner.run(action, machines: machines, connections: connections) }
+        }
     }
 
     /// Opens a pane directly if the live model already has it; otherwise opens `DeepLinkStagingSheet`
@@ -511,6 +567,9 @@ struct SplitRootView: View {
     @State private var replying: AgentRow?
     @State private var history: AgentRow?
     @State private var showingSettings = false
+    @State private var showingTriageDeck = false
+
+    private var needsYouCount: Int { AgentRow.needsYouCount(connections.agentRows) }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
@@ -528,6 +587,13 @@ struct SplitRootView: View {
             .navigationTitle("Clotho")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if needsYouCount >= 2 {
+                        Button { showingTriageDeck = true } label: {
+                            Label("Triage \(needsYouCount)", systemImage: "rectangle.stack.fill")
+                        }
+                        .tint(.orange)
+                        .accessibilityIdentifier("triageDeckButton")
+                    }
                     Button { navigator.quickOpen = true } label: { Label("Quick Open", systemImage: "magnifyingglass") }
                     Button { navigator.guide = .addMachine } label: { Label("Add machine", systemImage: "plus") }
                 }
@@ -556,6 +622,11 @@ struct SplitRootView: View {
             NavigationStack {
                 SettingsView()
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingSettings = false } } }
+            }
+        }
+        .fullScreenCover(isPresented: $showingTriageDeck) {
+            AgentTriageDeckSheet(connections: connections) { row in
+                navigator.open(.pane(row.machineID, row.tab, row.pane))
             }
         }
         .background {

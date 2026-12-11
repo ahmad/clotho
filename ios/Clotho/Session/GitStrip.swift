@@ -11,28 +11,36 @@ struct GitStrip: View {
     var tabCount: Int = 1
     var tabIndex: Int = 0
     var onSwipeTab: ((Int) -> Void)? = nil
+    var onTapChanges: (() -> Void)? = nil
     @Environment(\.openURL) private var openURL
 
     static let height: CGFloat = 24
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
-            Text(git.summary)
-                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                .accessibilityIdentifier("gitSummary")
-            if let changes = ChangeCountText.strip(git.changes) {
-                Text("· \(changes)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .layoutPriority(0.5)
-                    .accessibilityLabel(ChangeCountText.spoken(git.changes) ?? changes)
-                    .accessibilityIdentifier("gitChanges")
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+                Text(git.summary)
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .accessibilityIdentifier("gitSummary")
+                if let changes = ChangeCountText.strip(git.changes) {
+                    Text("· \(changes)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(0.5)
+                        .accessibilityLabel(ChangeCountText.spoken(git.changes) ?? changes)
+                        .accessibilityIdentifier("gitChanges")
+                }
+                Spacer(minLength: 6)
             }
-            Spacer(minLength: 6)
+            .contentShape(Rectangle())
+            .onTapGesture { onTapChanges?() }
+            .accessibilityElement(children: .contain)
+            .accessibilityAction { onTapChanges?() }
+            .accessibilityHint(onTapChanges != nil ? "Opens git changes and diff" : "")
             if tabCount > 1 {
                 TabPageDots(count: tabCount, current: tabIndex)
             }

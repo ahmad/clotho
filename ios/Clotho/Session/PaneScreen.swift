@@ -12,6 +12,7 @@ struct PaneScreen: View {
     @ObservedObject private var store: ModelStore
     @EnvironmentObject private var connections: Connections
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var tabID: TabID
     @State private var paneID: PaneID?
     @State private var browsingFiles: String?
@@ -20,13 +21,29 @@ struct PaneScreen: View {
     @State private var photo: PhotosPickerItem?
     @AppStorage("FontSize") private var fontSize: Double = Double(Theme.fontSize)
     @AppStorage(AppearanceChoice.storageKey) private var appearance = AppearanceChoice.system
+    @AppStorage(ThemeChoice.storageKey) private var terminalTheme = ThemeChoice.followAppearance
     @StateObject private var find: PaneFind
     @State private var finding = false
     @State private var showingHistory: PaneID?
     @State private var replyingRow: AgentRow?
     @State private var dismissedRestore: Set<PaneID> = []
+    /// Dual-mode toggle for agent panes (`Briefing` ↔ `Terminal`); defaults to `.terminal` for plain shells
+    /// and backwards-compatible terminal-first workflows.
+    @State private var displayMode: PaneDisplayMode = .terminal
+    /// Git Changes & Diff sheet (iPhone) and side-by-side drawer (iPad).
+    @State private var showingChangesSheet = false
+    @State private var showingChangesDrawer = false
+    /// Worktree creation and management sheets.
+    @State private var showingNewWorktree = false
+    @State private var showingWorktreesManager = false
     /// Tracks whether the currently shown pane is in Read/Glance Mode.
     @State private var isGlancing: Bool
+
+    enum PaneDisplayMode: String, CaseIterable, Identifiable {
+        case briefing = "Briefing"
+        case terminal = "Terminal"
+        var id: String { rawValue }
+    }
     /// Tracks whether the user has scrolled back in the terminal (shows floating "↓ Bottom").
     @State private var isScrolledBack = false
     /// Panes spawned from this phone right now (New Workspace / New Tab / Split) start interactive immediately.
@@ -97,12 +114,245 @@ struct PaneScreen: View {
             ProgressStrip(reserving: tab.flatMap { store.tabProgress($0) })
                 .accessibilityIdentifier("tabProgress")
             if panes.count > 1 { paneStrip }
-            if finding {
+            if pane?.agent != nil && !store.isSaved { modeToggleBar }
+            if finding && displayMode == .terminal {
                 FindBar(find: find, machine: connection.machine.displayName) { stopFinding() }
             }
             statusBar
+            HStack(spacing: 0) {
+                primaryPaneArea
+                if sizeClass == .regular, showingChangesDrawer, let pane,
+                   pane.git != nil, store.features.contains(.gitChanges) {
+                    Divider()
+                    GitDiffView(
+                        connection: connection,
+                        paneID: pane.id,
+                        embeddedDrawer: true,
+                        onOpenWorktreeSheet: store.features.contains(.worktree) ? { showingNewWorktree = true } : nil,
+                        onOpenWorktreesManager: store.features.contains(.gitV2) ? { showingWorktreesManager = true } : nil
+                    )
+                    .frame(width: 380)
+                    .accessibilityIdentifier("ipadChangesDrawer")
+                }
+            }
+            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode.
+            if displayMode == .terminal, let pane, let agent = pane.agent, agent.needsAttention, !store.isSaved {
+                InPaneAgentBar(
+                    pane: pane,
+                    agent: agent,
+                    connection: connection,
+                    onReply: {
+                        if let row = currentAgentRow { replyingRow = row }
+                    }
+                )
+            }
+            // Git strip (tappable to open Changes & Diff, with page dots + one-handed Tab swipe), or slim Tab pager strip outside git.
+            if let git = pane?.git {
+                GitStrip(git: git, tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
+                         onSwipeTab: workspaceTabs.count > 1 ? { step(tab: $0) } : nil,
+                         onTapChanges: store.features.contains(.gitChanges) ? { openChanges() } : nil)
+            } else if workspaceTabs.count > 1 {
+                TabPagerStrip(tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
+                              onSwipeTab: { step(tab: $0) })
+            }
+            TransferBar(machine: connection.machine.id)
+        }
+        .background(Color(Theme.background))
+        .navigationTitle(titleBinding)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarRole(.editor)
+        .toolbarTitleMenu { tabMenu }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if sizeClass == .regular, pane?.git != nil, store.features.contains(.gitChanges), !store.isSaved {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showingChangesDrawer.toggle() }
+                    } label: {
+                        Label("Changes", systemImage: showingChangesDrawer ? "sidebar.trailing" : "doc.text.magnifyingglass")
+                    }
+                    .accessibilityIdentifier("toggleChangesDrawer")
+                }
+                actionsMenu.disabled(store.isSaved)
+            }
+        }
+        .background { ShortcutButtons(screen: self) }
+        .onAppear {
+            connections.setActivePane(machine: connection.id, pane: currentPane, owner: presenceToken)
+            syncHostIndicators()
+        }
+        .onDisappear {
+            connections.clearActivePane(owner: presenceToken)
+        }
+        .onChange(of: currentPane) { _, newPane in
+            connections.setActivePane(machine: connection.id, pane: newPane, owner: presenceToken)
+            if finding { attachFind() }
+            if store.state.pane(newPane)?.agent == nil { displayMode = .terminal }
+            syncHostIndicators()
+        }
+        .onChange(of: pane?.agent == nil) { _, noAgent in
+            if noAgent { displayMode = .terminal }
+        }
+        .sheet(isPresented: $showingChangesSheet) {
+            if let pane {
+                GitDiffSheet(
+                    connection: connection,
+                    paneID: pane.id,
+                    onOpenWorktreeSheet: store.features.contains(.worktree) && pane.cwd != nil ? {
+                        showingChangesSheet = false
+                        showingNewWorktree = true
+                    } : nil,
+                    onOpenWorktreesManager: store.features.contains(.gitV2) ? {
+                        showingChangesSheet = false
+                        showingWorktreesManager = true
+                    } : nil
+                )
+            }
+        }
+        .sheet(isPresented: $showingNewWorktree) {
+            if let pane, let git = pane.git, let cwd = pane.cwd {
+                NewWorktreeAgentSheet(
+                    connection: connection,
+                    workspaceID: workspace?.id,
+                    workspaceName: workspace?.name,
+                    sourceCwd: cwd,
+                    repoName: git.repo,
+                    currentBranch: git.branch,
+                    onCreated: { newTab, newPane in
+                        interactivePanes.insert(newPane)
+                        tabID = newTab
+                        paneID = newPane
+                        onTabChange?(newTab)
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showingWorktreesManager) {
+            if let pane {
+                WorktreesManagerSheet(
+                    connection: connection,
+                    paneID: pane.id,
+                    onCreateNew: store.features.contains(.worktree) && pane.cwd != nil ? { showingNewWorktree = true } : nil
+                )
+            }
+        }
+        .sheet(item: Binding(get: { showingHistory.map(HistoryTarget.init) }, set: { showingHistory = $0?.pane })) { target in
+            AgentHistoryView(connection: connection, pane: target.pane)
+        }
+        .sheet(item: $replyingRow) { row in
+            QuickReplySheet(row: row, connection: connection)
+        }
+        .onChange(of: tab == nil) { _, gone in
+            guard gone else { return }
+            if let onTabGone { onTabGone() } else { dismiss() }
+        }
+        .onChange(of: appearance) { AppearanceChoice.applyToAllWindows() }
+        .onChange(of: terminalTheme) { ThemeChoice.notifyChanged() }
+        .onChange(of: pane?.restored == nil) { _, cleared in
+            if cleared, let id = currentPane { dismissedRestore.remove(id) }
+        }
+        .onChange(of: fontSize) { _, size in
+            connection.setFont(UIFont.monospacedSystemFont(ofSize: size, weight: .regular))
+        }
+        .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .any(of: [.images, .screenshots]))
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            pastePhoto(item)
+        }
+        .sheet(item: Binding(get: { browsingFiles.map(FilesStart.init) }, set: { browsingFiles = $0?.path })) { start in
+            NavigationStack {
+                FileBrowserView(connection: connection, path: start.path)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { browsingFiles = nil } } }
+            }
+        }
+    }
+
+    private func openChanges() {
+        guard pane?.git != nil, store.features.contains(.gitChanges) else { return }
+        if sizeClass == .regular {
+            withAnimation(.easeInOut(duration: 0.2)) { showingChangesDrawer.toggle() }
+        } else {
+            showingChangesSheet = true
+        }
+    }
+
+    private var modeToggleBar: some View {
+        Picker("View Mode", selection: $displayMode) {
+            ForEach(PaneDisplayMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityIdentifier("paneModeToggle")
+    }
+
+    @ViewBuilder
+    private var primaryPaneArea: some View {
+        if displayMode == .briefing, let pane, pane.agent != nil {
+            PaneBriefingView(
+                connection: connection,
+                paneID: pane.id,
+                onOpenChanges: pane.git != nil && store.features.contains(.gitChanges) ? { openChanges() } : nil,
+                onSwitchToTerminal: { displayMode = .terminal },
+                onPastePhoto: { pickingPhoto = true },
+                onReplySheet: {
+                    if let row = currentAgentRow { replyingRow = row }
+                }
+            )
+        } else {
             ZStack(alignment: .topTrailing) {
-                if let pane {
+                if sizeClass == .regular, panes.count > 1, let tab, let pane {
+                    let hostMap = Dictionary(uniqueKeysWithValues: panes.compactMap { id -> (PaneID, PaneHostView)? in
+                        guard let model = store.state.pane(id) else { return nil }
+                        return (id, connection.terminal(for: model))
+                    })
+                    let activeHost = connection.terminal(for: pane)
+                    SplitPaneContainer(
+                        layout: tab.layout,
+                        focusedPane: pane.id,
+                        hosts: hostMap,
+                        interactivePanes: pendingInteractiveFirstPane ? interactivePanes.union([pane.id]) : interactivePanes,
+                        canResize: store.features.contains(.splitSetRatio) && !store.isSaved,
+                        onFocusPane: { tappedID in
+                            DispatchQueue.main.async {
+                                if paneID != tappedID { select(pane: tappedID) }
+                            }
+                        },
+                        onSetRatio: { splitID, ratio in
+                            connection.run("Resize split") { try await $0.setRatio(splitID, ratio: ratio) }
+                        },
+                        onMode: { [notes] in notes.mode = $0 },
+                        onCopy: { [notes] in notes.copies += 1 },
+                        onSwipeTab: { step(tab: $0) },
+                        onZoom: { fontSize = Double($0) },
+                        onGlanceModeChange: { changedPane, glancing in
+                            DispatchQueue.main.async {
+                                if changedPane == currentPane { isGlancing = glancing }
+                                if !glancing {
+                                    interactivePanes.insert(changedPane)
+                                    pendingInteractiveFirstPane = false
+                                }
+                            }
+                        },
+                        onScrolledBackChange: { changedPane, scrolledBack in
+                            DispatchQueue.main.async {
+                                if changedPane == currentPane { isScrolledBack = scrolledBack }
+                            }
+                        },
+                        onPastePhoto: { pickingPhoto = true }
+                    )
+                    .background(PaneNotesView(notes: notes))
+                    .opacity(store.isSaved ? 0.5 : 1)
+                    .animation(.easeOut(duration: 0.25), value: store.isSaved)
+                    .overlay(alignment: .bottomTrailing) {
+                        floatingTerminalControls(for: activeHost)
+                    }
+                    .accessibilityIdentifier("splitPaneContainer")
+                } else if let pane {
                     let host = connection.terminal(for: pane)
                     TerminalContainer(
                         host: host,
@@ -144,76 +394,6 @@ struct PaneScreen: View {
                 if let pane, let restore = restoreMark(pane), !finding, !dismissedRestore.contains(pane.id) {
                     RestoredNote(restore: restore) { dismissRestore(pane.id) }
                 }
-            }
-            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention.
-            if let pane, let agent = pane.agent, agent.needsAttention, !store.isSaved {
-                InPaneAgentBar(
-                    pane: pane,
-                    agent: agent,
-                    connection: connection,
-                    onReply: {
-                        if let row = currentAgentRow { replyingRow = row }
-                    }
-                )
-            }
-            // Git strip (with diff delta + page dots + one-handed Tab swipe), or slim Tab pager strip outside git.
-            if let git = pane?.git {
-                GitStrip(git: git, tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
-                         onSwipeTab: workspaceTabs.count > 1 ? { step(tab: $0) } : nil)
-            } else if workspaceTabs.count > 1 {
-                TabPagerStrip(tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
-                              onSwipeTab: { step(tab: $0) })
-            }
-            TransferBar(machine: connection.machine.id)
-        }
-        .background(Color(Theme.background))
-        .navigationTitle(titleBinding)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarRole(.editor)
-        .toolbarTitleMenu { tabMenu }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) { actionsMenu.disabled(store.isSaved) }
-        }
-        .background { ShortcutButtons(screen: self) }
-        .onAppear {
-            connections.setActivePane(machine: connection.id, pane: currentPane, owner: presenceToken)
-            syncHostIndicators()
-        }
-        .onDisappear {
-            connections.clearActivePane(owner: presenceToken)
-        }
-        .onChange(of: currentPane) { _, newPane in
-            connections.setActivePane(machine: connection.id, pane: newPane, owner: presenceToken)
-            if finding { attachFind() }
-            syncHostIndicators()
-        }
-        .sheet(item: Binding(get: { showingHistory.map(HistoryTarget.init) }, set: { showingHistory = $0?.pane })) { target in
-            AgentHistoryView(connection: connection, pane: target.pane)
-        }
-        .sheet(item: $replyingRow) { row in
-            QuickReplySheet(row: row, connection: connection)
-        }
-        .onChange(of: tab == nil) { _, gone in
-            guard gone else { return }
-            if let onTabGone { onTabGone() } else { dismiss() }
-        }
-        .onChange(of: appearance) { AppearanceChoice.applyToAllWindows() }
-        .onChange(of: pane?.restored == nil) { _, cleared in
-            if cleared, let id = currentPane { dismissedRestore.remove(id) }
-        }
-        .onChange(of: fontSize) { _, size in
-            connection.setFont(UIFont.monospacedSystemFont(ofSize: size, weight: .regular))
-        }
-        .photosPicker(isPresented: $pickingPhoto, selection: $photo, matching: .any(of: [.images, .screenshots]))
-        .onChange(of: photo) { _, item in
-            guard let item else { return }
-            photo = nil
-            pastePhoto(item)
-        }
-        .sheet(item: Binding(get: { browsingFiles.map(FilesStart.init) }, set: { browsingFiles = $0?.path })) { start in
-            NavigationStack {
-                FileBrowserView(connection: connection, path: start.path)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { browsingFiles = nil } } }
             }
         }
     }
@@ -391,6 +571,18 @@ struct PaneScreen: View {
             Button { newTab() } label: { Label("New Tab", systemImage: "plus.square") }
             Button { split(.right) } label: { Label("Split right", systemImage: "rectangle.split.2x1") }
             Button { split(.down) } label: { Label("Split down", systemImage: "rectangle.split.1x2") }
+            if let pane, pane.git != nil {
+                Divider()
+                if store.features.contains(.gitChanges) {
+                    Button { openChanges() } label: { Label("Changes & Diff…", systemImage: "doc.text.magnifyingglass") }
+                }
+                if pane.cwd != nil, store.features.contains(.worktree) {
+                    Button { showingNewWorktree = true } label: { Label("New Agent in Worktree…", systemImage: "arrow.triangle.branch") }
+                }
+                if store.features.contains(.gitV2) {
+                    Button { showingWorktreesManager = true } label: { Label("Manage Worktrees…", systemImage: "square.stack.3d.up") }
+                }
+            }
             Divider()
             Menu("Text size · \(Int(fontSize)) pt") {
                 Button("Larger") { fontSize = min(fontSize + 1, 28) }
@@ -398,6 +590,10 @@ struct PaneScreen: View {
             }
             Picker("Appearance", selection: $appearance) {
                 ForEach(AppearanceChoice.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            Picker("Terminal Theme", selection: $terminalTheme) {
+                ForEach(ThemeChoice.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
             if let pane, store.features.contains(.alertsV2) {
@@ -451,6 +647,13 @@ struct PaneScreen: View {
     func step(pane delta: Int) {
         guard let current = currentPane, let index = panes.firstIndex(of: current), panes.count > 1 else { return }
         select(pane: panes[(index + delta + panes.count) % panes.count])
+    }
+
+    /// Spatial pane focus navigation (`⌘⌥←→↑↓`) using `ClothoKit.Layout.neighbor`.
+    func focusNeighbor(_ direction: Direction) {
+        guard let tab, let current = currentPane, panes.count > 1,
+              let next = SplitPaneMath.neighbor(of: current, toward: direction, in: tab.layout) else { return }
+        select(pane: next)
     }
 
     func step(tab delta: Int) {
@@ -719,6 +922,10 @@ private struct ShortcutButtons: View {
             Button("Close Pane") { screen.closePane() }.keyboardShortcut("w", modifiers: .command)
             Button("Next Pane") { screen.step(pane: 1) }.keyboardShortcut("]", modifiers: .command)
             Button("Previous Pane") { screen.step(pane: -1) }.keyboardShortcut("[", modifiers: .command)
+            Button("Focus Left Pane") { screen.focusNeighbor(.left) }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            Button("Focus Right Pane") { screen.focusNeighbor(.right) }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            Button("Focus Upper Pane") { screen.focusNeighbor(.up) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            Button("Focus Lower Pane") { screen.focusNeighbor(.down) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
             Button("Next Tab") { screen.step(tab: 1) }.keyboardShortcut("]", modifiers: [.command, .shift])
             Button("Previous Tab") { screen.step(tab: -1) }.keyboardShortcut("[", modifiers: [.command, .shift])
             Button("Find") { screen.startFinding() }.keyboardShortcut("f", modifiers: .command)

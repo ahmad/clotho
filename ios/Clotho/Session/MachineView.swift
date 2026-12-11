@@ -10,6 +10,26 @@ struct MachineView: View {
     @State private var renaming: RenameTarget?
     @State private var confirmingUpdate = false
     @State private var confirmingRestart = false
+    @State private var worktreeTarget: WorkspaceWorktreeTarget?
+
+    struct WorkspaceWorktreeTarget: Identifiable {
+        let id = UUID()
+        let workspaceID: WorkspaceID
+        let workspaceName: String
+        let cwd: String
+        let git: PaneGit
+    }
+
+    private func gitPane(in workspace: Workspace) -> (cwd: String, git: PaneGit)? {
+        for tab in workspace.tabs {
+            for pid in tab.layout.panes {
+                if let p = store.state.pane(pid), let cwd = p.cwd, !cwd.isEmpty, let git = p.git {
+                    return (cwd, git)
+                }
+            }
+        }
+        return nil
+    }
 
     /// Opens a tab somewhere else instead of pushing it (the iPad's detail column).
     private let onOpenTab: ((TabID, Bool) -> Void)?
@@ -112,6 +132,18 @@ struct MachineView: View {
                                     connection.setNotifyPolicy(scope: .workspace, id: workspace.id, snoozeUntil: .some(Date().timeIntervalSince1970 + 60 * 60))
                                 }
                             }
+                        }
+                    }
+                    if store.features.contains(.worktree), store.isConnected, let source = gitPane(in: workspace) {
+                        Button {
+                            worktreeTarget = WorkspaceWorktreeTarget(
+                                workspaceID: workspace.id,
+                                workspaceName: workspace.name,
+                                cwd: source.cwd,
+                                git: source.git
+                            )
+                        } label: {
+                            Label("New Agent in Worktree…", systemImage: "arrow.triangle.branch")
                         }
                     }
                     Button("Rename") { renaming = .workspace(workspace.id, workspace.name) }
@@ -219,6 +251,19 @@ struct MachineView: View {
         }
         .navigationDestination(item: $openTab) { tab in
             PaneScreen(connection: connection, initialTab: tab, startInteractive: openTabInteractive)
+        }
+        .sheet(item: $worktreeTarget) { target in
+            NewWorktreeAgentSheet(
+                connection: connection,
+                workspaceID: target.workspaceID,
+                workspaceName: target.workspaceName,
+                sourceCwd: target.cwd,
+                repoName: target.git.repo,
+                currentBranch: target.git.branch,
+                onCreated: { newTab, _ in
+                    show(newTab, interactive: true)
+                }
+            )
         }
         .onAppear { connection.connect() }
         .alert("Clotho", isPresented: Binding(get: { connection.lastError != nil }, set: { if !$0 { connection.lastError = nil } })) {

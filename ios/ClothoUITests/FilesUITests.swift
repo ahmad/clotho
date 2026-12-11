@@ -37,8 +37,14 @@ final class FilesUITests: XCTestCase {
         }
         XCTAssertTrue(app.buttons["file:sub"].exists)
 
-        // Edit and save.
+        // Files open read-only by default (keyboard stays hidden); tap Edit to modify and save.
         notes.tap()
+        let editButton = app.buttons["editFileButton"]
+        XCTAssertTrue(editButton.waitForExistence(timeout: 10), "read-only FileViewer should show Edit button")
+        XCTAssertTrue(app.descendants(matching: .any)["fileReadOnlyText"].exists)
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "read-only FileViewer must not pop keyboard on open")
+        editButton.tap()
+
         let text = app.textViews["fileText"]
         XCTAssertTrue(text.waitForExistence(timeout: 10))
         XCTAssertTrue((text.value as? String ?? "").contains("hello from the mac"))
@@ -53,6 +59,7 @@ final class FilesUITests: XCTestCase {
         }, evaluatedWith: nil)
         wait(for: [saved], timeout: 10)
         XCTAssertTrue(app.buttons["File actions"].waitForExistence(timeout: 5), "still shows unsaved edits")
+        XCTAssertTrue(editButton.waitForExistence(timeout: 5), "saving should return to read-only mode")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         // New folder from the folder menu.

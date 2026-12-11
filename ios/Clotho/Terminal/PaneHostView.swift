@@ -132,6 +132,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     var onLeave: ((PaneHostView) -> Void)?
     var onSwipeTab: ((Int) -> Void)?
     var onZoom: ((CGFloat) -> Void)?
+    var onTappedLeaf: (() -> Void)?
 
     private var pinchStartSize: CGFloat = Theme.fontSize
     /// Read-only while the machine shows its saved model.
@@ -189,16 +190,28 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         terminal.onFocus = { [weak self] in self?.noteFocus() }
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(themeChanged),
+                                               name: .terminalThemeChanged, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @objc private func becameActive() {
         if window != nil && !glanceMode { noteFocus() }
     }
 
+    @objc private func themeChanged() {
+        applyPalette()
+    }
+
     private func applyPalette() {
-        let palette = TerminalPalette.current(traitCollection)
+        let theme = ThemeChoice.resolveTheme(for: traitCollection)
+        let palette = theme.palette
+        backgroundColor = UIColor(hex: palette.background)
         palette.apply(to: terminal)
-        backend.setTerminalColors(TerminalColors(palette))
+        backend.setTerminalColors(theme.terminalColors)
     }
 
     // MARK: Glance / Interactive Mode
@@ -264,7 +277,9 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     }
 
     @objc private func tappedInGlanceMode(_ tap: UITapGestureRecognizer) {
-        guard tap.state == .ended, glanceMode, !readOnly else { return }
+        guard tap.state == .ended else { return }
+        onTappedLeaf?()
+        guard glanceMode, !readOnly else { return }
         engageInteractive(showKeyboard: true)
     }
 
@@ -510,6 +525,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     // Taps in the padding exit Glance Mode and focus the terminal too.
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
+        onTappedLeaf?()
         if glanceMode {
             engageInteractive(showKeyboard: true)
         } else {

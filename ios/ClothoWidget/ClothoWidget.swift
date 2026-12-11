@@ -22,7 +22,7 @@ struct NeedsYouWidget: Widget {
         }
         .configurationDisplayName("Needs you")
         .description("Agents waiting for you, on every machine.")
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryCircular])
+        .supportedFamilies([.accessoryInline, .accessoryCircular, .accessoryRectangular, .systemSmall, .systemMedium, .systemLarge])
     }
 }
 

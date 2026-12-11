@@ -12,6 +12,7 @@ struct SettingsView: View {
     @EnvironmentObject private var navigator: Navigator
     @ObservedObject private var push = PushRegistrar.shared
     @AppStorage(AppearanceChoice.storageKey) private var appearance = AppearanceChoice.system
+    @AppStorage(ThemeChoice.storageKey) private var terminalTheme = ThemeChoice.followAppearance
     @State private var notifications: UNAuthorizationStatus?
 
     var body: some View {
@@ -26,6 +27,14 @@ struct SettingsView: View {
                     Label("Appearance", systemImage: "circle.lefthalf.filled")
                 }
                 .accessibilityIdentifier("appearancePicker")
+                Picker(selection: $terminalTheme) {
+                    ForEach(ThemeChoice.allCases) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                } label: {
+                    Label("Terminal Theme", systemImage: "paintpalette")
+                }
+                .accessibilityIdentifier("themePicker")
                 KeepPreviewsToggle()
             }
             if !machines.all.isEmpty {
@@ -59,6 +68,7 @@ struct SettingsView: View {
         }
         .navigationTitle("Settings")
         .onChange(of: appearance) { AppearanceChoice.applyToAllWindows() }
+        .onChange(of: terminalTheme) { ThemeChoice.notifyChanged() }
         .task { await readNotifications() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await readNotifications() }
