@@ -65,21 +65,21 @@ final class DragTests: XCTestCase {
     /// A click selects on mouse-down; the bar must keep that tab's view so a drag can start from it.
     func testSelectingKeepsTheTabViews() throws {
         let bar = bar([10, 11, 12], selected: 10)
-        let before = bar.subviews.flatMap { $0.subviews }.compactMap { $0 as? ChromeItem }
+        let before = bar.tabItems
         bar.update(tabs: [10, 11, 12].map { ($0, "tab \($0)", nil, false, nil, nil) }, selected: 11)
-        let after = bar.subviews.flatMap { $0.subviews }.compactMap { $0 as? ChromeItem }
+        let after = bar.tabItems
         XCTAssertEqual(before.map(ObjectIdentifier.init), after.map(ObjectIdentifier.init), "the same views")
         XCTAssertEqual(after.map(\.isSelected), [false, true, false])
         // A title change still rebuilds.
         bar.update(tabs: [10, 11, 12].map { ($0, "renamed \($0)", nil, false, nil, nil) }, selected: 11)
-        let rebuilt = bar.subviews.flatMap { $0.subviews }.compactMap { $0 as? ChromeItem }
+        let rebuilt = bar.tabItems
         XCTAssertEqual(rebuilt.map(\.label.stringValue), ["renamed 10", "renamed 11", "renamed 12"])
     }
 
     /// Without the daemon's `move`, nothing drags.
     func testNothingDragsWithoutTheFeature() throws {
         let bar = bar([10, 11], selected: 10)
-        let item = try XCTUnwrap(bar.subviews.flatMap { $0.subviews }.compactMap { $0 as? ChromeItem }.first)
+        let item = try XCTUnwrap(bar.tabItems.first)
         bar.canDrag = { false }
         XCTAssertNil(item.dragPayload?())
         bar.canDrag = { true }

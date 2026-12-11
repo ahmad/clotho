@@ -222,7 +222,7 @@ extension AppDelegate {
     /// What `clothod hooks install <agent>` is about to do, in words, above its own preview.
     nonisolated static func hooksPreviewLead(_ agent: String) -> String {
         switch agent {
-        case "claude": return "Claude Code: adds these hooks to ~/.claude/settings.json:"
+        case "claude": return "Claude Code: adds these hooks (including PostToolUseFailure for repeated tool-error loop alerts) to ~/.claude/settings.json:"
         case "codex": return "Codex: sets `notify` in ~/.codex/config.toml:"
         case "gemini": return "Gemini CLI: adds these hooks to ~/.gemini/settings.json:"
         case "copilot": return "GitHub Copilot CLI: writes ~/.copilot/hooks/clotho.json, a file of Clotho\u{2019}s own:"
@@ -257,8 +257,9 @@ extension AppDelegate {
             guard window.attachedSheet == nil else { return }
             let alert = NSAlert()
             alert.messageText = updating ? "Update the status hooks for \(name) on \(machine)?" : "Install status hooks for \(name) on \(machine)?"
-            alert.informativeText = "\(name) will report when it starts, waits for you, finishes or fails, instead of Clotho guessing "
-                + "from the terminal. Clotho runs `clothod hooks install \(agent)` on \(machine), which makes the changes below and keeps "
+            alert.informativeText = "\(name) will report when it starts, waits for you, finishes or fails"
+                + (agent == "claude" ? " (including PostToolUseFailure for repeated tool-error loops)" : "")
+                + ", instead of Clotho guessing from the terminal. Clotho runs `clothod hooks install \(agent)` on \(machine), which makes the changes below and keeps "
                 + "a backup of any file it edits. Remove undoes it."
                 + (agent == "copilot" ? "\n\n" + AgentHookRow.copilotNote : "")
             alert.addButton(withTitle: updating ? "Update" : "Install")

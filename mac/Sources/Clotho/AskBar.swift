@@ -28,6 +28,9 @@ final class AskBar: NSView, NSTextFieldDelegate {
     let denyWithReason = NSButton(title: "Reason…", target: nil, action: nil)
     let deny = NSButton(title: "Deny", target: nil, action: nil)
     let allow = NSButton(title: "Allow", target: nil, action: nil)
+    /// Opens an expandable popover showing the full multi-line command / tool input (`Space` / `⌥↓` / click).
+    let inspectButton = NSButton(title: "", target: nil, action: nil)
+    private(set) var detailPopover: NSPopover?
 
     /// Inline Deny-with-Reason controls (shown only when `isDenyingWithReason == true`).
     let reasonField = NSTextField()
@@ -107,6 +110,15 @@ final class AskBar: NSView, NSTextFieldDelegate {
         deny.toolTip = "Deny (⌘.)"
         allow.toolTip = "Allow (⌘↩)"
 
+        inspectButton.isBordered = false
+        inspectButton.image = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: "Inspect full command")?
+            .withSymbolConfiguration(.init(pointSize: s(10), weight: .medium))
+        inspectButton.contentTintColor = Theme.secondaryText
+        inspectButton.toolTip = "Inspect full command (⌥↓)"
+        inspectButton.refusesFirstResponder = true
+        inspectButton.target = self
+        inspectButton.action = #selector(toggleInspectPopover)
+
         reasonField.controlSize = .small
         reasonField.placeholderString = "Reason for denying (Return to send, Esc to cancel)…"
         reasonField.delegate = self
@@ -114,7 +126,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
         reasonSubmit.isHidden = true
         reasonCancel.isHidden = true
 
-        for view in [label, more, denyWithReason, deny, allow, reasonField, reasonSubmit, reasonCancel] as [NSView] {
+        for view in [inspectButton, label, more, denyWithReason, deny, allow, reasonField, reasonSubmit, reasonCancel] as [NSView] {
             addSubview(view)
         }
         applyScale()
@@ -225,9 +237,93 @@ final class AskBar: NSView, NSTextFieldDelegate {
         needsLayout = true
     }
 
-    @objc private func allowTapped() { decide(.allow) }
-    @objc private func denyTapped() { decide(.deny) }
-    @objc private func denyWithReasonTapped() { beginDenyWithReason() }
+    @objc private func allowTapped() { detailPopover?.performClose(nil); decide(.allow) }
+    @objc private func denyTapped() { detailPopover?.performClose(nil); decide(.deny) }
+    @objc private func denyWithReasonTapped() { detailPopover?.performClose(nil); beginDenyWithReason() }
+
+    /// Shows or hides an expandable detail popover displaying the full multi-line command/tool input
+    /// with Copy and `DecisionGuard`-protected Allow / Deny buttons.
+    @objc func toggleInspectPopover() {
+        if let pop = detailPopover, pop.isShown {
+            pop.performClose(nil)
+            detailPopover = nil
+            return
+        }
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 210))
+        let header = NSTextField(labelWithString: "Permission Request · \(request.tool)")
+        header.font = .systemFont(ofSize: 12, weight: .semibold)
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        textView.string = request.summary ?? request.askText
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+
+        let scroll = NSScrollView()
+        scroll.documentView = textView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        let copyBtn = NSButton(title: "Copy", target: nil, action: nil)
+        copyBtn.bezelStyle = .rounded
+        copyBtn.controlSize = .small
+        copyBtn.onClick { [text = request.summary ?? request.askText] in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+
+        let popDeny = NSButton(title: "Deny", target: nil, action: nil)
+        popDeny.bezelStyle = .rounded
+        popDeny.controlSize = .small
+        popDeny.isEnabled = isEnabled
+        popDeny.onClick { [weak self] in
+            self?.detailPopover?.performClose(nil)
+            self?.decide(.deny)
+        }
+
+        let popAllow = NSButton(title: "Allow", target: nil, action: nil)
+        popAllow.bezelStyle = .rounded
+        popAllow.controlSize = .small
+        popAllow.bezelColor = .controlAccentColor
+        popAllow.isEnabled = isEnabled
+        popAllow.onClick { [weak self] in
+            self?.detailPopover?.performClose(nil)
+            self?.decide(.allow)
+        }
+
+        let bar = NSStackView(views: [copyBtn, NSView(), popDeny, popAllow])
+        bar.orientation = .horizontal
+        bar.spacing = 6
+
+        for v in [header, scroll, bar] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+            bar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
+            bar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
+            bar.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
+        ])
+        vc.view = root
+        let pop = NSPopover()
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.contentSize = root.frame.size
+        detailPopover = pop
+        if window != nil {
+            pop.show(relativeTo: label.bounds, of: label, preferredEdge: .minY)
+        }
+    }
 
     @objc private func submitReasonTapped() {
         let reason = reasonField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -370,8 +466,18 @@ final class AskBar: NSView, NSTextFieldDelegate {
             right -= gap
         }
         let labelSize = label.textSize
-        placeInRow(label, x: leading, yOffset: 0, height: rowHeight,
-                   size: NSSize(width: min(labelSize.width.rounded(.up), right - leading), height: labelSize.height))
+        let needsInspect = (right - leading >= s(110)) && ((request.summary?.contains("\n") == true) || labelSize.width > (right - leading))
+        inspectButton.isHidden = !needsInspect
+        let labelLeading: CGFloat
+        if needsInspect {
+            let btnW = s(18)
+            placeInRow(inspectButton, x: leading - s(2), yOffset: 0, height: rowHeight, size: NSSize(width: btnW, height: s(18)))
+            labelLeading = leading + btnW + s(2)
+        } else {
+            labelLeading = leading
+        }
+        placeInRow(label, x: labelLeading, yOffset: 0, height: rowHeight,
+                   size: NSSize(width: min(labelSize.width.rounded(.up), max(0, right - labelLeading)), height: labelSize.height))
 
         var y = rowHeight
         if !choiceButtons.isEmpty {
@@ -405,12 +511,187 @@ final class AskBar: NSView, NSTextFieldDelegate {
         }
     }
 
-    // Clicks on the bar (outside its buttons/field) stay here, not the terminal under the pane.
-    override func mouseDown(with event: NSEvent) {}
+    // Clicking the request label opens the expandable command inspector; other clicks stay on the bar.
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if label.frame.contains(pt) { toggleInspectPopover() }
+    }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }
 
+/// Non-modal inline Quick-Reply Bar docked at the bottom of a pane for freeform `asksUser` questions
+/// and agent replies (retiring the window-blocking modal `NSAlert`).
+final class QuickReplyBar: NSView, NSTextFieldDelegate {
+    static var height: CGFloat { max(30, s(32)) }
+    static var margin: CGFloat { s(8) }
+
+    let field = NSTextField()
+    let sendButton = NSButton(title: "Send", target: nil, action: nil)
+    let cancelButton = NSButton(title: "", target: nil, action: nil)
+    private(set) var choiceButtons: [NSButton] = []
+    private(set) var choices: [String] = []
+
+    var onSend: ((String) -> Void)?
+    var onCancel: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    var preferredHeight: CGFloat {
+        Self.height + (choiceButtons.isEmpty ? 0 : AskBar.extraRowHeight)
+    }
+
+    init(placeholder: String, choices: [String] = []) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        field.controlSize = .small
+        field.font = .systemFont(ofSize: s(12))
+        field.placeholderString = placeholder
+        field.delegate = self
+
+        sendButton.bezelStyle = .rounded
+        sendButton.controlSize = .small
+        sendButton.bezelColor = .controlAccentColor
+        sendButton.target = self
+        sendButton.action = #selector(sendTapped)
+
+        cancelButton.isBordered = false
+        cancelButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")?
+            .withSymbolConfiguration(.init(pointSize: s(10), weight: .semibold))
+        cancelButton.contentTintColor = Theme.dimText
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelTapped)
+
+        for view in [field, sendButton, cancelButton] as [NSView] { addSubview(view) }
+        updateChoices(choices)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func updateChoices(_ newChoices: [String]) {
+        guard newChoices != choices else { return }
+        choices = newChoices
+        choiceButtons.forEach { $0.removeFromSuperview() }
+        choiceButtons.removeAll()
+        for (idx, title) in choices.prefix(6).enumerated() {
+            let btn = NSButton(title: title, target: self, action: #selector(choiceTapped(_:)))
+            btn.tag = idx
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            btn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            addSubview(btn)
+            choiceButtons.append(btn)
+        }
+        needsLayout = true
+    }
+
+    @objc private func choiceTapped(_ sender: NSButton) {
+        guard choices.indices.contains(sender.tag) else { return }
+        onSend?(choices[sender.tag])
+    }
+
+    @objc private func sendTapped() {
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        field.stringValue = ""
+        onSend?(text)
+    }
+
+    @objc private func cancelTapped() { onCancel?() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) {
+            sendTapped()
+            return true
+        }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            cancelTapped()
+            return true
+        }
+        return false
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = Theme.sidebar.cgColor
+        layer?.borderColor = Theme.accent.withAlphaComponent(0.6).cgColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+    }
+
+    override func layout() {
+        super.layout()
+        let pad = s(8), gap = s(6)
+        var y: CGFloat = 0
+        if !choiceButtons.isEmpty {
+            var cx = pad
+            for btn in choiceButtons {
+                let sz = btn.fittingSize
+                let avail = bounds.width - pad - cx
+                if avail < s(30) { btn.isHidden = true; continue }
+                btn.isHidden = false
+                let w = min(sz.width, avail)
+                btn.frame = NSRect(x: cx, y: ((AskBar.extraRowHeight - sz.height) / 2).rounded(), width: w, height: sz.height)
+                cx += w + gap
+            }
+            y += AskBar.extraRowHeight
+        }
+        let cancelSize = NSSize(width: s(20), height: s(20))
+        let sendSize = sendButton.fittingSize
+        let rowH = Self.height
+        let cancelX = bounds.width - pad - cancelSize.width
+        let sendX = cancelX - gap - sendSize.width
+        cancelButton.frame = NSRect(x: cancelX, y: y + ((rowH - cancelSize.height) / 2).rounded(), width: cancelSize.width, height: cancelSize.height)
+        sendButton.frame = NSRect(x: sendX, y: y + ((rowH - sendSize.height) / 2).rounded(), width: sendSize.width, height: sendSize.height)
+        let fieldH = min(rowH - s(6), field.fittingSize.height)
+        field.frame = NSRect(x: pad, y: y + ((rowH - fieldH) / 2).rounded(), width: max(s(40), sendX - gap - pad), height: fieldH)
+    }
+}
+
 extension PaneHostView {
+    func beginQuickReply() {
+        let placeholder = chrome.agent.map { "Reply to \($0.shortKindName) (Return to send, Esc to close)…" }
+            ?? "Send reply (Return to send, Esc to close)…"
+        let choices = chrome.agent?.pendingChoices ?? []
+        if let bar = quickReplyBar {
+            bar.updateChoices(choices)
+            window?.makeFirstResponder(bar.field)
+            return
+        }
+        let bar = QuickReplyBar(placeholder: placeholder, choices: choices)
+        bar.onSend = { [weak self] text in
+            self?.onChoose?(text)
+            self?.endQuickReply(restoreKeyboard: true)
+        }
+        bar.onCancel = { [weak self] in
+            self?.endQuickReply(restoreKeyboard: true)
+        }
+        addSubview(bar)
+        quickReplyBar = bar
+        needsLayout = true
+        window?.makeFirstResponder(bar.field)
+    }
+
+    func endQuickReply(restoreKeyboard: Bool) {
+        guard let bar = quickReplyBar else { return }
+        bar.removeFromSuperview()
+        quickReplyBar = nil
+        needsLayout = true
+        if restoreKeyboard { onReturnKeyboard?() }
+    }
+
+    var quickReplyBarHeight: CGFloat {
+        guard let bar = quickReplyBar else { return 0 }
+        return bar.preferredHeight + QuickReplyBar.margin
+    }
+
+    var quickReplyBarFrame: NSRect {
+        let h = quickReplyBar?.preferredHeight ?? QuickReplyBar.height
+        let bottomOffset = gitStripHeight + askBarHeight
+        return NSRect(x: QuickReplyBar.margin, y: bounds.height - bottomOffset - QuickReplyBar.margin - h,
+                      width: max(0, bounds.width - QuickReplyBar.margin * 2), height: h)
+    }
     /// Shows, updates or removes the bar for `chrome`: the oldest request the daemon can answer.
     func updateAskBar() {
         let asks = chrome.asks
@@ -465,6 +746,10 @@ extension PaneHostView {
             let isPeriod = event.keyCode == 47 || event.charactersIgnoringModifiers == "." || event.charactersIgnoringModifiers == ">"
             guard isPeriod else { return false }
             if !event.isARepeat { bar.beginDenyWithReason(byKey: true) }
+            return true
+        }
+        if mods == [.option], event.keyCode == 125 { // ⌥↓ inspects full command
+            if !event.isARepeat { bar.toggleInspectPopover() }
             return true
         }
         guard mods == .command else { return false }

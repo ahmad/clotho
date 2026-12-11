@@ -72,6 +72,7 @@ extension AppDelegate {
             sidebar.update(agents: agents, groups: sidebarGroups())
         }
         updateDockBadge(agents)
+        menuBarController?.update(entries: agentEntries(monitoredOnly: false))
         // The Overview's cards, while it shows: every machine's agents, monitored or not.
         if isOverviewShown { updateOverview(agents: agentEntries(monitoredOnly: false)) }
         let tabs = (workspace?.tabs ?? []).map {
@@ -217,6 +218,17 @@ extension AppDelegate {
             close(pane: key.pane)
         }
         host.onShowChanges = { [weak self] in self?.showInspector(.changes, takeKeyboard: true) }
+        host.header.onSplitRight = { [weak self] in
+            guard let self, focusedMachine == key.machine, let pane = store.state.pane(key.pane) else { return }
+            self.split(pane, .right)
+        }
+        host.header.onToggleMaximize = { [weak self] in
+            guard let self, focusedMachine == key.machine else { return }
+            self.toggleMaximize(key.pane)
+        }
+        host.header.onResolve = { [weak self] in
+            self?.resolveAgent(machine: key.machine, pane: key.pane)
+        }
         paneHosts[key] = host
         return host
     }
@@ -339,6 +351,74 @@ extension AppDelegate {
         confirmClose("Tab", info: "This closes all of its panes and stops anything running in them.") { [weak self] in
             self?.run { try await $0.closeTab(id) }
         }
+    }
+
+    /// Rich right-click context menu for a tab in `TabBarView`: Rename (inline), New Worktree Tab,
+    /// Duplicate in Folder, Open Beside, Move to Workspace, Close Others, Close.
+    func tabMenu(for tabID: TabID) -> NSMenu {
+        let menu = NSMenu()
+        let key = focusedMachine
+        let currentStore = store
+        let workspace = currentStore.state.workspace(containing: tabID)
+        let tab = workspace?.tabs.first { $0.id == tabID }
+        let activePane = tab.flatMap { currentStore.state.pane($0.activePane) }
+
+        menu.addItem(ClosureMenuItem(title: "Rename Tab") { [weak self] in
+            self?.tabBar.beginRename(tabID)
+        })
+        if currentStore.features.contains(.worktree), let cwd = activePane?.cwd, activePane?.git != nil {
+            menu.addItem(ClosureMenuItem(title: "New Worktree Tab…") { [weak self] in
+                guard let self, let wsID = workspace?.id else { return }
+                self.focusNow(.tab(tabID), on: key, trace: "tab menu worktree")
+                let _ = cwd
+                let _ = wsID
+                self.newWorktreeTab(nil)
+            })
+        }
+        if let wsID = workspace?.id {
+            menu.addItem(ClosureMenuItem(title: "Duplicate in Folder") { [weak self] in
+                guard let self else { return }
+                let cwd = activePane?.cwd
+                Task { @MainActor in
+                    _ = try? await currentStore.backend.createTab(in: wsID, spawn: self.spawnOptions(cwd: cwd))
+                }
+            })
+        }
+        if let focusedPane = currentStore.focusedPane?.id, tabID != currentStore.focusedTab?.id,
+           currentStore.features.contains(.paneMove) {
+            menu.addItem(ClosureMenuItem(title: "Open Beside This Pane") { [weak self] in
+                self?.openBeside(tab: tabID, beside: focusedPane, in: currentStore)
+            })
+        }
+        if let ws = workspace, currentStore.features.contains(.move) {
+            let otherWorkspaces = currentStore.state.workspaces.filter { $0.id != ws.id }
+            if !otherWorkspaces.isEmpty {
+                let moveSub = NSMenu(title: "Move to Workspace")
+                for dest in otherWorkspaces {
+                    moveSub.addItem(ClosureMenuItem(title: dest.name) { [weak self] in
+                        self?.move(.tab(tabID, workspace: dest.id, index: dest.tabs.count, focus: false), on: key)
+                    })
+                }
+                let moveItem = NSMenuItem(title: "Move to Workspace", action: nil, keyEquivalent: "")
+                moveItem.submenu = moveSub
+                menu.addItem(moveItem)
+            }
+        }
+        menu.addItem(.separator())
+        if let ws = workspace, ws.tabs.count > 1 {
+            let others = ws.tabs.filter { $0.id != tabID }.map(\.id)
+            menu.addItem(ClosureMenuItem(title: "Close Other Tabs") { [weak self] in
+                self?.confirmClose("Other Tabs", info: "This closes \(others.count) other tab\(others.count == 1 ? "" : "s") in \(ws.name).") {
+                    Task { @MainActor in
+                        for other in others { try? await currentStore.backend.closeTab(other) }
+                    }
+                }
+            })
+        }
+        menu.addItem(ClosureMenuItem(title: "Close Tab") { [weak self] in
+            self?.closeTab(tabID)
+        })
+        return menu
     }
 }
 

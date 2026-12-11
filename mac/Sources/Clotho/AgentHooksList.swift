@@ -180,8 +180,8 @@ final class AgentHooksSheet: NSWindow {
     let intro: NSTextField
     let doneButton: NSButton
 
-    static let intro = "Status hooks let an agent tell Clotho exactly when it starts, waits for you, finishes or fails. "
-        + "Each agent has its own, in its own settings. Clotho shows every change before making it, and an agent picks its hooks up the next time it starts."
+    static let intro = "Status hooks let an agent tell Clotho exactly when it starts, waits for you, finishes, or hits repeated tool failures (PostToolUseFailure on Claude Code). "
+        + "Each agent has its own, in its own settings. Clotho shows every change before making it and never edits configs without your confirmation."
 
     init(app: AppDelegate, key: MachineKey, machineName: String) {
         list = AgentHooksListView(app: app, key: key)

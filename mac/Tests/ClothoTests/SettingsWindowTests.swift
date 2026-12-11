@@ -54,7 +54,7 @@ final class SettingsWindowTests: XCTestCase {
         let settings = try XCTUnwrap(app.settingsWindow)
         XCTAssertEqual(settings.tabs.tabStyle, .toolbar)
         XCTAssertEqual(settings.window?.toolbarStyle, .preference)
-        XCTAssertEqual(settings.tabs.tabViewItems.map(\.label), ["General", "Machines"])
+        XCTAssertEqual(settings.tabs.tabViewItems.map(\.label), ["General", "Terminal", "Notifications", "Machines"])
         XCTAssertTrue(settings.tabs.tabViewItems.allSatisfy { $0.image != nil }, "each tab has its SF Symbol")
         XCTAssertFalse(settings.window?.styleMask.contains(.resizable) ?? true, "a fixed size per tab")
     }
@@ -67,11 +67,21 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(settings.window?.contentLayoutRect.height ?? 0, general.fittingSize.height, accuracy: 1,
                        "the window is exactly as tall as its contents")
         XCTAssertEqual(settings.general.appearanceControl?.segmentCount, 3, "System, Light, Dark")
-        XCTAssertEqual(general.descendants(of: NSSwitch.self).count, 4, "three notification switches and automatic updates")
-        let titles = general.descendants(of: NSTextField.self).map(\.stringValue)
-        XCTAssertFalse(titles.contains("Sidebar"), "no Sidebar section: the Agents panel and its switch are gone")
-        XCTAssertFalse(titles.contains("Show Agents in the sidebar"))
-        XCTAssertTrue(titles.contains("Notifications") || titles.contains("NOTIFICATIONS"), "\(titles)")
+        XCTAssertNotNil(settings.general.vibrancySwitch)
+        XCTAssertNotNil(settings.general.menuBarSwitch)
+        XCTAssertNotNil(settings.general.hotKeyPopup)
+        let generalTitles = general.descendants(of: NSTextField.self).map(\.stringValue)
+        XCTAssertFalse(generalTitles.contains("Sidebar"), "no legacy Sidebar section")
+        XCTAssertFalse(generalTitles.contains("Show Agents in the sidebar"))
+
+        // Notifications tab holds the 3 alert switches, Smart Policy, and Diagnostics.
+        settings.show(.notifications)
+        let notifications = settings.notifications.view
+        XCTAssertNil(notifications.firstDescendant(of: NSScrollView.self))
+        XCTAssertEqual(notifications.descendants(of: NSSwitch.self).count, 3, "three notification switches")
+        let notifyTitles = notifications.descendants(of: NSTextField.self).map(\.stringValue)
+        XCTAssertTrue(notifyTitles.contains("Why didn't it alert?"))
+        XCTAssertTrue(notifyTitles.contains { $0.contains("Stall alert timeout") })
     }
 
     func testMachinesListsThisMacFirstWithSwitchesAndStatus() throws {

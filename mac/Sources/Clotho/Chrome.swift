@@ -450,6 +450,9 @@ final class TabBarView: NSView {
     var onNewTab: (() -> Void)?
     /// After an inline edit ends, so the terminal can take focus back.
     var onEditingEnded: (() -> Void)?
+    /// Rich right-click context menu for each tab (`Rename`, `New Worktree Tab`, `Duplicate`,
+    /// `Open Beside`, `Move to Workspace`, `Close Others`, `Close`).
+    var tabContextMenu: ((TabID) -> NSMenu)?
 
     // Dragging tabs (Drag.swift): to reorder in the bar, or onto a workspace in the sidebar.
     /// The machine and workspace the bar shows, which a dragged tab carries.
@@ -463,7 +466,11 @@ final class TabBarView: NSView {
     private(set) var order: [TabID] = []
     let dropLine = DropIndicator()
 
+    private let tabsScroll = NSScrollView()
     private let stack = NSStackView()
+    private var tabsScrollWidth: NSLayoutConstraint!
+    private let leadingFade = CAGradientLayer()
+    private let trailingFade = CAGradientLayer()
     private var items: [TabID: (item: ChromeItem, title: String, custom: String?)] = [:]
     /// The latest update, held back while a title is being edited so the field isn't rebuilt away.
     private var pending: (() -> Void)?
@@ -492,7 +499,10 @@ final class TabBarView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        withAppearance { layer?.backgroundColor = Theme.sidebar.cgColor }
+        withAppearance {
+            layer?.backgroundColor = Theme.sidebar.cgColor
+            updateOverflowFades()
+        }
     }
 
     /// Re-applies the app zoom to what's built once, and builds the tabs again: their fonts, insets and
@@ -515,8 +525,27 @@ final class TabBarView: NSView {
         stack.spacing = s(4)
         stack.distribution = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
+
+        tabsScroll.documentView = stack
+        tabsScroll.drawsBackground = false
+        tabsScroll.hasHorizontalScroller = false
+        tabsScroll.hasVerticalScroller = false
+        tabsScroll.borderType = .noBorder
+        tabsScroll.contentView.postsBoundsChangedNotifications = true
+        tabsScroll.translatesAutoresizingMaskIntoConstraints = false
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: tabsScroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateOverflowFades() }
+        }
+
         addSubview(breadcrumbLabel)
-        addSubview(stack)
+        addSubview(tabsScroll)
+
+        for fade in [leadingFade, trailingFade] {
+            fade.startPoint = CGPoint(x: 0, y: 0.5)
+            fade.endPoint = CGPoint(x: 1, y: 0.5)
+            fade.isHidden = true
+            layer?.addSublayer(fade)
+        }
 
         addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Tab")?
             .withSymbolConfiguration(.init(pointSize: s(11), weight: .medium))
@@ -538,19 +567,26 @@ final class TabBarView: NSView {
             busySpinner.centerYAnchor.constraint(equalTo: addButton.centerYAnchor),
         ])
 
+        tabsScrollWidth = tabsScroll.widthAnchor.constraint(equalToConstant: 0)
+        tabsScrollWidth.priority = NSLayoutConstraint.Priority(495)
+
         // Built once, so kept with their sizes at 100% for applyScale. Tabs are 32 pt in the 40 pt bar.
         scaled = [
-            (stack.leadingAnchor.constraint(equalTo: leadingAnchor), 6),
-            (stack.topAnchor.constraint(equalTo: topAnchor), 4),
-            (stack.bottomAnchor.constraint(equalTo: bottomAnchor), -4),
-            (addButton.leadingAnchor.constraint(equalTo: stack.trailingAnchor), 6),
+            (tabsScroll.leadingAnchor.constraint(equalTo: leadingAnchor), 6),
+            (tabsScroll.topAnchor.constraint(equalTo: topAnchor), 4),
+            (tabsScroll.bottomAnchor.constraint(equalTo: bottomAnchor), -4),
+            (addButton.leadingAnchor.constraint(equalTo: tabsScroll.trailingAnchor), 6),
             (addButton.widthAnchor.constraint(equalToConstant: 0), 24),
             (addButton.heightAnchor.constraint(equalToConstant: 0), 24),
             (addButton.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor), -8),
         ]
         applyScale()
         NSLayoutConstraint.activate(scaled.map(\.0) + [
-            addButton.centerYAnchor.constraint(equalTo: stack.centerYAnchor),
+            tabsScrollWidth,
+            stack.topAnchor.constraint(equalTo: tabsScroll.contentView.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: tabsScroll.contentView.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: tabsScroll.contentView.leadingAnchor),
+            addButton.centerYAnchor.constraint(equalTo: tabsScroll.centerYAnchor),
         ])
         addSubview(dropLine)
         registerForDraggedTypes([ChromeDrag.type])
@@ -611,6 +647,7 @@ final class TabBarView: NSView {
             }
             item.onDoubleClick = { [weak self] in self?.beginRename(tab.id) }
             item.onClose = { [weak self] in self?.onClose?(tab.id) }
+            item.contextMenu = { [weak self] in self?.tabContextMenu?(tab.id) }
             item.isSelected = tab.id == selected
             if let mark = tab.mark {
                 // An agent in this tab: its mark, centred in the slot at the tab's leading edge (a ring that
@@ -647,6 +684,11 @@ final class TabBarView: NSView {
             constraint.isActive = true
             widths.append(constraint)
         }
+        fitTabWidths()
+        if let selected, let entry = items[selected] {
+            entry.item.scrollToVisible(entry.item.bounds)
+        }
+        updateOverflowFades()
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
             log("tabs: " + stack.arrangedSubviews.compactMap { ($0 as? ChromeItem)?.label.stringValue }.joined(separator: ", ")
                 + " at \(Int(Self.tabWidth(count: tabs.count, barWidth: bounds.width, busy: busyText != nil))) pt each")
@@ -759,14 +801,38 @@ final class TabBarView: NSView {
     /// Tabs keep their width until the bar's width changes (the window or sidebar resizing).
     override func layout() {
         super.layout()
-        layoutBreadcrumb()
         fitTabWidths()
+        layoutBreadcrumb()
+        updateOverflowFades()
     }
 
     private func fitTabWidths() {
-        let width = Self.tabWidth(count: widths.count, barWidth: bounds.width, busy: busyText != nil)
-        guard let current = widths.first?.constant, current != width else { return }
-        widths.forEach { $0.constant = width }
+        let count = widths.count
+        let width = Self.tabWidth(count: count, barWidth: bounds.width, busy: busyText != nil)
+        if widths.first?.constant != width {
+            widths.forEach { $0.constant = width }
+        }
+        let contentW = count > 0 ? CGFloat(count) * width + s(4) * CGFloat(max(0, count - 1)) : 0
+        let maxScrollW = max(0, bounds.width - s(6) - s(6) - s(24) - s(8) - (busyText != nil ? Self.busyRoom : 0))
+        let desired = bounds.width > 0 ? min(contentW, maxScrollW) : contentW
+        if tabsScrollWidth.constant != desired { tabsScrollWidth.constant = desired }
+    }
+
+    private func updateOverflowFades() {
+        let contentW = stack.bounds.width
+        let visible = tabsScroll.contentView.bounds
+        let overflows = contentW > visible.width + 1
+        let fadeW = s(18)
+        let bg = Theme.sidebar
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        leadingFade.isHidden = !(overflows && visible.minX > 1)
+        trailingFade.isHidden = !(overflows && visible.maxX < contentW - 1)
+        leadingFade.colors = [bg.cgColor, bg.withAlphaComponent(0).cgColor]
+        trailingFade.colors = [bg.withAlphaComponent(0).cgColor, bg.cgColor]
+        leadingFade.frame = CGRect(x: tabsScroll.frame.minX, y: tabsScroll.frame.minY, width: fadeW, height: tabsScroll.frame.height)
+        trailingFade.frame = CGRect(x: tabsScroll.frame.maxX - fadeW, y: tabsScroll.frame.minY, width: fadeW, height: tabsScroll.frame.height)
+        CATransaction.commit()
     }
 
     /// A tab's frame in the bar's coordinates (drops).
@@ -774,8 +840,11 @@ final class TabBarView: NSView {
         items[id].map { convert($0.item.frame, from: $0.item.superview) }
     }
 
-    /// The tabs' frames (tests and the LogSidebar aid).
-    var tabFrames: [NSRect] { stack.arrangedSubviews.map(\.frame) }
+    /// Ordered tab views (tests).
+    var tabItems: [ChromeItem] { order.compactMap { items[$0]?.item } }
+
+    /// The tabs' frames in `TabBarView` coordinates (tests and the LogSidebar aid).
+    var tabFrames: [NSRect] { stack.arrangedSubviews.map { convert($0.frame, from: stack) } }
 
     /// Whether a tab's name is being edited (the window leaves the keyboard alone meanwhile).
     var isEditing: Bool { items.values.contains { $0.item.isEditing } }
@@ -826,7 +895,7 @@ final class PassthroughLabel: NSTextField {
 }
 
 final class SidebarView: NSView {
-    static let width: CGFloat = 190
+    static let width: CGFloat = 224
 
     /// While the Overview covers the window: nothing here is in the accessibility tree, as nothing here
     /// takes a click or the keyboard (the rule is in ChangesDiffView.swift). Not `isHidden`: that is the
@@ -865,6 +934,9 @@ final class SidebarView: NSView {
     var onRename: ((MachineKey, WorkspaceID, String) -> Void)?
     /// After an inline edit ends, so the terminal can take focus back.
     var onEditingEnded: (() -> Void)?
+    /// Rich right-click context menu for each tab (`Rename`, `New Worktree Tab`, `Duplicate`,
+    /// `Open Beside`, `Move to Workspace`, `Close Others`, `Close`).
+    var tabContextMenu: ((TabID) -> NSMenu)?
     private var rows: [String: (row: WorkspaceRow, name: String)] = [:]
     /// A workspace row's + (a new tab in that workspace).
     var onNewTab: ((MachineKey, WorkspaceID) -> Void)?
@@ -923,6 +995,10 @@ final class SidebarView: NSView {
     // ones), then every machine (this Mac, then each saved SSH machine) with its workspaces. The footer
     // is pinned under it.
     private let column = NSStackView()
+    /// Optional subtle sidebar vibrancy backdrop (disabled by default for solid chrome).
+    private let vibrancyView = NSVisualEffectView()
+    /// Whether subtle sidebar vibrancy is currently active (tests).
+    private(set) var vibrancyEnabled = false
     /// The scrolling list (tests).
     private(set) var workspacesScroll: NSScrollView!
     /// Whether the inbox's Working section is open; closed unless opened.
@@ -931,7 +1007,18 @@ final class SidebarView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = Theme.sidebar.cgColor
+        vibrancyView.material = .sidebar
+        vibrancyView.blendingMode = .behindWindow
+        vibrancyView.state = .followsWindowActiveState
+        vibrancyView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(vibrancyView)
+        NSLayoutConstraint.activate([
+            vibrancyView.topAnchor.constraint(equalTo: topAnchor),
+            vibrancyView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            vibrancyView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            vibrancyView.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        setVibrancy(Theme.sidebarVibrancy)
 
         let scroll = Self.scrollingColumn(column)
         footer = SidebarFooter(frame: .zero)
@@ -980,9 +1067,20 @@ final class SidebarView: NSView {
         ])
     }
 
+    /// Toggles subtle `NSVisualEffectView` sidebar vibrancy (falling back to solid `Theme.sidebar` when off).
+    func setVibrancy(_ on: Bool) {
+        vibrancyEnabled = on
+        vibrancyView.isHidden = !on
+        withAppearance {
+            layer?.backgroundColor = on ? NSColor.clear.cgColor : Theme.sidebar.cgColor
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        withAppearance { layer?.backgroundColor = Theme.sidebar.cgColor }
+        withAppearance {
+            layer?.backgroundColor = vibrancyEnabled ? NSColor.clear.cgColor : Theme.sidebar.cgColor
+        }
     }
 
     /// Re-applies the app zoom to the column, which is built once; its rows are rebuilt by update.
@@ -1031,12 +1129,22 @@ final class SidebarView: NSView {
     static var sectionSpacing: CGFloat { s(12) }
 
     var onOpenAgent: ((MachineKey, PaneID) -> Void)?
+    /// Hover Reply/Inspect button on a 2-line Needs You card.
+    var onReplyAgent: ((MachineKey, PaneID) -> Void)?
     /// The checkmark on an inbox row.
     var onResolveAgent: ((MachineKey, PaneID) -> Void)?
     /// The bell.slash next to it.
     var onMuteAgent: ((MachineKey, PaneID) -> Void)?
     var agentRowMenu: ((MachineKey, PaneID, Bool) -> NSMenu)?
     var agentsMenu: (() -> NSMenu)?
+
+    /// Keyed row pools for in-place diffing (avoids full-stack teardown on every agent/tab tick).
+    private var agentRowPool: [Item: AgentRow] = [:]
+    private var workspaceRowPool: [String: WorkspaceRow] = [:]
+    private var rowHeightConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
+    private var lastPoolStyleKey = ""
+    /// Total `AgentRow` + `WorkspaceRow` allocations across updates (verified in keyed-diff tests).
+    private(set) var rowCreationCount = 0
 
     func update(agents: [AgentEntry], groups: [SidebarGroup]) {
         latest = { [weak self] in self?.update(agents: agents, groups: groups) }
@@ -1045,6 +1153,10 @@ final class SidebarView: NSView {
             pending = latest
             return
         }
+        // Keep the Overview button's live Tier-1 badge always up to date.
+        let tier1Count = AlertCoordinator.badgeCount(of: agents.map(\.info))
+        footer.setUrgentCount(tier1Count)
+
         // A click changes only the selection: move it on the rows there are rather than building them
         // all again (a rebuild costs tens of milliseconds, and it delayed the click's highlight).
         let signature = layoutSignature(agents: agents, groups: groups)
@@ -1053,25 +1165,55 @@ final class SidebarView: NSView {
             return
         }
         lastSignature = signature
+
+        // Reset keyed row pools only when scale, appearance, or color theme changed.
+        let styleKey = "\(UIScale.factor)|\(effectiveAppearance.name.rawValue)|\(Theme.activeTheme?.id.rawValue ?? "auto")"
+        if styleKey != lastPoolStyleKey {
+            lastPoolStyleKey = styleKey
+            agentRowPool.removeAll()
+            workspaceRowPool.removeAll()
+            rowHeightConstraints.removeAll()
+        }
+
         rows = [:]
         order = []
         itemRows = [:]
         selectedItem = nil
-        column.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
-        // The inbox: every agent with a mark, in three sections above the machines. A section with nothing
-        // in it isn't there, and with no section at all the column is the workspace list alone.
+        var newOrder: [(view: NSView, height: CGFloat?, spacingAfter: CGFloat?)] = []
+        var usedAgentItems = Set<Item>()
+        var usedWorkspaceKeys = Set<String>()
+
+        func appendItem(_ view: NSView, height: CGFloat? = nil, spacingBefore: CGFloat? = nil, spacingAfter: CGFloat? = nil) {
+            if let spacingBefore, !newOrder.isEmpty {
+                newOrder[newOrder.count - 1].spacingAfter = spacingBefore
+            }
+            newOrder.append((view, height, spacingAfter))
+        }
+
+        // The inbox: Needs you (calm 2-line triage cards), Done (1-line), Working (compact 1-line).
         let inbox = AgentInbox.sections(agents)
         if !inbox.needsYou.isEmpty {
-            addSectionHeader(AgentStatusGroup.needsYou.title, count: inbox.needsYou.count, inbox: true)
-            inbox.needsYou.forEach { addAgent($0, actions: true) }
+            let header = SectionHeader(title: AgentStatusGroup.needsYou.title, count: inbox.needsYou.count)
+            header.contextMenu = { [weak self] in self?.agentsMenu?() }
+            appendItem(header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+            for entry in inbox.needsYou {
+                let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                appendItem(row, height: AgentRow.cardHeight)
+            }
         }
         if !inbox.done.isEmpty {
-            addSectionHeader(AgentStatusGroup.done.title, count: inbox.done.count, inbox: true)
-            inbox.done.forEach { addAgent($0, actions: true) }
+            let header = SectionHeader(title: AgentStatusGroup.done.title, count: inbox.done.count)
+            header.contextMenu = { [weak self] in self?.agentsMenu?() }
+            appendItem(header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+            for entry in inbox.done {
+                let row = reusedAgentRow(entry, twoLineCard: false, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                appendItem(row, height: AgentRow.height)
+            }
         }
         if !inbox.working.isEmpty {
-            // Closed unless opened: working agents don't need the user.
             let expanded = UserDefaults.standard.bool(forKey: Self.workingExpandedKey)
             let section = DisclosureRow(title: AgentStatusGroup.working.title, count: inbox.working.count, expanded: expanded)
             section.toolTip = "Agents that are running"
@@ -1082,54 +1224,104 @@ final class SidebarView: NSView {
                     self?.latest?()
                 }
             }
-            if let last = column.arrangedSubviews.last { column.setCustomSpacing(Self.sectionSpacing, after: last) }
-            add(section, height: AgentRow.height)
-            if expanded { inbox.working.forEach { addAgent($0, actions: false) } }
+            appendItem(section, height: AgentRow.height, spacingBefore: Self.sectionSpacing)
+            if expanded {
+                for entry in inbox.working {
+                    let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
+                    usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                    appendItem(row, height: AgentRow.height)
+                }
+            }
         }
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
             let names = { (list: [AgentEntry]) in list.map { "\($0.pane):\($0.info.state.rawValue)" }.joined(separator: " ") }
             log("inbox: needs you [\(names(inbox.needsYou))] done [\(names(inbox.done))] working [\(names(inbox.working))]")
         }
-        // Under an inbox the machines get a title of their own.
-        if !column.arrangedSubviews.isEmpty { addSectionHeader("Workspaces", count: nil, inbox: false) }
+        if !newOrder.isEmpty {
+            let wsHeader = SectionHeader(title: "Workspaces", count: nil)
+            appendItem(wsHeader, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+        }
+
+        // Urgent agent counts per machine for collapsed `MachineHeader` badges.
+        var urgentByMachine: [MachineKey: Int] = [:]
+        for entry in inbox.needsYou { urgentByMachine[entry.machine, default: 0] += 1 }
 
         for (index, group) in groups.enumerated() {
-            if index > 0, let last = column.arrangedSubviews.last { column.setCustomSpacing(Self.groupSpacing, after: last) }
             let key = group.key
-            // Every machine's group collapses, connected or not, so all names line up after the chevron.
             let isCollapsed = collapsed.contains(key)
+            let urgentFromMarks = group.marks.values
+                .filter { $0.mark == .needsYou || $0.mark == .error }
+                .reduce(0) { $0 + $1.count }
             let header = MachineHeader(title: group.title, status: group.status,
                                        newWorkspaceTooltip: Self.createWorkspaceTooltip(group),
-                                       collapsed: isCollapsed, count: group.isConnected ? group.workspaces.count : 0)
+                                       collapsed: isCollapsed, count: group.isConnected ? group.workspaces.count : 0,
+                                       urgentCount: max(urgentByMachine[key] ?? 0, urgentFromMarks))
             header.onNewWorkspace = { [weak self] in self?.onCreateWorkspace?(key) }
             header.onToggle = { [weak self, weak header] in
                 header?.chevron?.setExpanded(isCollapsed, animated: true) { self?.toggleCollapsed(key) }
             }
             header.contextMenu = { [weak self] in self?.machineMenu?(key) }
-            add(header)
-            column.setCustomSpacing(s(4), after: header)
+            appendItem(header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(4))
             if isCollapsed {
                 if UserDefaults.standard.bool(forKey: "LogSidebar") { log("sidebar: \(group.title) collapsed (\(group.workspaces.count))") }
                 continue
             }
             guard group.isConnected else {
-                add(actionButton("Connect", symbol: "arrow.right", tooltip: "Connect to \(group.title) and show its workspaces",
-                                 inset: MachineHeader.nameInset - 2) { [weak self] in
+                appendItem(actionButton("Connect", symbol: "arrow.right", tooltip: "Connect to \(group.title) and show its workspaces",
+                                        inset: MachineHeader.nameInset - 2) { [weak self] in
                     self?.onConnect?(key)
                 })
                 continue
             }
             if let reason = group.retryPaused {
-                add(actionButton("Reconnect", symbol: "arrow.clockwise", tooltip: "Try \(group.title) again. \(reason)",
-                                 inset: MachineHeader.nameInset - 2) { [weak self] in
+                appendItem(actionButton("Reconnect", symbol: "arrow.clockwise", tooltip: "Try \(group.title) again. \(reason)",
+                                        inset: MachineHeader.nameInset - 2) { [weak self] in
                     self?.onReconnect?(key)
                 })
             }
             for workspace in group.workspaces {
-                addWorkspace(workspace, of: group)
+                let row = reusedWorkspaceRow(workspace, of: group)
+                usedWorkspaceKeys.insert(Self.rowKey(key, workspace.id))
+                appendItem(row, height: Self.rowHeight)
             }
-            // The header's + makes workspaces; a machine with none also says so in its list.
-            if group.workspaces.isEmpty, group.retryPaused == nil { addCreateWorkspace(for: group) }
+            if group.workspaces.isEmpty, group.retryPaused == nil {
+                appendItem(makeCreateWorkspaceRow(for: group), height: Self.quietRowHeight)
+            }
+        }
+
+        // Prune departed rows from the keyed pools.
+        for key in agentRowPool.keys where !usedAgentItems.contains(key) {
+            if let removed = agentRowPool.removeValue(forKey: key) {
+                rowHeightConstraints.removeValue(forKey: ObjectIdentifier(removed))
+            }
+        }
+        for key in workspaceRowPool.keys where !usedWorkspaceKeys.contains(key) {
+            if let removed = workspaceRowPool.removeValue(forKey: key) {
+                rowHeightConstraints.removeValue(forKey: ObjectIdentifier(removed))
+            }
+        }
+
+        // Reconcile `column` arranged subviews in place, preserving reused `NSView` instances.
+        let desiredViews = newOrder.map(\.view)
+        if !desiredViews.elementsEqual(column.arrangedSubviews, by: ===) {
+            for existing in column.arrangedSubviews {
+                column.removeArrangedSubview(existing)
+                existing.removeFromSuperview()
+            }
+            for entry in newOrder {
+                add(entry.view, height: entry.height)
+            }
+        } else {
+            for entry in newOrder {
+                if let h = entry.height, let c = rowHeightConstraints[ObjectIdentifier(entry.view)], c.constant != h {
+                    c.constant = h
+                }
+            }
+        }
+        for entry in newOrder {
+            if let spacing = entry.spacingAfter {
+                column.setCustomSpacing(spacing, after: entry.view)
+            }
         }
         if let cursor, !order.contains(cursor) { self.cursor = selectedItem ?? order.first }
         updateCursor()
@@ -1143,6 +1335,67 @@ final class SidebarView: NSView {
         applyProgress()
         refreshHoverSoon()
         startArrivedRename()
+    }
+
+    private func reusedAgentRow(_ entry: AgentEntry, twoLineCard: Bool, actions: Bool) -> AgentRow {
+        let item = Item.agent(entry.machine, entry.pane)
+        let onReply: (() -> Void)? = (twoLineCard && entry.canReply && entry.info.acceptsReplies)
+            ? { [weak self] in self?.onReplyAgent?(entry.machine, entry.pane) }
+            : (twoLineCard ? { [weak self] in self?.onOpenAgent?(entry.machine, entry.pane) } : nil)
+        let onResolve: (() -> Void)? = actions ? { [weak self] in self?.onResolveAgent?(entry.machine, entry.pane) } : nil
+        let onMute: (() -> Void)? = actions && entry.canMute ? { [weak self] in self?.onMuteAgent?(entry.machine, entry.pane) } : nil
+
+        let row: AgentRow
+        if let cached = agentRowPool[item], cached.isTwoLineCard == twoLineCard,
+           (cached.resolve != nil) == (onResolve != nil),
+           (cached.mute != nil) == (onMute != nil),
+           (cached.replyButton != nil) == (onReply != nil) {
+            row = cached
+            row.configure(entry, onReply: onReply, onResolve: onResolve, onMute: onMute)
+        } else {
+            row = AgentRow(entry, twoLineCard: twoLineCard, onReply: onReply, onResolve: onResolve, onMute: onMute)
+            agentRowPool[item] = row
+            rowCreationCount += 1
+        }
+        row.onClick = { [weak self] in self?.onOpenAgent?(entry.machine, entry.pane) }
+        row.contextMenu = { [weak self] in self?.agentRowMenu?(entry.machine, entry.pane, entry.offersReplies) }
+        order.append(item)
+        itemRows[item] = row
+        return row
+    }
+
+    private func reusedWorkspaceRow(_ workspace: Workspace, of group: SidebarGroup) -> WorkspaceRow {
+        let key = group.key
+        let rowKey = Self.rowKey(key, workspace.id)
+        let row: WorkspaceRow
+        if let cached = workspaceRowPool[rowKey] {
+            row = cached
+        } else {
+            row = WorkspaceRow()
+            workspaceRowPool[rowKey] = row
+            rowCreationCount += 1
+        }
+        row.onNewTab = { [weak self] in self?.onNewTab?(key, workspace.id) }
+        let name = heldNames.title(for: rowKey, model: workspace.name) ?? workspace.name
+        if row.label.stringValue != name { row.label.stringValue = name }
+        row.toolTip = SidebarRow.tabsText(workspace.tabs.count)
+        row.onClick = { [weak self] in self?.onSelect?(key, workspace.id) }
+        row.dragPayload = { [weak self] in
+            guard let self, canDrag(key) else { return nil }
+            return ChromeDrag.Payload(kind: .workspace, machine: key, id: workspace.id, workspace: workspace.id)
+        }
+        row.onDoubleClick = { [weak self] in self?.beginRename(key, workspace.id) }
+        row.onClose = { [weak self] in self?.onClose?(key, workspace.id) }
+        row.contextMenu = { [weak self] in self?.workspaceMenu(key, workspace.id) }
+        row.highlight = WorkspaceHighlights.get(key, workspace.id)?.color
+        rows[rowKey] = (row, name)
+        row.isSelected = workspace.id == group.selected
+        row.set(mark: group.marks[workspace.id], tabs: workspace.tabs.count)
+        let item = Item.workspace(key, workspace.id)
+        order.append(item)
+        itemRows[item] = row
+        if row.isSelected { selectedItem = item }
+        return row
     }
 
     /// The progress of panes that have an agent row, by pane. Applied to the rows there are, never by
@@ -1438,7 +1691,7 @@ final class SidebarView: NSView {
 
     /// A quiet "New Workspace" row, for a machine that has none: dim text in line with the workspace
     /// names, brightening under the pointer.
-    private func addCreateWorkspace(for group: SidebarGroup) {
+    private func makeCreateWorkspaceRow(for group: SidebarGroup) -> ChromeItem {
         let key = group.key
         let row = ChromeItem(closable: false)
         row.label.stringValue = "New Workspace"
@@ -1447,8 +1700,8 @@ final class SidebarView: NSView {
         row.toolTip = Self.createWorkspaceTooltip(group)
         row.onClick = { [weak self] in self?.onCreateWorkspace?(key) }
         row.setAccessibilityLabel("New Workspace")
-        add(row, height: Self.quietRowHeight)
         if UserDefaults.standard.bool(forKey: "LogSidebar") { log("sidebar: \(group.title): New Workspace row") }
+        return row
     }
 
     private func runPending() {
@@ -1521,7 +1774,17 @@ final class SidebarView: NSView {
         column.addArrangedSubview(view)
         // Everything spans the column, so it follows the sidebar's width.
         view.widthAnchor.constraint(equalTo: column.widthAnchor, constant: s(-16)).isActive = true
-        if let height { view.heightAnchor.constraint(equalToConstant: height).isActive = true }
+        if let height {
+            let id = ObjectIdentifier(view)
+            if let existing = rowHeightConstraints[id] {
+                existing.constant = height
+                existing.isActive = true
+            } else {
+                let c = view.heightAnchor.constraint(equalToConstant: height)
+                c.isActive = true
+                rowHeightConstraints[id] = c
+            }
+        }
     }
 
     /// A dim, single-line action, with its icon where row titles start.
@@ -1570,10 +1833,13 @@ final class MachineHeader: NSView {
     /// workspace rows and buttons line up with it.
     static var nameInset: CGFloat { s(30) }
 
+    /// Urgent chip shown on collapsed machine headers when agents on this machine need attention.
+    private(set) var urgentChip: AgentChip?
+
     /// `collapsed` nil: no disclosure chevron. `count` shows after the title while
     /// collapsed, so a closed group still says how many workspaces it holds.
     init(title: String, status: (color: NSColor?, text: String?), newWorkspaceTooltip: String?,
-         collapsed: Bool? = nil, count: Int = 0) {
+         collapsed: Bool? = nil, count: Int = 0, urgentCount: Int = 0) {
         super.init(frame: .zero)
         let shownTitle = title.uppercased() + (collapsed == true && count > 0 ? "  \(count)" : "")
         let label = NSTextField(labelWithString: shownTitle)
@@ -1596,17 +1862,21 @@ final class MachineHeader: NSView {
         newWorkspaceButton = add
         add.toolTip = newWorkspaceTooltip
         add.isHidden = newWorkspaceTooltip == nil
-        // A machine's chevron comes first, in the Working header's column; the name, its rows and their
-        // buttons all start at nameInset after it.
         let chevron = DisclosureChevron(expanded: collapsed == false)
         chevron.isHidden = collapsed == nil
         chevron.setAccessibilityLabel(collapsed == true ? "Show workspaces" : "Hide workspaces")
         if collapsed != nil { self.chevron = chevron }
-        for view in [chevron, label, dot, detail, add] {
+        let chip: AgentChip? = (collapsed == true && urgentCount > 0)
+            ? AgentChip(AgentMarkCount(mark: .needsYou, count: urgentCount))
+            : nil
+        self.urgentChip = chip
+        var subviewsList: [NSView] = [chevron, label, dot, detail, add]
+        if let chip { subviewsList.append(chip) }
+        for view in subviewsList {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        NSLayoutConstraint.activate([
+        var constraints: [NSLayoutConstraint] = [
             chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(10)),
             chevron.centerYAnchor.constraint(equalTo: label.centerYAnchor),
             chevron.widthAnchor.constraint(equalToConstant: DisclosureChevron.size),
@@ -1617,7 +1887,6 @@ final class MachineHeader: NSView {
             dot.centerYAnchor.constraint(equalTo: label.centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: s(6)),
             dot.heightAnchor.constraint(equalToConstant: s(6)),
-            dot.trailingAnchor.constraint(lessThanOrEqualTo: add.leadingAnchor, constant: s(-6)),
             add.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-6)),
             add.centerYAnchor.constraint(equalTo: label.centerYAnchor),
             add.widthAnchor.constraint(equalToConstant: s(18)),
@@ -1626,7 +1895,17 @@ final class MachineHeader: NSView {
             detail.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-10)),
             detail.topAnchor.constraint(equalTo: label.bottomAnchor, constant: s(3)),
             (status.text == nil ? label.bottomAnchor : detail.bottomAnchor).constraint(equalTo: bottomAnchor, constant: s(-2)),
-        ])
+        ]
+        if let chip {
+            constraints.append(contentsOf: [
+                chip.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: s(-4)),
+                chip.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+                dot.trailingAnchor.constraint(lessThanOrEqualTo: chip.leadingAnchor, constant: s(-6)),
+            ])
+        } else {
+            constraints.append(dot.trailingAnchor.constraint(lessThanOrEqualTo: add.leadingAnchor, constant: s(-6)))
+        }
+        NSLayoutConstraint.activate(constraints)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -2025,6 +2304,8 @@ final class SidebarFooter: NSView {
     static var height: CGFloat { s(34) }
     var onMachines: (() -> Void)?
     var onSettings: (() -> Void)?
+    /// Opens/toggles Overview (`⇧⌘0`) directly from sidebar chrome.
+    var onOverview: (() -> Void)?
     /// Light, Dark or Match System, chosen here.
     var onSetAppearance: ((Theme.Mode) -> Void)?
 
@@ -2032,6 +2313,9 @@ final class SidebarFooter: NSView {
     private(set) var settingsButton: QuietButton!
     /// A click switches between Light and Dark; its right-click menu also offers Match System.
     private(set) var appearanceButton: QuietButton!
+    /// Visible Overview (`⇧⌘0`) button with live Tier-1 badge pill at the trailing end of the footer.
+    private(set) var overviewButton: QuietButton!
+    private(set) var overviewBadge = NSTextField(labelWithString: "")
     private let separator = NSView()
     private let row = NSStackView()
     private var heightConstraint: NSLayoutConstraint!
@@ -2047,10 +2331,22 @@ final class SidebarFooter: NSView {
         settingsButton = QuietButton(symbol: "gearshape", label: "Settings", pointSize: s(12)) { [weak self] in self?.onSettings?() }
         settingsButton.toolTip = "Settings (⌘,)"
         appearanceButton = QuietButton(symbol: "moon", label: "Appearance", pointSize: s(12)) { [weak self] in self?.toggleAppearance() }
+        overviewButton = QuietButton(symbol: "square.grid.2x2", label: "Overview", pointSize: s(12)) { [weak self] in self?.onOverview?() }
+        overviewButton.toolTip = "Overview (⇧⌘0)"
+
+        overviewBadge.font = NSFont.monospacedDigitSystemFont(ofSize: s(9.5), weight: .bold)
+        overviewBadge.textColor = .black
+        overviewBadge.alignment = .center
+        overviewBadge.wantsLayer = true
+        overviewBadge.layer?.backgroundColor = Theme.caution.cgColor
+        overviewBadge.layer?.cornerRadius = s(6.5)
+        overviewBadge.layer?.masksToBounds = true
+        overviewBadge.isHidden = true
+
         row.orientation = .horizontal
         row.alignment = .centerY
         for button in [machinesButton!, settingsButton!, appearanceButton!] { row.addArrangedSubview(button) }
-        for view in [separator, row] {
+        for view in [separator, row, overviewButton!, overviewBadge] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -2063,8 +2359,27 @@ final class SidebarFooter: NSView {
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
             separator.heightAnchor.constraint(equalToConstant: 1),
             row.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 0.5),
+            overviewButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-10)),
+            overviewButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 0.5),
+            overviewBadge.trailingAnchor.constraint(equalTo: overviewButton.leadingAnchor, constant: s(-2)),
+            overviewBadge.centerYAnchor.constraint(equalTo: overviewButton.centerYAnchor),
+            overviewBadge.heightAnchor.constraint(equalToConstant: s(13)),
+            overviewBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: s(16)),
         ])
         applyScale()
+    }
+
+    func setUrgentCount(_ count: Int) {
+        overviewBadge.isHidden = count <= 0
+        if count > 0 {
+            overviewBadge.stringValue = " \(count) "
+            overviewButton.toolTip = "Overview (⇧⌘0) — \(count) need\(count == 1 ? "s" : "") you"
+            overviewButton.setAccessibilityLabel("Overview, \(count) needs you")
+        } else {
+            overviewBadge.stringValue = ""
+            overviewButton.toolTip = "Overview (⇧⌘0)"
+            overviewButton.setAccessibilityLabel("Overview")
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -2112,12 +2427,12 @@ final class SidebarFooter: NSView {
         heightConstraint.constant = Self.height
         leading.constant = s(12)
         row.spacing = s(10)
-        for (button, symbol) in [(machinesButton!, "server.rack"), (settingsButton!, "gearshape")] {
+        for (button, symbol) in [(machinesButton!, "server.rack"), (settingsButton!, "gearshape"), (overviewButton!, "square.grid.2x2")] {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: button.accessibilityLabel())?
                 .withSymbolConfiguration(.init(pointSize: s(12), weight: .medium))
         }
         NSLayoutConstraint.deactivate(buttonSizes)
-        buttonSizes = [machinesButton!, settingsButton!, appearanceButton!].flatMap {
+        buttonSizes = [machinesButton!, settingsButton!, appearanceButton!, overviewButton!].flatMap {
             [$0.widthAnchor.constraint(equalToConstant: s(24)), $0.heightAnchor.constraint(equalToConstant: s(24))]
         }
         NSLayoutConstraint.activate(buttonSizes)

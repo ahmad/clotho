@@ -199,11 +199,26 @@ final class PaneHeader: NSView {
     /// Compact clickable GitHub PR badge (`#42`): opens only verified `https://github.com/...` URLs.
     let prButton = NSButton()
     let folder = NSTextField(labelWithString: "")
-    /// Opens the inspector on Changes when `gitPill` is clicked.
+    /// Opens the inspector on Changes when `gitPill` or hover Changes button is clicked.
     var onShowChanges: (() -> Void)?
+    /// Quick split action from header hover controls.
+    var onSplitRight: (() -> Void)?
+    /// Quick maximize/restore toggle from header hover controls.
+    var onToggleMaximize: (() -> Void)?
+    /// Quick Resolve action when the pane's agent needs attention / is done.
+    var onResolve: (() -> Void)?
     /// Opens the PR URL in the browser (tests override this).
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private(set) var prURL: URL?
+    /// Subtle hover-only quick action buttons (`Changes`, `Split`, `Maximize`, `Resolve`).
+    /// Frame-positioned plain `NSView` (matching all other `PaneHeader` subviews; zero AutoLayout conflicts at width 0).
+    let hoverActions = NSView()
+    private let hoverChangesBtn = NSButton()
+    private let hoverSplitBtn = NSButton()
+    private let hoverMaxBtn = NSButton()
+    private let hoverResolveBtn = NSButton()
+    private var headerTracking: NSTrackingArea?
+    private(set) var isHeaderHovered = false
     /// Room kept free at the trailing end for the pane's ×, hovered or not, so nothing moves on hover.
     var trailingReserve: CGFloat = 0 {
         didSet { if trailingReserve != oldValue { needsLayout = true } }
@@ -247,7 +262,31 @@ final class PaneHeader: NSView {
         prButton.isHidden = true
         prButton.setAccessibilityRole(.button)
 
-        for view in [chip, program, elapsed, gitPill, prButton, folder, progressBar] as [NSView] { addSubview(view) }
+        hoverActions.alphaValue = 0
+        hoverActions.isHidden = true
+        hoverActions.wantsLayer = true
+        hoverActions.layer?.cornerRadius = 4
+
+        let configureHoverBtn = { (btn: NSButton, symbol: String, tip: String, action: Selector) in
+            btn.isBordered = false
+            btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)?
+                .withSymbolConfiguration(.init(pointSize: s(10), weight: .medium))
+            btn.contentTintColor = Theme.secondaryText
+            btn.toolTip = tip
+            btn.refusesFirstResponder = true
+            btn.target = self
+            btn.action = action
+            btn.setAccessibilityLabel(tip)
+        }
+        configureHoverBtn(hoverChangesBtn, "doc.text.magnifyingglass", "Show Changes", #selector(gitPillClicked))
+        configureHoverBtn(hoverSplitBtn, "rectangle.split.2x1", "Split Right", #selector(hoverSplitClicked))
+        configureHoverBtn(hoverMaxBtn, "arrow.up.left.and.arrow.down.right", "Maximize Pane", #selector(hoverMaxClicked))
+        configureHoverBtn(hoverResolveBtn, "checkmark.circle", "Resolve Agent", #selector(hoverResolveClicked))
+        for btn in [hoverResolveBtn, hoverChangesBtn, hoverSplitBtn, hoverMaxBtn] {
+            hoverActions.addSubview(btn)
+        }
+
+        for view in [chip, program, elapsed, gitPill, prButton, folder, hoverActions, progressBar] as [NSView] { addSubview(view) }
         applyScale()
         show(chrome)
     }
@@ -255,6 +294,39 @@ final class PaneHeader: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func gitPillClicked() { onShowChanges?() }
+    @objc private func hoverSplitClicked() { onSplitRight?() }
+    @objc private func hoverMaxClicked() { onToggleMaximize?() }
+    @objc private func hoverResolveClicked() { onResolve?() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let headerTracking { removeTrackingArea(headerTracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        headerTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHeaderHover(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHeaderHover(false)
+    }
+
+    func setHeaderHover(_ hovered: Bool) {
+        guard isHeaderHovered != hovered else { return }
+        isHeaderHovered = hovered
+        let hasAny = onShowChanges != nil || onSplitRight != nil || onToggleMaximize != nil || onResolve != nil
+        hoverChangesBtn.isHidden = chrome.git == nil || onShowChanges == nil
+        hoverSplitBtn.isHidden = onSplitRight == nil
+        hoverMaxBtn.isHidden = onToggleMaximize == nil
+        hoverResolveBtn.isHidden = !(chrome.agent?.needsAttention == true && onResolve != nil)
+        hoverActions.isHidden = !(hovered && hasAny)
+        hoverActions.alphaValue = hovered && hasAny ? 1 : 0
+        withAppearance { hoverActions.layer?.backgroundColor = Theme.sidebar.withAlphaComponent(0.92).cgColor }
+        needsLayout = true
+    }
 
     @objc private func prButtonClicked() {
         guard let prURL else { return }
@@ -421,6 +493,7 @@ final class PaneHeader: NSView {
                 let width = min(folderWidth, room)
                 place(folder, x: limit - width, width: width, height: folderSize.height)
             }
+            positionHoverActions(limit: limit)
             return
         }
 
@@ -486,6 +559,30 @@ final class PaneHeader: NSView {
             right -= chosenGitW
             place(gitPill, x: right, width: chosenGitW, height: pillHeight)
         }
+        positionHoverActions(limit: limit)
+    }
+
+    private func positionHoverActions(limit: CGFloat) {
+        guard !hoverActions.isHidden else { return }
+        let visible = [hoverResolveBtn, hoverChangesBtn, hoverSplitBtn, hoverMaxBtn].filter { !$0.isHidden }
+        guard !visible.isEmpty else {
+            hoverActions.isHidden = true
+            return
+        }
+        let btnSize = s(18)
+        let gap: CGFloat = 2
+        let pad: CGFloat = 3
+        let w = pad * 2 + CGFloat(visible.count) * btnSize + CGFloat(max(0, visible.count - 1)) * gap
+        let h = min(bounds.height - 2, max(s(18), btnSize))
+        let frame = NSRect(x: max(s(8), limit - w), y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
+        if hoverActions.frame != frame { hoverActions.frame = frame }
+        var x = pad
+        let y = ((h - btnSize) / 2).rounded()
+        for btn in visible {
+            let bf = NSRect(x: x, y: y, width: btnSize, height: btnSize)
+            if btn.frame != bf { btn.frame = bf }
+            x += btnSize + gap
+        }
     }
 
     override func resetCursorRects() {
@@ -502,8 +599,14 @@ extension PaneHostView {
 
     /// The header, the outline and the ask bar follow `chrome`.
     func updateChrome() {
+        let wasDone = previousAgentMark == .done
+        let newMark = chrome.agent?.mark
+        previousAgentMark = newMark
         header.show(chrome)
         updateAskBar()
+        if newMark == .done, !wasDone, chrome.agent?.needsAttention == true {
+            triggerReviewPulse()
+        }
         updateOutline()
         needsLayout = true
     }
@@ -511,20 +614,53 @@ extension PaneHostView {
     /// The header's time, from the app's 30 s clock.
     func refreshElapsed() { header.refreshElapsed() }
 
-    /// Whether the amber outline shows: the pane's agent needs the user.
-    var showsNeedsYouOutline: Bool { chrome.agent?.mark == .needsYou }
+    /// Whether the semantic border shows: `action` (amber), `error` (red), or active `review` green pulse.
+    var showsNeedsYouOutline: Bool { chrome.agent?.mark == .needsYou || chrome.agent?.mark == .error }
 
-    /// The amber line around a pane whose agent needs the user. The accent focus ring is the layer's own
-    /// border; when both show, the amber line sits 1 pt inside it.
+    func triggerReviewPulse() {
+        reviewPulseActive = true
+        updateOutline()
+        reviewPulseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reviewPulseActive = false
+                self?.updateOutline()
+            }
+        }
+        reviewPulseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    /// Semantic pane outline: `outline` is strictly amber (`needsYou`) or red (`error`);
+    /// a brief 1.2s green `donePulseLayer` fires on completion without hijacking `outline`.
     func updateOutline() {
         let ring = isFocusedPane && showsFocusRing
+        let frame = ring ? bounds.insetBy(dx: 1, dy: 1) : bounds
+        let radius: CGFloat = ring ? 3 : 4
+        let borderColor: NSColor?
+        if chrome.agent?.mark == .error {
+            borderColor = Theme.danger
+        } else if chrome.agent?.mark == .needsYou {
+            borderColor = Theme.caution
+        } else {
+            borderColor = nil
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        outline.isHidden = !showsNeedsYouOutline
-        outline.frame = ring ? bounds.insetBy(dx: 1, dy: 1) : bounds
-        outline.cornerRadius = ring ? 3 : 4
+        outline.isHidden = borderColor == nil
+        outline.frame = frame
+        outline.cornerRadius = radius
         outline.borderWidth = 1.5
-        withAppearance { outline.borderColor = Theme.caution.cgColor }
+        if let borderColor {
+            withAppearance { outline.borderColor = borderColor.cgColor }
+        }
+        donePulseLayer.isHidden = !(reviewPulseActive && borderColor == nil)
+        donePulseLayer.frame = frame
+        donePulseLayer.cornerRadius = radius
+        donePulseLayer.borderWidth = 1.5
+        if !donePulseLayer.isHidden {
+            withAppearance { donePulseLayer.borderColor = Theme.success.cgColor }
+        }
         CATransaction.commit()
     }
 }

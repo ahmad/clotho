@@ -113,6 +113,7 @@ extension AppDelegate {
             Shortcut(menu: "View", title: "Changes", key: "1", modifiers: [.command, .option], action: #selector(showInspectorChanges(_:))),
             Shortcut(menu: "View", title: "Files", key: "2", modifiers: [.command, .option], action: #selector(showInspectorFiles(_:))),
             Shortcut(menu: "View", title: "Activity", key: "3", modifiers: [.command, .option], action: #selector(showInspectorActivity(_:))),
+            Shortcut(menu: "View", title: "Turn Review", key: "b", modifiers: [.command, .shift], action: #selector(toggleTurnReviewDrawer(_:))),
             Shortcut(menu: "View", title: "Zen Mode", key: "z", modifiers: [.command, .shift], action: #selector(toggleZenMode(_:))),
             Shortcut(menu: "View", title: "Move Focus to Sidebar", key: "s", modifiers: [.command, .option], action: #selector(focusSidebar(_:))),
 
@@ -410,6 +411,10 @@ extension AppDelegate {
             closeChangesDiff()
             return
         }
+        if isTurnReviewDrawerShown, shortcutsOverlay == nil, fileBrowser == nil {
+            closeTurnReviewDrawer()
+            return
+        }
         if let shortcutsOverlay {
             shortcutsOverlay.dismiss()
             return
@@ -525,20 +530,27 @@ extension AppDelegate {
 
 // A Warp-style card listing every shortcut in two columns, drawn over the terminal on a dimmed backdrop.
 final class ShortcutsOverlay: NSView {
-    static let columns = [["Workspace", "Tab", "Pane", "Permission Bar", "Overview"], ["Clotho", "File", "Edit", "View", "Window", "Help"]]
+    static let columns = [["Workspace", "Tab", "Pane", "Permission Bar", "Overview"], ["Clotho", "File", "Edit", "View", "Window", "Diff View", "Help"]]
     static var columnWidth: CGFloat { s(300) }
-    /// Contextual shortcuts that live outside the main menu bar (`AskBar` and `Overview`).
+    /// Contextual shortcuts that live outside the main menu bar (`AskBar`, `Overview`, and `Diff`).
     static let extraSections: [String: [(title: String, keys: String)]] = [
         "Permission Bar": [
             ("Allow Request", "⌘↩"),
             ("Deny Request", "⌘."),
             ("Deny with Reason…", "⇧⌘."),
+            ("Inspect Full Command", "⌥↓"),
         ],
         "Overview": [
             ("Toggle Overview", Shortcut.overviewKeys),
+            ("Quick Look Card", "Space"),
             ("Resolve Selected", "R"),
             ("Mute / Unmute Selected", "M"),
             ("Close Overview", "Esc"),
+        ],
+        "Diff View": [
+            ("Next / Prev Hunk", "]c / [c"),
+            ("Find in Diff", "⌘F / /"),
+            ("Close Diff", "Esc"),
         ],
     ]
     var onDismiss: (() -> Void)?

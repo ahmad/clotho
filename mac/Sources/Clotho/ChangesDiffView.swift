@@ -12,25 +12,36 @@ import ClothoKit
 // In a wide centre it lists the changed files at its side (the same list as the inspector's, sharing
 // its selection); in a narrow one the inspector's list drives it, and ↑ and ↓ step through the files.
 
-final class ChangesDiffView: NSView {
+final class ChangesDiffView: NSView, NSSearchFieldDelegate {
     let model: ChangesModel
     let backButton = NSButton()
     let letter = NSTextField(labelWithString: "")
     let path = NSTextField(labelWithString: "")
     let counts = NSTextField(labelWithString: "")
+    let findButton = NSButton()
     let openButton = NSButton()
     let copyButton = NSButton()
     let list = ChangesListView()
     let leftTitle = NSTextField(labelWithString: "")
     let rightTitle = NSTextField(labelWithString: "")
     let diffArea = DiffAreaView(mode: .sideBySide)
+    /// Inline find-in-diff bar (toggled via `⌘F` or `/`).
+    let findBar = NSView()
+    let findField = NSSearchField()
+    let findCountLabel = NSTextField(labelWithString: "")
+    private var diffTop: NSLayoutConstraint!
+    private var findBarHeight: NSLayoutConstraint!
     private let listDivider = NSBox()
     private var diffLeading: NSLayoutConstraint!
     private var compactButtons: Bool?
+    /// Chord state for `]c` (next hunk) and `[c` (previous hunk).
+    private var pendingChord: (char: Character, time: Date)?
     /// Back, Esc or ⌘W.
     var onClose: (() -> Void)?
     /// Open in Editor: the file's machine and full path.
     var onOpenInEditor: ((MachineKey, String) -> Void)?
+    /// Inline Diff-to-Agent comment: `(path, startLine, endLine, anchorView)`.
+    var onCommentToAgent: ((String, Int?, Int?, NSView) -> Void)?
     /// Whether Open in Editor shows this file in Finder instead: its default app would run it (OpenSafety.swift).
     var revealsInsteadOfOpening: ((MachineKey, String) -> Bool)?
     /// The last answer, for the file it was about: the same path on another machine is another file.
@@ -80,7 +91,7 @@ final class ChangesDiffView: NSView {
 
         // Quiet text buttons in the accent, as the strip's pull request is: a bezel greys out whenever the
         // window isn't key, and reads as off.
-        for (button, action) in [(openButton, #selector(openInEditor)), (copyButton, #selector(copyPath))] {
+        for (button, action) in [(findButton, #selector(toggleFindBar)), (openButton, #selector(openInEditor)), (copyButton, #selector(copyPath))] {
             button.bezelStyle = .inline
             button.isBordered = false
             button.contentTintColor = Theme.accent
@@ -88,12 +99,17 @@ final class ChangesDiffView: NSView {
             button.action = action
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
+        findButton.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Find in Diff")?
+            .withSymbolConfiguration(.init(pointSize: s(11), weight: .medium))
+        findButton.imagePosition = .imageOnly
+        findButton.toolTip = "Find in Diff (⌘F or /)"
+        findButton.setAccessibilityLabel("Find in Diff")
         openButton.toolTip = Self.openTip
         openButton.setAccessibilityLabel("Open in Editor")
         copyButton.toolTip = "Copy the file's full path"
         copyButton.setAccessibilityLabel("Copy Path")
 
-        let header = NSStackView(views: [backButton, Self.rule(vertical: true), letter, path, counts, NSView(), openButton, copyButton])
+        let header = NSStackView(views: [backButton, Self.rule(vertical: true), letter, path, counts, NSView(), findButton, openButton, copyButton])
         header.orientation = .horizontal
         header.spacing = s(8)
         header.edgeInsets = NSEdgeInsets(top: 0, left: s(10), bottom: 0, right: s(10))
@@ -122,11 +138,49 @@ final class ChangesDiffView: NSView {
         }
         let titlesRule = Self.rule(vertical: false)
 
-        for view in [header, headerRule, list, listDivider, leftTitle, rightTitle, titlesRule, diffArea] as [NSView] {
+        // Inline Find-in-Diff bar (hidden until ⌘F or /).
+        findBar.isHidden = true
+        findBar.wantsLayer = true
+        findBar.clipsToBounds = true
+        findField.placeholderString = "Find in diff… (]c / [c for hunks)"
+        findField.font = .systemFont(ofSize: s(11.5))
+        findField.controlSize = .small
+        findField.delegate = self
+        findField.sendsSearchStringImmediately = true
+        findField.sendsWholeSearchString = false
+        findCountLabel.font = .monospacedDigitSystemFont(ofSize: s(10.5), weight: .regular)
+        findCountLabel.textColor = Theme.dimText
+        findCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let prevBtn = QuietButton(symbol: "chevron.up", label: "Previous match", pointSize: s(10)) { [weak self] in self?.stepDiffFind(by: -1) }
+        let nextBtn = QuietButton(symbol: "chevron.down", label: "Next match", pointSize: s(10)) { [weak self] in self?.stepDiffFind(by: 1) }
+        let closeFindBtn = QuietButton(symbol: "xmark", label: "Close find", pointSize: s(10)) { [weak self] in self?.hideFindBar() }
+        let findStack = NSStackView(views: [findField, findCountLabel, prevBtn, nextBtn, closeFindBtn])
+        findStack.orientation = .horizontal
+        findStack.spacing = s(6)
+        findStack.edgeInsets = NSEdgeInsets(top: s(3), left: s(10), bottom: s(3), right: s(10))
+        findStack.translatesAutoresizingMaskIntoConstraints = false
+        findBar.addSubview(findStack)
+        NSLayoutConstraint.activate([
+            findStack.centerYAnchor.constraint(equalTo: findBar.centerYAnchor),
+            findStack.leadingAnchor.constraint(equalTo: findBar.leadingAnchor),
+            findStack.trailingAnchor.constraint(equalTo: findBar.trailingAnchor),
+            prevBtn.widthAnchor.constraint(equalToConstant: s(20)),
+            nextBtn.widthAnchor.constraint(equalToConstant: s(20)),
+            closeFindBtn.widthAnchor.constraint(equalToConstant: s(20)),
+        ])
+
+        diffArea.table.onCommentHunk = { [weak self] startLine, endLine, anchor in
+            guard let self, let filePath = model.selectedFile?.path else { return }
+            onCommentToAgent?(filePath, startLine, endLine, anchor)
+        }
+
+        for view in [header, headerRule, list, listDivider, leftTitle, rightTitle, titlesRule, findBar, diffArea] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
         diffLeading = diffArea.leadingAnchor.constraint(equalTo: leadingAnchor)
+        findBarHeight = findBar.heightAnchor.constraint(equalToConstant: 0)
+        diffTop = diffArea.topAnchor.constraint(equalTo: findBar.bottomAnchor)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -146,8 +200,12 @@ final class ChangesDiffView: NSView {
             diffLeading,
             diffArea.trailingAnchor.constraint(equalTo: trailingAnchor),
             diffArea.bottomAnchor.constraint(equalTo: bottomAnchor),
-            diffArea.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: Self.titlesHeight),
-            titlesRule.bottomAnchor.constraint(equalTo: diffArea.topAnchor),
+            findBar.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: Self.titlesHeight),
+            findBar.leadingAnchor.constraint(equalTo: diffArea.leadingAnchor),
+            findBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            findBarHeight,
+            diffTop,
+            titlesRule.bottomAnchor.constraint(equalTo: findBar.topAnchor),
             titlesRule.leadingAnchor.constraint(equalTo: diffArea.leadingAnchor),
             titlesRule.trailingAnchor.constraint(equalTo: trailingAnchor),
             leftTitle.leadingAnchor.constraint(equalTo: diffArea.leadingAnchor, constant: s(10)),
@@ -179,7 +237,10 @@ final class ChangesDiffView: NSView {
     }
 
     private func applyColors() {
-        withAppearance { layer?.backgroundColor = Theme.background.cgColor }
+        withAppearance {
+            layer?.backgroundColor = Theme.background.cgColor
+            findBar.layer?.backgroundColor = Theme.sidebar.cgColor
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -270,20 +331,129 @@ final class ChangesDiffView: NSView {
         super.layout()
     }
 
-    // MARK: Keys
+    // MARK: Keys, Hunk Navigation (`]c` / `[c`) & Find in Diff (`⌘F`)
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard !isHidden, hasKeyboard else { return super.performKeyEquivalent(with: event) }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if mods == .command, key == "f" {
+            showFindBar()
+            return true
+        }
+        if !findBar.isHidden, key == "g" {
+            if mods == .command {
+                stepDiffFind(by: 1)
+                return true
+            }
+            if mods == [.command, .shift] {
+                stepDiffFind(by: -1)
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.isDisjoint(with: [.command, .control, .option]),
+           let chars = event.characters, chars.count == 1, let ch = chars.first {
+            // Chord `]c` (next hunk) and `[c` (previous hunk).
+            if ch == "]" || ch == "[" {
+                pendingChord = (ch, Date())
+                return
+            }
+            if ch == "c", let chord = pendingChord, Date().timeIntervalSince(chord.time) < 0.8 {
+                pendingChord = nil
+                if chord.char == "]" {
+                    diffArea.table.jumpToNextHunk()
+                } else {
+                    diffArea.table.jumpToPreviousHunk()
+                }
+                return
+            }
+            pendingChord = nil
+            if ch == "/" {
+                showFindBar()
+                return
+            }
+        } else {
+            pendingChord = nil
+        }
+
         switch event.keyCode {
-        case 53: onClose?()
+        case 53:
+            if !findBar.isHidden { hideFindBar() } else { onClose?() }
         case 125: model.step(by: 1)
         case 126: model.step(by: -1)
         default: super.keyDown(with: event)
         }
     }
 
-    override func cancelOperation(_ sender: Any?) { onClose?() }
+    override func cancelOperation(_ sender: Any?) {
+        if !findBar.isHidden { hideFindBar() } else { onClose?() }
+    }
+
+    @objc func toggleFindBar() {
+        if findBar.isHidden { showFindBar() } else { hideFindBar() }
+    }
+
+    func showFindBar() {
+        findBar.isHidden = false
+        findBarHeight.constant = s(28)
+        updateFindCount()
+        window?.makeFirstResponder(findField)
+        findField.currentEditor()?.selectAll(nil)
+    }
+
+    func hideFindBar() {
+        guard !findBar.isHidden else { return }
+        findBar.isHidden = true
+        findBarHeight.constant = 0
+        findField.stringValue = ""
+        diffArea.table.setSearchQuery("")
+        findCountLabel.stringValue = ""
+        window?.makeFirstResponder(self)
+    }
+
+    func stepDiffFind(by delta: Int) {
+        diffArea.table.stepSearch(by: delta)
+        updateFindCount()
+    }
+
+    private func updateFindCount() {
+        let total = diffArea.table.searchMatchRows.count
+        if diffArea.table.searchQuery.isEmpty {
+            findCountLabel.stringValue = ""
+        } else if total == 0 {
+            findCountLabel.stringValue = "0/0"
+        } else {
+            findCountLabel.stringValue = "\(diffArea.table.currentMatchIndex + 1)/\(total)"
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSControl === findField else { return }
+        diffArea.table.setSearchQuery(findField.stringValue)
+        updateFindCount()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === findField else { return false }
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            let reverse = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            stepDiffFind(by: reverse ? -1 : 1)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            hideFindBar()
+            return true
+        default:
+            return false
+        }
+    }
 
     // Clicks stay here, not the panes underneath.
     override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
@@ -477,6 +647,10 @@ extension AppDelegate {
             openFile(Location(machine: machine, path: path), size: nil, revealIfItRuns: true)
         }
         diff.revealsInsteadOfOpening = { [weak self] key, path in self?.openInEditorReveals(machine: key, path: path) ?? false }
+        diff.onCommentToAgent = { [weak self] path, startLine, endLine, anchor in
+            self?.showDiffCommentPopover(path: path, startLine: startLine, endLine: endLine, relativeTo: anchor)
+        }
+        wireChangesListMenu(diff.list)
         container.addSubview(diff)
         changesDiff = diff
         window.keyboardRedirect = { [weak self] in self?.keyboardRedirect(for: $0) }
@@ -526,5 +700,143 @@ extension AppDelegate {
         if opened.machine != focusedMachine || opened.focus != store.state.focus || opened.target != changesModel.target?.pane {
             closeChangesDiff()
         }
+    }
+
+    // MARK: Diff-to-Agent Comment Popover & File List Context Menu
+
+    func wireChangesListMenu(_ list: ChangesListView) {
+        list.onOpenInEditor = { [weak self] file, _ in
+            guard let self, let machineKey = changesModel.target?.machine,
+                  let machine = connections[machineKey]?.machine,
+                  case let .loaded(changes) = changesModel.list,
+                  let full = ChangesModel.absolutePath(root: changes.root, file: file) else { return NSSound.beep() }
+            openFile(Location(machine: machine, path: full), size: nil, revealIfItRuns: true)
+        }
+        list.onRevealFile = { [weak self] file, _ in
+            guard let self, let machineKey = changesModel.target?.machine,
+                  let machine = connections[machineKey]?.machine,
+                  case let .loaded(changes) = changesModel.list,
+                  let full = ChangesModel.absolutePath(root: changes.root, file: file) else { return NSSound.beep() }
+            if machine.isLocal {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: full)])
+            } else if let copy = remoteEditsStore?.edit(machine: machineKey, path: full)?.localURL {
+                NSWorkspace.shared.activateFileViewerSelecting([copy])
+            } else {
+                openFile(Location(machine: machine, path: full), size: nil, revealIfItRuns: true)
+            }
+        }
+        list.onCopyPath = { [weak self] file, _ in
+            guard let self, case let .loaded(changes) = changesModel.list,
+                  let full = ChangesModel.absolutePath(root: changes.root, file: file) else { return NSSound.beep() }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(full, forType: .string)
+        }
+        list.onCommentFile = { [weak self] file, _, anchor in
+            self?.showDiffCommentPopover(path: file.path, startLine: nil, endLine: nil, relativeTo: anchor)
+        }
+    }
+
+    /// Shows an inline non-modal popover to compose a Diff-to-Agent review comment formatted as
+    /// `@path:L42-L50: <note>` and sends it straight to the focused pane's agent via `pane.keys`.
+    func showDiffCommentPopover(path: String, startLine: Int?, endLine: Int?, relativeTo anchor: NSView) {
+        guard anchor.window != nil else { return }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        let controller = DiffCommentPopoverController(path: path, startLine: startLine, endLine: endLine) { [weak self, weak popover] formatted in
+            popover?.performClose(nil)
+            self?.sendDiffComment(formatted)
+        }
+        popover.contentViewController = controller
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        controller.focusInput()
+    }
+
+    /// Sends a formatted Diff-to-Agent comment (`@path:L10-L20: <note>`) to the Changes target pane.
+    func sendDiffComment(_ formatted: String) {
+        let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let machine = changesModel.target?.machine ?? focusedMachine
+        guard let pane = changesModel.target?.pane ?? focusedPaneID else { return NSSound.beep() }
+        if connections[machine]?.store.hello?.features.contains(.paneKeys) == true {
+            reply(machine: machine, pane: pane, text: trimmed, keys: ["enter"])
+        } else if let backend = connections[machine]?.store.backend {
+            backend.sendInput(pane, Data((trimmed + "\r").utf8))
+        }
+    }
+}
+
+/// Non-modal inline popover content for composing a Diff-to-Agent review comment.
+@MainActor
+final class DiffCommentPopoverController: NSViewController, NSTextFieldDelegate {
+    let path: String
+    let startLine: Int?
+    let endLine: Int?
+    let onSubmit: (String) -> Void
+    let referenceLabel = NSTextField(labelWithString: "")
+    let inputField = NSTextField()
+
+    init(path: String, startLine: Int?, endLine: Int?, onSubmit: @escaping (String) -> Void) {
+        self.path = path
+        self.startLine = startLine
+        self.endLine = endLine
+        self.onSubmit = onSubmit
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: s(340), height: s(96)))
+        let ref = DiffCommentFormatter.format(path: path, startLine: startLine, endLine: endLine, note: "")
+        referenceLabel.stringValue = ref
+        referenceLabel.font = .monospacedSystemFont(ofSize: s(11), weight: .medium)
+        referenceLabel.textColor = Theme.accent
+        referenceLabel.lineBreakMode = .byTruncatingMiddle
+
+        inputField.placeholderString = "Write review comment for agent…"
+        inputField.font = .systemFont(ofSize: s(12))
+        inputField.delegate = self
+
+        let sendBtn = ClosureButton(title: "Send to Agent") { [weak self] in self?.submit() }
+        sendBtn.bezelStyle = .rounded
+        sendBtn.controlSize = .small
+        sendBtn.keyEquivalent = "\r"
+
+        let row = NSStackView(views: [NSView(), sendBtn])
+        row.orientation = .horizontal
+
+        let stack = NSStackView(views: [referenceLabel, inputField, row])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = s(8)
+        stack.edgeInsets = NSEdgeInsets(top: s(10), left: s(12), bottom: s(10), right: s(12))
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            inputField.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -s(24)),
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -s(24)),
+        ])
+        view = root
+    }
+
+    func focusInput() {
+        view.window?.makeFirstResponder(inputField)
+    }
+
+    func submit() {
+        let formatted = DiffCommentFormatter.format(path: path, startLine: startLine, endLine: endLine, note: inputField.stringValue)
+        onSubmit(formatted)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) {
+            submit()
+            return true
+        }
+        return false
     }
 }

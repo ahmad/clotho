@@ -13,7 +13,7 @@ import ClothoKit
 // their own: one that doesn't answer holds up no other.
 
 extension AppDelegate {
-    var isOverviewShown: Bool { overview?.isHidden == false }
+    var isOverviewShown: Bool { overview?.isHidden == false && !overviewClosing }
 
     /// Builds the Overview, hidden, in the window's content. The caller pins it and puts the window
     /// buttons back above it.
@@ -26,6 +26,25 @@ extension AppDelegate {
         view.onOpenBeside = { [weak self] key in self?.overviewOpenBeside(key) }
         view.onResolve = { [weak self] key in self?.resolveAgent(machine: key.machine, pane: key.pane) }
         view.onMute = { [weak self] key, muted in self?.muteAgent(machine: key.machine, pane: key.pane, muted: muted) }
+        view.onResolveAllDone = { [weak self] keys in
+            guard let self else { return }
+            for key in keys { resolveAgent(machine: key.machine, pane: key.pane) }
+        }
+        view.onQuickLookChange = { [weak self] key in
+            guard let self else { return }
+            refreshOverviewQuickLook(for: key)
+            syncOverviewPeeks()
+        }
+        view.quickLookDrawer.onOpenPane = { [weak self] key in self?.overviewOpen(key) }
+        view.quickLookDrawer.onDecide = { [weak self] key, requestID, decision, message in
+            self?.decide(machine: key.machine, pane: key.pane, request: requestID, decision, message: message)
+        }
+        view.quickLookDrawer.onReply = { [weak self] key, text in
+            self?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
+        }
+        view.quickLookDrawer.onOpenChangedFile = { [weak self] key, file in
+            self?.overviewOpenChangedFile(key: key, file: file)
+        }
         view.onFilterChange = { [weak self] in self?.syncOverviewPeeks() }
         view.onTick = { [weak self] in
             guard let self, isOverviewShown else { return }
@@ -57,10 +76,20 @@ extension AppDelegate {
     /// stays where it is, and the centre diff, if up, stays up underneath.
     func showOverview() {
         guard let overview else { return }
+        overviewClosing = false
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && NSClassFromString("XCTestCase") == nil
         if !isOverviewShown {
+            overview.alphaValue = animate ? 0 : 1
             overview.isHidden = false
             overview.didShow()
             updateCoveredAccessibility()
+            if animate {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    overview.animator().alphaValue = 1
+                }
+            }
         }
         updateOverview(agents: agentEntries(monitoredOnly: false))
         window.contentView?.layoutSubtreeIfNeeded()
@@ -76,11 +105,33 @@ extension AppDelegate {
         guard isOverviewShown else { return }
         // Something above it (the command bar, a sheet's field) may hold the keyboard: it keeps it.
         let hadKeyboard = overview.hasKeyboard || window.firstResponder == nil || window.firstResponder === window
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && NSClassFromString("XCTestCase") == nil
         endOverviewPeeks()
-        overview.isHidden = true
+        overviewQuickLookFiles.removeAll()
         overview.didHide()
-        updateCoveredAccessibility()
-        if restoreKeyboard, hadKeyboard { returnKeyboardToPanes() }
+        if animate {
+            overviewClosing = true
+            updateCoveredAccessibility()
+            if restoreKeyboard, hadKeyboard { returnKeyboardToPanes() }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                overview.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.overviewClosing else { return }
+                    self.overviewClosing = false
+                    self.overview.isHidden = true
+                    self.overview.alphaValue = 1
+                }
+            })
+        } else {
+            overviewClosing = false
+            overview.isHidden = true
+            overview.alphaValue = 1
+            updateCoveredAccessibility()
+            if restoreKeyboard, hadKeyboard { returnKeyboardToPanes() }
+        }
     }
 
     /// The cards, from every connected machine's agents (`agentEntries(monitoredOnly: false)`: the
@@ -96,7 +147,46 @@ extension AppDelegate {
         }
         overview.update(lanes: OverviewModel.lanes(agents, source: source))
         overview.setProgress(agentProgress(agents))
+        if let qlKey = overview.quickLookKey {
+            refreshOverviewQuickLook(for: qlKey)
+        }
         syncOverviewPeeks()
+    }
+
+    /// Populates the Spacebar Quick Look drawer for `key` (and fetches its changed files when `.gitChanges` is available).
+    func refreshOverviewQuickLook(for key: PaneKey?) {
+        guard let key, let card = overview.shownCards.first(where: { $0.key == key }) else { return }
+        let store = connections[key.machine]?.store
+        let pane = store?.state.pane(key.pane)
+        let detail = OverviewQuickLookDetail(
+            card: card,
+            agent: pane?.agent,
+            canDecide: store?.features.contains(.agentDecide) == true,
+            canReply: store?.features.contains(.paneKeys) == true,
+            peekLines: overviewPeekLines[key] ?? [],
+            changedFiles: overviewQuickLookFiles[key] ?? []
+        )
+        overview.quickLookDrawer.update(detail)
+
+        if store?.features.contains(.gitChanges) == true, pane?.git != nil, let backend = store?.backend {
+            Task { @MainActor [weak self] in
+                guard let self, let result = try? await backend.gitChanges(key.pane, limit: nil) else { return }
+                let files = result.uncommitted.files + (result.branchChanges?.files ?? [])
+                var seen = Set<String>()
+                let unique = files.filter { seen.insert($0.path).inserted }
+                overviewQuickLookFiles[key] = unique
+                if isOverviewShown, overview.quickLookKey == key {
+                    refreshOverviewQuickLook(for: key)
+                }
+            }
+        }
+    }
+
+    func overviewOpenChangedFile(key: PaneKey, file: GitChangedFile) {
+        overviewOpen(key)
+        showInspector(.changes, takeKeyboard: false)
+        changesModel.select(file, group: .uncommitted)
+        openChangesDiff()
     }
 
     // MARK: Opening
@@ -180,20 +270,22 @@ extension AppDelegate {
             return
         }
         let wanted = OverviewModel.peekWanted(cards: overview.shownCards)
+        let quickLookMachine = overview.quickLookKey?.machine
         for (machine, panes) in wanted {
             guard let store = connections[machine]?.store else { continue }
             let instance = store.hello?.instance
+            let requestedLines = (machine == quickLookMachine) ? PeekLines.detailRequested : PeekLines.requested
             if let sent = overviewPeeks[machine] {
-                guard sent.panes != panes || sent.instance != instance else { continue }
+                guard sent.panes != panes || sent.instance != instance || sent.lines != requestedLines else { continue }
                 // Another instance: what the old one sent is of other panes' screens.
                 if sent.instance != instance { dropOverviewPeekLines(machine: machine, keeping: []) }
             }
-            overviewPeeks[machine] = (panes, instance)
+            overviewPeeks[machine] = (panes, instance, requestedLines)
             dropOverviewPeekLines(machine: machine, keeping: Set(panes))
             let backend = store.backend
             sendOverviewPeek(machine) {
                 // The lines come as `peek` events (`overviewPeek`), never from this reply.
-                do { _ = try await backend.peekSubscribe(panes: panes, lines: PeekLines.requested) } catch {
+                do { _ = try await backend.peekSubscribe(panes: panes, lines: requestedLines) } catch {
                     log("overview: peek.subscribe on \(machine) failed: \(error.localizedDescription)")
                 }
             }
@@ -253,5 +345,8 @@ extension AppDelegate {
         guard overviewPeekLines[key] != lines else { return }
         overviewPeekLines[key] = lines
         overview.setPeek(key, lines: PeekLines.pick(lines))
+        if overview.quickLookKey == key {
+            refreshOverviewQuickLook(for: key)
+        }
     }
 }

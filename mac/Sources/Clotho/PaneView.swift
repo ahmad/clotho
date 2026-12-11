@@ -305,8 +305,16 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     let header = PaneHeader()
     /// The permission request at the bottom, while the pane's agent waits on one (AskBar.swift).
     var askBar: AskBar?
-    /// The amber line around a pane whose agent needs the user: above the content, inside the focus ring.
+    /// Non-modal inline Quick-Reply Bar docked at pane bottom for freeform agent replies (AskBar.swift).
+    var quickReplyBar: QuickReplyBar?
+    /// Tracks previous mark to fire a brief green pulse when transitioning into `.done` (`review`).
+    var previousAgentMark: AgentMark?
+    var reviewPulseActive = false
+    var reviewPulseWork: DispatchWorkItem?
+    /// Semantic outline layer: amber (`action`/`needsYou`) or red (`error`).
     let outline = CALayer()
+    /// Brief 1.2s subtle green border pulse when a turn finishes (`review`/`done`).
+    let donePulseLayer = CALayer()
     /// What the header, the outline and the ask bar show, from the model on every sync.
     var chrome = PaneChrome() {
         didSet {
@@ -372,10 +380,11 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         terminal.paneID = pane.id
         terminal.terminalDelegate = self
         terminal.font = font
-        terminal.lineSpacing = 1.2
+        terminal.lineSpacing = TerminalPreferences.lineSpacing
         defaultSelection = terminal.selectedTextBackgroundColor
-        applyTheme()
-        terminal.optionAsMetaKey = true
+        applyTheme(force: true)
+        terminal.optionAsMetaKey = TerminalPreferences.optionAsMeta
+        applyCursorStyle()
         terminal.enableFileDrops()
         terminal.withoutReplies { terminal.resize(cols: pane.cols, rows: pane.rows) }
         addSubview(terminal)
@@ -388,6 +397,9 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         outline.zPosition = 100
         outline.isHidden = true
         layer?.addSublayer(outline)
+        donePulseLayer.zPosition = 99
+        donePulseLayer.isHidden = true
+        layer?.addSublayer(donePulseLayer)
         scaleObserver = NotificationCenter.default.addObserver(forName: UIScale.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.scaleChanged() }
         }
@@ -562,7 +574,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         // Every pane has the header, so a new pane's first size (`size` given) counts it too. This pane
         // also keeps room for its ask bar while one shows, and in a repo for the git strip, whether or
         // not it's focused.
-        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + gitStripHeight : 0)
+        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + quickReplyBarHeight + gitStripHeight : 0)
         return Size(cols: max(2, Int(width / cell.width)), rows: max(1, Int(height / cell.height)))
     }
 
@@ -618,6 +630,10 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
             askBar.frame = askBarFrame
             askBar.needsLayout = true
         }
+        if let quickReplyBar, quickReplyBar.frame != quickReplyBarFrame {
+            quickReplyBar.frame = quickReplyBarFrame
+            quickReplyBar.needsLayout = true
+        }
         updateOutline()
         gitStrip?.frame = NSRect(x: 0, y: bounds.height - GitStrip.height, width: bounds.width, height: GitStrip.height)
         searchLayoutChanged()
@@ -635,24 +651,45 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         Task { [backend] in try? await backend.setViewport(id, viewport) }
     }
 
+    /// Unfocused split chrome opacity (subtle split contrast without hurting terminal readability).
+    static let unfocusedChromeAlpha: CGFloat = 0.84
+
     private func updateBorder() {
         withAppearance {
             layer?.borderColor = (isFocusedPane && showsFocusRing ? Theme.accent.withAlphaComponent(0.7) : NSColor.clear).cgColor
         }
+        header.alphaValue = showsFocusRing && !isFocusedPane ? Self.unfocusedChromeAlpha : 1.0
         updateOutline()
     }
 
     /// SwiftTerm's own selection colour, kept for the dark palette.
     private var defaultSelection: NSColor?
-    /// The palette the terminal was last given, so an unchanged appearance doesn't redraw it.
-    private var appliedDark: Bool?
+    /// The palette key the terminal was last given (`themeID|dark`), so unchanged paints are skipped.
+    private var appliedThemeKey: String?
 
-    /// Gives the terminal the palette for this view's appearance: its colours are fixed values, not
-    /// dynamic ones, so they're set again whenever the appearance changes.
-    func applyTheme() {
+    /// Applies terminal preferences (line spacing, Option-as-Meta, cursor style) live to this pane.
+    func applyTerminalPreferences() {
+        if terminal.lineSpacing != TerminalPreferences.lineSpacing {
+            terminal.lineSpacing = TerminalPreferences.lineSpacing
+            needsLayout = true
+        }
+        terminal.optionAsMetaKey = TerminalPreferences.optionAsMeta
+        applyCursorStyle()
+        terminal.needsDisplay = true
+    }
+
+    private func applyCursorStyle() {
+        let seq = TerminalPreferences.cursorStyle.decscusr
+        terminal.withoutReplies { terminal.feed(text: seq) }
+    }
+
+    /// Gives the terminal the palette for this view's appearance & active `ClothoTheme`: its colours are
+    /// fixed values, not dynamic ones, so they're set again whenever the appearance or theme changes.
+    func applyTheme(force: Bool = false) {
         let appearance = effectiveAppearance
-        guard appliedDark != appearance.isDark else { return }
-        appliedDark = appearance.isDark
+        let key = "\(Theme.activeTheme?.id.rawValue ?? "auto")|\(appearance.isDark)"
+        guard force || appliedThemeKey != key else { return }
+        appliedThemeKey = key
         let palette = Theme.palette(for: appearance)
         terminal.nativeBackgroundColor = NSColor(hex: palette.background)
         terminal.nativeForegroundColor = NSColor(hex: palette.foreground)

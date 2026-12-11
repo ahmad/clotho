@@ -402,6 +402,10 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     var onResolve: ((PaneKey) -> Void)?
     /// Mute (true) or unmute.
     var onMute: ((PaneKey, Bool) -> Void)?
+    /// Bulk resolve all visible resolvable Done cards.
+    var onResolveAllDone: (([PaneKey]) -> Void)?
+    /// Quick Look opened on a card (or closed when nil).
+    var onQuickLookChange: ((PaneKey?) -> Void)?
     /// The filter left other cards: the peeks follow.
     var onFilterChange: (() -> Void)?
     /// Every 30 s while shown: the ages move on.
@@ -419,6 +423,19 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     private let titleRule = NSView()
     let scrollView = NSScrollView()
     let document = OverviewFlippedView()
+    /// Clickable lane & machine filter pills + bulk "Resolve all Done" button at the top of the grid.
+    let filterBar = OverviewFlippedView()
+    let resolveAllDoneButton = NSButton()
+    private(set) var lanePillButtons: [NSButton] = []
+    private(set) var machinePillButtons: [NSButton] = []
+    /// Active lane pill filter (`nil` = All).
+    private(set) var laneFilter: AgentStatusGroup? = nil
+    /// Active machine pill filter (`nil` = All machines).
+    private(set) var machineFilter: MachineKey? = nil
+    /// Spacebar Quick Look detail drawer anchored to the right edge of the Overview.
+    let quickLookDrawer = OverviewQuickLookDrawer(frame: NSRect(x: 0, y: 0, width: OverviewQuickLookDrawer.drawerWidth, height: 480))
+    /// The pane currently inspected in Spacebar Quick Look (nil when closed).
+    private(set) var quickLookKey: PaneKey?
     let emptyTitle = NSTextField(labelWithString: "")
     let emptyLine = NSTextField(labelWithString: "")
 
@@ -481,7 +498,21 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.documentView = document
+        document.addSubview(filterBar)
         addSubview(scrollView)
+
+        resolveAllDoneButton.bezelStyle = .inline
+        resolveAllDoneButton.isBordered = false
+        resolveAllDoneButton.target = self
+        resolveAllDoneButton.action = #selector(resolveAllDoneClicked)
+        resolveAllDoneButton.toolTip = "Resolve all Done agents shown here"
+        resolveAllDoneButton.setAccessibilityLabel("Resolve all Done")
+        resolveAllDoneButton.isHidden = true
+        filterBar.addSubview(resolveAllDoneButton)
+
+        quickLookDrawer.isHidden = true
+        quickLookDrawer.onClose = { [weak self] in self?.closeQuickLook() }
+        addSubview(quickLookDrawer)
 
         for label in [emptyTitle, emptyLine] {
             label.alignment = .center
@@ -511,6 +542,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     static var titleHeight: CGFloat { TabBarView.height }
     /// Above the first lane and under the last.
     static var topInset: CGFloat { s(8).rounded() }
+    static var filterBarHeight: CGFloat { s(30).rounded() }
     static var bottomInset: CGFloat { s(20) }
 
     // MARK: Looks
@@ -531,6 +563,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         updateTitle()
         laneViews.values.forEach { $0.applyScale() }
         cardViews.values.forEach { $0.applyScale() }
+        rebuildFilterBar()
         refreshColors()
         needsLayout = true
         place()
@@ -544,6 +577,8 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
             titleRule.layer?.backgroundColor = Theme.divider.cgColor
         }
         cardViews.values.forEach { $0.applyColors() }
+        quickLookDrawer.applyColors()
+        rebuildFilterBar()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -599,17 +634,85 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         }
     }
 
+    /// Sets the lane pill filter (`nil` = All).
+    func setLaneFilter(_ lane: AgentStatusGroup?) {
+        guard laneFilter != lane else { return }
+        laneFilter = lane
+        filterChanged()
+    }
+
+    /// Sets the machine pill filter (`nil` = All machines).
+    func setMachineFilter(_ machine: MachineKey?) {
+        guard machineFilter != machine else { return }
+        machineFilter = machine
+        filterChanged()
+    }
+
+    /// Resolvable Done cards currently visible in the Overview (for bulk "Resolve all Done").
+    var resolvableDoneKeys: [PaneKey] {
+        shownLanes
+            .filter { $0.lane == .done }
+            .flatMap(\.cards)
+            .filter(\.canResolve)
+            .map(\.key)
+    }
+
+    @objc private func resolveAllDoneClicked() {
+        let keys = resolvableDoneKeys
+        guard !keys.isEmpty else { return }
+        onResolveAllDone?(keys)
+    }
+
+    /// Toggles the Spacebar Quick Look drawer for the selected card.
+    func toggleQuickLook() {
+        guard let key = selected else { return Self.beep() }
+        if quickLookKey == key && !quickLookDrawer.isHidden {
+            closeQuickLook()
+        } else {
+            openQuickLook(for: key)
+        }
+    }
+
+    func openQuickLook(for key: PaneKey) {
+        guard shownCards.contains(where: { $0.key == key }) else { return }
+        quickLookKey = key
+        quickLookDrawer.isHidden = false
+        needsLayout = true
+        onQuickLookChange?(key)
+    }
+
+    func closeQuickLook() {
+        guard quickLookKey != nil || !quickLookDrawer.isHidden else { return }
+        quickLookKey = nil
+        quickLookDrawer.isHidden = true
+        needsLayout = true
+        onQuickLookChange?(nil)
+        focusGrid()
+    }
+
     private func filterChanged() {
         apply()
         onFilterChange?()
     }
 
     private func apply() {
-        shownLanes = OverviewModel.filter(lanes, query: query)
+        let pillFiltered: [(lane: AgentStatusGroup, cards: [OverviewCard])] = lanes.compactMap { group in
+            if let laneFilter, group.lane != laneFilter { return nil }
+            let cards = group.cards.filter { card in
+                machineFilter == nil || card.key.machine == machineFilter
+            }
+            return cards.isEmpty ? nil : (group.lane, cards)
+        }
+        shownLanes = OverviewModel.filter(pillFiltered, query: query)
         let cards = shownCards
         let keys = cards.map(\.key)
         selectedIndex = OverviewLayout.selectionAfter(change: keys, selected: selected, at: selectedIndex)
         selected = selectedIndex.map { keys[$0] }
+        if let ql = quickLookKey, !keys.contains(ql) {
+            quickLookKey = nil
+            quickLookDrawer.isHidden = true
+            onQuickLookChange?(nil)
+        }
 
         let shownKeys = Set(keys)
         for (key, view) in cardViews where !shownKeys.contains(key) {
@@ -632,22 +735,148 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
                 view.isSelected = card.key == selected
             }
         }
-        // Lanes in their order for VoiceOver and the key loop.
-        let ordered: [NSView] = shownLanes.compactMap { laneViews[$0.lane] }
+        // Lanes in their order for VoiceOver and the key loop (keeping filterBar first).
+        let ordered: [NSView] = [filterBar] + shownLanes.compactMap { laneViews[$0.lane] }
         if document.subviews != ordered {
             ordered.forEach { $0.removeFromSuperview() }
             ordered.forEach(document.addSubview)
         }
+        rebuildFilterBar()
         place()
 
-        let query = query.trimmingCharacters(in: .whitespaces)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespaces)
         let empty = cards.isEmpty
         emptyTitle.isHidden = !empty
         emptyLine.isHidden = !empty || !lanes.isEmpty
         if empty {
-            emptyTitle.stringValue = lanes.isEmpty ? Self.emptyTitle : Self.noMatch(query)
+            if lanes.isEmpty {
+                emptyTitle.stringValue = Self.emptyTitle
+            } else if !trimmedQuery.isEmpty {
+                emptyTitle.stringValue = Self.noMatch(trimmedQuery)
+            } else {
+                emptyTitle.stringValue = "No agents in this filter"
+            }
             emptyLine.stringValue = Self.emptyLine
             needsLayout = true
+        }
+    }
+
+    private func rebuildFilterBar() {
+        lanePillButtons.forEach { $0.removeFromSuperview() }
+        machinePillButtons.forEach { $0.removeFromSuperview() }
+        lanePillButtons.removeAll()
+        machinePillButtons.removeAll()
+
+        let allCards = OverviewModel.cards(lanes)
+        filterBar.isHidden = allCards.isEmpty
+        guard !allCards.isEmpty else {
+            resolveAllDoneButton.isHidden = true
+            return
+        }
+
+        func makePill(title: String, selected: Bool, action: @escaping () -> Void) -> NSButton {
+            let button = ClosureButton(title: title, action: action)
+            button.bezelStyle = .inline
+            button.isBordered = false
+            button.wantsLayer = true
+            button.layer?.cornerRadius = s(6)
+            button.layer?.cornerCurve = .continuous
+            button.layer?.backgroundColor = (selected ? Theme.accent.withAlphaComponent(0.22) : Theme.pill).cgColor
+            button.attributedTitle = NSAttributedString(string: "  \(title)  ", attributes: [
+                .font: NSFont.systemFont(ofSize: s(11), weight: selected ? .semibold : .medium),
+                .foregroundColor: selected ? Theme.accent : Theme.secondaryText,
+            ])
+            button.sizeToFit()
+            return button
+        }
+
+        let countByLane = Dictionary(lanes.map { ($0.lane, $0.cards.count) }, uniquingKeysWith: { first, _ in first })
+        let laneChoices: [(AgentStatusGroup?, String)] = [
+            (nil, "All (\(allCards.count))"),
+            (.needsYou, "Needs you (\(countByLane[.needsYou] ?? 0))"),
+            (.working, "Working (\(countByLane[.working] ?? 0))"),
+            (.done, "Done (\(countByLane[.done] ?? 0))"),
+        ]
+        for (lane, title) in laneChoices {
+            let btn = makePill(title: title, selected: laneFilter == lane) { [weak self] in
+                self?.setLaneFilter(lane)
+            }
+            filterBar.addSubview(btn)
+            lanePillButtons.append(btn)
+        }
+
+        // Machine filter pills appear whenever agents span 2+ machines.
+        var seenMachines: [(key: MachineKey, name: String)] = []
+        for card in allCards where !seenMachines.contains(where: { $0.key == card.key.machine }) {
+            seenMachines.append((card.key.machine, card.machineName))
+        }
+        if seenMachines.count >= 2 {
+            let allMachinesBtn = makePill(title: "All Machines", selected: machineFilter == nil) { [weak self] in
+                self?.setMachineFilter(nil)
+            }
+            filterBar.addSubview(allMachinesBtn)
+            machinePillButtons.append(allMachinesBtn)
+            for machine in seenMachines {
+                let btn = makePill(title: machine.name, selected: machineFilter == machine.key) { [weak self] in
+                    self?.setMachineFilter(machine.key)
+                }
+                filterBar.addSubview(btn)
+                machinePillButtons.append(btn)
+            }
+        } else if machineFilter != nil {
+            machineFilter = nil
+        }
+
+        let doneCount = resolvableDoneKeys.count
+        resolveAllDoneButton.isHidden = doneCount == 0
+        if doneCount > 0 {
+            resolveAllDoneButton.attributedTitle = NSAttributedString(
+                string: "Resolve all Done (\(doneCount))",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: s(11), weight: .medium),
+                    .foregroundColor: Theme.accent,
+                ]
+            )
+            resolveAllDoneButton.sizeToFit()
+        }
+        layoutFilterBar(width: scrollView.contentSize.width)
+    }
+
+    private func layoutFilterBar(width: CGFloat) {
+        guard !filterBar.isHidden, width > 0 else {
+            filterBar.frame = .zero
+            return
+        }
+        let barHeight = Self.filterBarHeight
+        filterBar.frame = CGRect(x: 0, y: Self.topInset, width: width, height: barHeight)
+        let inset = grid.sideInset
+        var x = inset
+        let pillHeight = s(22).rounded()
+        let y = ((barHeight - pillHeight) / 2).rounded()
+
+        var trailingLimit = width - inset
+        if !resolveAllDoneButton.isHidden {
+            let rw = ceil(resolveAllDoneButton.attributedTitle.size().width) + s(8)
+            resolveAllDoneButton.frame = CGRect(x: max(inset, width - inset - rw), y: y, width: rw, height: pillHeight)
+            trailingLimit = resolveAllDoneButton.frame.minX - s(10)
+        }
+
+        for btn in lanePillButtons {
+            let bw = ceil(btn.attributedTitle.size().width) + s(4)
+            btn.frame = CGRect(x: x, y: y, width: bw, height: pillHeight)
+            x += bw + s(6)
+        }
+        if !machinePillButtons.isEmpty {
+            x += s(8)
+            for btn in machinePillButtons {
+                let bw = ceil(btn.attributedTitle.size().width) + s(4)
+                let visible = x + bw <= trailingLimit
+                btn.isHidden = !visible
+                if visible {
+                    btn.frame = CGRect(x: x, y: y, width: bw, height: pillHeight)
+                    x += bw + s(6)
+                }
+            }
         }
     }
 
@@ -682,8 +911,9 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     private func place() {
         let width = scrollView.contentSize.width
         guard width > 0 else { return }
+        layoutFilterBar(width: width)
         let frames = grid.frames(lanes: shownLanes.map(\.cards.count), width: width)
-        let top = Self.topInset
+        let top = Self.topInset + (filterBar.isHidden ? 0 : Self.filterBarHeight + s(4).rounded())
         // A lane's view runs a little past its last row, for that row's selection ring.
         let ringRoom = OverviewCardView.ringOutset + 1
         for (index, lane) in shownLanes.enumerated() {
@@ -735,8 +965,18 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
             top = noteLabel.frame.maxY + s(2)
         }
 
-        let body = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+        let drawerWidth = quickLookDrawer.isHidden ? 0 : min(OverviewQuickLookDrawer.drawerWidth, max(s(300), bounds.width * 0.45))
+        let body = CGRect(x: 0, y: top, width: max(0, bounds.width - drawerWidth), height: max(0, bounds.height - top))
         if scrollView.frame != body { scrollView.frame = body }
+        let targetDrawerFrame = CGRect(
+            x: quickLookDrawer.isHidden ? bounds.width : body.maxX,
+            y: top,
+            width: quickLookDrawer.isHidden ? OverviewQuickLookDrawer.drawerWidth : drawerWidth,
+            height: max(s(320), body.height)
+        )
+        if quickLookDrawer.frame != targetDrawerFrame {
+            quickLookDrawer.frame = targetDrawerFrame
+        }
         place()
 
         let titleHeight = emptyTitle.intrinsicContentSize.height, lineHeight = emptyLine.intrinsicContentSize.height
@@ -783,6 +1023,8 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     func didHide() {
         clock?.invalidate()
         clock = nil
+        quickLookKey = nil
+        quickLookDrawer.isHidden = true
         showNote(nil)
     }
 
@@ -828,6 +1070,10 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         if let view = cardViews[key] {
             let room = OverviewCardView.ringOutset + s(6)
             view.scrollToVisible(view.bounds.insetBy(dx: 0, dy: -room))
+        }
+        if !quickLookDrawer.isHidden && quickLookKey != key {
+            quickLookKey = key
+            onQuickLookChange?(key)
         }
     }
 
@@ -915,7 +1161,10 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         case 36, 76:
             // ⌘↩ is `performKeyEquivalent`'s.
             if modifiers.isEmpty { openSelected() }
-        case 53: onClose?()
+        case 49 where modifiers.isEmpty:
+            toggleQuickLook()
+        case 53:
+            if !quickLookDrawer.isHidden { closeQuickLook() } else { onClose?() }
         case 48:
             if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
         default:
@@ -930,7 +1179,9 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         }
     }
 
-    override func cancelOperation(_ sender: Any?) { onClose?() }
+    override func cancelOperation(_ sender: Any?) {
+        if !quickLookDrawer.isHidden { closeQuickLook() } else { onClose?() }
+    }
 
     /// ⌘↩ with the keyboard in the grid: the agent's Tab beside the current pane.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

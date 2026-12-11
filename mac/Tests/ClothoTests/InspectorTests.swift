@@ -382,7 +382,8 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.terminalZoomIn(_:)), #selector(AppDelegate.terminalZoomOut(_:)), #selector(AppDelegate.terminalActualSize(_:)),
         #selector(AppDelegate.showOrHideSidebar(_:)), #selector(AppDelegate.showOrHideFileSidebar(_:)),
         #selector(AppDelegate.showInspectorChanges(_:)), #selector(AppDelegate.showInspectorFiles(_:)),
-        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleZenMode(_:)), #selector(AppDelegate.focusSidebar(_:)),
+        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleTurnReviewDrawer(_:)),
+        #selector(AppDelegate.toggleZenMode(_:)), #selector(AppDelegate.focusSidebar(_:)),
         #selector(AppDelegate.newWorkspace(_:)), #selector(AppDelegate.closeActiveWorkspace(_:)), #selector(AppDelegate.renameActiveWorkspace(_:)),
         #selector(AppDelegate.previousWorkspace(_:)), #selector(AppDelegate.nextWorkspace(_:)),
         #selector(AppDelegate.newTab(_:)), #selector(AppDelegate.closeActiveTab(_:)), #selector(AppDelegate.renameTab(_:)),
@@ -405,7 +406,8 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.previousWorkspace(_:)), #selector(AppDelegate.nextWorkspace(_:)), #selector(AppDelegate.newWorkspace(_:)),
         #selector(AppDelegate.focusSidebar(_:)), #selector(AppDelegate.showOrHideSidebar(_:)), #selector(AppDelegate.showOrHideFileSidebar(_:)),
         #selector(AppDelegate.showInspectorChanges(_:)), #selector(AppDelegate.showInspectorFiles(_:)),
-        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleZenMode(_:)),
+        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleTurnReviewDrawer(_:)),
+        #selector(AppDelegate.toggleZenMode(_:)),
     ]
     /// The same kind, not run here: Upload Files puts up an open panel, New Tab in a Worktree the
     /// command bar, and Jump to Next Needs You jumps only when a Needs You agent exists.

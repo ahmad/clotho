@@ -438,21 +438,8 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         hooksKey = key
         if canAsk { app.refreshHookStatus(key) }
 
-        var alertRows: [FormRow] = []
-        if unavailable == nil, hello?.features.contains(.alertsV2) == true {
-            let daemonSettings = session?.store.settings
-            let modeControl = notifyModeControl(daemonSettings, key: key)
-            alertRows.append(FormRow("Notification default",
-                                     caption: "Default policy for workspaces and panes on \(name)",
-                                     control: modeControl))
-            let minTurnControl = minTurnSecsControl(daemonSettings, key: key)
-            alertRows.append(FormRow("Minimum turn length",
-                                     caption: "Ignore finished turns shorter than this in Smart mode (seconds)",
-                                     control: minTurnControl))
-        }
-
         let section = formSection(machine.isLocal ? "\(name) (this Mac)" : name,
-                                  FormGroup([agentsRow, scrollbackRow] + (rewriteRow.map { [$0] } ?? []) + alertRows + [loginRow, hooksRow]))
+                                  FormGroup([agentsRow, scrollbackRow] + (rewriteRow.map { [$0] } ?? []) + [loginRow, hooksRow]))
         details.addArrangedSubview(section)
         section.widthAnchor.constraint(equalTo: details.widthAnchor).isActive = true
 

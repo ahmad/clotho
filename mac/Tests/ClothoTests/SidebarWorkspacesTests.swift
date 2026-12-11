@@ -58,8 +58,8 @@ final class SidebarWorkspacesTests: XCTestCase {
         XCTAssertTrue(all(NSView.self).allSatisfy { !String(describing: type(of: $0)).contains("Toggle") }, "no [+]/[−] toggles")
     }
 
-    /// A click changes only the selection, and the rows there are take it (no rebuild); anything else
-    /// rebuilds them.
+    /// A click changes only the selection, and keyed diffing reuses existing workspace rows in place
+    /// when a name or mark updates (avoiding full-stack rebuilds on every tick).
     func testSelectionMovesWithoutRebuilding() {
         update()
         let before = rows
@@ -68,16 +68,17 @@ final class SidebarWorkspacesTests: XCTestCase {
         XCTAssertTrue(rows[1].isSelected)
         XCTAssertFalse(rows[0].isSelected)
         update(group(selected: 2, docsName: "Notes"))
-        XCTAssertFalse(rows[1] === before[1], "a new name rebuilds")
+        XCTAssertTrue(rows[1] === before[1], "keyed diffing updates name in place")
         XCTAssertEqual(rows[1].label.stringValue, "Notes")
         XCTAssertTrue(rows[1].isSelected)
-        // So do a workspace's mark and its number of tabs.
+        // A workspace's mark updates in place on the same row as well.
         var changed = group(selected: 2, docsName: "Notes")
         changed.marks[2] = AgentMarkCount(mark: .working, count: 1)
         let named = rows
         update(changed)
-        XCTAssertFalse(rows[1] === named[1], "a new mark rebuilds")
+        XCTAssertTrue(rows[1] === named[1], "keyed diffing updates mark in place")
         XCTAssertFalse(rows[1].badge.isHidden)
+        XCTAssertEqual(rows[1].badge.value, AgentMarkCount(mark: .working, count: 1))
     }
 
     /// Under the pointer a workspace shows only a + (a new tab there).

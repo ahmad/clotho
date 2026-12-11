@@ -444,7 +444,7 @@ final class OverviewTests: XCTestCase {
             UserDefaults.standard.set(savedDefault, forKey: UIScale.defaultsKey)
             ChangesFixture.quit(app)
         }
-        func items() -> [ChromeItem] { app.tabBar.subviews.flatMap(\.subviews).compactMap { $0 as? ChromeItem } }
+        func items() -> [ChromeItem] { app.tabBar.tabItems }
         func marks() -> [AgentMarkView] { items().flatMap { $0.subviews.compactMap { $0 as? AgentMarkView } } }
         func followsTheZoom() -> Bool {
             app.window.contentView?.layoutSubtreeIfNeeded()

@@ -33,7 +33,7 @@ final class TabBarWidthTests: XCTestCase {
         return bar.tabFrames
     }
 
-    private var items: [ChromeItem] { bar.subviews.flatMap { $0.subviews }.compactMap { $0 as? ChromeItem } }
+    private var items: [ChromeItem] { bar.tabItems }
 
     func testWidthsDontFollowSelectionMarksOrTitles() {
         let start = show(["zsh", "zsh", "zsh"])

@@ -9,7 +9,7 @@ import ClothoKit
 // Paths and diff text come from the repository and are drawn as plain text, through `DiffText.display`.
 
 /// The list of changed files, in the inspector and beside the centre diff.
-final class ChangesListView: NSView, NSTableViewDataSource, NSTableViewDelegate {
+final class ChangesListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     enum Row: Equatable {
         /// "Uncommitted" with its count, "On this branch" with "4 commits · vs origin/main".
         case group(String, String)
@@ -58,6 +58,11 @@ final class ChangesListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     var onOpen: ((GitChangedFile, GitChangeGroup) -> Void)?
     /// Esc: the keyboard goes back to the terminal.
     var onLeave: (() -> Void)?
+    /// Context menu actions on a changed file row.
+    var onOpenInEditor: ((GitChangedFile, GitChangeGroup) -> Void)?
+    var onRevealFile: ((GitChangedFile, GitChangeGroup) -> Void)?
+    var onCopyPath: ((GitChangedFile, GitChangeGroup) -> Void)?
+    var onCommentFile: ((GitChangedFile, GitChangeGroup, NSView) -> Void)?
     private var applying = false
     private var laidOutWidth: CGFloat = 0
 
@@ -82,6 +87,9 @@ final class ChangesListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
         table.onReturn = { [weak self] in self?.openSelected() }
         table.onEscape = { [weak self] in self?.onLeave?() }
         table.setAccessibilityLabel("Changed files")
+        let contextMenu = NSMenu()
+        contextMenu.delegate = self
+        table.menu = contextMenu
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
@@ -149,6 +157,27 @@ final class ChangesListView: NSView, NSTableViewDataSource, NSTableViewDelegate 
     @objc private func doubleClicked() {
         guard rows.indices.contains(table.clickedRow), case let .file(file, group) = rows[table.clickedRow] else { return }
         onOpen?(file, group)
+    }
+
+    /// Builds the context menu for the right-clicked (or selected) changed file row.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+        guard rows.indices.contains(row), case let .file(file, group) = rows[row] else { return }
+        let anchor: NSView = table.rowView(atRow: row, makeIfNecessary: false) ?? table
+        if file.status != .deleted, onOpenInEditor != nil {
+            menu.addItem(ClosureMenuItem(title: "Open in Editor") { [weak self] in self?.onOpenInEditor?(file, group) })
+        }
+        if file.status != .deleted, onRevealFile != nil {
+            menu.addItem(ClosureMenuItem(title: "Reveal in Finder") { [weak self] in self?.onRevealFile?(file, group) })
+        }
+        if onCopyPath != nil {
+            menu.addItem(ClosureMenuItem(title: "Copy Path") { [weak self] in self?.onCopyPath?(file, group) })
+        }
+        if onCommentFile != nil {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(ClosureMenuItem(title: "Comment to Agent…") { [weak self] in self?.onCommentFile?(file, group, anchor) })
+        }
     }
 
     override func layout() {
@@ -480,6 +509,8 @@ final class ChangesView: NSView, NSSplitViewDelegate {
     var onOpenFull: ((GitChangedFile, GitChangeGroup) -> Void)?
     /// Esc in the list.
     var onLeave: (() -> Void)?
+    /// Inline Diff-to-Agent comment requested from a hunk or file row: `(path, startLine, endLine, anchor)`.
+    var onCommentToAgent: ((String, Int?, Int?, NSView) -> Void)?
 
     static let splitKey = "InspectorChangesSplit"
     static var headerHeight: CGFloat { s(30) }
@@ -516,6 +547,10 @@ final class ChangesView: NSView, NSSplitViewDelegate {
             self?.onOpenFull?(file, group)
         }
         list.onLeave = { [weak self] in self?.onLeave?() }
+        diffArea.table.onCommentHunk = { [weak self] startLine, endLine, anchor in
+            guard let self, let path = model.selectedFile?.path else { return }
+            onCommentToAgent?(path, startLine, endLine, anchor)
+        }
 
         diffTitle.font = .monospacedSystemFont(ofSize: s(10.5), weight: .regular)
         diffTitle.textColor = Theme.dimText

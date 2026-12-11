@@ -73,6 +73,9 @@ extension AppDelegate {
         session.store.onAgentResolved = { [weak self] pane, attentionId in
             self?.agentResolved(machine: key, pane: pane, attentionId: attentionId)
         }
+        session.store.onAgentTurn = { [weak self] pane, turn in
+            self?.agentTurnArrived(machine: key, pane: pane, turn: turn)
+        }
         // The last lines of a pane's screen, for its card in the Overview: only while it shows.
         session.store.onPeek = { [weak self] pane, lines in
             guard let self, isOverviewShown else { return }

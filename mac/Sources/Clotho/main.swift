@@ -16,13 +16,33 @@ enum Theme {
         }
     }
 
+    static let themeDefaultsKey = "ColorTheme"
+    static let vibrancyDefaultsKey = "SidebarVibrancy"
+
+    /// Currently selected curated `ClothoTheme` preset, or `nil` when following system dark/light (`Automatic`).
+    static var activeTheme: ClothoTheme? {
+        guard let raw = UserDefaults.standard.string(forKey: themeDefaultsKey),
+              let id = ClothoThemeID(rawValue: raw) else {
+            return nil
+        }
+        return ClothoTheme.theme(for: id)
+    }
+
+    static var sidebarVibrancy: Bool {
+        UserDefaults.standard.bool(forKey: vibrancyDefaultsKey)
+    }
+
     private static func token(_ value: KeyPath<ClothoPalette, UInt32>) -> NSColor {
-        color(dark: ClothoPalette.dark[keyPath: value], light: ClothoPalette.light[keyPath: value])
+        NSColor(name: nil) { appearance in
+            NSColor(hex: palette(for: appearance)[keyPath: value])
+        }
     }
 
     /// One of the palette's ANSI colours (0–15).
     private static func ansi(_ index: Int) -> NSColor {
-        color(dark: ClothoPalette.dark.ansi[index], light: ClothoPalette.light.ansi[index])
+        NSColor(name: nil) { appearance in
+            NSColor(hex: palette(for: appearance).ansi[index])
+        }
     }
 
     static let background = token(\.background)
@@ -54,6 +74,7 @@ enum Theme {
     static let success = ansi(2)
     static let caution = ansi(3)
     static let danger = ansi(1)
+    static let syntaxType = ansi(6)
     /// File conflicts and find highlights. Not an agent state: a waiting agent is `caution`.
     static let warning = color(dark: 0xE5A01A, light: 0x9A6A00)
 
@@ -69,7 +90,9 @@ enum Theme {
         (CurrentAppearanceSetter() as AppearanceSetting).setCurrent(appearance)
     }
 
-    static func palette(for appearance: NSAppearance) -> ClothoPalette { appearance.isDark ? .dark : .light }
+    static func palette(for appearance: NSAppearance) -> ClothoPalette {
+        activeTheme?.palette ?? (appearance.isDark ? .dark : .light)
+    }
 
     static func terminalColors(for appearance: NSAppearance) -> [SwiftTerm.Color] {
         palette(for: appearance).ansi.map { hex in
@@ -93,6 +116,74 @@ enum Theme {
             case .dark: return NSAppearance(named: .darkAqua)
             }
         }
+    }
+}
+
+/// Persisted terminal typography & input preferences (Settings › Terminal).
+enum TerminalPreferences {
+    enum CursorStyle: String, CaseIterable {
+        case block, bar, underline
+
+        var title: String {
+            switch self {
+            case .block: return "Block"
+            case .bar: return "Bar"
+            case .underline: return "Underline"
+            }
+        }
+
+        /// Standard ECMA-48 DECSCUSR sequence (steady shape) applied via SwiftTerm `withoutReplies`.
+        var decscusr: String {
+            switch self {
+            case .block: return "\u{1b}[2 q"
+            case .underline: return "\u{1b}[4 q"
+            case .bar: return "\u{1b}[6 q"
+            }
+        }
+    }
+
+    static let fontFamilyKey = "TerminalFontFamily"
+    static let lineSpacingKey = "TerminalLineSpacing"
+    static let optionAsMetaKey = "TerminalOptionAsMeta"
+    static let cursorStyleKey = "TerminalCursorStyle"
+
+    static let fontChoices: [(id: String, title: String)] = [
+        ("auto", "Auto (Hack Nerd Font)"),
+        ("SFMono-Regular", "SF Mono"),
+        ("Menlo-Regular", "Menlo"),
+        ("Monaco", "Monaco"),
+        ("CourierNewPSMT", "Courier New"),
+    ]
+
+    static let lineSpacingChoices: [(value: CGFloat, title: String)] = [
+        (1.0, "1.0 (Compact)"),
+        (1.1, "1.1"),
+        (1.2, "1.2 (Default)"),
+        (1.35, "1.35"),
+        (1.5, "1.5 (Relaxed)"),
+    ]
+
+    static var fontFamily: String {
+        get { UserDefaults.standard.string(forKey: fontFamilyKey) ?? "auto" }
+        set { UserDefaults.standard.set(newValue, forKey: fontFamilyKey) }
+    }
+
+    static var lineSpacing: CGFloat {
+        get {
+            let saved = UserDefaults.standard.double(forKey: lineSpacingKey)
+            return saved >= 0.9 && saved <= 2.0 ? CGFloat(saved) : 1.2
+        }
+        set { UserDefaults.standard.set(Double(min(max(newValue, 1.0), 1.6)), forKey: lineSpacingKey) }
+    }
+
+    static var optionAsMeta: Bool {
+        get { UserDefaults.standard.object(forKey: optionAsMetaKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: optionAsMetaKey) }
+    }
+
+    static var cursorStyle: CursorStyle {
+        get { CursorStyle(rawValue: UserDefaults.standard.string(forKey: cursorStyleKey) ?? "") ?? .block }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: cursorStyleKey) }
     }
 }
 
@@ -401,6 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// What changed in the focused pane's work tree: the inspector's Changes and the centre diff read it.
     lazy var changesModel: ChangesModel = {
         let model = ChangesModel()
+        model.isAppActive = { NSApp.isActive }
         model.backend = { [weak self] key in self?.connections[key]?.store.backend }
         model.paneGit = { [weak self] key, pane in
             guard let self, let store = connections[key]?.store, let found = store.state.pane(pane), found.exited == nil else { return (false, nil) }
@@ -425,9 +517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The Overview: every agent's card, over the window under the window buttons (OverviewView.swift,
     /// Overview.swift). Hidden until View ▸ Overview.
     var overview: OverviewView!
-    /// What each machine's peek subscription names while the Overview shows: the panes, and the daemon
-    /// instance it was sent to.
-    var overviewPeeks: [MachineKey: (panes: [PaneID], instance: String?)] = [:]
+    /// Set during the 160ms fade-out animation so `isOverviewShown` flips to false synchronously.
+    var overviewClosing = false
+    /// Cached changed files per pane for the Overview Spacebar Quick Look drawer.
+    var overviewQuickLookFiles: [PaneKey: [GitChangedFile]] = [:]
+    /// What each machine's peek subscription names while the Overview shows: the panes, the daemon
+    /// instance, and the requested line count (`PeekLines.requested` vs `PeekLines.detailRequested`).
+    var overviewPeeks: [MachineKey: (panes: [PaneID], instance: String?, lines: Int)] = [:]
     /// The last lines each pane's daemon sent while the Overview shows, as sent.
     var overviewPeekLines: [PaneKey: [String]] = [:]
     /// Each machine's peek requests still on their way, one after another (`sendOverviewPeek`): the last
@@ -457,6 +553,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var keyMonitor: Any?
     var settingsWindow: SettingsWindowController?
     var pushLogWindow: PushLogWindowController?
+    var menuBarController: MenuBarController?
+    var turnReviewDrawer: TurnReviewDrawerView?
     var onboarding: OnboardingController?
     /// Saved layout state while Zen / Focus Mode (`⇧⌘Z`) is active.
     var zenRestore: (sidebarHidden: Bool, inspectorShown: Bool, tabKey: TabKey?, previousMaximized: PaneID?)?
@@ -647,7 +745,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wireSettingsButtons(sidebar)
         sidebar.onReconnect = { [weak self] in self?.reconnect($0) }
         sidebar.footer.onSetAppearance = { [weak self] in self?.setAppearance($0) }
+        sidebar.footer.onOverview = { [weak self] in self?.toggleOverview(nil) }
         sidebar.onOpenAgent = { [weak self] machine, pane in self?.openAgent(machine: machine, pane: pane) }
+        sidebar.onReplyAgent = { [weak self] machine, pane in self?.promptReply(machine: machine, pane: pane) }
         sidebar.onResolveAgent = { [weak self] machine, pane in self?.resolveAgent(machine: machine, pane: pane) }
         sidebar.onMuteAgent = { [weak self] machine, pane in self?.muteAgent(machine: machine, pane: pane, muted: true) }
         sidebar.agentRowMenu = { [weak self] machine, pane, canReply in
@@ -698,6 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         tabBar.onEditingEnded = { [weak self] in self?.focusTerminalAfterEdit() }
         tabBar.onNewTab = { [weak self] in self?.newTab(nil) }
+        tabBar.tabContextMenu = { [weak self] id in self?.tabMenu(for: id) ?? NSMenu() }
         installKeyMonitor()
         container.addSubview(tabBar)
         tabBarLeading = tabBar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor)
@@ -793,6 +894,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         installPaneFocusReporting()
+        menuBarController = MenuBarController(app: self)
+        menuBarController?.applyConfiguration()
         firstResponderObservation = window.observe(\.firstResponder) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.firstResponderChanged() }
         }
@@ -1638,6 +1741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         log("quitting")
+        menuBarController?.stop()
         // Only disconnects; every machine's daemon keeps its workspaces.
         connections.values.forEach { $0.store.stop() }
         // The dev build's daemons are temporary: shut them down and delete them, here and on every machine.
@@ -1673,6 +1777,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     static func terminalFont(size: CGFloat) -> NSFont {
+        let preferred = TerminalPreferences.fontFamily
+        if preferred != "auto", let custom = NSFont(name: preferred, size: size) {
+            return custom
+        }
         for name in ["HackNFM-Regular", "0xProtoNerdFontMono-Regular", "SFMono-Regular", "Menlo-Regular"] {
             if let font = NSFont(name: name, size: size) { return font }
         }
@@ -1821,7 +1929,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applyTerminalFont() {
         let size = terminalFontSize
         let font = Self.terminalFont(size: size)
-        paneHosts.values.filter { $0.terminal.font.pointSize != size }.forEach { $0.fontChanged(font) }
+        paneHosts.values.filter { $0.terminal.font.pointSize != size || $0.terminal.font.fontName != font.fontName }
+            .forEach { $0.fontChanged(font) }
+    }
+
+    /// Applies terminal typography, line height, Option-as-Meta, and cursor style across all live panes.
+    func applyTerminalPreferences() {
+        applyTerminalFont()
+        paneHosts.values.forEach { $0.applyTerminalPreferences() }
+        settingsWindow?.reload()
+    }
+
+    /// Selects a curated `ClothoTheme` preset (`nil` restores Automatic dark/light), syncing
+    /// chrome, every open pane, and `client.colors` across all connected daemons.
+    func setColorTheme(_ id: ClothoThemeID?) {
+        if let id {
+            UserDefaults.standard.set(id.rawValue, forKey: Theme.themeDefaultsKey)
+            let preset = ClothoTheme.theme(for: id)
+            NSApp.appearance = preset.appearance == .dark ? NSAppearance(named: .darkAqua) : NSAppearance(named: .aqua)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Theme.themeDefaultsKey)
+            NSApp.appearance = Theme.Mode.current.appearance
+        }
+        paneHosts.values.forEach { $0.applyTheme(force: true) }
+        appearanceChanged()
+        log("theme: \(id?.rawValue ?? "auto")")
+    }
+
+    /// Toggles subtle `NSVisualEffectView` vibrancy behind the sidebar (with solid fallback when off).
+    func setSidebarVibrancy(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Theme.vibrancyDefaultsKey)
+        sidebar?.setVibrancy(on)
+        settingsWindow?.reload()
+        log("sidebar vibrancy: \(on)")
+    }
+
+    /// Restores "Ask before closing" prompts for Panes, Tabs, and Workspaces.
+    func resetCloseConfirmations() {
+        for kind in ["Pane", "Tab", "Workspace"] {
+            UserDefaults.standard.removeObject(forKey: "SkipCloseConfirm.\(kind)")
+        }
+        settingsWindow?.reload()
+        log("settings: reset close confirmations")
     }
 
     /// Changes the app zoom: the chrome is rebuilt at the new size, then the terminal font follows.
@@ -1841,14 +1990,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Light and dark: dynamic colours follow by themselves; what was resolved into layers is set again,
     /// and the chrome is rebuilt. Overlays close (reopening them draws them in the new colours).
     func appearanceChanged() {
-        guard let content = window.contentView else { return }
         Theme.followAppAppearance()
         // Apps in panes that ask (Claude Code's "auto" theme and others) learn the new background.
         let colors = terminalColors
         connections.values.forEach { $0.store.backend.setTerminalColors(colors) }
+        paneHosts.values.forEach { $0.applyTheme(force: true) }
+        guard let content = window?.contentView else {
+            settingsWindow?.reload()
+            return
+        }
         content.withAppearance {
             container.layer?.backgroundColor = Theme.background.cgColor
             notchExtension.layer?.backgroundColor = Theme.sidebar.cgColor
+            sidebar?.setVibrancy(Theme.sidebarVibrancy)
             shortcutsOverlay?.dismiss()
             quickOpen?.dismiss()
             sync()
@@ -1903,7 +2057,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        if MenuBarController.keepsRunningWhenWindowClosed {
+            log("keeping app alive in menu bar after last window closed")
+            return false
+        }
         log("quitting: the last window closed")
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { bringMainWindowForward() }
         return true
     }
 }

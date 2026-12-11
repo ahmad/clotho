@@ -335,23 +335,18 @@ extension AppDelegate {
         return item
     }
 
-    /// Asks for a line of text and sends it with Enter.
+    /// Opens the non-modal inline Quick-Reply Bar at the bottom of `(machine, pane)` (retiring the
+    /// window-blocking modal `NSAlert`).
     func promptReply(machine: MachineKey, pane: PaneID) {
-        guard window.attachedSheet == nil, let session = connections[machine], let agent = session.store.state.pane(pane)?.agent else { return }
-        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
-        let alert = NSAlert()
-        alert.messageText = "Reply to \(agent.kindName) on \(session.title)"
-        alert.informativeText = agent.plainMessage ?? "Sends your text, then Enter."
-        alert.addButton(withTitle: "Send")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: s(24)))
-        field.placeholderString = "Your reply"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        alert.beginSheetModal(for: window) { [weak self] response in
-            let text = field.stringValue
-            guard response == .alertFirstButtonReturn, !text.isEmpty else { return }
-            self?.reply(machine: machine, pane: pane, text: text, keys: ["enter"])
+        guard connections[machine]?.store.state.pane(pane)?.agent != nil else { return }
+        openAgent(machine: machine, pane: pane)
+        let key = PaneKey(machine: machine, pane: pane)
+        if let host = paneHosts[key] {
+            host.beginQuickReply()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.paneHosts[key]?.beginQuickReply()
+            }
         }
     }
 
@@ -480,6 +475,9 @@ extension AppDelegate {
 
     func postAgentNotice(machine: MachineKey, pane: PaneID, info after: AgentInfo) {
         guard let session = connections[machine] else { return }
+        if let pausedUntil = globalAlertsPausedUntil, pausedUntil > Date() {
+            return log("agent \(machine)/\(pane): alerts globally paused")
+        }
         guard notifies(after) else { return log("agent \(machine)/\(pane): notifications for \(after.notifySwitch.rawValue) are off") }
         let paneModel = session.store.state.pane(pane)
         let location = session.store.state.location(of: pane)
@@ -711,20 +709,28 @@ final class AgentNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
 /// Resolve float over its trailing end under the pointer.
 final class AgentRow: ChromeItem {
     static var height: CGFloat { s(26) }
+    /// Calm 2-line triage card height used for `Needs you` entries in the sidebar.
+    static var cardHeight: CGFloat { s(44) }
     /// How much of the row the title may take, from the row's leading edge, so the text after it always shows.
     static let titleShare: CGFloat = 0.6
     static let fade: TimeInterval = 0.12
 
+    let isTwoLineCard: Bool
     let mark: AgentMarkView
+    /// Compact elapsed age on line 1 of a 2-line triage card ("2m").
+    let ageLabel = NSTextField(labelWithString: "")
     /// What the agent asks or last said (hidden when it said nothing).
     let summary = NSTextField(labelWithString: "")
-    /// The Resolve checkmark and, left of it, Mute (bell.slash): always in place, shown only under the pointer.
+    /// Hover actions: Reply/Inspect, Mute, Resolve (shown on hover over trailing end).
+    private(set) var replyButton: ClosureButton?
     private(set) var resolve: ClosureButton?
     private(set) var mute: ClosureButton?
-    /// Mute and Resolve on their backing, floating over the row's trailing end on hover.
+    private var onReplyAction: (() -> Void)?
+    private var onResolveAction: (() -> Void)?
+    private var onMuteAction: (() -> Void)?
+    /// Hover action overlay (Reply/Inspect, Mute, Resolve) on its backing.
     private(set) var actions: ActionsOverlay?
-    /// The kind's symbol, small and dim at the row's trailing end (under the hover actions). Decorative:
-    /// the kind's name is in the tooltip and the accessibility label.
+    /// The kind's symbol: small and dim at the trailing end (1-line) or leading on line 2 (2-line card).
     let kindGlyph = NSImageView()
     /// The pane's progress, along the row's bottom edge from the title's inset. Hidden with none.
     let progressBar = ProgressBarView()
@@ -734,6 +740,7 @@ final class AgentRow: ChromeItem {
     static var glyphLeastRow: CGFloat { s(180) }
     private var glyphWidth: NSLayoutConstraint!
     private var glyphGaps: [NSLayoutConstraint] = []
+    private var titleShareConstraint: NSLayoutConstraint?
 
     /// "Needs you: Claude Code, clotho › alerts on devbox. Allow Bash: cargo test".
     static func description(_ entry: AgentEntry) -> String {
@@ -745,78 +752,106 @@ final class AgentRow: ChromeItem {
         return text
     }
 
-    /// With `onResolve` (and `onMute`), the row has the hover-only Resolve (and Mute) buttons: agents that
-    /// need the user or finished. A working agent's row has none.
-    init(_ entry: AgentEntry, onResolve: (() -> Void)? = nil, onMute: (() -> Void)? = nil) {
+    /// With `twoLineCard: true` (`Needs you` rows in the sidebar), renders a calm 2-line triage card:
+    /// Line 1: mark + `workspace › tab` + compact age; Line 2: agent glyph + exact tool/ask headline.
+    /// With `twoLineCard: false` (Working / Done / compact unit tests), keeps the 1-line layout.
+    init(_ entry: AgentEntry, twoLineCard: Bool = false, onReply: (() -> Void)? = nil,
+         onResolve: (() -> Void)? = nil, onMute: (() -> Void)? = nil) {
+        self.isTwoLineCard = twoLineCard
+        self.onReplyAction = onReply
+        self.onResolveAction = onResolve
+        self.onMuteAction = onMute
         mark = AgentMarkView(entry.info.mark ?? .working)
         super.init(closable: false)
         colorsOwnTitle = true
-        label.stringValue = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
-        label.font = NSFont.systemFont(ofSize: s(12))
+        label.font = NSFont.systemFont(ofSize: s(12), weight: twoLineCard ? .medium : .regular)
         label.textColor = Theme.foreground
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        // Above the summary's, so the summary gives way first; the cap below keeps it from being squeezed out.
         label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(490), for: .horizontal)
-        let said = entry.info.inboxText ?? ""
-        summary.stringValue = said
-        summary.isHidden = said.isEmpty
-        summary.font = NSFont.systemFont(ofSize: s(12))
+
+        ageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .regular)
+        ageLabel.textColor = Theme.faintText
+        ageLabel.alignment = .right
+        ageLabel.setContentHuggingPriority(.required, for: .horizontal)
+        ageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        ageLabel.isHidden = !twoLineCard
+
+        summary.font = NSFont.systemFont(ofSize: s(twoLineCard ? 11.5 : 12))
         summary.textColor = Theme.dimText
         summary.lineBreakMode = .byTruncatingTail
         summary.maximumNumberOfLines = 1
         summary.setContentHuggingPriority(.defaultLow, for: .horizontal)
         summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        toolTip = Self.description(entry)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(Self.description(entry))
-        kindGlyph.image = entry.info.kindImage(pointSize: s(10))
+
         kindGlyph.contentTintColor = Theme.dimText
         kindGlyph.imageScaling = .scaleProportionallyDown
         kindGlyph.setAccessibilityElement(false)
-        for view in [mark, summary, kindGlyph, progressBar] as [NSView] {
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+
+        for view in [mark, ageLabel, summary, kindGlyph, progressBar] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        // The mark sits in the chevron's column and the title starts where workspace names do.
         let inset = MachineHeader.nameInset
-        constraints.filter { $0.firstItem === label && $0.firstAttribute == .leading }.forEach { $0.constant = inset }
-        glyphWidth = kindGlyph.widthAnchor.constraint(equalToConstant: Self.glyphSlot)
-        // The text ends before the glyph; with no summary the title does too.
-        glyphGaps = [summary.trailingAnchor.constraint(equalTo: kindGlyph.leadingAnchor, constant: s(-4)),
-                     label.trailingAnchor.constraint(lessThanOrEqualTo: kindGlyph.leadingAnchor, constant: s(-4))]
-        NSLayoutConstraint.activate(glyphGaps)
-        // Below required: a row with no width yet gives the bar up, and breaks nothing.
         let barTrailing = progressBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8))
         barTrailing.priority = NSLayoutConstraint.Priority(999)
-        NSLayoutConstraint.activate([
-            mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: s(10) + DisclosureChevron.size / 2),
-            mark.centerYAnchor.constraint(equalTo: centerYAnchor),
-            summary.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: s(6)),
-            summary.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
-            kindGlyph.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
-            kindGlyph.centerYAnchor.constraint(equalTo: centerYAnchor),
-            glyphWidth,
-            kindGlyph.heightAnchor.constraint(equalToConstant: Self.glyphSlot),
-            progressBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            barTrailing,
-            progressBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-1)),
-            progressBar.heightAnchor.constraint(equalToConstant: ProgressBarView.height),
-        ])
-        if !said.isEmpty {
-            // The title ends within its share of the row.
-            label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: Self.titleShare, constant: -inset).isActive = true
+
+        if twoLineCard {
+            // Replace ChromeItem's centerY constraint on `label` with top-line placement.
+            constraints.filter { $0.firstItem === label }.forEach { $0.isActive = false }
+            glyphWidth = kindGlyph.widthAnchor.constraint(equalToConstant: s(12))
+            NSLayoutConstraint.activate([
+                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: s(10) + DisclosureChevron.size / 2),
+                mark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                label.topAnchor.constraint(equalTo: topAnchor, constant: s(6)),
+                ageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+                ageLabel.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: ageLabel.leadingAnchor, constant: s(-6)),
+
+                kindGlyph.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                kindGlyph.centerYAnchor.constraint(equalTo: summary.centerYAnchor),
+                glyphWidth,
+                kindGlyph.heightAnchor.constraint(equalToConstant: s(12)),
+                summary.leadingAnchor.constraint(equalTo: kindGlyph.trailingAnchor, constant: s(4)),
+                summary.topAnchor.constraint(equalTo: label.bottomAnchor, constant: s(2)),
+                summary.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+
+                progressBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                barTrailing,
+                progressBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-1)),
+                progressBar.heightAnchor.constraint(equalToConstant: ProgressBarView.height),
+            ])
+        } else {
+            constraints.filter { $0.firstItem === label && $0.firstAttribute == .leading }.forEach { $0.constant = inset }
+            glyphWidth = kindGlyph.widthAnchor.constraint(equalToConstant: Self.glyphSlot)
+            glyphGaps = [summary.trailingAnchor.constraint(equalTo: kindGlyph.leadingAnchor, constant: s(-4)),
+                         label.trailingAnchor.constraint(lessThanOrEqualTo: kindGlyph.leadingAnchor, constant: s(-4))]
+            NSLayoutConstraint.activate(glyphGaps)
+            titleShareConstraint = label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: Self.titleShare, constant: -inset)
+            NSLayoutConstraint.activate([
+                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: s(10) + DisclosureChevron.size / 2),
+                mark.centerYAnchor.constraint(equalTo: centerYAnchor),
+                summary.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: s(6)),
+                summary.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
+                kindGlyph.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+                kindGlyph.centerYAnchor.constraint(equalTo: centerYAnchor),
+                glyphWidth,
+                kindGlyph.heightAnchor.constraint(equalToConstant: Self.glyphSlot),
+                progressBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+                barTrailing,
+                progressBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-1)),
+                progressBar.heightAnchor.constraint(equalToConstant: ProgressBarView.height),
+            ])
         }
 
-        // Hover actions (Mute, then Resolve, right-aligned) float over the trailing end of the row, on a
-        // backing in the hover colour that fades in from its leading edge, so the text underneath is
-        // covered rather than pushed aside.
         let makeButton = { (symbol: String, name: String, tip: String, action: @escaping () -> Void) -> ClosureButton in
             let button = ClosureButton(title: "", action: action)
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?
-                .withSymbolConfiguration(.init(pointSize: s(13), weight: .regular))
+                .withSymbolConfiguration(.init(pointSize: s(12.5), weight: .regular))
             button.isBordered = false
             button.contentTintColor = Theme.dimText
             button.toolTip = tip
@@ -826,11 +861,16 @@ final class AgentRow: ChromeItem {
             button.heightAnchor.constraint(equalToConstant: s(20)).isActive = true
             return button
         }
-        if let onMute { mute = makeButton("bell.slash", "Mute", "Mute: don't bring this agent back until unmuted", onMute) }
-        if let onResolve {
-            resolve = makeButton("checkmark.circle", "Resolve", "Resolve: hide it until it needs you again (on every device)", onResolve)
+        if onReply != nil {
+            replyButton = makeButton("arrowshape.turn.up.left", "Reply or Inspect", "Reply or inspect this agent", { [weak self] in self?.onReplyAction?() })
         }
-        let buttons = [mute, resolve].compactMap { $0 }
+        if onMute != nil {
+            mute = makeButton("bell.slash", "Mute", "Mute: don't bring this agent back until unmuted", { [weak self] in self?.onMuteAction?() })
+        }
+        if onResolve != nil {
+            resolve = makeButton("checkmark.circle", "Resolve", "Resolve: hide it until it needs you again (on every device)", { [weak self] in self?.onResolveAction?() })
+        }
+        let buttons = [replyButton, mute, resolve].compactMap { $0 }
         if !buttons.isEmpty {
             let overlay = ActionsOverlay(buttons: buttons)
             overlay.alphaValue = 0
@@ -838,11 +878,46 @@ final class AgentRow: ChromeItem {
             addSubview(overlay)
             NSLayoutConstraint.activate([
                 overlay.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-2)),
-                overlay.centerYAnchor.constraint(equalTo: centerYAnchor),
+                twoLineCard
+                    ? overlay.centerYAnchor.constraint(equalTo: label.centerYAnchor)
+                    : overlay.centerYAnchor.constraint(equalTo: centerYAnchor),
             ])
             actions = overlay
             onHoverChanged = { [weak self] on in self?.showResolve(on, animated: true) }
         }
+
+        configure(entry, onReply: onReply, onResolve: onResolve, onMute: onMute)
+    }
+
+    /// Updates this row in place (used by `SidebarView`'s keyed diffing so unchanged rows aren't torn down).
+    func configure(_ entry: AgentEntry, onReply: (() -> Void)? = nil,
+                   onResolve: (() -> Void)? = nil, onMute: (() -> Void)? = nil) {
+        onReplyAction = onReply
+        onResolveAction = onResolve
+        onMuteAction = onMute
+        mark.mark = entry.info.mark ?? .working
+        let titleText = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
+        if label.stringValue != titleText { label.stringValue = titleText }
+        let said = entry.info.inboxText ?? ""
+        if isTwoLineCard {
+            let line2 = said.isEmpty ? entry.info.kindName : said
+            if summary.stringValue != line2 { summary.stringValue = line2 }
+            summary.isHidden = false
+            let age = entry.info.since.map { RelativeTime.compact(since: $0) } ?? ""
+            if ageLabel.stringValue != age { ageLabel.stringValue = age }
+            ageLabel.isHidden = age.isEmpty
+        } else {
+            if summary.stringValue != said { summary.stringValue = said }
+            summary.isHidden = said.isEmpty
+            titleShareConstraint?.isActive = !said.isEmpty
+        }
+        let desc = Self.description(entry)
+        toolTip = desc
+        setAccessibilityLabel(desc)
+        kindGlyph.image = entry.info.kindImage(pointSize: s(isTwoLineCard ? 9.5 : 10))
+        replyButton?.isHidden = onReply == nil
+        mute?.isHidden = onMute == nil
+        resolve?.isHidden = onResolve == nil
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -852,9 +927,9 @@ final class AgentRow: ChromeItem {
         fitGlyph()
     }
 
-    /// The glyph only in a row wide enough for it beside the title and the text.
+    /// The glyph only in a row wide enough for it beside the title and the text (1-line mode).
     private func fitGlyph() {
-        guard let glyphWidth else { return }
+        guard !isTwoLineCard, let glyphWidth else { return }
         let shows = bounds.width >= Self.glyphLeastRow
         guard kindGlyph.isHidden == shows || glyphWidth.constant != (shows ? Self.glyphSlot : 0) else { return }
         kindGlyph.isHidden = !shows

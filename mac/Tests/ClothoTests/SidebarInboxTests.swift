@@ -199,37 +199,43 @@ final class SidebarInboxTests: XCTestCase {
         update(mixed)
         XCTAssertEqual(agentRows.count, 6)
         for row in agentRows {
-            XCTAssertEqual(row.frame.height, 26, accuracy: 0.5)
             XCTAssertEqual(row.label.stringValue.components(separatedBy: " › ").count, 2, "workspace › tab, no machine")
             XCTAssertEqual(row.label.textColor, Theme.foreground)
             XCTAssertEqual(row.summary.textColor, Theme.dimText)
             XCTAssertEqual(row.summary.maximumNumberOfLines, 1)
-            XCTAssertEqual(row.label.frame.midY, row.summary.frame.midY, accuracy: 1.5, "one line")
-            let labels = row.subviews.compactMap { $0 as? NSTextField }
-            XCTAssertEqual(labels.count, 2, "the title and what it says: no machine name, no time")
             XCTAssertTrue(row.subviews.compactMap { $0 as? NSButton }.isEmpty, "no buttons in the row itself")
-            XCTAssertEqual(row.subviews.compactMap { $0 as? NSImageView }, [row.kindGlyph], "the mark, and the kind's small glyph at the end")
+            XCTAssertEqual(row.subviews.compactMap { $0 as? NSImageView }, [row.kindGlyph], "the mark and kind glyph")
             XCTAssertNotNil(row.kindGlyph.image)
+            if row.isTwoLineCard {
+                // Phase 2: Needs you renders as a 2-line triage card (line 1: place + age; line 2: glyph + headline).
+                XCTAssertEqual(row.frame.height, AgentRow.cardHeight, accuracy: 0.5)
+                XCTAssertLessThan(row.summary.frame.midY, row.label.frame.midY, "headline sits below place on line 2")
+            } else {
+                // Done / Working stay compact 1-line rows.
+                XCTAssertEqual(row.frame.height, 26, accuracy: 0.5)
+                XCTAssertEqual(row.label.frame.midY, row.summary.frame.midY, accuracy: 1.5, "one line")
+            }
         }
-        // The mark, then the title where workspace names start, then the text to the row's end.
-        let row = agentRows[2]
-        XCTAssertLessThan(row.mark.frame.maxX, row.label.frame.minX)
-        XCTAssertEqual(row.label.alignmentRect(forFrame: row.label.frame).minX, MachineHeader.nameInset, accuracy: 1)
-        XCTAssertLessThan(row.label.frame.maxX, row.summary.frame.minX + 1)
-        XCTAssertLessThanOrEqual(row.summary.frame.maxX, row.bounds.maxX)
-        XCTAssertGreaterThan(row.summary.frame.width, 40, "it takes the rest")
+        // On a 1-line row (Done), mark sits left of label, label starts at nameInset, summary takes the rest.
+        let oneLine = agentRows[3]
+        XCTAssertFalse(oneLine.isTwoLineCard)
+        XCTAssertLessThan(oneLine.mark.frame.maxX, oneLine.label.frame.minX)
+        XCTAssertEqual(oneLine.label.alignmentRect(forFrame: oneLine.label.frame).minX, MachineHeader.nameInset, accuracy: 1)
+        XCTAssertLessThan(oneLine.label.frame.maxX, oneLine.summary.frame.minX + 1)
+        XCTAssertLessThanOrEqual(oneLine.summary.frame.maxX, oneLine.bounds.maxX)
+        XCTAssertGreaterThan(oneLine.summary.frame.width, 40, "it takes the rest")
     }
 
     func testALongTitleLeavesRoomForTheText() {
         update([entry(1, .waiting, needsUser: true, message: "Allow running the whole suite again?",
                       workspace: "a workspace with a very long name indeed", tab: "and a tab whose title goes on and on")])
         let row = agentRows[0]
-        XCTAssertLessThanOrEqual(row.label.alignmentRect(forFrame: row.label.frame).maxX, row.bounds.width * AgentRow.titleShare + 0.5,
-                                 "the title ends within its share of the row")
-        XCTAssertGreaterThan(row.label.frame.width, 40, "and still shows")
-        XCTAssertGreaterThan(row.summary.frame.width, 40, "so the text always shows")
-        // An agent that said nothing: the title has the row.
+        XCTAssertTrue(row.isTwoLineCard, "Needs you card gives the headline its own full second line")
+        XCTAssertGreaterThan(row.label.frame.width, 40, "title still shows on line 1")
+        XCTAssertGreaterThan(row.summary.frame.width, 40, "headline gets full width on line 2")
+        // A 1-line Done row with no message gives the title the full row.
         update([entry(1, .done, needsUser: false, workspace: "a workspace with a very long name indeed", tab: "and a tab whose title goes on and on")])
+        XCTAssertFalse(agentRows[0].isTwoLineCard)
         XCTAssertTrue(agentRows[0].summary.isHidden)
         XCTAssertGreaterThan(agentRows[0].label.frame.maxX, agentRows[0].bounds.width * AgentRow.titleShare)
         XCTAssertLessThanOrEqual(agentRows[0].label.frame.maxX, agentRows[0].bounds.maxX)

@@ -90,44 +90,15 @@ extension AppDelegate {
         promptForMachine(editing: nil) { _ in }
     }
 
-    /// Asks for a name and an SSH target, then saves the machine (new, or `editing`) and checks it, as a
-    /// sheet on `parent` (the main window by default). A connected machine whose target changed is
-    /// reconnected to the new target; its workspaces stay on the old host, which keeps running them.
+    /// Opens the unified Add / Edit Machine sheet (replacing the legacy 2-field NSAlert) with `~/.ssh/config`
+    /// host completion, inline `SSHCheck` / `SSHDiagnosis`, auto-connect option, and optional user-confirmed
+    /// Agent Status setup after connecting.
     func promptForMachine(editing existing: Machine?, in parent: NSWindow? = nil, then done: @escaping (Machine?) -> Void) {
         let host = parent ?? window!
         guard host.attachedSheet == nil else { return done(nil) }
-        let alert = NSAlert()
-        alert.messageText = existing == nil ? "Add Machine" : "Edit \(existing!.label)"
-        alert.informativeText = "Clotho connects with ssh using your ~/.ssh/config and keys, without prompts, "
-            + "so the host must accept your key or agent."
-        alert.addButton(withTitle: existing == nil ? "Add" : "Save")
-        alert.addButton(withTitle: "Cancel")
-        let name = NSTextField(frame: NSRect(x: 0, y: 32, width: 300, height: 24))
-        name.placeholderString = "Name (for example, iMac)"
-        name.stringValue = existing?.label ?? ""
-        let target = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        target.placeholderString = "SSH target: user@host, an alias or a Tailscale name"
-        target.stringValue = existing?.target ?? ""
-        name.nextKeyView = target
-        let fields = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
-        fields.addSubview(name)
-        fields.addSubview(target)
-        alert.accessoryView = fields
-        alert.window.initialFirstResponder = name
-        alert.beginSheetModal(for: host) { [weak self] response in
-            let sshTarget = target.stringValue.trimmingCharacters(in: .whitespaces)
-            let label = name.stringValue.trimmingCharacters(in: .whitespaces)
-            guard let self, response == .alertFirstButtonReturn, !sshTarget.isEmpty else { return done(nil) }
-            if let problem = SSHTarget.problem(sshTarget) {
-                // Nothing is saved; the sheet is gone, so the reason gets its own.
-                DispatchQueue.main.async {
-                    let refusal = NSAlert()
-                    refusal.messageText = "Can't use \"\(sshTarget)\""
-                    refusal.informativeText = problem
-                    refusal.beginSheetModal(for: host)
-                }
-                return done(nil)
-            }
+        let sheet = MachineEditorSheet(editing: existing, sshHosts: SSHConfigHosts.load())
+        sheet.onSave = { [weak self, weak host] label, sshTarget, autoConnect, offerHooks in
+            guard let self else { return done(nil) }
             let machine = existing?.id.map { Machine.update($0, label: label, target: sshTarget) }
                 ?? Machine.add(label: label, target: sshTarget)
             if let id = machine.id { machineStatus[id] = .unknown }
@@ -135,11 +106,23 @@ extension AppDelegate {
                 log("\(machine.label): target changed to \(sshTarget), reconnecting")
                 disconnect(existing.key)
                 connect(machine)
+            } else if autoConnect {
+                connect(machine)
             } else {
                 checkMachine(machine)
             }
+            if offerHooks {
+                // Opens the strictly user-confirmed Agent Status sheet once connected; never auto-edits configs.
+                let key = machine.key
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak host] in
+                    guard let self, connections[key] != nil else { return }
+                    setUpAgentHooks(on: key, in: host)
+                }
+            }
             done(machine)
         }
+        sheet.onCancel = { done(nil) }
+        host.beginSheet(sheet) { _ in }
     }
 
     func removeMachine(_ machine: Machine, in parent: NSWindow? = nil) {
@@ -222,4 +205,251 @@ extension AppDelegate {
         guard let machine = remoteMachines.first(where: { $0.key == key }) else { return }
         connect(machine, startWorkspace: true)
     }
+}
+
+/// Read-only `~/.ssh/config` `Host` alias parser for the unified Add/Edit Machine sheet.
+enum SSHConfigHosts {
+    /// Extracts concrete (non-wildcard, non-negated) `Host` aliases from SSH config text in order.
+    static func parse(_ contents: String) -> [String] {
+        var hosts: [String] = []
+        var seen = Set<String>()
+        for rawLine in contents.split(whereSeparator: \.isNewline) {
+            let withoutComment = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let trimmed = withoutComment.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" })
+            guard parts.count >= 2, parts[0].lowercased() == "host" else { continue }
+            for token in parts.dropFirst() {
+                let alias = String(token)
+                guard !alias.isEmpty,
+                      !alias.contains("*"),
+                      !alias.contains("?"),
+                      !alias.hasPrefix("!"),
+                      SSHTarget.problem(alias) == nil,
+                      seen.insert(alias).inserted else { continue }
+                hosts.append(alias)
+            }
+        }
+        return hosts
+    }
+
+    static func load(path: String = (NSHomeDirectory() as NSString).appendingPathComponent(".ssh/config")) -> [String] {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        return parse(text)
+    }
+}
+
+/// Unified Add / Edit Machine sheet with `~/.ssh/config` completion, inline `SSHCheck`/`SSHDiagnosis`,
+/// auto-connect toggle, and optional user-confirmed Agent Status setup.
+@MainActor
+final class MachineEditorSheet: NSWindow, NSComboBoxDelegate {
+    let existing: Machine?
+    let sshHosts: [String]
+    let targetField = NSComboBox()
+    let nameField = NSTextField()
+    let testButton = NSButton(title: "Test Connection", target: nil, action: nil)
+    let spinner = NSProgressIndicator()
+    let statusLabel = NSTextField(wrappingLabelWithString: "")
+    let adviceLabel = NSTextField(wrappingLabelWithString: "")
+    let autoConnectCheckbox = NSButton(checkboxWithTitle: "Connect immediately after saving", target: nil, action: nil)
+    let offerHooksCheckbox = NSButton(checkboxWithTitle: "Open Agent Status setup after connecting (always asks before editing configs)", target: nil, action: nil)
+    let saveButton = NSButton(title: "Add", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+
+    /// Injectable connection probe (defaults to `SSHCheck.run`, overridden in tests).
+    var runSSHCheck: (String) async -> SSHCheck.Result = { target in await SSHCheck.run(target: target) }
+    var onSave: ((_ label: String, _ target: String, _ autoConnect: Bool, _ offerHooks: Bool) -> Void)?
+    var onCancel: (() -> Void)?
+
+    init(editing existing: Machine?, sshHosts: [String]) {
+        self.existing = existing
+        self.sshHosts = sshHosts
+        let width: CGFloat = 460
+        super.init(contentRect: NSRect(x: 0, y: 0, width: width, height: 340),
+                   styleMask: [.titled], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        title = existing == nil ? "Add Machine" : "Edit \(existing!.label)"
+
+        let heading = SettingsStyle.heading(existing == nil ? "Add Machine" : "Edit \(existing!.label)")
+        let intro = SettingsStyle.caption("Clotho connects with ssh using your ~/.ssh/config and keys without password prompts.")
+        intro.preferredMaxLayoutWidth = width - 40
+
+        targetField.placeholderString = "SSH target: user@host, ~/.ssh/config alias, or Tailscale name"
+        targetField.stringValue = existing?.target ?? ""
+        targetField.completes = true
+        targetField.usesDataSource = false
+        targetField.addItems(withObjectValues: sshHosts)
+        targetField.delegate = self
+        targetField.setAccessibilityLabel("SSH target")
+
+        nameField.placeholderString = "Display name (optional — defaults to host)"
+        nameField.stringValue = existing?.label ?? ""
+        nameField.setAccessibilityLabel("Machine name")
+
+        testButton.bezelStyle = .rounded
+        testButton.controlSize = .small
+        testButton.target = self
+        testButton.action = #selector(testConnection)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+
+        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.isHidden = true
+        statusLabel.preferredMaxLayoutWidth = width - 40
+
+        adviceLabel.font = SettingsStyle.captionFont
+        adviceLabel.textColor = .secondaryLabelColor
+        adviceLabel.isSelectable = true
+        adviceLabel.isHidden = true
+        adviceLabel.preferredMaxLayoutWidth = width - 40
+
+        autoConnectCheckbox.state = existing == nil ? .on : .off
+        offerHooksCheckbox.state = .off
+        offerHooksCheckbox.isHidden = existing != nil
+
+        saveButton.title = existing == nil ? "Add" : "Save"
+        saveButton.bezelStyle = .rounded
+        saveButton.keyEquivalent = "\r"
+        saveButton.target = self
+        saveButton.action = #selector(saveClicked)
+
+        cancelButton.bezelStyle = .rounded
+        cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelClicked)
+
+        let targetLabel = SettingsStyle.caption("SSH Target", color: .labelColor)
+        let nameLabel = SettingsStyle.caption("Display Name", color: .labelColor)
+        let testRow = NSStackView(views: [testButton, spinner, NSView()])
+        testRow.orientation = .horizontal
+        testRow.spacing = 8
+
+        let footer = NSStackView(views: [NSView(), cancelButton, saveButton])
+        footer.orientation = .horizontal
+        footer.spacing = 8
+
+        let stack = NSStackView(views: [
+            heading, intro,
+            targetLabel, targetField,
+            nameLabel, nameField,
+            testRow, statusLabel, adviceLabel,
+            autoConnectCheckbox, offerHooksCheckbox,
+            footer,
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(4, after: targetLabel)
+        stack.setCustomSpacing(4, after: nameLabel)
+        stack.setCustomSpacing(12, after: intro)
+        stack.setCustomSpacing(14, after: offerHooksCheckbox)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.widthAnchor.constraint(equalToConstant: width - 40),
+            targetField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            nameField.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            testRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        contentView = content
+        targetField.nextKeyView = nameField
+        defaultButtonCell = saveButton.cell as? NSButtonCell
+        initialFirstResponder = targetField
+        refit()
+    }
+
+    private func refit() {
+        contentView?.layoutSubtreeIfNeeded()
+        if let size = contentView?.fittingSize {
+            setContentSize(size)
+        }
+    }
+
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        let idx = targetField.indexOfSelectedItem
+        guard sshHosts.indices.contains(idx) else { return }
+        let host = sshHosts[idx]
+        if nameField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+            nameField.stringValue = host
+        }
+    }
+
+    @objc func testConnection() {
+        let target = targetField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !target.isEmpty else {
+            showStatus("Enter an SSH target first.", color: .systemRed, advice: nil)
+            return
+        }
+        if let problem = SSHTarget.problem(target) {
+            showStatus("Can't use \"\(target)\"", color: .systemRed, advice: problem)
+            return
+        }
+        testButton.isEnabled = false
+        spinner.startAnimation(nil)
+        showStatus("Checking SSH connection…", color: .secondaryLabelColor, advice: nil)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await runSSHCheck(target)
+            spinner.stopAnimation(nil)
+            testButton.isEnabled = true
+            switch result {
+            case .ok:
+                showStatus("✓ Reachable over SSH", color: .systemGreen, advice: nil)
+            case let .failed(diagnosis):
+                showStatus(diagnosis.title, color: .systemRed, advice: diagnosis.advice(target: target))
+            }
+        }
+    }
+
+    private func showStatus(_ text: String, color: NSColor, advice: String?) {
+        statusLabel.stringValue = text
+        statusLabel.textColor = color
+        statusLabel.isHidden = false
+        if let advice, !advice.isEmpty {
+            adviceLabel.stringValue = advice
+            adviceLabel.isHidden = false
+        } else {
+            adviceLabel.stringValue = ""
+            adviceLabel.isHidden = true
+        }
+        refit()
+    }
+
+    @objc func saveClicked() {
+        let sshTarget = targetField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !sshTarget.isEmpty else {
+            showStatus("Enter an SSH target first.", color: .systemRed, advice: nil)
+            return
+        }
+        if let problem = SSHTarget.problem(sshTarget) {
+            showStatus("Can't use \"\(sshTarget)\"", color: .systemRed, advice: problem)
+            return
+        }
+        let rawLabel = nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        let label = rawLabel.isEmpty ? sshTarget : rawLabel
+        let autoConnect = autoConnectCheckbox.state == .on
+        let offerHooks = !offerHooksCheckbox.isHidden && offerHooksCheckbox.state == .on
+        dismissSheet()
+        onSave?(label, sshTarget, autoConnect, offerHooks)
+    }
+
+    @objc func cancelClicked() {
+        dismissSheet()
+        onCancel?()
+    }
+
+    private func dismissSheet() {
+        if let sheetParent { sheetParent.endSheet(self) } else { close() }
+    }
+
+    override func cancelOperation(_ sender: Any?) { cancelClicked() }
 }

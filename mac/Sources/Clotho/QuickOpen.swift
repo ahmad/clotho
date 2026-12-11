@@ -61,6 +61,8 @@ struct CommandBarEntry {
 /// the Mac's own.
 enum BarCommand: Equatable {
     case shared(CommandListItem)
+    /// Phase 2 extended palette action (all 8 AgentKinds, Inspector views, Resolve, Mute, Snooze, Zen, Clear, Turn Review).
+    case palette(CommandList.PaletteItem)
     /// New Tab in a Worktree…: the bar asks for the branch's name.
     case newWorktreeTab
     /// Show Overview: every agent's card, over the window (Overview.swift).
@@ -69,6 +71,7 @@ enum BarCommand: Equatable {
     var title: String {
         switch self {
         case let .shared(item): return item.title
+        case let .palette(item): return item.title
         case .newWorktreeTab: return "New Tab in a Worktree…"
         case .showOverview: return "Show Overview"
         }
@@ -77,6 +80,7 @@ enum BarCommand: Equatable {
     var keywords: [String] {
         switch self {
         case let .shared(item): return item.keywords
+        case let .palette(item): return item.keywords
         case .newWorktreeTab: return ["git", "branch", "agent", "checkout"]
         case .showOverview: return ["agents", "cards", "all"]
         }
@@ -85,6 +89,7 @@ enum BarCommand: Equatable {
     var symbol: String {
         switch self {
         case let .shared(item): return QuickOpenOverlay.symbol(for: item.id)
+        case let .palette(item): return item.symbolName
         case .newWorktreeTab: return "arrow.triangle.branch"
         case .showOverview: return "square.grid.2x2"
         }
@@ -94,6 +99,7 @@ enum BarCommand: Equatable {
     var entryID: String {
         switch self {
         case let .shared(item): return "cmd|\(item.id.rawValue)"
+        case let .palette(item): return "cmd|\(item.id)"
         case .newWorktreeTab: return "cmd|newWorktreeTab"
         case .showOverview: return "cmd|showOverview"
         }
@@ -103,6 +109,16 @@ enum BarCommand: Equatable {
     var keys: String? {
         switch self {
         case .showOverview: return Shortcut.overviewKeys
+        case let .palette(item):
+            switch item.action {
+            case .inspectorChanges: return "⌥⌘1"
+            case .inspectorFiles: return "⌥⌘2"
+            case .inspectorActivity: return "⌥⌘3"
+            case .resolveAgent: return "⇧⌘E"
+            case .toggleZenMode: return "⇧⌘Z"
+            case .turnReview: return "⇧⌘B"
+            default: return nil
+            }
         case .shared, .newWorktreeTab: return nil
         }
     }
@@ -330,6 +346,11 @@ extension AppDelegate {
             self?.quickOpen?.dismiss()
         }
         overlay.onAllow = { [weak self] entry in self?.commandBarAllow(entry) }
+        overlay.paletteContext = { [weak self] node in self?.commandBarPaletteContext(node, origin: origin) }
+        overlay.onPaletteAction = { [weak self] item, subject in
+            self?.quickOpen?.dismiss()
+            self?.commandBarRunPalette(item, subject: subject, origin: origin)
+        }
         overlay.worktreeSubject = { [weak self] node in self?.worktreeSubject(for: node, origin: origin) }
         overlay.onCreateWorktree = { [weak self] subject, name, base in
             self?.uncoverWindow()
@@ -457,6 +478,80 @@ extension AppDelegate {
             if let machine { setMachineEnabled(machine, item.id == .machineOn) }
         case .reconnect:
             reconnect(key)
+        }
+    }
+
+    func commandBarPaletteContext(_ node: CommandTree.Node?,
+                                  origin: (machine: MachineKey, pane: PaneID?, tab: TabID?)) -> CommandList.PaletteContext {
+        let base = commandBarContext(node, origin: origin)
+        let key = node?.machine ?? focusedMachine
+        let store = connections[key]?.store
+        let pane: Pane?
+        if case let .agent(_, paneID)? = node {
+            pane = store?.state.pane(paneID)
+        } else {
+            pane = store?.focusedPane
+        }
+        return CommandList.PaletteContext(
+            base: base,
+            hasAttention: pane?.agent?.needsAttention == true,
+            hasAgent: pane?.agent != nil,
+            isMuted: pane?.agent?.isMuted == true,
+            canWorktree: false,
+            canInspectChanges: store?.features.contains(.gitChanges) == true,
+            canInspectActivity: store?.features.contains(.agentHistory) == true || store?.features.contains(.agentTurns) == true,
+            canTurnReview: store?.features.contains(.agentTurns) == true || store?.features.contains(.gitChanges) == true,
+            isZenMode: zenRestore != nil
+        )
+    }
+
+    func commandBarRunPalette(_ item: CommandList.PaletteItem, subject: CommandTree.Node?,
+                              origin: (machine: MachineKey, pane: PaneID?, tab: TabID?)) {
+        let key = subject?.machine ?? focusedMachine
+        let store = connections[key]?.store
+        let (workspace, tab) = commandBarPlace(subject)
+        let targetPane: PaneID? = {
+            if case let .agent(_, paneID)? = subject { return paneID }
+            return store?.focusedPane?.id
+        }()
+        switch item.action {
+        case let .legacy(id):
+            commandBarRun(CommandListItem(id: id, title: item.title, keywords: item.keywords, target: item.target),
+                          subject: subject, target: nil, origin: origin)
+        case let .launchAgent(_, command):
+            guard let workspace, let store else { return }
+            uncoverWindow()
+            agentTab(command, in: workspace, tab: tab, on: key, store: store)
+        case .inspectorChanges:
+            uncoverWindow()
+            showInspector(.changes, takeKeyboard: true)
+        case .inspectorFiles:
+            uncoverWindow()
+            showInspector(.files, takeKeyboard: true)
+        case .inspectorActivity:
+            uncoverWindow()
+            showInspector(.activity, takeKeyboard: true)
+        case .resolveAgent:
+            if let targetPane { resolveAgent(machine: key, pane: targetPane) }
+        case .toggleMuteAgent:
+            if let targetPane {
+                let muted = store?.state.pane(targetPane)?.agent?.isMuted == true
+                muteAgent(machine: key, pane: targetPane, muted: !muted)
+            }
+        case .snooze15m:
+            if let targetPane { snoozeNotify(scope: .pane, id: targetPane, on: key, minutes: 15) }
+        case .toggleZenMode:
+            toggleZenMode(nil)
+        case .toggleOverview:
+            toggleOverview(nil)
+        case .newWorktreeTab:
+            newWorktreeTab(nil)
+        case .clearPane:
+            uncoverWindow()
+            clearActivePane(nil)
+        case .turnReview:
+            uncoverWindow()
+            toggleTurnReviewDrawer(nil)
         }
     }
 
@@ -685,6 +780,10 @@ final class QuickOpenOverlay: NSView, NSTextFieldDelegate {
     var onOpenBeside: ((CommandBarEntry) -> Void)?
     /// A ">" command for the selected row (`subject`), with the picked `target` for one that needs it.
     var onCommand: ((CommandListItem, _ subject: CommandTree.Node?, _ target: CommandTree.Node?) -> Void)?
+    /// Builds Phase 2 extended palette context (all 8 agents, inspector views, triage actions).
+    var paletteContext: ((CommandTree.Node?) -> CommandList.PaletteContext?)?
+    /// Runs a Phase 2 extended palette item.
+    var onPaletteAction: ((CommandList.PaletteItem, _ subject: CommandTree.Node?) -> Void)?
     /// What the commands apply to, for the selected row.
     var commandContext: ((CommandTree.Node?) -> CommandContext)?
     /// The model now, after a change (a tab closed, an agent started waiting).
@@ -1084,25 +1183,32 @@ final class QuickOpenOverlay: NSView, NSTextFieldDelegate {
         if isCommandMode {
             guard commands.indices.contains(commandSelected) else { return }
             let subject = tree.selection
-            guard case let .shared(command) = commands[commandSelected] else {
-                if commands[commandSelected] == .showOverview { return onShowOverview?() ?? () }
-                // New Tab in a Worktree…: the bar becomes its prompt.
+            switch commands[commandSelected] {
+            case let .palette(item):
+                onPaletteAction?(item, subject)
+                return
+            case .showOverview:
+                onShowOverview?()
+                return
+            case .newWorktreeTab:
                 guard let place = worktreeSubject?(subject) else { return NSSound.beep() }
-                return beginNaming(place, direct: false)
+                beginNaming(place, direct: false)
+                return
+            case let .shared(command):
+                if command.target != nil, let subject {
+                    // Move Tab: pick the workspace in the tree, then it moves.
+                    picking = (command, subject)
+                    treeBeforePick = tree
+                    let source: WorkspaceID? = if case let .tab(machine, tab) = subject { tree.workspace(containing: tab, on: machine) } else { nil }
+                    pickSource = (subject.machine, source)
+                    tree.workspacesOnly = true
+                    tree.selectFirstWorkspace(on: subject.machine, except: source)
+                    field.stringValue = ""
+                    field.placeholderString = command.title.replacingOccurrences(of: " to…", with: " to which workspace?")
+                    return update()
+                }
+                return onCommand?(command, subject, nil) ?? ()
             }
-            if command.target != nil, let subject {
-                // Move Tab: pick the workspace in the tree, then it moves.
-                picking = (command, subject)
-                treeBeforePick = tree
-                let source: WorkspaceID? = if case let .tab(machine, tab) = subject { tree.workspace(containing: tab, on: machine) } else { nil }
-                pickSource = (subject.machine, source)
-                tree.workspacesOnly = true
-                tree.selectFirstWorkspace(on: subject.machine, except: source)
-                field.stringValue = ""
-                field.placeholderString = command.title.replacingOccurrences(of: " to…", with: " to which workspace?")
-                return update()
-            }
-            return onCommand?(command, subject, nil) ?? ()
         }
         if let picking {
             // The picked row's workspace: a workspace row (or result); a machine row expands as usual.
@@ -1273,6 +1379,17 @@ final class QuickOpenOverlay: NSView, NSTextFieldDelegate {
                 // Right after New Tab, which it is a kind of.
                 let newTab = listed.firstIndex { if case let .shared(item) = $0 { item.id == .newTab } else { false } }
                 listed.insert(.newWorktreeTab, at: newTab.map { $0 + 1 } ?? 0)
+            }
+            // Add Phase 2 extended commands: the 6 additional AgentKinds + Inspector + Triage + Zen + Clear + Turn Review.
+            if let pCtx = paletteContext?(tree.selection) {
+                let extra = CommandList.paletteItems(for: pCtx, supportedLegacy: []).filter { item in
+                    switch item.action {
+                    case .legacy, .toggleOverview, .newWorktreeTab: return false
+                    case .launchAgent(let kind, _) where kind == "claude" || kind == "codex": return false
+                    default: return true
+                    }
+                }
+                listed.append(contentsOf: extra.map(BarCommand.palette))
             }
             // The Mac's own, after the shared ones.
             listed.append(.showOverview)

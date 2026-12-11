@@ -374,6 +374,10 @@ extension AppDelegate {
         files.translatesAutoresizingMaskIntoConstraints = false
         files.onShownChange = { [weak self] in self?.inspectorVisibilityChanged() }
         files.changesView.onOpenFull = { [weak self] _, _ in self?.openChangesDiff() }
+        files.changesView.onCommentToAgent = { [weak self] path, startLine, endLine, anchor in
+            self?.showDiffCommentPopover(path: path, startLine: startLine, endLine: endLine, relativeTo: anchor)
+        }
+        wireChangesListMenu(files.changesView.list)
         files.changesView.onLeave = { [weak self] in
             guard let self else { return }
             returnKeyboardToPanes()
@@ -459,7 +463,9 @@ extension AppDelegate {
         let session = focusedConnection
         let pane = store.focusedPane
         let listsChanges = store.features.contains(.gitChanges)
-        let listsActivity = store.features.contains(.agentHistory)
+        let listsHistory = store.features.contains(.agentHistory)
+        let listsTurns = store.features.contains(.agentTurns)
+        let listsActivity = listsHistory || listsTurns
         let paneGit = pane.flatMap { git($0.id, in: store) }
         // Changes hears of every sync, shown or not: the centre diff reads the same model.
         changesModel.setFocused(pane.map {
@@ -469,10 +475,17 @@ extension AppDelegate {
         })
         fileSidebar.setAvailability(changes: listsChanges, activity: listsActivity)
         fileSidebar.setChangesCount(listsChanges ? (paneGit?.changes?.total.files ?? 0) : 0)
+        refreshTurnReviewDrawerIfShown()
         guard isFileSidebarShown else { return }
         fileSidebar.follow(machine: session.machine, folder: pane?.cwd)
-        fileSidebar.activityView.follow(machine: session.key, pane: pane?.id, hasAgent: monitorsAgents(session.key) && pane?.agent != nil,
-                                        canList: listsActivity)
+        fileSidebar.activityView.follow(
+            machine: session.key,
+            pane: pane?.id,
+            hasAgent: monitorsAgents(session.key) && pane?.agent != nil,
+            canList: listsActivity,
+            canTurns: listsTurns,
+            isOscSourced: pane?.agent?.isOscSourced == true
+        )
     }
 
     /// What of the inspector shows changed (slid in or out, another view, the centre diff): the views

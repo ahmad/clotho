@@ -65,9 +65,9 @@ final class MenuShortcutTests: XCTestCase {
             XCTAssertEqual(item?.displayKeys, display)
             XCTAssertEqual(item?.listed, true)
         }
-        // New Phase 1 triage & navigation hotkeys.
+        // Phase 1 & Phase 2 triage & navigation hotkeys.
         for (keys, title) in [("⇧⌘J", "Jump to Next Needs You"), ("⇧⌘E", "Resolve Agent"),
-                              ("⇧⌘Z", "Zen Mode"), ("⇧⌘P", "Command Palette…")] {
+                              ("⇧⌘B", "Turn Review"), ("⇧⌘Z", "Zen Mode"), ("⇧⌘P", "Command Palette…")] {
             XCTAssertEqual(AppDelegate.shortcuts.first { $0.displayKeys == keys && !$0.hiddenInMenu }?.title, title, keys)
         }
         // Every key from before is still where it was.
