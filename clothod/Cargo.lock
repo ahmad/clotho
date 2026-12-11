@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "clotho"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "anyhow",
  "clotho-proto",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "clotho-holder"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "anyhow",
  "clotho-proto",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "clotho-proto"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "libc",
  "serde",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "clotho-vt"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "alacritty_terminal",
  "memchr",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "clothod"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "anyhow",
  "base64",
