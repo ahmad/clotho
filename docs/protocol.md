@@ -2700,12 +2700,13 @@ orphan-pruned on recovery):
   `clothod` raises a `tier: "action"` stalled alert (`stalled: true`), cleared automatically when
   output or hook activity resumes (never re-firing repeatedly for the same silence window).
 - **Fallback summarizers & restart persistence:** when `claude` CLI is unavailable or failing,
-  `Summarizer` tries `codex` and `gemini` CLIs in read-only non-interactive mode inside an empty
-  private scratch directory with stripped environment before falling back to local Markdown-stripped
-  heuristics (never invoked under `--ephemeral`, never fed untrusted `osc` / OSC 133 output).
-  Completed `rewrite` text and unsent `push_pending` state (e.g. a push inside its 6 s rewrite
-  window) are persisted in holder metadata so `serve` restarts neither lose rewrites nor drop
-  pending pushes.
+  `Summarizer` tries `codex` CLI in locked-down read-only non-interactive mode
+  (`exec --skip-git-repo-check --sandbox read-only --ephemeral -c approval_policy="never" -c mcp_servers={}`)
+  inside an empty private scratch directory with stripped environment before falling back to local
+  Markdown-stripped heuristics (never invoked under `--ephemeral`, never fed untrusted `osc` /
+  OSC 133 output). Completed `rewrite` text and unsent `push_pending` state (e.g. a push inside
+  its 6 s rewrite window) are persisted in holder metadata so `serve` restarts neither lose
+  rewrites nor drop pending pushes.
 
 ### Shell commands (OSC 133)
 

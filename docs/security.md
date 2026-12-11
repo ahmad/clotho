@@ -251,12 +251,14 @@ agent just built. What that text can and can't do:
   text (see For client authors): no link is made from it, and nothing in it is a button or an
   action. OSC 99's action, button and icon keys are ignored.
 - **It is never sent to the model.** The rewrite that turns an agent's reply into a
-  notification (docs/protocol.md, "Notification text") — whether through `claude`, fallback `codex`
-  or `gemini` CLI adapters — is skipped wherever the text came from the pane's output: for source
+  notification (docs/protocol.md, "Notification text") — whether through `claude` or the fallback
+  `codex` CLI adapter — is skipped wherever the text came from the pane's output: for source
   `osc` (including OSC 133 long-command alerts), and for a detected agent (an unhooked `claude`,
-  `gemini`, …) that took a notification or kept one from the `osc` agent it replaced. Fallback CLI
-  adapters run inside the same private `0o700` empty scratch directory with stripped environment,
-  read-only non-interactive flags, output/time caps, and are never invoked under `--ephemeral`. The
+  `gemini`, …) that took a notification or kept one from the `osc` agent it replaced. The fallback
+  `codex` CLI adapter runs inside the same private `0o700` empty scratch directory with stripped
+  environment, strict read-only non-interactive flags (`exec --skip-git-repo-check --sandbox
+  read-only --ephemeral -c approval_policy="never" -c mcp_servers={}`), output/time caps, and is
+  never invoked under `--ephemeral`. The
   agent remembers where its message came from, not only its source, so a file or tool output
   with an OSC 9 or OSC 133 sequence in it, shown in a detected agent's pane, alerts with that text
   and runs nothing. Text any program can print never becomes a prompt for the user's AI logins, so

@@ -9480,8 +9480,9 @@ async fn phase2_turn_timeline_tools_diff_delta_persistence_and_cleanup() {
     let p = new_pane(&c, json!({"command": ["/bin/sh"], "cwd": dir(&root), "cols": 80, "rows": 24})).await;
     events(&mut ev);
 
-    // Start a turn with a prompt, run a tool (ok), fail a tool (ok=false), edit a repo file, then Stop.
+    // Start a turn with a prompt, let the async baseline snapshot finish, run tools, edit files, then Stop.
     c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "session": "sess-p2", "prompt": "fix a.txt"})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
     c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Read", "tool_input": "a.txt", "tool_event": "pre"})).await.unwrap();
     c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Read", "tool_input": "a.txt", "tool_event": "post"})).await.unwrap();
     c.request("agent.report", json!({"pane": p, "state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": "pre"})).await.unwrap();
@@ -9492,6 +9493,7 @@ async fn phase2_turn_timeline_tools_diff_delta_persistence_and_cleanup() {
     put(&root.join("added.txt"), "brand new\n");
 
     let full_body = "# Done\n\nUpdated `a.txt` and added `added.txt`.\n- Tests pass.";
+    let t_report = Instant::now();
     c.request("agent.report", json!({
         "pane": p,
         "state": "done",
@@ -9499,6 +9501,7 @@ async fn phase2_turn_timeline_tools_diff_delta_persistence_and_cleanup() {
         "message": "Updated a.txt and added added.txt.",
         "full_reply": full_body,
     })).await.unwrap();
+    assert!(t_report.elapsed() < Duration::from_millis(250), "agent.report must not block on git");
 
     // Lightweight `agent.turn` event omits `full_reply` but signals `has_full_reply: true`.
     let deadline = Instant::now() + T;
@@ -9538,14 +9541,17 @@ async fn phase2_turn_timeline_tools_diff_delta_persistence_and_cleanup() {
     assert_eq!(t["diff_delta"]["files"], 2);
     assert_eq!(t["diff_delta"]["paths"], json!(["a.txt", "added.txt"]));
 
-    // Wait for async JSONL file on disk (ephemeral daemons keep turns inside `env.path()/turns`),
-    // then restart serve and verify turns reload intact.
+    // Wait for async JSONL file on disk to include `diff_delta` before SIGKILL, then restart
+    // serve and verify turns reload intact.
     let turn_file = env.path().join("turns").join(format!("pane-{p}.jsonl"));
     let deadline = Instant::now() + T;
-    while !turn_file.exists() && Instant::now() < deadline {
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(&turn_file).is_ok_and(|s| s.contains("added.txt")) {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(turn_file.exists(), "expected JSONL file at {}", turn_file.display());
+    assert!(std::fs::read_to_string(&turn_file).is_ok_and(|s| s.contains("added.txt")), "expected JSONL with diff_delta at {}", turn_file.display());
 
     drop(ev);
     drop(c);
@@ -9746,12 +9752,13 @@ async fn phase2_osc133_commands_output_alerts_replay_and_security() {
     assert_eq!(a["summary"], "build **project** finished", "untrusted OSC 133 must NOT strip markdown: {a}");
     assert_eq!(c.request("state.get", json!({})).await.unwrap()["panes"][0]["watch_once"], false, "watch_once must auto-disarm");
 
-    // Non-zero exit with `watch_once` raises `state: "error"`, `tier: "action"`.
+    // Non-zero exit with `watch_once` raises `state: "error"`, `tier: "action"`, and auto-disarms `watch_once`.
     c.request("notify.set", json!({"scope": "pane", "id": p, "watch_once": true})).await.unwrap();
     c.input(p, b"printf '\\033]133;A\\007$ \\033]133;B\\007make deploy\\r\\n\\033]133;C\\007failed!\\r\\n\\033]133;D;2\\007'\r");
     let a = wait_agent(&c, p, "osc133 error", |a| a["source"] == "osc" && a["state"] == "error" && a["attention"] == true).await;
     assert_eq!(a["tier"], "action", "{a}");
     assert!(a["message"].as_str().unwrap_or("").contains("exited with code 2"), "{a}");
+    assert_eq!(c.request("state.get", json!({})).await.unwrap()["panes"][0]["watch_once"], false, "watch_once must auto-disarm on error");
 
     // Query older command by explicit `index: 1`.
     let out1 = c.request("pane.command_output", json!({"pane": p, "index": 1})).await.unwrap();

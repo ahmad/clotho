@@ -158,6 +158,10 @@ pub struct PendingTool {
     pub started: Instant,
 }
 
+/// Watch channel carrying an asynchronously captured `TurnSnapshot` (`None` while in-flight,
+/// `Some(Some(snap))` on success, `Some(None)` on failure/timeout).
+pub type BaselineRx = tokio::sync::watch::Receiver<Option<Option<crate::changes::TurnSnapshot>>>;
+
 /// In-progress turn being accumulated before finalization.
 #[derive(Debug, Clone)]
 pub struct ActiveTurn {
@@ -169,6 +173,7 @@ pub struct ActiveTurn {
     pub tools: Vec<TurnTool>,
     pub pending_tool: Option<PendingTool>,
     pub git_baseline: Option<crate::changes::TurnSnapshot>,
+    pub git_baseline_rx: Option<BaselineRx>,
 }
 
 impl ActiveTurn {
@@ -243,6 +248,7 @@ impl PaneTurns {
             tools: Vec::new(),
             pending_tool: None,
             git_baseline: None,
+            git_baseline_rx: None,
         });
         turn_id
     }

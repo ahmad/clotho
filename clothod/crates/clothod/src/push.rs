@@ -1192,7 +1192,7 @@ impl Push {
         }
     }
 
-    fn remove_from_batches(&self, g: &mut Inner, pane: u64) {
+    fn remove_from_batches(&self, g: &mut Inner, pane: u64) -> usize {
         let mut removed = 0usize;
         for batch in g.review_batches.values_mut() {
             let before = batch.len();
@@ -1202,6 +1202,7 @@ impl Push {
         if removed > 0 {
             self.batched.fetch_sub(removed, Ordering::Relaxed);
         }
+        removed
     }
 
     /// A pending rewrite downgraded a `done` turn to `passive` (e.g. `action_only` or trivial
@@ -1362,15 +1363,23 @@ impl Push {
                                 if let Some(reason) = a.drop_if_not_needed {
                                     a.tier = Some(AlertTier::Passive);
                                     let snap = Some(a.clone());
+                                    let clear_pp = std::mem::take(&mut ps.persisted_pending);
                                     ps.pending = false;
                                     ps.quiet = true;
+                                    if clear_pp {
+                                        me.hold_changed();
+                                    }
                                     upgraded_action = Some(false);
                                     downgraded_drop = Some((snap, reason));
                                 } else if a.quiet_if_not_needed {
                                     a.tier = Some(AlertTier::Review);
                                     let snap = Some(a.clone());
+                                    let clear_pp = std::mem::take(&mut ps.persisted_pending);
                                     ps.pending = false;
                                     ps.quiet = true;
+                                    if clear_pp {
+                                        me.hold_changed();
+                                    }
                                     upgraded_action = Some(false);
                                     downgraded_drop = Some((snap, "quiet"));
                                 } else {
@@ -1416,10 +1425,15 @@ impl Push {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        self.remove_from_batches(&mut g, pane);
+        let removed_from_batch = self.remove_from_batches(&mut g, pane);
         let dropped = {
             let Some(ps) = g.panes.get_mut(&pane) else { return };
-            if self.unhold(ps) {
+            let unheld = self.unhold(ps);
+            let cleared_pp = if removed_from_batch > 0 { std::mem::take(&mut ps.persisted_pending) } else { false };
+            if cleared_pp {
+                self.hold_changed();
+            }
+            if unheld || removed_from_batch > 0 {
                 // This rise is not sent, now or delayed.
                 ps.quiet = true;
                 ps.pending = false;
@@ -2617,5 +2631,61 @@ mod tests {
         // Invalid src is omitted.
         let bad = Live { kind: "claude".into(), state: "running".into(), since: 1, started: 1, src: Some("bogus".into()), ..Default::default() }.content();
         assert!(bad.get("src").is_none());
+    }
+
+    #[test]
+    fn seen_on_batched_review_and_downgrade_clear_pending_and_notify() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let push = Push::load(dir.path());
+            let reg = json!({"device": "d", "handle": "h", "key": PK, "label": LABEL, "relay": "http://127.0.0.1:1"});
+            assert!(push.request("push.register", &reg).await.is_ok());
+            let changes = Arc::new(AtomicUsize::new(0));
+            let n = changes.clone();
+            push.on_hold_change(move || {
+                n.fetch_add(1, Ordering::Relaxed);
+            });
+            let changed = || changes.swap(0, Ordering::Relaxed);
+
+            // 1. Tier-2 `review` alert enters 5s workspace batch -> `is_pending_unsent` is true,
+            //    `on_hold_change` fires once.
+            let review = Alert {
+                state: "done".into(),
+                needs_user: Some(false),
+                tier: Some(AlertTier::Review),
+                workspace_id: Some(9),
+                ..full()
+            };
+            push.attention(10, true, Some(review), false, None, None);
+            assert!(push.is_pending_unsent(10));
+            assert_eq!(changed(), 1, "entering review batch notifies persist");
+
+            // `seen()` cancels the batched push: clears `is_pending_unsent`, notifies
+            // `on_hold_change`, marks quiet, and logs the drop.
+            push.seen(10);
+            assert!(!push.is_pending_unsent(10), "seen must clear pending state");
+            assert_eq!(changed(), 1, "cancelling batched push notifies persist");
+            assert!(push.inner.lock().unwrap().panes[&10].quiet);
+            assert!(push.inner.lock().unwrap().log.iter().any(|e| e.pane == 10 && e.decision == "dropped" && e.reason.as_deref() == Some("seen at the Mac")));
+
+            // 2. Unheld push waiting for rewrite that downgrades to `passive` also clears
+            //    `is_pending_unsent` and notifies `on_hold_change`.
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let downgrade = Alert {
+                state: "done".into(),
+                needs_user: Some(true),
+                tier: Some(AlertTier::Action),
+                drop_if_not_needed: Some("trivial turn"),
+                ..full()
+            };
+            push.attention(11, true, Some(downgrade), false, Some(rx), None);
+            assert!(push.is_pending_unsent(11));
+            assert_eq!(changed(), 1, "entering rewrite wait notifies persist");
+            tx.send(Some(crate::summary::Rewrite { text: "All done.".into(), needs_user: Some(false) })).unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!push.is_pending_unsent(11), "downgraded drop must clear pending state");
+            assert_eq!(changed(), 1, "downgraded drop notifies persist");
+        });
     }
 }

@@ -903,3 +903,47 @@ fn osc133_command_marks_and_output_extraction_survive_scrolling() {
     assert_eq!(marks3[2].command.as_deref(), Some("after full"));
     assert_eq!(vt.extract_lines(marks3[2].abs_row, marks3[3].abs_row, 64 * 1024), Some(("fresh out 1\nfresh out 2".into(), false)));
 }
+
+#[test]
+fn scroll_tracking_exact_across_scrollback_fill_boundary_and_zero_scrollback() {
+    // 1. Single feed() burst starting at before_hist=0 (< scrollback=6) and scrolling 15 lines
+    //    (crossing the fill boundary in ONE feed() call).
+    let mut vt = Vt::with_scrollback(20, 4, 6);
+    let mut burst = String::from("\x1b]133;A\x07$ \x1b]133;B\x07seq 1 15\r\n\x1b]133;C\x07");
+    for i in 1..=15 {
+        burst.push_str(&format!("row-{i}\r\n"));
+    }
+    burst.push_str("\x1b]133;D;0\x07");
+    let ev = vt.feed(burst.as_bytes());
+    let marks: Vec<&ShellMark> = ev.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(marks[2].command.as_deref(), Some("seq 1 15"));
+    let (out, trunc) = vt.extract_lines(marks[2].abs_row, marks[3].abs_row, 64 * 1024).unwrap();
+    // Retained window holds 6 history + 4 screen = 10 rows total, with empty cursor row at bottom ->
+    // rows 7..=15 (the last 9 output rows) stay intact and `truncated` is true!
+    assert!(trunc, "command straddling scrollback eviction must report truncated=true");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.last(), Some(&"row-15"), "{lines:?}");
+    assert_eq!(lines.first(), Some(&"row-7"), "{lines:?}");
+
+    // Follow-up command after crossing the fill boundary extracts exact rows without drift.
+    let ev2 = vt.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07exact-1\r\nexact-2\r\n\x1b]133;D;0\x07");
+    let marks2: Vec<&ShellMark> = ev2.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(vt.extract_lines(marks2[2].abs_row, marks2[3].abs_row, 64 * 1024), Some(("exact-1\nexact-2".into(), false)));
+
+    // 2. scrollback == 0: visible rows still track accurately and scrolled-off rows evict cleanly.
+    let mut vt0 = Vt::with_scrollback(20, 4, 0);
+    let ev0 = vt0.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07hi\r\n\x1b]133;C\x07vis-1\r\nvis-2\r\n\x1b]133;D;0\x07");
+    let m0: Vec<&ShellMark> = ev0.iter().filter_map(|e| match e {
+        VtEvent::ShellMark(m) => Some(m),
+        _ => None,
+    }).collect();
+    assert_eq!(vt0.extract_lines(m0[2].abs_row, m0[3].abs_row, 64 * 1024), Some(("vis-1\nvis-2".into(), false)));
+    vt0.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\n");
+    assert_eq!(vt0.extract_lines(m0[2].abs_row, m0[3].abs_row, 64 * 1024), None);
+}

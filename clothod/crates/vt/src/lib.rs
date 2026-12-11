@@ -784,47 +784,75 @@ impl Vt {
         if bytes.is_empty() {
             return;
         }
-        let before_hist = self.term.grid().history_size();
-        // Fast path: history isn't full yet, so `after_hist - before_hist` is exact.
-        if self.scrollback == 0 || before_hist < self.scrollback || self.tracker.alt {
+        if self.tracker.alt {
             self.parser.advance(&mut self.tracker, bytes);
             self.processor.advance(&mut self.term, bytes);
-            let after_hist = self.term.grid().history_size();
-            if after_hist > before_hist {
-                self.scrolled_total = self.scrolled_total.saturating_add((after_hist - before_hist) as u64);
-            }
             return;
         }
-        // History is at capacity (`scrollback` lines): step around linefeeds so we count lines
-        // scrolling off the bottom of the screen into the full scrollback ring accurately.
+        let before_hist = self.term.grid().history_size();
+        // Fast path only when scrollback > 0 and this chunk cannot possibly fill the remaining
+        // scrollback headroom (including newlines, wraps, or explicit scroll CSI/ESC codes).
+        if self.scrollback > 0 && before_hist < self.scrollback {
+            let lf_count = bytes.iter().filter(|&&b| matches!(b, b'\n' | 0x0b | 0x0c)).count();
+            let wrap_bound = bytes.len() / self.term.columns().max(1) + 2;
+            let has_explicit_scroll = memchr::memchr(0x1b, bytes).is_some()
+                && (memchr::memchr(b'S', bytes).is_some() || memchr::memchr(b'D', bytes).is_some());
+            if !has_explicit_scroll && before_hist.saturating_add(lf_count).saturating_add(wrap_bound) < self.scrollback {
+                self.parser.advance(&mut self.tracker, bytes);
+                self.processor.advance(&mut self.term, bytes);
+                let after_hist = self.term.grid().history_size();
+                if after_hist > before_hist {
+                    self.scrolled_total = self.scrolled_total.saturating_add((after_hist - before_hist) as u64);
+                }
+                return;
+            }
+        }
+        // Slow path: handles crossing the scrollback fill boundary, already-full scrollback,
+        // `scrollback == 0`, and explicit scroll sequences without losing scroll counts.
         let mut pos = 0;
         while pos < bytes.len() {
-            let next_lf = memchr::memchr(b'\n', &bytes[pos..]).map(|i| pos + i);
+            let next_lf = bytes[pos..]
+                .iter()
+                .position(|&b| matches!(b, b'\n' | 0x0b | 0x0c))
+                .map(|i| pos + i);
             let end = next_lf.map_or(bytes.len(), |i| i + 1);
-            let chunk = &bytes[pos..end];
-            let at_bottom_before_lf = next_lf.is_some()
-                && !self.tracker.alt
-                && self.tracker.region.is_none_or(|(top, _)| top == 0)
-                && {
-                    let bottom = self.tracker.region.map_or(self.term.screen_lines().saturating_sub(1), |(_, b)| b.saturating_sub(1));
-                    let pre = &bytes[pos..next_lf.unwrap()];
-                    if !pre.is_empty() {
-                        self.parser.advance(&mut self.tracker, pre);
-                        self.processor.advance(&mut self.term, pre);
-                    }
-                    let line = self.term.grid().cursor.point.line.0.max(0) as usize;
-                    line >= bottom
-                };
             if let Some(lf_idx) = next_lf {
+                let pre = &bytes[pos..lf_idx];
+                if !pre.is_empty() {
+                    let h0 = self.term.grid().history_size();
+                    self.parser.advance(&mut self.tracker, pre);
+                    self.processor.advance(&mut self.term, pre);
+                    let h1 = self.term.grid().history_size();
+                    if h1 > h0 {
+                        self.scrolled_total = self.scrolled_total.saturating_add((h1 - h0) as u64);
+                    }
+                }
+                let h_pre = self.term.grid().history_size();
+                let bottom = self
+                    .tracker
+                    .region
+                    .map_or(self.term.screen_lines().saturating_sub(1), |(_, b)| b.saturating_sub(1));
+                let at_bottom = !self.tracker.alt
+                    && self.tracker.region.is_none_or(|(top, _)| top == 0)
+                    && (self.term.grid().cursor.point.line.0.max(0) as usize) >= bottom;
                 let lf = &bytes[lf_idx..lf_idx + 1];
                 self.parser.advance(&mut self.tracker, lf);
                 self.processor.advance(&mut self.term, lf);
-                if at_bottom_before_lf {
+                let h_post = self.term.grid().history_size();
+                if h_post > h_pre {
+                    self.scrolled_total = self.scrolled_total.saturating_add((h_post - h_pre) as u64);
+                } else if at_bottom && (self.scrollback == 0 || h_pre >= self.scrollback) {
                     self.scrolled_total = self.scrolled_total.saturating_add(1);
                 }
             } else {
+                let chunk = &bytes[pos..end];
+                let h0 = self.term.grid().history_size();
                 self.parser.advance(&mut self.tracker, chunk);
                 self.processor.advance(&mut self.term, chunk);
+                let h1 = self.term.grid().history_size();
+                if h1 > h0 {
+                    self.scrolled_total = self.scrolled_total.saturating_add((h1 - h0) as u64);
+                }
             }
             pos = end;
         }

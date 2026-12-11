@@ -839,8 +839,19 @@ struct ActiveCommand {
 }
 
 enum TurnGitWork {
-    SnapshotBaseline { pane: u64, turn_id: u64, loc: crate::git::Location },
-    FinalizeDelta { pane: u64, turn_id: u64, loc: crate::git::Location, baseline: crate::changes::TurnSnapshot },
+    SnapshotBaseline {
+        pane: u64,
+        turn_id: u64,
+        loc: crate::git::Location,
+        tx: tokio::sync::watch::Sender<Option<Option<crate::changes::TurnSnapshot>>>,
+    },
+    FinalizeDelta {
+        pane: u64,
+        turn_id: u64,
+        loc: crate::git::Location,
+        baseline: Option<crate::changes::TurnSnapshot>,
+        baseline_rx: Option<crate::turns::BaselineRx>,
+    },
 }
 
 /// What a notification, progress or status sequence in a pane's output asks for (`osc_state`).
@@ -3333,8 +3344,11 @@ impl Daemon {
         if a.silent || matches!(a.state.as_str(), "running" | "starting") {
             return (AlertTier::Passive, false, None, None);
         }
-        if matches!(a.state.as_str(), "waiting" | "error") {
+        if a.state == "waiting" {
             return (AlertTier::Action, false, None, None);
+        }
+        if a.state == "error" {
+            return (AlertTier::Action, watch.is_some(), None, watch);
         }
         if a.state == "done" {
             if needs_user {
@@ -4057,10 +4071,14 @@ impl Daemon {
         self.set_agent(p, Some(stalled));
     }
 
-    async fn agent_report_async(&self, p: &Value) -> RpcResult {
+    fn agent_report_fast(&self, p: &Value) -> RpcResult {
         let (res, work) = self.agent_report_with_turn(p, None)?;
-        if let Some(work) = work {
-            self.run_turn_git_work(work).await;
+        if let (Some(work), Some(me)) = (work, self.me.get().and_then(std::sync::Weak::upgrade)) {
+            // Spawn git baseline/delta off the RPC reply path so `clothod report` (500ms hook
+            // timeout) never stalls on repository I/O or global `git_slots` contention.
+            tokio::spawn(async move {
+                me.run_turn_git_work(work).await;
+            });
         }
         Ok(res)
     }
@@ -4068,7 +4086,7 @@ impl Daemon {
     async fn run_turn_git_work(&self, work: TurnGitWork) {
         use crate::{changes, git};
         match work {
-            TurnGitWork::SnapshotBaseline { pane, turn_id, loc } => {
+            TurnGitWork::SnapshotBaseline { pane, turn_id, loc, tx } => {
                 let slots = self.git_slots.clone();
                 let snap = tokio::time::timeout(Duration::from_millis(1200), async {
                     let _slot = slots.acquire_owned().await.ok()?;
@@ -4085,30 +4103,46 @@ impl Daemon {
                 .await
                 .ok()
                 .flatten();
-                if let (Some(snap), Some(pp)) = (snap, self.pane(pane)) {
+                if let (Some(snap_clone), Some(pp)) = (snap.clone(), self.pane(pane)) {
                     let mut pp = pp.lock().unwrap();
                     if let Some(active) = pp.turns.active.as_mut().filter(|a| a.turn_id == turn_id) {
-                        active.git_baseline = Some(snap);
+                        active.git_baseline = Some(snap_clone);
                     }
                 }
+                let _ = tx.send(Some(snap));
             }
-            TurnGitWork::FinalizeDelta { pane, turn_id, loc, baseline } => {
-                let slots = self.git_slots.clone();
-                let delta = tokio::time::timeout(Duration::from_millis(1500), async {
-                    let _slot = slots.acquire_owned().await.ok()?;
-                    let head_text = std::fs::read_to_string(loc.gitdir.join("HEAD")).unwrap_or_default();
-                    let head = git::head_sha(&loc.commondir, &head_text);
-                    let branch = match git::parse_head(&head_text) {
-                        git::Head::Branch(b) => Some(b),
-                        _ => None,
-                    };
-                    let base = git::base_ref(&loc.commondir, branch.as_deref()).map(|(name, sha)| changes::Base { name, sha });
-                    let repo = crate::gitrun::Repo::open(&loc.root).await.ok()?;
-                    changes::turn_diff_delta(&repo, &baseline, head.as_deref(), base.as_ref(), crate::turns::MAX_DIFF_PATHS).await
-                })
-                .await
-                .ok()
-                .flatten();
+            TurnGitWork::FinalizeDelta { pane, turn_id, loc, baseline, baseline_rx } => {
+                let baseline = match baseline {
+                    Some(b) => Some(b),
+                    None => match baseline_rx {
+                        Some(mut rx) => tokio::time::timeout(Duration::from_millis(1500), rx.wait_for(Option::is_some))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .and_then(|v| v.clone().flatten()),
+                        None => None,
+                    },
+                };
+                let delta = if let Some(baseline) = baseline {
+                    let slots = self.git_slots.clone();
+                    tokio::time::timeout(Duration::from_millis(1500), async {
+                        let _slot = slots.acquire_owned().await.ok()?;
+                        let head_text = std::fs::read_to_string(loc.gitdir.join("HEAD")).unwrap_or_default();
+                        let head = git::head_sha(&loc.commondir, &head_text);
+                        let branch = match git::parse_head(&head_text) {
+                            git::Head::Branch(b) => Some(b),
+                            _ => None,
+                        };
+                        let base = git::base_ref(&loc.commondir, branch.as_deref()).map(|(name, sha)| changes::Base { name, sha });
+                        let repo = crate::gitrun::Repo::open(&loc.root).await.ok()?;
+                        changes::turn_diff_delta(&repo, &baseline, head.as_deref(), base.as_ref(), crate::turns::MAX_DIFF_PATHS).await
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
                 let ev = if let Some(pp) = self.pane(pane) {
                     let mut pp = pp.lock().unwrap();
                     if let Some(d) = delta {
@@ -4120,11 +4154,12 @@ impl Daemon {
                         } else {
                             None
                         }
-                    } else if let Some((existing, plan)) = pp.turns.update_turn(turn_id, |_| {}) {
-                        self.turns.persist(pane, plan);
-                        Some(existing.lightweight_json())
                     } else {
-                        None
+                        pp.turns
+                            .query(Some(turn_id.saturating_sub(1)), 50)
+                            .into_iter()
+                            .find(|t| t.turn_id == turn_id)
+                            .map(|t| t.lightweight_json())
                     }
                 } else {
                     None
@@ -4467,7 +4502,11 @@ impl Daemon {
             } else if new_turn || (pp.turns.active.is_none() && matches!(state, "running" | "waiting")) {
                 let tid = pp.turns.start_turn(session.clone(), prompt.clone(), turn_started.unwrap_or(now), state);
                 if let Some(loc) = self.turn_git_loc(&pp) {
-                    turn_work = Some(TurnGitWork::SnapshotBaseline { pane, turn_id: tid, loc });
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    if let Some(active) = pp.turns.active.as_mut() {
+                        active.git_baseline_rx = Some(rx);
+                    }
+                    turn_work = Some(TurnGitWork::SnapshotBaseline { pane, turn_id: tid, loc, tx });
                 }
             } else if let Some(active) = pp.turns.active.as_mut() {
                 active.state = state.into();
@@ -4558,7 +4597,7 @@ impl Daemon {
                     self.broadcast("agent.turn", json!({"pane": pane, "turn": updated.lightweight_json()}));
                 }
             } else {
-                let (turn_id, started_at, tools, baseline) = match active {
+                let (turn_id, started_at, tools, baseline, baseline_rx) = match active {
                     Some(mut act) => {
                         if let Some(pt) = act.pending_tool.take() {
                             act.tools.push(crate::turns::TurnTool {
@@ -4568,9 +4607,9 @@ impl Daemon {
                                 ms: Some(pt.started.elapsed().as_millis() as u64),
                             });
                         }
-                        (act.turn_id, act.started_at, act.tools, act.git_baseline)
+                        (act.turn_id, act.started_at, act.tools, act.git_baseline, act.git_baseline_rx)
                     }
-                    None => (pp.turns.alloc_id(), turn_started_now.unwrap_or(now), Vec::new(), None),
+                    None => (pp.turns.alloc_id(), turn_started_now.unwrap_or(now), Vec::new(), None, None),
                 };
                 let turn = crate::turns::Turn {
                     turn_id,
@@ -4589,10 +4628,21 @@ impl Daemon {
                 if let Some(a_mut) = pp.agent.as_mut() {
                     a_mut.last_turn_id = Some(finalized.turn_id);
                 }
-                if let (Some(baseline), Some(loc)) = (baseline, self.turn_git_loc(&pp)) {
-                    turn_work = Some(TurnGitWork::FinalizeDelta { pane, turn_id: finalized.turn_id, loc, baseline });
+                // Always persist the finalized turn immediately so a restart/timeout never drops it.
+                self.turns.persist(pane, plan);
+                if baseline.is_some() || baseline_rx.is_some() {
+                    if let Some(loc) = self.turn_git_loc(&pp) {
+                        turn_work = Some(TurnGitWork::FinalizeDelta {
+                            pane,
+                            turn_id: finalized.turn_id,
+                            loc,
+                            baseline,
+                            baseline_rx,
+                        });
+                    } else {
+                        self.broadcast("agent.turn", json!({"pane": pane, "turn": finalized.lightweight_json()}));
+                    }
                 } else {
-                    self.turns.persist(pane, plan);
                     self.broadcast("agent.turn", json!({"pane": pane, "turn": finalized.lightweight_json()}));
                 }
             }
@@ -5342,7 +5392,7 @@ impl Daemon {
             }
             m if m.starts_with("fs.") => crate::fs::request(&self.fs_ctx(), client, m, p).await.map_err(|e| err(e.code, e.message)),
             m if m.starts_with("push.") => self.push.request(m, p).await.map_err(|e| err(e.code, e.message)),
-            "agent.report" => self.agent_report_async(p).await,
+            "agent.report" => self.agent_report_fast(p),
             "agent.decide" => {
                 let r = self.agent_decide(p);
                 let what = format!("pane {} request {} {}", p["pane"], p["request"], p["decision"]);

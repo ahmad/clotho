@@ -361,9 +361,9 @@ impl Summarizer {
     }
 
     /// Start a rewrite, if it is on and there is a backend to run. Tries backends in order
-    /// (Claude -> Codex -> Gemini; or `$CLOTHOD_SUMMARIZER` + optional test fallback). The
-    /// receiver gets `Some(rewrite)` when one succeeds; on failure (or the time limit) its sender
-    /// is dropped (the reason is in the health, and logged when it changes).
+    /// (Claude -> Codex; or `$CLOTHOD_SUMMARIZER` + optional test fallback). The receiver gets
+    /// `Some(rewrite)` when one succeeds; on failure (or the time limit) its sender is dropped
+    /// (the reason is in the health, and logged when it changes).
     pub fn start(self: &Arc<Self>, input: Input) -> Option<watch::Receiver<Option<Rewrite>>> {
         if !self.enabled() || !input.useful() {
             return None;
@@ -430,7 +430,7 @@ impl Summarizer {
     async fn run_backend(&self, backend: &Backend, prompt: &str, labelled: bool) -> Result<Rewrite, String> {
         match backend.adapter {
             Adapter::Claude => self.run(&backend.program, prompt, labelled).await,
-            Adapter::Codex | Adapter::Gemini => self.run_fallback(backend, prompt, labelled).await,
+            Adapter::Codex => self.run_fallback(backend, prompt, labelled).await,
         }
     }
 
@@ -567,13 +567,13 @@ fn args(legacy: bool) -> Vec<String> {
     sources.iter().chain(rest.iter()).map(|s| s.to_string()).collect()
 }
 
-/// Summarizer CLI adapter. Primary is `Claude`; if unavailable or failing, falls back to
-/// `Codex` or `Gemini` in non-interactive read-only mode inside a private empty scratch directory.
+/// Summarizer CLI adapter. Primary is `Claude` (safe mode, no tools, strict MCP config);
+/// fallback is `Codex` (non-interactive read-only sandbox, ephemeral, approval_policy=never,
+/// MCP servers disabled) inside a private `0o700` empty scratch directory with stripped env.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Adapter {
     Claude,
     Codex,
-    Gemini,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -593,12 +593,13 @@ fn fallback_args(adapter: Adapter) -> Vec<String> {
             "--ephemeral",
             "-c",
             "approval_policy=\"never\"",
+            "-c",
+            "mcp_servers={}",
             "-",
         ]
         .into_iter()
         .map(String::from)
         .collect(),
-        Adapter::Gemini => ["--output-format", "text"].into_iter().map(String::from).collect(),
     }
 }
 
@@ -616,14 +617,11 @@ fn environment_for(program: &Path, adapter: Adapter) -> Vec<(String, String)> {
     ];
     let mut env: Vec<(String, String)> = KEEP.iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
     let extra_key = match adapter {
-        Adapter::Claude => Some("CLAUDE_CONFIG_DIR"),
-        Adapter::Codex => Some("CODEX_HOME"),
-        Adapter::Gemini => Some("GEMINI_CLI_HOME"),
+        Adapter::Claude => "CLAUDE_CONFIG_DIR",
+        Adapter::Codex => "CODEX_HOME",
     };
-    if let Some(k) = extra_key {
-        if let Ok(v) = std::env::var(k) {
-            env.push((k.into(), v));
-        }
+    if let Ok(v) = std::env::var(extra_key) {
+        env.push((extra_key.into(), v));
     }
     let mut path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     if let Some(d) = program.parent() {
@@ -638,9 +636,7 @@ fn environment_for(program: &Path, adapter: Adapter) -> Vec<(String, String)> {
 }
 
 fn parse_test_fallback(raw: &str) -> Backend {
-    if let Some(p) = raw.strip_prefix("gemini:") {
-        Backend { adapter: Adapter::Gemini, program: PathBuf::from(p) }
-    } else if let Some(p) = raw.strip_prefix("claude:") {
+    if let Some(p) = raw.strip_prefix("claude:") {
         Backend { adapter: Adapter::Claude, program: PathBuf::from(p) }
     } else if let Some(p) = raw.strip_prefix("codex:") {
         Backend { adapter: Adapter::Codex, program: PathBuf::from(p) }
@@ -652,7 +648,7 @@ fn parse_test_fallback(raw: &str) -> Backend {
 /// Ordered summarizer backends to try:
 /// - `$CLOTHOD_SUMMARIZER` (+ optional `$CLOTHOD_TEST_FALLBACK_SUMMARIZER`) when set (tests);
 /// - never real CLIs in ephemeral instances (only `$CLOTHOD_TEST_FALLBACK_SUMMARIZER` if set);
-/// - otherwise `claude`, then `codex`, then `gemini` if present on PATH or standard install dirs.
+/// - otherwise `claude`, then locked-down `codex` if present on PATH or standard install dirs.
 pub fn backends() -> Vec<Backend> {
     let mut out = Vec::new();
     let explicit = std::env::var_os("CLOTHOD_SUMMARIZER").filter(|p| !p.is_empty());
@@ -676,14 +672,11 @@ pub fn backends() -> Vec<Backend> {
     if let Some(p) = find_bin("codex", &[".local/bin", ".npm-global/bin"]) {
         out.push(Backend { adapter: Adapter::Codex, program: p });
     }
-    if let Some(p) = find_bin("gemini", &[".local/bin", ".npm-global/bin"]) {
-        out.push(Backend { adapter: Adapter::Gemini, program: p });
-    }
     out
 }
 
 /// The primary program to run: `$CLOTHOD_SUMMARIZER` if set (tests: a fake), else, outside
-/// ephemeral instances, the first available CLI (`claude`, `codex`, `gemini`).
+/// ephemeral instances, the first available locked-down CLI (`claude`, `codex`).
 pub fn program() -> Option<PathBuf> {
     backends().into_iter().next().map(|b| b.program)
 }
@@ -1313,7 +1306,14 @@ mod tests {
         assert_eq!(s.health(), Health::Ok);
 
         let args_used = std::fs::read_to_string(&args_log).unwrap();
-        assert!(args_used.contains("exec") && args_used.contains("read-only") && args_used.contains("--ephemeral"), "{args_used}");
+        assert!(
+            args_used.contains("exec")
+                && args_used.contains("read-only")
+                && args_used.contains("--ephemeral")
+                && args_used.contains("approval_policy=\"never\"")
+                && args_used.contains("mcp_servers={}"),
+            "{args_used}"
+        );
         let env_used = std::fs::read_to_string(&env_log).unwrap();
         assert!(!env_used.contains("CLOTHO_PANE") && !env_used.contains("ANTHROPIC_API_KEY"), "{env_used}");
         let cwd_lines: Vec<String> = std::fs::read_to_string(&cwd_log).unwrap().lines().map(String::from).collect();
