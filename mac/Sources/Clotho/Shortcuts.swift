@@ -80,6 +80,7 @@ extension AppDelegate {
             Shortcut(menu: "Clotho", title: "Quit Clotho", key: "q", action: #selector(NSApplication.terminate(_:))),
 
             // A new git worktree on a new branch, with a Tab in it (Worktree.swift; clothod 0.1.32).
+            Shortcut(menu: "File", title: "New Window", key: "n", modifiers: [.command, .shift], action: #selector(newWindow(_:))),
             Shortcut(menu: "File", title: "New Tab in a Worktree…", key: "t", modifiers: [.command, .option], action: #selector(newWorktreeTab(_:))),
             Shortcut(menu: "File", title: "Upload Files…", key: "u", modifiers: [.command, .shift], action: #selector(chooseFilesToUpload(_:))),
             Shortcut(menu: "File", title: "Manage Machines…", key: "", action: #selector(showMachineManager(_:)), listed: false),
@@ -160,6 +161,7 @@ extension AppDelegate {
             Shortcut(menu: "Window", title: "Minimize", key: "m", action: #selector(minimizeWindow(_:))),
             Shortcut(menu: "Window", title: "Zoom", key: "", action: #selector(zoomWindow(_:)), listed: false),
             Shortcut(menu: "Window", title: "Toggle Full Screen", key: "f", modifiers: [.command, .control], action: #selector(toggleFullScreen(_:))),
+            Shortcut(menu: "Window", title: "New Overview Window", key: "", action: #selector(openOverviewWindow(_:)), listed: false),
             Shortcut(menu: "Window", title: "Quick Open…", key: "p", action: #selector(showQuickOpen(_:))),
             Shortcut(menu: "Window", title: "Command Palette…", key: "p", modifiers: [.command, .shift], action: #selector(showCommandPalette(_:))),
             Shortcut(menu: "Window", title: "File Browser", key: "o", modifiers: [.command, .shift], action: #selector(showFileBrowser(_:))),

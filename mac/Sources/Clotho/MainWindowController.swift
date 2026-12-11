@@ -1,0 +1,492 @@
+import AppKit
+import ClothoKit
+
+// Phase 3 Multi-Window Workspaces (`MainWindowController`) & Full-Screen Style:
+// - Allows opening additional Clotho windows (`⇧⌘N` New Window, Workspace ▸ Open in New Window, or
+//   Window ▸ New Overview Window on a second display) while keeping all existing single-window
+//   `AppDelegate` APIs and tests 100% intact.
+// - Supports both Clotho's frameless notch-fill full screen and optional native macOS Space full screen.
+
+/// How `toggleFullScreen` (⌃⌘F / green button) enters full screen.
+enum FullScreenStyle: String, CaseIterable, Sendable {
+    /// Fills the display edge-to-edge including the strip beside the camera notch (default).
+    case notchFill = "notch_fill"
+    /// Uses macOS's native Space full screen (`NSWindow.toggleFullScreen`).
+    case native = "native"
+
+    static let defaultsKey = "FullScreenStyle"
+    static var current: FullScreenStyle {
+        FullScreenStyle(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .notchFill
+    }
+
+    var title: String {
+        switch self {
+        case .notchFill: return "Fill Display (Notch)"
+        case .native: return "Native macOS Full Screen"
+        }
+    }
+}
+
+/// Secondary Clotho window hosting either a dedicated Workspace (independent tab selection & split view)
+/// or a dedicated live Overview window (e.g. on a second monitor).
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    enum Mode: Equatable {
+        case workspace(machine: MachineKey, workspace: WorkspaceID)
+        case overview
+    }
+
+    weak var app: AppDelegate?
+    let mode: Mode
+    let container = NSView()
+    let tabBar = TabBarView()
+    let splitView = SplitLayoutView()
+    let overviewView = OverviewView(frame: .zero)
+    private let emptyLabel = NSTextField(labelWithString: "")
+
+    /// Independent tab selection for this window (so browsing here does not hijack the primary window).
+    private(set) var selectedTabID: TabID?
+    /// Pane hosts owned by this secondary window (registered as extra sinks on `ModelStore`).
+    private(set) var paneHosts: [PaneKey: PaneHostView] = [:]
+    private var tabBarHeight: NSLayoutConstraint!
+    private var windowedFrame: NSRect?
+    private var isClosing = false
+
+    init(app: AppDelegate, mode: Mode, frame: NSRect? = nil) {
+        self.app = app
+        self.mode = mode
+
+        let defaultFrame = frame ?? Self.cascadedFrame(from: app.window?.frame)
+        let style: NSWindow.StyleMask = FullScreenStyle.current == .native
+            ? [.titled, .fullSizeContentView, .resizable, .miniaturizable, .closable]
+            : [.borderless, .resizable, .miniaturizable, .closable]
+        let win = FramelessWindow(contentRect: defaultFrame, styleMask: style, backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        if FullScreenStyle.current == .native {
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.standardWindowButton(.closeButton)?.isHidden = true
+            win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+            win.standardWindowButton(.zoomButton)?.isHidden = true
+            win.collectionBehavior = [.fullScreenPrimary]
+        } else {
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.collectionBehavior = [.fullScreenNone]
+        }
+        win.hasShadow = true
+        win.title = Self.windowTitle(for: mode, app: app)
+
+        super.init(window: win)
+        win.delegate = self
+
+        setupContent(in: win, frame: defaultFrame)
+        sync()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private static func cascadedFrame(from base: NSRect?) -> NSRect {
+        let baseFrame = base ?? NSRect(x: 120, y: 120, width: 1120, height: 740)
+        return baseFrame.offsetBy(dx: 36, dy: -28)
+    }
+
+    private static func windowTitle(for mode: Mode, app: AppDelegate) -> String {
+        let prefix = isDevBuild ? "Clotho Dev" : "Clotho"
+        switch mode {
+        case .overview:
+            return "\(prefix) — Overview"
+        case .workspace(let machine, let workspaceID):
+            let wsName = app.connections[machine]?.store.state.workspace(workspaceID)?.name ?? "Workspace"
+            let machineName = app.connections[machine]?.title ?? ComputerName.current
+            return machine == AppDelegate.localKey ? "\(prefix) — \(wsName)" : "\(prefix) — \(wsName) (\(machineName))"
+        }
+    }
+
+    private func setupContent(in win: FramelessWindow, frame: NSRect) {
+        container.frame = NSRect(origin: .zero, size: frame.size)
+        container.wantsLayer = true
+        container.layer?.backgroundColor = Theme.background.cgColor
+        container.layer?.cornerRadius = AppDelegate.cornerRadius
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+
+        let corner = WindowButtons(
+            target: self,
+            close: #selector(closeThisWindow),
+            minimize: #selector(minimizeThisWindow),
+            fullScreen: #selector(toggleThisFullScreen)
+        )
+        corner.translatesAutoresizingMaskIntoConstraints = false
+
+        switch mode {
+        case .workspace(let machine, _):
+            tabBar.translatesAutoresizingMaskIntoConstraints = false
+            tabBar.machine = machine
+            tabBar.onSelect = { [weak self] tabID in
+                guard let self else { return }
+                self.selectedTabID = tabID
+                if let store = self.app?.connections[machine]?.store, store.features.contains(.syncDelta) {
+                    Task { _ = try? await store.focus(.tab(tabID), clientOnly: true) }
+                }
+                self.sync()
+            }
+            tabBar.onNewTab = { [weak self] in
+                guard let self, case let .workspace(m, ws) = self.mode else { return }
+                self.app?.newTab(in: ws, on: m)
+            }
+            tabBar.onClose = { [weak self] tabID in
+                guard let self, case let .workspace(m, _) = self.mode else { return }
+                guard let store = self.app?.connections[m]?.store else { return }
+                Task { try? await store.backend.closeTab(tabID) }
+            }
+            splitView.translatesAutoresizingMaskIntoConstraints = false
+            splitView.onRatioChange = { [weak self] split, ratio in
+                guard let self, case let .workspace(m, _) = self.mode,
+                      let store = self.app?.connections[m]?.store else { return }
+                Task { try? await store.backend.setRatio(split, ratio: ratio) }
+            }
+            emptyLabel.textColor = Theme.dimText
+            emptyLabel.alignment = .center
+            emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            container.addSubview(tabBar)
+            container.addSubview(splitView)
+            container.addSubview(emptyLabel)
+            container.addSubview(corner)
+
+            tabBarHeight = tabBar.heightAnchor.constraint(equalToConstant: TabBarView.height)
+            NSLayoutConstraint.activate([
+                corner.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                corner.topAnchor.constraint(equalTo: container.topAnchor),
+                corner.widthAnchor.constraint(equalToConstant: WindowButtons.width),
+                corner.heightAnchor.constraint(equalTo: tabBar.heightAnchor),
+                tabBar.topAnchor.constraint(equalTo: container.topAnchor),
+                tabBar.leadingAnchor.constraint(equalTo: corner.trailingAnchor),
+                tabBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                tabBarHeight,
+                splitView.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
+                splitView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                splitView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                splitView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                emptyLabel.centerXAnchor.constraint(equalTo: splitView.centerXAnchor),
+                emptyLabel.centerYAnchor.constraint(equalTo: splitView.centerYAnchor),
+            ])
+
+        case .overview:
+            overviewView.translatesAutoresizingMaskIntoConstraints = false
+            overviewView.onClose = { [weak self] in self?.closeThisWindow() }
+            overviewView.onOpen = { [weak self] key in
+                self?.app?.window?.makeKeyAndOrderFront(nil)
+                self?.app?.openAgent(machine: key.machine, pane: key.pane)
+            }
+            overviewView.onResolve = { [weak self] key in
+                self?.app?.resolveAgent(machine: key.machine, pane: key.pane)
+            }
+            overviewView.onMute = { [weak self] key, muted in
+                self?.app?.muteAgent(machine: key.machine, pane: key.pane, muted: muted)
+            }
+            overviewView.onResolveAllDone = { [weak self] keys in
+                guard let self, let app = self.app else { return }
+                for key in keys { app.resolveAgent(machine: key.machine, pane: key.pane) }
+            }
+            overviewView.quickLookDrawer.onOpenPane = { [weak self] key in
+                self?.app?.window?.makeKeyAndOrderFront(nil)
+                self?.app?.openAgent(machine: key.machine, pane: key.pane)
+            }
+            overviewView.quickLookDrawer.onDecide = { [weak self] key, requestID, decision, message in
+                self?.app?.decide(machine: key.machine, pane: key.pane, request: requestID, decision, message: message)
+            }
+            overviewView.quickLookDrawer.onReply = { [weak self] key, text in
+                self?.app?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
+            }
+            overviewView.didShow()
+
+            container.addSubview(overviewView)
+            container.addSubview(corner)
+            NSLayoutConstraint.activate([
+                overviewView.topAnchor.constraint(equalTo: container.topAnchor),
+                overviewView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                overviewView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                overviewView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                corner.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                corner.topAnchor.constraint(equalTo: container.topAnchor),
+                corner.widthAnchor.constraint(equalToConstant: WindowButtons.width),
+                corner.heightAnchor.constraint(equalToConstant: TabBarView.height),
+            ])
+        }
+
+        win.contentView = container
+    }
+
+    func sync() {
+        guard !isClosing, let app else { return }
+        window?.title = Self.windowTitle(for: mode, app: app)
+
+        switch mode {
+        case .overview:
+            let agents = app.agentEntries(monitoredOnly: false)
+            var source = OverviewSource()
+            for (key, session) in app.connections {
+                source.features[key] = session.store.features
+                for pane in session.store.state.panes {
+                    if let git = pane.git { source.git[PaneKey(machine: key, pane: pane.id)] = git }
+                }
+            }
+            overviewView.update(lanes: OverviewModel.lanes(agents, source: source))
+            overviewView.setProgress(app.agentProgress(agents))
+
+        case .workspace(let machine, let workspaceID):
+            guard let connection = app.connections[machine] else {
+                emptyLabel.stringValue = "Machine disconnected."
+                emptyLabel.isHidden = false
+                splitView.isHidden = true
+                tabBar.update(tabs: [], selected: nil)
+                return
+            }
+            let store = connection.store
+            guard let workspace = store.state.workspace(workspaceID) else {
+                emptyLabel.stringValue = "This workspace was closed."
+                emptyLabel.isHidden = false
+                splitView.isHidden = true
+                tabBar.update(tabs: [], selected: nil)
+                return
+            }
+            tabBar.workspace = workspace.id
+            let tabs = workspace.tabs
+            let activeTab = tabs.first { $0.id == selectedTabID }
+                ?? tabs.first { $0.id == workspace.activeTab }
+                ?? tabs.first
+            selectedTabID = activeTab?.id
+
+            let tabItems = tabs.map { tab -> (id: TabID, title: String, custom: String?, maximized: Bool, mark: AgentMark?, agent: String?) in
+                let title = store.displayTitle(of: tab)
+                let mark = app.agentMark(machine: machine, panes: tab.layout.panes)
+                return (tab.id, title, tab.title, false, mark?.mark, nil)
+            }
+            tabBar.update(tabs: tabItems, selected: activeTab?.id)
+            tabBar.breadcrumb = activeTab.map { (connection.title, workspace.name, store.displayTitle(of: $0)) }
+
+            guard let activeTab else {
+                emptyLabel.stringValue = "No tabs in \(workspace.name)."
+                emptyLabel.isHidden = false
+                splitView.isHidden = true
+                return
+            }
+            emptyLabel.isHidden = true
+            splitView.isHidden = false
+
+            let liveIDs = Set(store.state.panes.filter { $0.exited == nil }.map(\.id))
+            for (key, host) in paneHosts where key.machine == machine && !liveIDs.contains(key.pane) {
+                host.detach()
+                paneHosts.removeValue(forKey: key)
+            }
+
+            var shownHosts: [PaneID: PaneHostView] = [:]
+            for paneID in activeTab.layout.panes {
+                guard let pane = store.state.pane(paneID), liveIDs.contains(paneID) else { continue }
+                let key = PaneKey(machine: machine, pane: paneID)
+                let host: PaneHostView
+                if let existing = paneHosts[key] {
+                    host = existing
+                } else {
+                    let created = PaneHostView(
+                        pane: pane,
+                        store: store,
+                        font: AppDelegate.terminalFont(size: app.terminalFontSize)
+                    )
+                    created.terminal.machine = machine
+                    created.terminal.onOpenLink = { [weak app] target in
+                        app?.openSemanticTerminalLink(target, machine: machine, pane: paneID)
+                    }
+                    created.onClose = { [weak store] in
+                        guard let store else { return }
+                        Task { try? await store.backend.closePane(paneID) }
+                    }
+                    paneHosts[key] = created
+                    host = created
+                }
+                let paneGit = app.git(paneID, in: store)
+                host.git = paneGit
+                host.chrome = PaneChrome(
+                    agent: app.monitorsAgents(machine) ? pane.agent : nil,
+                    command: pane.command,
+                    cwd: pane.cwd,
+                    home: store.hello?.machine?.home,
+                    canDecide: store.features.contains(.agentDecide),
+                    progress: app.showsProgress(store) ? pane.progress : nil,
+                    git: paneGit
+                )
+                host.refreshElapsed()
+                shownHosts[paneID] = host
+            }
+            splitView.show(activeTab.layout, hosts: shownHosts, maximized: nil)
+        }
+    }
+
+    func applyScale() {
+        tabBarHeight?.constant = TabBarView.height
+        tabBar.applyScale()
+        overviewView.applyScale()
+        sync()
+    }
+
+    func applyColors() {
+        container.layer?.backgroundColor = Theme.background.cgColor
+        overviewView.refreshColors()
+        let font = AppDelegate.terminalFont(size: app?.terminalFontSize ?? AppDelegate.defaultFontSize)
+        for host in paneHosts.values {
+            host.applyTheme(force: true)
+            host.fontChanged(font)
+        }
+    }
+
+    @objc func closeThisWindow() {
+        window?.close()
+    }
+
+    @objc func minimizeThisWindow() {
+        window?.miniaturize(nil)
+    }
+
+    @objc func toggleThisFullScreen() {
+        guard let win = window as? FramelessWindow else { return }
+        if FullScreenStyle.current == .native && win.collectionBehavior.contains(.fullScreenPrimary) {
+            win.toggleFullScreen(nil)
+            return
+        }
+        if let frame = windowedFrame {
+            windowedFrame = nil
+            win.fillsScreen = false
+            win.level = .normal
+            container.layer?.cornerRadius = AppDelegate.cornerRadius
+            win.hasShadow = true
+            win.setFrame(frame, display: true)
+        } else if let screen = win.screen ?? NSScreen.main {
+            windowedFrame = win.frame
+            win.fillsScreen = true
+            win.level = AppDelegate.fullScreenLevel
+            container.layer?.cornerRadius = 0
+            win.hasShadow = false
+            win.setFrame(screen.frame, display: true)
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        isClosing = true
+        overviewView.didHide()
+        for host in paneHosts.values {
+            host.detach()
+        }
+        paneHosts.removeAll()
+        app?.secondaryWindows.removeAll { $0 === self }
+    }
+}
+
+// MARK: - AppDelegate Multi-Window & Native Full Screen
+
+extension AppDelegate {
+    /// `⇧⌘N`: Opens a new Clotho window on the currently focused machine & workspace (or Overview if empty).
+    @objc func newWindow(_ sender: Any?) {
+        if let ws = store.focusedWorkspace {
+            _ = openWorkspaceInNewWindow(machine: focusedMachine, workspace: ws.id)
+        } else {
+            _ = openOverviewInNewWindow()
+        }
+    }
+
+    /// Opens `workspace` on `machine` in an independent secondary Clotho window.
+    @discardableResult
+    func openWorkspaceInNewWindow(machine: MachineKey, workspace: WorkspaceID) -> MainWindowController {
+        let controller = MainWindowController(app: self, mode: .workspace(machine: machine, workspace: workspace))
+        secondaryWindows.append(controller)
+        if !UserDefaults.standard.bool(forKey: "LaunchInBackground") {
+            controller.showWindow(nil)
+        } else {
+            controller.window?.orderBack(nil)
+        }
+        return controller
+    }
+
+    /// `Window ▸ New Overview Window`: opens a live Agent Overview window for a second display.
+    @objc func openOverviewWindow(_ sender: Any?) {
+        _ = openOverviewInNewWindow()
+    }
+
+    @discardableResult
+    func openOverviewInNewWindow() -> MainWindowController {
+        let controller = MainWindowController(app: self, mode: .overview)
+        secondaryWindows.append(controller)
+        if !UserDefaults.standard.bool(forKey: "LaunchInBackground") {
+            controller.showWindow(nil)
+        } else {
+            controller.window?.orderBack(nil)
+        }
+        return controller
+    }
+
+    func syncSecondaryWindows() {
+        for controller in secondaryWindows { controller.sync() }
+    }
+
+    func setFullScreenStyle(_ style: FullScreenStyle) {
+        UserDefaults.standard.set(style.rawValue, forKey: FullScreenStyle.defaultsKey)
+        applyFullScreenBehavior(to: window)
+    }
+
+    func applyFullScreenBehavior(to win: FramelessWindow?) {
+        guard let win else { return }
+        if FullScreenStyle.current == .native {
+            win.collectionBehavior = [.fullScreenPrimary]
+        } else {
+            win.collectionBehavior = [.fullScreenNone]
+        }
+    }
+
+    /// Resolves and opens a `⌘`-clicked semantic terminal link safely.
+    func openSemanticTerminalLink(_ target: TerminalLinkTarget, machine: MachineKey, pane paneID: PaneID) {
+        switch target {
+        case .webURL(let url):
+            guard let scheme = url.scheme?.lowercased(),
+                  TerminalLinkDetector.allowedWebSchemes.contains(scheme) else { return }
+            NSWorkspace.shared.open(url)
+        case .file(let rawPath, let line, let column):
+            guard let store = connections[machine]?.store else { return }
+            let pane = store.state.pane(paneID)
+            let home = store.hello?.machine?.home ?? (machine == Self.localKey ? NSHomeDirectory() : nil)
+            let repoRoot = pane?.git?.root
+            if machine == Self.localKey {
+                let resolved = TerminalLinkDetector.resolveExistingLocalPath(
+                    rawPath,
+                    cwd: pane?.cwd,
+                    home: home,
+                    repoRoot: repoRoot
+                ) ?? TerminalLinkDetector.resolvePath(rawPath, cwd: pane?.cwd, home: home, repoRoot: repoRoot)
+                guard let resolved, FileManager.default.fileExists(atPath: resolved) else { return }
+                TerminalLinkDetector.openLocalFile(path: resolved, line: line, column: column)
+            } else {
+                guard let resolved = TerminalLinkDetector.resolvePath(rawPath, cwd: pane?.cwd, home: home, repoRoot: repoRoot) else { return }
+                // If the file is in this pane's loaded git changes, open its diff directly; otherwise
+                // open safely through `RemoteEdits` (with `OpenSafety` checking).
+                if case let .loaded(changes) = changesModel.list,
+                   changesModel.target?.machine == machine,
+                   changesModel.target?.pane == paneID {
+                    let rel = resolved.hasPrefix(changes.root + "/") ? String(resolved.dropFirst(changes.root.count + 1)) : rawPath
+                    if let file = changes.uncommitted.files.first(where: { $0.path == rel || $0.path == rawPath }) {
+                        changesModel.select(file, group: .uncommitted)
+                        openChangesDiff()
+                        return
+                    }
+                    if let file = changes.branchChanges?.files.first(where: { $0.path == rel || $0.path == rawPath }) {
+                        changesModel.select(file, group: .branch)
+                        openChangesDiff()
+                        return
+                    }
+                }
+                if let machineObj = connections[machine]?.machine {
+                    openFile(Location(machine: machineObj, path: resolved), size: nil, revealIfItRuns: true)
+                }
+            }
+        }
+    }
+}

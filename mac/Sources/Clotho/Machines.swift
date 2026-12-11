@@ -168,6 +168,7 @@ extension AppDelegate {
         if connected || machine.isLocal {
             add(hooksMenuTitle(key)) { [weak self] in self?.setUpAgentHooks(on: key) }
         }
+        add("Pair iPhone via QR Code…") { [weak self] in self?.showPairingSheet(for: machine) }
         guard !machine.isLocal else { return menu }
         if connected {
             add("Reconnect") { [weak self] in self?.connections[key]?.store.backend.reconnectNow() }

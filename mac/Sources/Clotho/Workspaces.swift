@@ -75,6 +75,7 @@ extension AppDelegate {
         menuBarController?.update(entries: agentEntries(monitoredOnly: false))
         // The Overview's cards, while it shows: every machine's agents, monitored or not.
         if isOverviewShown { updateOverview(agents: agentEntries(monitoredOnly: false)) }
+        syncSecondaryWindows()
         let tabs = (workspace?.tabs ?? []).map {
             (id: $0.id, title: store.displayTitle(of: $0), custom: $0.title, maximized: maximized[tabKey($0.id)] != nil,
              mark: agentMark(machine: focusedMachine, panes: $0.layout.panes)?.mark,
@@ -196,6 +197,7 @@ extension AppDelegate {
         host.terminal.machine = session.key
         host.terminal.onDropFiles = { [weak self] urls in self?.dropFiles(urls, on: key) }
         host.terminal.onPaste = { [weak self] terminal in self?.pasteImage(into: terminal, key: .command) ?? false }
+        host.terminal.onOpenLink = { [weak self] target in self?.openSemanticTerminalLink(target, machine: key.machine, pane: key.pane) }
         host.terminal.contextMenu = { [weak self] in self?.paneMenu(for: key) }
         host.terminal.isCovered = { [weak self] in self?.isPaneAreaCovered == true }
         host.onReturnKeyboard = { [weak self, weak host] in self?.returnKeyboard(to: host?.terminal) }

@@ -24,6 +24,12 @@ final class PaneTerminalView: TerminalView {
     /// Asked first on paste: (⌘V, Edit › Paste, the pane menu's Paste). True when it took the paste
     /// (an image, see ImagePaste); false pastes the clipboard's text as before.
     var onPaste: ((PaneTerminalView) -> Bool)?
+    /// Called when the user ⌘-clicks a detected semantic URL (`http`/`https`) or `file:line(:col)` path.
+    var onOpenLink: ((TerminalLinkTarget) -> Void)?
+
+    /// Underline overlay shown beneath a semantic link while hovering with ⌘ held.
+    private let linkUnderlineLayer = CALayer()
+    private(set) var hoveredLinkTarget: TerminalLinkTarget?
 
     override func paste(_ sender: Any) {
         if onPaste?(self) == true { return }
@@ -172,11 +178,62 @@ final class PaneTerminalView: TerminalView {
             swallowLeftClick = true
             return showPaneMenu(for: event)
         }
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if mods == .command, isCovered?() != true {
+            let point = convert(event.locationInWindow, from: nil)
+            if let link = semanticLink(at: point) {
+                swallowLeftClick = true
+                clearHoveredLink()
+                onOpenLink?(link.match.target)
+                return
+            }
+        }
         if event.modifierFlags.contains(.option), allowMouseReporting {
             optionSelecting = true
             allowMouseReporting = false
         }
         super.mouseDown(with: event)
+    }
+
+    /// Highlights the semantic link under `windowPoint` when ⌘ is held without ⌥/⌃.
+    func updateHoveredLink(for windowPoint: NSPoint, modifiers: NSEvent.ModifierFlags) {
+        let mods = modifiers.intersection([.command, .option, .control])
+        guard mods == .command, isCovered?() != true else {
+            clearHoveredLink()
+            return
+        }
+        let point = convert(windowPoint, from: nil)
+        guard let link = semanticLink(at: point) else {
+            clearHoveredLink()
+            return
+        }
+        hoveredLinkTarget = link.match.target
+        wantsLayer = true
+        if linkUnderlineLayer.superlayer == nil {
+            linkUnderlineLayer.zPosition = 50
+            layer?.addSublayer(linkUnderlineLayer)
+        }
+        let x = CGFloat(link.colRange.lowerBound) * link.cellSize.width
+        let width = CGFloat(link.colRange.count) * link.cellSize.width
+        let yTop = CGFloat(link.row + 1) * link.cellSize.height
+        let y = isFlipped ? (yTop - 1) : max(0, bounds.height - yTop)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        linkUnderlineLayer.backgroundColor = Theme.accent.cgColor
+        linkUnderlineLayer.frame = CGRect(x: x, y: y, width: width, height: 1.5)
+        linkUnderlineLayer.isHidden = false
+        CATransaction.commit()
+        NSCursor.pointingHand.set()
+    }
+
+    func clearHoveredLink() {
+        guard hoveredLinkTarget != nil || !linkUnderlineLayer.isHidden else { return }
+        hoveredLinkTarget = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        linkUnderlineLayer.isHidden = true
+        CATransaction.commit()
+        NSCursor.iBeam.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -289,6 +346,10 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     /// What the × does: the app's Close Pane for this pane. Without it there's no ×.
     var onClose: (() -> Void)?
     var cornerTracking: NSTrackingArea?
+    /// Tracks pointer movement over the terminal for ⌘-hover semantic link underlines (`PaneHostView`
+    /// owns this because SwiftTerm's `TerminalView.mouseMoved` is not open to override).
+    private var linkHoverTracking: NSTrackingArea?
+    private var linkFlagsMonitor: Any?
     /// The git strip at the bottom (GitStrip.swift), while the pane is in a repo.
     var gitStrip: GitStrip?
     /// A click on the strip's change count: the app opens the inspector on Changes.
@@ -422,7 +483,28 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     // Panes subscribe while they're on screen and resume from their last seq when they come back.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { subscribe() } else { unsubscribe() }
+        if window != nil {
+            subscribe()
+            installLinkFlagsMonitor()
+        } else {
+            unsubscribe()
+            removeLinkFlagsMonitor()
+            terminal.clearHoveredLink()
+        }
+    }
+
+    private func installLinkFlagsMonitor() {
+        guard linkFlagsMonitor == nil else { return }
+        linkFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            guard let self, let win = self.window, event.window === win else { return event }
+            self.terminal.updateHoveredLink(for: win.mouseLocationOutsideOfEventStream, modifiers: event.modifierFlags)
+            return event
+        }
+    }
+
+    private func removeLinkFlagsMonitor() {
+        if let linkFlagsMonitor { NSEvent.removeMonitor(linkFlagsMonitor) }
+        linkFlagsMonitor = nil
     }
 
     // Subscribing waits for the first layout, so the subscribe carries a viewport: until someone types,
@@ -460,7 +542,9 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     /// Called when the pane leaves the model for good.
     func detach() {
-        store.unregister(paneID)
+        removeLinkFlagsMonitor()
+        terminal.clearHoveredLink()
+        store.unregister(self, for: paneID)
         if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
         scaleObserver = nil
         subscribed = false
@@ -597,14 +681,33 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         updateCornerTracking()
+        if let existing = linkHoverTracking { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        linkHoverTracking = area
     }
 
     override func mouseEntered(with event: NSEvent) {
         if event.trackingArea === cornerTracking { setCornerHover(true) } else { super.mouseEntered(with: event) }
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        terminal.updateHoveredLink(for: event.locationInWindow, modifiers: event.modifierFlags)
+        super.mouseMoved(with: event)
+    }
+
     override func mouseExited(with event: NSEvent) {
-        if event.trackingArea === cornerTracking { setCornerHover(false) } else { super.mouseExited(with: event) }
+        if event.trackingArea === cornerTracking {
+            setCornerHover(false)
+        } else if event.trackingArea === linkHoverTracking {
+            terminal.clearHoveredLink()
+        } else {
+            super.mouseExited(with: event)
+        }
     }
 
     override func layout() {

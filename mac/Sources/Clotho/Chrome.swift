@@ -979,6 +979,8 @@ final class SidebarView: NSView {
     /// The latest update, held back while a name is being edited so the field isn't rebuilt away.
     private var pending: (() -> Void)?
     var onClose: ((MachineKey, WorkspaceID) -> Void)?
+    /// Opens a workspace in a new secondary Clotho window (injected by AppDelegate).
+    var onOpenInNewWindow: ((MachineKey, WorkspaceID) -> Void)?
     var onConnect: ((MachineKey) -> Void)?
     /// A machine's Reconnect, after it stopped retrying on its own.
     var onReconnect: ((MachineKey) -> Void)?
@@ -1602,6 +1604,9 @@ final class SidebarView: NSView {
     func workspaceMenu(_ machine: MachineKey, _ id: WorkspaceID) -> NSMenu {
         let menu = NSMenu()
         menu.addItem(ClosureMenuItem(title: "New Tab") { [weak self] in self?.onNewTab?(machine, id) })
+        if let onOpenInNewWindow {
+            menu.addItem(ClosureMenuItem(title: "Open in New Window") { onOpenInNewWindow(machine, id) })
+        }
         menu.addItem(ClosureMenuItem(title: "Rename Workspace") { [weak self] in self?.beginRename(machine, id) })
         menu.addItem(NSMenu.highlightItem(current: WorkspaceHighlights.get(machine, id)) { [weak self] color in
             WorkspaceHighlights.set(color, machine, id)

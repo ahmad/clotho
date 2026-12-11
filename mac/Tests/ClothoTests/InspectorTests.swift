@@ -392,6 +392,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.minimizeWindow(_:)), #selector(AppDelegate.zoomWindow(_:)), #selector(AppDelegate.toggleFullScreen(_:)),
         #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showCommandPalette(_:)), #selector(AppDelegate.showFileBrowser(_:)),
         #selector(AppDelegate.showOnboarding(_:)), #selector(AppDelegate.showShortcuts(_:)),
+        #selector(AppDelegate.newWindow(_:)), #selector(AppDelegate.openOverviewWindow(_:)),
         #selector(AppDelegate.toggleOverview(_:)),
     ]
 
@@ -429,6 +430,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.minimizeWindow(_:)), #selector(AppDelegate.zoomWindow(_:)), #selector(AppDelegate.toggleFullScreen(_:)),
         #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showCommandPalette(_:)), #selector(AppDelegate.showFileBrowser(_:)),
         #selector(AppDelegate.showOnboarding(_:)), #selector(AppDelegate.showShortcuts(_:)),
+        #selector(AppDelegate.newWindow(_:)), #selector(AppDelegate.openOverviewWindow(_:)),
         #selector(AppDelegate.toggleOverview(_:)),
     ]
 

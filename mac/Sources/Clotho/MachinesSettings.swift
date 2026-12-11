@@ -53,6 +53,7 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
     weak var app: AppDelegate?
     let table = NSTableView()
     let addRemove = NSSegmentedControl()
+    let pairButton = NSButton(title: "Pair iPhone via QR…", target: nil, action: nil)
     private(set) var machines: [Machine] = []
     private let details = NSStackView()
     private let footnote = SettingsStyle.caption("Drag to reorder. Switching a machine off or removing it leaves its clothod and shells running.")
@@ -68,6 +69,10 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
     private(set) var hooksRow: FormRow?
     private var hooksKey: MachineKey?
     private var hooksObserver: NSObjectProtocol?
+    /// The shown machine's live `daemon.health` row (shown on daemons advertising `daemon.health`).
+    private(set) var healthRow: FormRow?
+    private var healthKey: MachineKey?
+    private var healthFetchingKeys: Set<MachineKey> = []
     static let dragType = NSPasteboard.PasteboardType("app.clotho.desktop.machine-row")
     static let visibleRows = 4
 
@@ -121,12 +126,22 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         addRemove.action = #selector(addRemoveClicked(_:))
         addRemove.setAccessibilityLabel("Add or remove a machine")
 
+        pairButton.bezelStyle = .rounded
+        pairButton.controlSize = .small
+        pairButton.image = NSImage(systemSymbolName: "qrcode", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        pairButton.imagePosition = .imageLeading
+        pairButton.target = self
+        pairButton.action = #selector(pairSelected)
+        pairButton.toolTip = "Show a non-secret QR code to add this machine on iPhone"
+        pairButton.setAccessibilityLabel("Pair iPhone via QR Code")
+
         details.orientation = .vertical
         details.alignment = .leading
         details.spacing = 6
         footnote.preferredMaxLayoutWidth = SettingsStyle.width - 2 * SettingsStyle.margin
 
-        for view in [list, addRemove, details, footnote] {
+        for view in [list, addRemove, pairButton, details, footnote] {
             view.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(view)
         }
@@ -138,6 +153,8 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
             list.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -margin),
             addRemove.topAnchor.constraint(equalTo: list.bottomAnchor, constant: 8),
             addRemove.leadingAnchor.constraint(equalTo: list.leadingAnchor),
+            pairButton.centerYAnchor.constraint(equalTo: addRemove.centerYAnchor),
+            pairButton.trailingAnchor.constraint(equalTo: list.trailingAnchor),
             details.topAnchor.constraint(equalTo: addRemove.bottomAnchor, constant: 20),
             details.leadingAnchor.constraint(equalTo: list.leadingAnchor),
             details.trailingAnchor.constraint(equalTo: list.trailingAnchor),
@@ -233,6 +250,11 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         app?.removeMachine(machine, in: window)
     }
 
+    @objc func pairSelected() {
+        let machine = detailMachine
+        app?.showPairingSheet(for: machine, in: view.window)
+    }
+
     @objc private func switchToggled(_ sender: NSSwitch) {
         guard sender.tag >= 0, sender.tag < machines.count else { return }
         app?.setMachineEnabled(machines[sender.tag], sender.state == .on)
@@ -244,7 +266,9 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         guard table.clickedRow >= 0, table.clickedRow < machines.count else { return }
         let machine = machines[table.clickedRow]
         table.selectRowIndexes([table.clickedRow], byExtendingSelection: false)
+        menu.addItem(withTitle: "Pair iPhone via QR Code…", action: #selector(pairSelected), keyEquivalent: "").target = self
         guard machine.isEditable else { return }
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Edit…", action: #selector(editSelected), keyEquivalent: "").target = self
         let toggle = menu.addItem(withTitle: machine.isEnabled ? "Switch Off" : "Switch On", action: #selector(toggleFromMenu), keyEquivalent: "")
         toggle.target = self
@@ -438,8 +462,32 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         hooksKey = key
         if canAsk { app.refreshHookStatus(key) }
 
+        // Live privacy-safe `daemon.health` telemetry (clothod 0.1.36+).
+        var healthRow: FormRow?
+        if hello?.features.contains(.daemonHealth) == true, let store = session?.store {
+            let refreshBtn = ClosureButton(title: "Refresh") { [weak self, weak store] in
+                guard let self, let store else { return }
+                self.fetchHealth(for: key, store: store)
+            }
+            refreshBtn.bezelStyle = .rounded
+            refreshBtn.controlSize = .small
+            refreshBtn.setAccessibilityLabel("Refresh daemon health")
+            let caption = store.health.map(DaemonHealthFormatter.summary(for:)) ?? "Loading…"
+            let row = FormRow("Daemon health", caption: caption, captionLines: 2, control: refreshBtn)
+            healthRow = row
+            self.healthRow = row
+            self.healthKey = key
+            if store.health == nil { fetchHealth(for: key, store: store) }
+        } else {
+            self.healthRow = nil
+            self.healthKey = nil
+        }
+
         let section = formSection(machine.isLocal ? "\(name) (this Mac)" : name,
-                                  FormGroup([agentsRow, scrollbackRow] + (rewriteRow.map { [$0] } ?? []) + [loginRow, hooksRow]))
+                                  FormGroup([agentsRow, scrollbackRow]
+                                            + (rewriteRow.map { [$0] } ?? [])
+                                            + [loginRow, hooksRow]
+                                            + (healthRow.map { [$0] } ?? [])))
         details.addArrangedSubview(section)
         section.widthAnchor.constraint(equalTo: details.widthAnchor).isActive = true
 
@@ -449,6 +497,25 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         } else {
             footnote.stringValue = "Drag to reorder. Switching a machine off or removing it leaves its clothod and shells running."
             footnote.textColor = .secondaryLabelColor
+        }
+    }
+
+    private func fetchHealth(for key: MachineKey, store: ModelStore) {
+        guard !healthFetchingKeys.contains(key) else { return }
+        healthFetchingKeys.insert(key)
+        Task { @MainActor [weak self, weak store] in
+            defer { self?.healthFetchingKeys.remove(key) }
+            guard let self, let store else { return }
+            do {
+                let health = try await store.loadHealth()
+                if self.healthKey == key {
+                    self.healthRow?.captionLabel?.stringValue = DaemonHealthFormatter.summary(for: health)
+                }
+            } catch {
+                if self.healthKey == key {
+                    self.healthRow?.captionLabel?.stringValue = "Unavailable"
+                }
+            }
         }
     }
 

@@ -143,6 +143,7 @@ final class GeneralSettingsController: NSViewController {
     private var targets: [ClosureTarget] = []
     private(set) var appearanceControl: NSSegmentedControl?
     private(set) var vibrancySwitch: NSSwitch?
+    private(set) var fullScreenPopup: NSPopUpButton?
     private(set) var menuBarSwitch: NSSwitch?
     private(set) var keepRunningSwitch: NSSwitch?
     private(set) var hotKeyPopup: NSPopUpButton?
@@ -222,10 +223,27 @@ final class GeneralSettingsController: NSViewController {
         }
         vibrancySwitch = vibrancy
 
+        let fsPopup = NSPopUpButton()
+        fsPopup.controlSize = .small
+        fsPopup.font = .systemFont(ofSize: 12)
+        for style in FullScreenStyle.allCases { fsPopup.addItem(withTitle: style.title) }
+        fsPopup.selectItem(at: FullScreenStyle.allCases.firstIndex(of: FullScreenStyle.current) ?? 0)
+        fsPopup.setAccessibilityLabel("Full screen style")
+        let fsTarget = ClosureTarget { [weak app] sender in
+            guard let index = (sender as? NSPopUpButton)?.indexOfSelectedItem,
+                  FullScreenStyle.allCases.indices.contains(index) else { return }
+            app?.setFullScreenStyle(FullScreenStyle.allCases[index])
+        }
+        targets.append(fsTarget)
+        fsPopup.target = fsTarget
+        fsPopup.action = #selector(ClosureTarget.fire(_:))
+        fullScreenPopup = fsPopup
+
         return formSection("Appearance", FormGroup([
             FormRow("Appearance", caption: "Terminals follow when Color Theme is Automatic", control: control),
             FormRow("Interface zoom", caption: "Scales sidebar, tabs, inspector, and terminals together", control: zoomRow),
             FormRow("Sidebar vibrancy", caption: "Subtle translucent sidebar backdrop (solid fallback when off)", control: vibrancy),
+            FormRow("Full screen", caption: "Edge-to-edge around the notch or a native macOS Space", control: fsPopup),
         ]))
     }
 

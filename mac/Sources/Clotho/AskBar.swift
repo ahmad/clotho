@@ -206,6 +206,18 @@ final class AskBar: NSView, NSTextFieldDelegate {
         onChoose?(choices[sender.tag])
     }
 
+    private func scheduleSettleCheck(generation: UInt, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, settleGeneration == generation else { return }
+            let remaining = decisionGuard.remainingSettle(at: Date())
+            if remaining > 0 {
+                scheduleSettleCheck(generation: generation, delay: remaining + 0.005)
+                return
+            }
+            updateEnabled()
+        }
+    }
+
     /// Arms `DecisionGuard`'s settle delay for `requestID`.
     private func armSettle(for requestID: String) {
         settleGeneration &+= 1
@@ -213,18 +225,15 @@ final class AskBar: NSView, NSTextFieldDelegate {
         decisionGuard.reset()
         decisionGuard.show(requestID: requestID, now: Date(), settleDelay: Self.settleDelay)
         if Self.settleDelay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
-                guard let self, settleGeneration == generation else { return }
-                updateEnabled()
-            }
+            scheduleSettleCheck(generation: generation, delay: Self.settleDelay + 0.005)
         }
         updateEnabled()
     }
 
-    var isEnabled: Bool { decisionGuard.canDecide(requestID: request.id, at: Date()) }
+    var isEnabled: Bool { allow.isEnabled && decisionGuard.canDecide(requestID: request.id, at: Date()) }
 
     private func updateEnabled() {
-        let enabled = isEnabled
+        let enabled = decisionGuard.canDecide(requestID: request.id, at: Date())
         allow.isEnabled = enabled
         deny.isEnabled = enabled
         denyWithReason.isEnabled = enabled

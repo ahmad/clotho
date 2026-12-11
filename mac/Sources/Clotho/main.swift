@@ -556,6 +556,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settingsWindow: SettingsWindowController?
     var pushLogWindow: PushLogWindowController?
     var menuBarController: MenuBarController?
+    /// Additional secondary Clotho windows (workspaces or Overview on other displays).
+    var secondaryWindows: [MainWindowController] = []
     var turnReviewDrawer: TurnReviewDrawerView?
     var turnReviewState: (paneKey: PaneKey, pinnedTurnID: UInt64?, card: BriefingTurnCard?)?
     var onboarding: OnboardingController?
@@ -679,8 +681,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        // Native full screen keeps content below the camera notch, so the app does its own.
-        window.collectionBehavior = [.fullScreenNone]
+        // Native full screen keeps content below the camera notch, so the app defaults to notch-fill
+        // unless the user enables Native macOS Full Screen in Settings > General.
+        applyFullScreenBehavior(to: window)
         window.setFrameAutosaveName("ClothoMainWindow")
         if !window.setFrameUsingName("ClothoMainWindow") {
             window.center()
@@ -735,6 +738,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.closeWorkspace(id)
         }
         sidebar.onNewTab = { [weak self] key, workspace in self?.newTab(in: workspace, on: key) }
+        sidebar.onOpenInNewWindow = { [weak self] key, workspace in
+            _ = self?.openWorkspaceInNewWindow(machine: key, workspace: workspace)
+        }
         sidebar.workspaceNotifyMenu = { [weak self] key, workspace in
             self?.notificationsMenuItem(scope: .workspace, id: workspace, on: key)
         }
@@ -1744,6 +1750,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         log("quitting")
+        for secondary in secondaryWindows { secondary.closeThisWindow() }
+        secondaryWindows.removeAll()
         menuBarController?.stop()
         // Only disconnects; every machine's daemon keeps its workspaces.
         connections.values.forEach { $0.store.stop() }
@@ -1794,8 +1802,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // (Presentation options would hide the menu bar on every display.)
     static let fullScreenLevel = NSWindow.Level.statusBar
 
-    // Fills the entire display, including the strip beside the camera notch.
+    // Fills the entire display (including beside the camera notch), or uses native macOS full screen
+    // when `FullScreenStyle.current == .native`.
     @objc func toggleFullScreen(_ sender: Any?) {
+        if FullScreenStyle.current == .native && windowedFrame == nil {
+            if !window.styleMask.contains(.titled) {
+                window.styleMask.insert([.titled, .fullSizeContentView])
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.standardWindowButton(.closeButton)?.isHidden = true
+                window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+                window.standardWindowButton(.zoomButton)?.isHidden = true
+            }
+            window.collectionBehavior = [.fullScreenPrimary]
+            window.toggleFullScreen(sender)
+            return
+        }
         if let frame = windowedFrame {
             windowedFrame = nil
             window.fillsScreen = false
@@ -1843,6 +1865,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func closeWindow(_ sender: Any?) {
+        if let keyWin = NSApp.keyWindow, let secondary = secondaryWindows.first(where: { $0.window === keyWin }) {
+            secondary.closeThisWindow()
+            return
+        }
         window.close()
     }
 
@@ -2011,6 +2037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sync()
             transferToast.refresh()
             overview?.refreshColors()
+            secondaryWindows.forEach { $0.applyColors() }
         }
         settingsWindow?.reload()
         log("appearance is now \(NSApp.effectiveAppearance.isDark ? "dark" : "light")")
@@ -2027,6 +2054,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sidebar.applyScale()
         if let noticeBar { splitTop.constant = noticeBar.fittingSize.height }
         overview?.applyScale()
+        secondaryWindows.forEach { $0.applyScale() }
         sync()
         transferToast.refresh()
         settingsWindow?.reload()
