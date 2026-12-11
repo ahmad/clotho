@@ -72,7 +72,7 @@ final class ConstraintLogTests: XCTestCase {
         let pane = try XCTUnwrap(app.store.focusedPane?.id)
         let key = PaneKey(machine: AppDelegate.localKey, pane: pane)
         ChangesFixture.fill(fake, pane)
-        try await ChangesFixture.wait("the strip") { app.paneHosts[key]?.gitStrip != nil }
+        try await ChangesFixture.wait("the git pill") { app.paneHosts[key]?.header.gitPill.isHidden == false }
         app.showInspector(.changes, takeKeyboard: false)
         try await ChangesFixture.wait("the list") { !app.changesModel.files.isEmpty }
         app.window.contentView?.layoutSubtreeIfNeeded()
@@ -91,10 +91,11 @@ final class ConstraintLogTests: XCTestCase {
         app.window.contentView?.layoutSubtreeIfNeeded()
         assertInsetsHold(changes, "collapsed again")
 
-        // The pane's git strip has its place from the start, and the host's layout keeps it there.
+        // Git info is folded into PaneHeader (no bottom GitStrip), cleanly inside header bounds.
         let host = try XCTUnwrap(app.paneHosts[key])
-        let strip = try XCTUnwrap(host.gitStrip)
-        XCTAssertEqual(strip.frame, PaneHostView.gitStripFrame(in: host.bounds))
+        XCTAssertNil(host.gitStrip)
+        XCTAssertFalse(host.header.gitPill.isHidden)
+        XCTAssertTrue(host.header.bounds.contains(host.header.gitPill.frame))
     }
 
     /// A git strip is made with its frame, never with none.

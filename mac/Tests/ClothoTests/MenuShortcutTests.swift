@@ -59,10 +59,16 @@ final class MenuShortcutTests: XCTestCase {
         // No two items share a key.
         let keyed = AppDelegate.shortcuts.filter { !$0.key.isEmpty }.map { "\($0.modifiers.rawValue)|\($0.key)" }
         XCTAssertEqual(Set(keyed).count, keyed.count, "every key equivalent is its own")
-        for view in ["Changes", "Files", "Activity"] {
+        for (view, key, display) in [("Changes", "1", "⌥⌘1"), ("Files", "2", "⌥⌘2"), ("Activity", "3", "⌥⌘3")] {
             let item = AppDelegate.shortcuts.first { $0.menu == "View" && $0.title == view }
-            XCTAssertEqual(item?.key, "", "\(view) has no key of its own")
-            XCTAssertEqual(item?.listed, false)
+            XCTAssertEqual(item?.key, key, "\(view) uses \(display)")
+            XCTAssertEqual(item?.displayKeys, display)
+            XCTAssertEqual(item?.listed, true)
+        }
+        // New Phase 1 triage & navigation hotkeys.
+        for (keys, title) in [("⇧⌘J", "Jump to Next Needs You"), ("⇧⌘E", "Resolve Agent"),
+                              ("⇧⌘Z", "Zen Mode"), ("⇧⌘P", "Command Palette…")] {
+            XCTAssertEqual(AppDelegate.shortcuts.first { $0.displayKeys == keys && !$0.hiddenInMenu }?.title, title, keys)
         }
         // Every key from before is still where it was.
         let before = ["⌘T": "New Tab", "⌥⌘W": "Close Tab", "⌘W": "Close Pane", "⌘P": "Quick Open…", "⇧⌘O": "File Browser", "⌘/": "Toggle Sidebar",

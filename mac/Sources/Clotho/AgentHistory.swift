@@ -11,7 +11,8 @@ final class AgentHistoryWindowController: NSWindowController, NSWindowDelegate, 
     let key: PaneKey
     private let table = NSTableView()
     private let summary = NSTextField(wrappingLabelWithString: "")
-    private var entries: [AgentHistoryEntry] = []
+    private var historyStore = AgentHistoryStore()
+    private var entries: [AgentHistoryEntry] { historyStore.entries.reversed() }
     private var loading = false
 
     init(app: AppDelegate, key: PaneKey, title: String) {
@@ -72,21 +73,18 @@ final class AgentHistoryWindowController: NSWindowController, NSWindowDelegate, 
     func refresh() {
         guard !loading, let store = app?.connections[key.machine]?.store else { return }
         loading = true
-        let since = entries.first?.at
+        let since = historyStore.lastTimestamp
         Task { @MainActor in
             defer { loading = false }
             do {
                 let history = try await store.backend.agentHistory(key.pane, limit: nil, since: since)
-                // `since` is inclusive of entries at that second; skip what's already listed.
-                let known = Set(entries.map { "\($0.at)|\($0.eventName)|\($0.stateName ?? "")|\($0.message ?? "")" })
-                let fresh = history.entries.filter { !known.contains("\($0.at)|\($0.eventName)|\($0.stateName ?? "")|\($0.message ?? "")") }
-                entries = fresh.reversed() + entries
+                let added = historyStore.merge(history)
                 summary.stringValue = entries.isEmpty
                     ? "Nothing recorded for this pane's agent yet."
                     : "\(entries.count) events, newest first. clothod keeps the last \(history.max) per pane."
                 table.reloadData()
                 log("agent history \(key.machine)/\(key.pane): \(entries.count) entries"
-                    + (fresh.last.map { ", newest \(Self.describe($0).what)" } ?? ""))
+                    + (added > 0 ? (entries.first.map { ", newest \(Self.describe($0).what)" } ?? "") : ""))
             } catch {
                 summary.stringValue = "Couldn't load the history: \((error as? BackendError)?.message ?? error.localizedDescription)"
             }
@@ -129,43 +127,23 @@ final class AgentHistoryWindowController: NSWindowController, NSWindowDelegate, 
         return formatter.string(from: date)
     }
 
-    /// How an entry reads: an icon, a few words, and the detail (its message, and what reported it).
+    /// How an entry reads: delegates to ClothoKit's shared `AgentHistoryStore.describe` and maps tone to NSColor.
     static func describe(_ entry: AgentHistoryEntry) -> (symbol: String, color: NSColor, what: String, detail: String) {
-        let state = entry.state ?? .unknown
-        // A terminal notification's text is a program's output: plain, never read as Markdown.
-        let isOsc = entry.source == "osc"
-        var detail = entry.message.map { isOsc ? AgentNotice.plainLine($0) : PlainText.oneLine($0) } ?? ""
-        let origin = entry.guess == true ? "detected from output"
-            : isOsc ? "from a terminal notification" : entry.source.map { "from \(AgentKind.safeText($0))" }
-        if let origin { detail += detail.isEmpty ? origin.capitalizedFirst : " (\(origin))" }
-        switch entry.event {
-        case .state:
-            let from = entry.from.map { "\($0.label) → " } ?? ""
-            return (state.symbol, state.color, from + state.label, detail)
-        case .attention:
-            return entry.attention == true
-                ? ("bell.fill", Theme.caution, AgentStatusGroup.needsYou.title, detail)
-                : ("checkmark", Theme.success, "Resolved", detail)
-        case .update:
-            return ("text.bubble", Theme.dimText, "Update", detail)
-        case .mute:
-            return ("bell.slash", Theme.dimText, "Muted", detail)
-        case .unmute:
-            return ("bell", Theme.dimText, "Unmuted", detail)
-        case .gone:
-            return ("xmark.circle", Theme.dimText, "Ended", detail)
-        case .unknown:
-            return ("questionmark.circle", Theme.dimText, entry.eventName, detail)
+        let p = AgentHistoryStore.describe(entry)
+        let color: NSColor
+        switch p.tone {
+        case .accent: color = Theme.accent
+        case .attention: color = Theme.caution
+        case .success: color = Theme.success
+        case .error: color = Theme.danger
+        case .muted, .secondary: color = Theme.dimText
         }
+        return (p.symbol, color, p.what, p.detail)
     }
 
     func windowWillClose(_ notification: Notification) {
         app?.agentHistoryWindows[key] = nil
     }
-}
-
-private extension String {
-    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 
 extension AppDelegate {

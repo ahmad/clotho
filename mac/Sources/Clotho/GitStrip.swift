@@ -220,33 +220,24 @@ final class GitStrip: NSView {
 }
 
 extension PaneHostView {
-    /// Shows the strip's text for the focused pane; its room is kept whenever the pane is in a repo.
+    /// Git info is folded directly into `PaneHeader` (reclaiming 20 pt per pane and eliminating the
+    /// unfocused blank void at the bottom). Any legacy bottom `GitStrip` is removed.
     func updateGitStrip() {
-        guard let git else {
-            gitStrip?.removeFromSuperview()
+        if let strip = gitStrip {
+            strip.removeFromSuperview()
             gitStrip = nil
-            return
         }
-        let strip = gitStrip ?? {
-            // With the frame the host's layout gives it (and room for its insets before the host has a
-            // size): a strip made with no frame can't hold them until the next layout pass, which logged
-            // "Conflicting constraints detected" for every pane in a repository.
-            let strip = GitStrip(frame: Self.gitStripFrame(in: bounds))
-            addSubview(strip)
-            gitStrip = strip
-            return strip
-        }()
-        strip.onShowChanges = { [weak self] in self?.onShowChanges?() }
-        strip.show(git)
-        strip.isHidden = !isFocusedPane
+        if chrome.git != git {
+            chrome.git = git
+        }
         needsLayout = true
     }
 
-    /// Where the strip sits: along the pane's bottom. Before the pane has a size, a strip's width of room.
+    /// Where a legacy strip would sit (kept for helper parity).
     static func gitStripFrame(in bounds: NSRect) -> NSRect {
         NSRect(x: 0, y: max(0, bounds.height - GitStrip.height), width: max(bounds.width, s(240)), height: GitStrip.height)
     }
 
-    /// Room the strip takes at the bottom.
-    var gitStripHeight: CGFloat { git == nil ? 0 : GitStrip.height }
+    /// Reclaimed: git info lives in `PaneHeader`, so 0 pt is reserved at the bottom.
+    var gitStripHeight: CGFloat { 0 }
 }

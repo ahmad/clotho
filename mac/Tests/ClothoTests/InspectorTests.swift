@@ -51,8 +51,10 @@ final class InspectorTests: XCTestCase {
         XCTAssertTrue(app.validateMenuItem(try XCTUnwrap(menuItem(#selector(AppDelegate.showInspectorFiles(_:))))))
         app.showInspector(.changes, takeKeyboard: false)
         XCTAssertEqual(files.shown, .files, "asked for Changes: Files, the only view there")
-        let strip = try XCTUnwrap(app.paneHosts[PaneKey(machine: AppDelegate.localKey, pane: pane)]?.gitStrip)
-        XCTAssertTrue(strip.changeCount.isHidden)
+        let host = try XCTUnwrap(app.paneHosts[PaneKey(machine: AppDelegate.localKey, pane: pane)])
+        XCTAssertNil(host.gitStrip, "git info lives in PaneHeader now")
+        XCTAssertFalse(host.header.gitPill.isHidden)
+        XCTAssertFalse(host.header.gitPill.attributedTitle.string.contains("+"), "no change counts without git.changes")
         // No worktree command either.
         XCTAssertFalse(app.canMakeWorktreeTab)
         XCTAssertFalse(app.validateMenuItem(try XCTUnwrap(menuItem(#selector(AppDelegate.newWorktreeTab(_:))))))
@@ -198,13 +200,14 @@ final class InspectorTests: XCTestCase {
         ChangesFixture.fill(fake, pane)
         try await ChangesFixture.wait("the summary on the pane") { app.store.focusedPane?.git?.changes != nil }
 
-        // The strip's count opens the inspector on Changes, with the keyboard in its list.
+        // The header's git pill opens the inspector on Changes, with the keyboard in its list.
         let host = try XCTUnwrap(app.paneHosts[PaneKey(machine: AppDelegate.localKey, pane: pane)])
-        let strip = try XCTUnwrap(host.gitStrip)
+        XCTAssertNil(host.gitStrip, "no 20pt bottom GitStrip")
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(strip.changeCount.attributedTitle.string.hasPrefix("+127 \u{2212}63"), true)
+        XCTAssertFalse(host.header.gitPill.isHidden)
+        XCTAssertTrue(host.header.gitPill.attributedTitle.string.contains("+127 \u{2212}63"))
         XCTAssertFalse(app.isFileSidebarShown)
-        strip.changeCount.performClick(nil)
+        host.header.gitPill.performClick(nil)
         XCTAssertTrue(app.isFileSidebarShown)
         XCTAssertEqual(files.shown, .changes)
         XCTAssertTrue(files.hasKeyboard)
@@ -364,6 +367,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.findInPane(_:)), #selector(AppDelegate.findNextInPane(_:)), #selector(AppDelegate.findPreviousInPane(_:)),
         #selector(AppDelegate.clearActivePane(_:)), #selector(AppDelegate.splitPane(_:)), #selector(AppDelegate.closePane(_:)),
         #selector(AppDelegate.maximizePane(_:)), #selector(AppDelegate.focusPane(_:)), #selector(AppDelegate.resizePane(_:)),
+        #selector(AppDelegate.resolveActiveAgent(_:)),
     ]
 
     /// Every other menu command: none acts on a pane. Copy, Paste and Select All go to whatever has the
@@ -378,13 +382,14 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.terminalZoomIn(_:)), #selector(AppDelegate.terminalZoomOut(_:)), #selector(AppDelegate.terminalActualSize(_:)),
         #selector(AppDelegate.showOrHideSidebar(_:)), #selector(AppDelegate.showOrHideFileSidebar(_:)),
         #selector(AppDelegate.showInspectorChanges(_:)), #selector(AppDelegate.showInspectorFiles(_:)),
-        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.focusSidebar(_:)),
+        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleZenMode(_:)), #selector(AppDelegate.focusSidebar(_:)),
         #selector(AppDelegate.newWorkspace(_:)), #selector(AppDelegate.closeActiveWorkspace(_:)), #selector(AppDelegate.renameActiveWorkspace(_:)),
         #selector(AppDelegate.previousWorkspace(_:)), #selector(AppDelegate.nextWorkspace(_:)),
         #selector(AppDelegate.newTab(_:)), #selector(AppDelegate.closeActiveTab(_:)), #selector(AppDelegate.renameTab(_:)),
         #selector(AppDelegate.previousTab(_:)), #selector(AppDelegate.nextTab(_:)), #selector(AppDelegate.goToTab(_:)),
+        #selector(AppDelegate.jumpToNextNeedsYou(_:)),
         #selector(AppDelegate.minimizeWindow(_:)), #selector(AppDelegate.zoomWindow(_:)), #selector(AppDelegate.toggleFullScreen(_:)),
-        #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showFileBrowser(_:)),
+        #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showCommandPalette(_:)), #selector(AppDelegate.showFileBrowser(_:)),
         #selector(AppDelegate.showOnboarding(_:)), #selector(AppDelegate.showShortcuts(_:)),
         #selector(AppDelegate.toggleOverview(_:)),
     ]
@@ -400,12 +405,13 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.previousWorkspace(_:)), #selector(AppDelegate.nextWorkspace(_:)), #selector(AppDelegate.newWorkspace(_:)),
         #selector(AppDelegate.focusSidebar(_:)), #selector(AppDelegate.showOrHideSidebar(_:)), #selector(AppDelegate.showOrHideFileSidebar(_:)),
         #selector(AppDelegate.showInspectorChanges(_:)), #selector(AppDelegate.showInspectorFiles(_:)),
-        #selector(AppDelegate.showInspectorActivity(_:)),
+        #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleZenMode(_:)),
     ]
-    /// The same kind, not run here: Upload Files puts up an open panel, and New Tab in a Worktree the
-    /// command bar. Only their place in these sets is checked (each starts with `uncoverWindow()`).
+    /// The same kind, not run here: Upload Files puts up an open panel, New Tab in a Worktree the
+    /// command bar, and Jump to Next Needs You jumps only when a Needs You agent exists.
     private static let closeTheOverviewFirstNotRunHere: Set<Selector> = [
         #selector(AppDelegate.chooseFilesToUpload(_:)), #selector(AppDelegate.newWorktreeTab(_:)),
+        #selector(AppDelegate.jumpToNextNeedsYou(_:)),
     ]
     /// Closes that would close something nobody sees: with the Overview up they close only it, as ⌘W does.
     private static let closeOnlyTheOverview: Set<Selector> = [
@@ -419,7 +425,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.resetZoom(_:)), #selector(AppDelegate.zoomIn(_:)), #selector(AppDelegate.zoomOut(_:)),
         #selector(AppDelegate.terminalZoomIn(_:)), #selector(AppDelegate.terminalZoomOut(_:)), #selector(AppDelegate.terminalActualSize(_:)),
         #selector(AppDelegate.minimizeWindow(_:)), #selector(AppDelegate.zoomWindow(_:)), #selector(AppDelegate.toggleFullScreen(_:)),
-        #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showFileBrowser(_:)),
+        #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showCommandPalette(_:)), #selector(AppDelegate.showFileBrowser(_:)),
         #selector(AppDelegate.showOnboarding(_:)), #selector(AppDelegate.showShortcuts(_:)),
         #selector(AppDelegate.toggleOverview(_:)),
     ]

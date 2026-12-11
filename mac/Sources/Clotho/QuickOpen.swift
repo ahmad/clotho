@@ -266,6 +266,20 @@ enum CommandBar {
 }
 
 extension AppDelegate {
+    /// ⇧⌘P: opens the command bar directly in `>` command mode (or closes it if already in command mode).
+    @objc func showCommandPalette(_ sender: Any?) {
+        if let quickOpen {
+            if quickOpen.isCommandMode {
+                quickOpen.cancel()
+            } else {
+                quickOpen.enterCommandMode()
+            }
+            return
+        }
+        showQuickOpen(sender)
+        quickOpen?.enterCommandMode()
+    }
+
     /// ⌘P: opens the command bar, or closes it (as Esc does) when it's open.
     @objc func showQuickOpen(_ sender: Any?) {
         if let quickOpen {
@@ -832,6 +846,16 @@ final class QuickOpenOverlay: NSView, NSTextFieldDelegate {
     }
 
     func focusField() { window?.makeFirstResponder(field) }
+
+    /// Switches the command bar directly into `>` command mode (⇧⌘P).
+    func enterCommandMode() {
+        field.stringValue = ">"
+        update()
+        focusField()
+        if let editor = field.currentEditor() {
+            editor.selectedRange = NSRange(location: 1, length: 0)
+        }
+    }
 
     /// Closes it, leaving whatever it switched to.
     func dismiss() {

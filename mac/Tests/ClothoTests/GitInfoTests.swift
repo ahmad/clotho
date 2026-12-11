@@ -42,29 +42,34 @@ final class GitInfoTests: XCTestCase {
         host.git = git
         host.isFocusedPane = true
         host.layoutSubtreeIfNeeded()
-        let strip = try XCTUnwrap(host.gitStrip)
-        XCTAssertFalse(strip.isHidden)
-        XCTAssertEqual(strip.summary.stringValue, "clotho · fix-login · fix-login")
-        XCTAssertEqual(strip.frame.maxY, host.bounds.maxY, accuracy: 0.5, "at the bottom (the host is flipped)")
+        XCTAssertNil(host.gitStrip, "git info is folded into PaneHeader — no 20pt bottom GitStrip")
+        XCTAssertEqual(host.gitStripHeight, 0)
+        XCTAssertFalse(host.header.gitPill.isHidden)
+        XCTAssertEqual(host.header.gitPill.attributedTitle.string, "fix-login")
+        XCTAssertFalse(host.header.prButton.isHidden)
+        XCTAssertEqual(host.header.prButton.attributedTitle.string, "#42 open")
         let inRepo = host.fittedSize()
-        XCTAssertLessThan(inRepo.rows, outside.rows, "room for the strip")
-        XCTAssertEqual(inRepo.rows, Int((room - GitStrip.height) / host.cellSize.height), "less the header and the strip")
+        XCTAssertEqual(inRepo.rows, outside.rows, "reclaimed full 20pt vertical space: git pill takes zero terminal rows")
         host.isFocusedPane = false
-        XCTAssertTrue(strip.isHidden, "only the focused pane shows it")
-        XCTAssertEqual(host.fittedSize(), inRepo, "a focus change never resizes the shell")
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(host.header.gitPill.isHidden, "unfocused splits keep header git pill with no bottom blank void")
+        XCTAssertEqual(host.fittedSize(), outside, "a focus change never resizes the shell")
 
         var opened: [URL] = []
-        strip.open = { opened.append($0) }
-        strip.pullRequest.performClick(nil)
+        host.header.openURL = { opened.append($0) }
+        host.header.prButton.performClick(nil)
         XCTAssertEqual(opened, [URL(string: "https://github.com/ahmad/clotho/pull/42")!])
         var other = git
         other.pr?.url = "file:///etc/passwd"
         host.git = other
-        strip.pullRequest.performClick(nil)
+        host.header.prButton.performClick(nil)
         XCTAssertEqual(opened.count, 1, "only GitHub pages open")
 
         host.git = nil
+        host.layoutSubtreeIfNeeded()
         XCTAssertNil(host.gitStrip, "outside a repo, no strip")
+        XCTAssertTrue(host.header.gitPill.isHidden)
+        XCTAssertTrue(host.header.prButton.isHidden)
         XCTAssertEqual(host.fittedSize(), outside)
     }
 

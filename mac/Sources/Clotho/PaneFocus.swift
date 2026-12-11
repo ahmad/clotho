@@ -126,6 +126,7 @@ extension AppDelegate {
                 MainActor.assumeIsolated {
                     if leaving {
                         reporter?.forget()
+                        UserPresence.shared?.check()
                     } else {
                         // The user brought the app forward: a focus change right after is theirs.
                         UserAction.cameForward()

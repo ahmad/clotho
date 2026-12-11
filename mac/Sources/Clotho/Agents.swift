@@ -233,20 +233,106 @@ extension AppDelegate {
         }
     }
 
-    /// Answers one permission request (`agent.decide`). Already answered (in the terminal, or by another
-    /// device) is fine: it's said in the log, never retried.
-    func decide(machine: MachineKey, pane: PaneID, request: String, _ decision: PermissionDecision) {
+    /// Answers one permission request (`agent.decide`), optionally passing a `message` on deny.
+    /// Already answered (in the terminal, or by another device) is fine: it's said in the log, never retried.
+    func decide(machine: MachineKey, pane: PaneID, request: String, _ decision: PermissionDecision, message: String? = nil) {
         guard let backend = connections[machine]?.store.backend else { return }
-        log("decide \(machine)/\(pane) request \(request): \(decision.rawValue)")
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = (decision == .deny && trimmed?.isEmpty == false) ? trimmed : nil
+        log("decide \(machine)/\(pane) request \(request): \(decision.rawValue)\(reason != nil ? " (with reason)" : "")")
         Task { @MainActor in
             do {
-                try await backend.decide(pane: pane, request: request, decision: decision, message: nil)
+                try await backend.decide(pane: pane, request: request, decision: decision, message: reason)
             } catch let error as BackendError where error.isStale {
                 log("decide \(machine)/\(pane) request \(request): already answered")
             } catch {
                 log("decide \(machine)/\(pane) request \(request) failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    /// Updates notification policy (`notify.set`, clothod 0.1.34) for a machine, workspace, or pane.
+    func setNotifyPolicy(scope: NotifyScope, id: UInt64? = nil, on machine: MachineKey,
+                         mode: NotifyMode?? = nil, watchOnce: Bool? = nil, snoozeUntil: Double?? = nil) {
+        guard let store = connections[machine]?.store, store.features.contains(.alertsV2) else { return }
+        log("notify.set \(scope.rawValue) \(id.map(String.init) ?? "-") on \(machine)")
+        Task { @MainActor in
+            do {
+                _ = try await store.setNotifyPolicy(scope: scope, id: id, mode: mode, watchOnce: watchOnce, snoozeUntil: snoozeUntil)
+            } catch {
+                log("notify.set on \(machine) failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func snoozeNotify(scope: NotifyScope, id: UInt64? = nil, on machine: MachineKey, minutes: Int) {
+        let until = Date().addingTimeInterval(TimeInterval(minutes * 60)).timeIntervalSince1970
+        setNotifyPolicy(scope: scope, id: id, on: machine, snoozeUntil: .some(until))
+    }
+
+    /// Builds a Notifications submenu (`Smart (Default)` / `Action Only` / `Notify on Done` / `Muted`,
+    /// `Watch Until Done`, and `Snooze 15m` / `1h` / `Resume`) when the machine supports `alerts.v2`.
+    func notificationsMenuItem(scope: NotifyScope, id: UInt64?, on machine: MachineKey) -> NSMenuItem? {
+        guard let store = connections[machine]?.store, store.features.contains(.alertsV2) else { return nil }
+        let currentMode: NotifyMode?
+        let watchOnce: Bool
+        let snoozed: Bool
+        let now = Date()
+        switch scope {
+        case .pane:
+            guard let pane = id.flatMap({ store.state.pane($0) }) else { return nil }
+            currentMode = pane.notifyMode
+            watchOnce = pane.isWatchOnce
+            snoozed = pane.isSnoozed(at: now)
+        case .workspace:
+            guard let ws = id.flatMap({ store.state.workspace($0) }) else { return nil }
+            currentMode = ws.notifyMode
+            watchOnce = ws.isWatchOnce
+            snoozed = ws.isSnoozed(at: now)
+        case .machine:
+            currentMode = store.settings?.notifyMode ?? .smart
+            watchOnce = store.settings?.watchOnce == true
+            snoozed = store.settings?.snoozeUntil.map { $0 > now.timeIntervalSince1970 } ?? false
+        }
+
+        let submenu = NSMenu(title: "Notifications")
+        if scope != .machine {
+            let inherit = ClosureMenuItem(title: "Inherit Default") { [weak self] in
+                self?.setNotifyPolicy(scope: scope, id: id, on: machine, mode: .some(nil))
+            }
+            inherit.state = currentMode == nil ? .on : .off
+            submenu.addItem(inherit)
+            submenu.addItem(.separator())
+        }
+        for mode in NotifyMode.allCases {
+            let item = ClosureMenuItem(title: mode.title) { [weak self] in
+                self?.setNotifyPolicy(scope: scope, id: id, on: machine, mode: .some(mode))
+            }
+            item.state = currentMode == mode ? .on : .off
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let watch = ClosureMenuItem(title: "Watch Until Done") { [weak self] in
+            self?.setNotifyPolicy(scope: scope, id: id, on: machine, watchOnce: !watchOnce)
+        }
+        watch.state = watchOnce ? .on : .off
+        submenu.addItem(watch)
+        submenu.addItem(.separator())
+        if snoozed {
+            submenu.addItem(ClosureMenuItem(title: "Resume Notifications") { [weak self] in
+                self?.setNotifyPolicy(scope: scope, id: id, on: machine, snoozeUntil: .some(nil))
+            })
+        }
+        submenu.addItem(ClosureMenuItem(title: "Snooze 15 Minutes") { [weak self] in
+            self?.snoozeNotify(scope: scope, id: id, on: machine, minutes: 15)
+        })
+        submenu.addItem(ClosureMenuItem(title: "Snooze 1 Hour") { [weak self] in
+            self?.snoozeNotify(scope: scope, id: id, on: machine, minutes: 60)
+        })
+
+        let item = NSMenuItem(title: "Notifications", action: nil, keyEquivalent: "")
+        item.submenu = submenu
+        return item
     }
 
     /// Asks for a line of text and sends it with Enter.
@@ -295,6 +381,9 @@ extension AppDelegate {
         if connections[machine]?.store.hello?.features.contains(.agentHistory) == true {
             menu.addItem(ClosureMenuItem(title: "History…") { [weak self] in self?.showAgentHistory(machine: machine, pane: pane) })
         }
+        if let notifyItem = notificationsMenuItem(scope: .pane, id: pane, on: machine) {
+            menu.addItem(notifyItem)
+        }
         // Permission requests the daemon can answer, oldest first.
         if connections[machine]?.store.features.contains(.agentDecide) == true, let requests = agent?.pendingRequests, !requests.isEmpty {
             menu.addItem(.separator())
@@ -320,6 +409,16 @@ extension AppDelegate {
 
     // MARK: Transitions, notifications and the dock badge
 
+    /// Called when the daemon emits `agent.resolved` (clothod 0.1.34): cancels any pending summary hold
+    /// and clears the delivered macOS banner immediately (even when resolved on iOS or in-terminal).
+    func agentResolved(machine: MachineKey, pane: PaneID, attentionId: UInt64?) {
+        let paneKey = PaneKey(machine: machine, pane: pane)
+        summaryHold.resolve(paneKey)
+        let id = AlertCoordinator.notificationIdentifier(machine: machine, pane: pane)
+        removeDeliveredNotifications([id])
+        log("agent \(machine)/\(pane): resolved\(attentionId.map { " (#\($0))" } ?? "") — cleared notification \(id)")
+    }
+
     func agentChanged(machine: MachineKey, pane: PaneID, from before: AgentInfo?, to after: AgentInfo?) {
         agentHistoryWindows[PaneKey(machine: machine, pane: pane)]?.refresh()
         // The inspector's Activity, when it shows this pane's agent.
@@ -329,6 +428,10 @@ extension AppDelegate {
         // A notification held for its summary goes out once the summary lands (or the agent moved on).
         let paneKey = PaneKey(machine: machine, pane: pane)
         summaryHold.agentChanged(paneKey, to: after)
+        // Auto-clear delivered notifications whenever attention drops (covers older daemons without `agent.resolved`).
+        if before?.needsAttention == true, after?.needsAttention != true {
+            removeDeliveredNotifications([AlertCoordinator.notificationIdentifier(machine: machine, pane: pane)])
+        }
         // Only when the daemon raises attention (a hook-reported waiting, done or error, or a bell): quiet
         // output alone never alerts. A quiet rise (a turn that ended while the user was at the pane) is
         // badged but not announced.
@@ -355,13 +458,9 @@ extension AppDelegate {
     }
 
     /// Whether a rise is too soon after the last notification for its pane. Only for detected agents,
-    /// whose state can flicker: one per pane and state a minute. An agent that reports through hooks rose
-    /// for a real turn each time (clothod settles a done before raising it), so a second Done within the
-    /// minute is announced; and a program's terminal notification (`source: "osc"`) is one the program
-    /// sent each time, which clothod already limits.
+    /// whose state can flicker: one per pane and state a minute. Delegates to `AlertCoordinator`.
     nonisolated static func throttlesNotice(_ after: AgentInfo, last: (state: AgentInfo.State, date: Date)?, now: Date) -> Bool {
-        guard after.isDetected, let last else { return false }
-        return last.state == after.state && now.timeIntervalSince(last.date) < 60
+        AlertCoordinator.throttlesNotice(after, last: last, now: now)
     }
 
     /// Whether seeing this agent says the machine's agent hooks are set up: a coding agent that reports
@@ -370,32 +469,38 @@ extension AppDelegate {
         agent.isHookSourced && AgentKind.of(agent.kind).isCodingAgent
     }
 
-    /// The notification category (its buttons) for an agent: Allow / Deny for a permission request the
-    /// daemon can answer; else, when the daemon can type for us, Approve / Deny / Reply for a waiting
-    /// coding agent and Reply for a finished one. None for a program's terminal notification or a
-    /// script's report: there is nobody to answer.
+    /// The notification category (its buttons) for an agent, delegating to ClothoKit's `AlertCoordinator`:
+    /// - `agent.permission`: Allow, Deny, Deny with Reason…, Mute
+    /// - `agent.question`: Reply…, Snooze 15m, Mute
+    /// - `agent.review`: Resolve, Reply…, Mute
+    /// None for terminal notifications (`osc`), scripts, or panes that can't accept replies.
     nonisolated static func noticeCategory(for agent: AgentInfo, canReply: Bool, hasRequest: Bool) -> String? {
-        if hasRequest { return permissionCategory }
-        guard canReply, !agent.isOscSourced, AgentKind.of(agent.kind).isCodingAgent else { return nil }
-        return agent.state == .waiting ? waitingCategory : finishedCategory
+        AlertCoordinator.notificationCategory(for: agent, canReply: canReply, hasRequest: hasRequest)?.rawValue
     }
 
     func postAgentNotice(machine: MachineKey, pane: PaneID, info after: AgentInfo) {
         guard let session = connections[machine] else { return }
         guard notifies(after) else { return log("agent \(machine)/\(pane): notifications for \(after.notifySwitch.rawValue) are off") }
+        let paneModel = session.store.state.pane(pane)
         let location = session.store.state.location(of: pane)
-        // "Needs you · Platform › cargo test" / "devbox · api-server · 4m" / the result: the same shape as on
-        // iOS. An older daemon (no `needs_user`) keeps "Platform · Claude finished".
-        let notice = AgentNotice(info: after, machine: session.title, workspace: location?.workspace.name,
-                                 cwd: session.store.state.pane(pane)?.cwd,
-                                 tab: location.map { session.store.displayTitle(of: $0.tab) })
+        let tier = AlertCoordinator.effectiveTier(for: after, pane: paneModel, workspace: location?.workspace,
+                                                  machine: session.store.settings)
+        // Tier-3 `passive` (suppressed by mode, snooze, or short turn) never posts a banner.
+        guard tier != .passive else {
+            return log("agent \(machine)/\(pane): suppressed (tier passive)")
+        }
+        // Enriched notice: includes agent short name + compact git delta (`+128 −32 · 6f`) when present.
+        let notice = AlertCoordinator.notice(info: after, machine: session.title, workspace: location?.workspace.name,
+                                             cwd: paneModel?.cwd,
+                                             tab: location.map { session.store.displayTitle(of: $0.tab) },
+                                             gitChanges: paneModel?.git?.changes)
         // Answerable from the notification when the daemon can type for us.
         let canReply = session.store.hello?.features.contains(.paneKeys) == true
-        // A permission request the daemon can answer: Allow and Deny for that request.
+        // A permission request the daemon can answer: Allow, Deny, Deny with Reason…, Mute.
         let request = session.store.features.contains(.agentDecide) && after.state == .waiting ? after.pendingRequests.first : nil
         let category = Self.noticeCategory(for: after, canReply: canReply, hasRequest: request != nil)
-        // A plain Done makes no sound (clothod 0.1.31's `needs_user`); anything that needs the user does.
-        postNotification(notice, machine: machine, pane: pane, category: category, request: request?.id, sound: after.playsSound)
+        postNotification(notice, machine: machine, workspaceID: location?.workspace.id, pane: pane,
+                         tier: tier, category: category, request: request?.id, sound: after.playsSound)
     }
 
     /// Mutable per state in the Agents menu; all on by default.
@@ -437,55 +542,93 @@ extension AppDelegate {
         main.insertItem(item, at: index)
     }
 
-    nonisolated static let waitingCategory = "agent.waiting"
-    /// A permission request the daemon can answer for us (`agent.decide`): Allow and Deny go to that
-    /// request alone, whatever the terminal shows by then.
-    nonisolated static let permissionCategory = "agent.permission"
-    nonisolated static let finishedCategory = "agent.finished"
+    nonisolated static let permissionCategory = AlertNotificationCategory.permission.rawValue
+    nonisolated static let questionCategory = AlertNotificationCategory.question.rawValue
+    nonisolated static let reviewCategory = AlertNotificationCategory.review.rawValue
+    // Backwards-compatible aliases pointing to the upgraded categories.
+    nonisolated static let waitingCategory = questionCategory
+    nonisolated static let finishedCategory = reviewCategory
 
-    /// Approve (1), Deny (Esc) and a typed Reply for a waiting agent; a typed Reply for a finished one.
+    /// Signal-only notification categories (retiring blind "Approve (1)" / "Deny (Esc)" keystrokes):
+    /// - `agent.permission`: Allow, Deny, Deny with Reason…, Mute
+    /// - `agent.question`: Reply…, Snooze 15m, Mute
+    /// - `agent.review`: Resolve, Reply…, Mute
     static func notificationCategories() -> Set<UNNotificationCategory> {
-        let approve = UNNotificationAction(identifier: "approve", title: "Approve (1)")
-        let deny = UNNotificationAction(identifier: "deny", title: "Deny (Esc)", options: [.destructive])
-        let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", textInputButtonTitle: "Send",
-                                                  textInputPlaceholder: "Your reply")
+        let allow = UNNotificationAction(identifier: "allow", title: "Allow")
+        let deny = UNNotificationAction(identifier: "deny", title: "Deny", options: [.destructive])
+        let denyReason = UNTextInputNotificationAction(identifier: "deny_reason", title: "Deny with Reason…",
+                                                       options: [.destructive], textInputButtonTitle: "Deny",
+                                                       textInputPlaceholder: "Reason for denying…")
+        let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply…",
+                                                  textInputButtonTitle: "Send", textInputPlaceholder: "Your reply")
+        let resolve = UNNotificationAction(identifier: "resolve", title: "Resolve")
+        let snooze = UNNotificationAction(identifier: "snooze_15m", title: "Snooze 15m")
+        let mute = UNNotificationAction(identifier: "mute", title: "Mute")
         return [
-            UNNotificationCategory(identifier: waitingCategory, actions: [approve, deny, reply], intentIdentifiers: []),
-            UNNotificationCategory(identifier: permissionCategory, actions: [
-                UNNotificationAction(identifier: "allow", title: "Allow"),
-                UNNotificationAction(identifier: "deny", title: "Deny", options: [.destructive]),
-            ], intentIdentifiers: []),
-            UNNotificationCategory(identifier: finishedCategory, actions: [reply], intentIdentifiers: []),
+            UNNotificationCategory(identifier: permissionCategory, actions: [allow, deny, denyReason, mute], intentIdentifiers: []),
+            UNNotificationCategory(identifier: questionCategory, actions: [reply, snooze, mute], intentIdentifiers: []),
+            UNNotificationCategory(identifier: reviewCategory, actions: [resolve, reply, mute], intentIdentifiers: []),
         ]
     }
 
-    private func postNotification(_ notice: AgentNotice, machine: MachineKey, pane: PaneID, category: String? = nil, request: String? = nil,
-                                  sound: Bool = true) {
+    /// Builds `UNMutableNotificationContent` for a macOS agent banner.
+    /// Uses `.active` for Tier-1 `action` and `.passive` for Tier-2 `review` (NEVER `.timeSensitive`,
+    /// so `Clotho.entitlements` remains empty for non-sandboxed Developer ID distribution).
+    nonisolated static func makeNotificationContent(_ notice: AgentNotice, machine: MachineKey,
+                                                    workspaceID: WorkspaceID?, pane: PaneID,
+                                                    tier: AlertTier, category: String?,
+                                                    request: String?, sound: Bool) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = notice.title
+        content.subtitle = notice.subtitle
+        content.body = notice.body
+        content.threadIdentifier = AlertCoordinator.threadIdentifier(machine: machine, workspaceID: workspaceID)
+        content.interruptionLevel = tier == .action ? .active : .passive
+        content.sound = (tier == .action && sound) ? .default : nil
+        var userInfo: [String: Any] = ["machine": machine, "pane": NSNumber(value: pane)]
+        if let request { userInfo["request"] = request }
+        content.userInfo = userInfo
+        if let category { content.categoryIdentifier = category }
+        return content
+    }
+
+    private func postNotification(_ notice: AgentNotice, machine: MachineKey, workspaceID: WorkspaceID? = nil,
+                                  pane: PaneID, tier: AlertTier = .action, category: String? = nil,
+                                  request: String? = nil, sound: Bool = true) {
+        let content = Self.makeNotificationContent(notice, machine: machine, workspaceID: workspaceID, pane: pane,
+                                                   tier: tier, category: category, request: request, sound: sound)
+        let req = UNNotificationRequest(identifier: AlertCoordinator.notificationIdentifier(machine: machine, pane: pane),
+                                        content: content, trigger: nil)
+        if let postUserNotification {
+            postUserNotification(req)
+            return
+        }
         // AgentNotifications=NO (for test runs) logs instead, so no permission prompt appears. bool(forKey:)
         // reads a launch argument's "NO" too.
         let defaults = UserDefaults.standard
         guard defaults.object(forKey: "AgentNotifications") == nil || defaults.bool(forKey: "AgentNotifications") else {
-            return log("agent notification: \(notice.title) | \(notice.subtitle) | \(notice.body)\(category.map { " [\($0)]" } ?? "")\(request.map { " request \($0)" } ?? "")\(sound ? "" : " [silent]")")
+            return log("agent notification: \(notice.title) | \(notice.subtitle) | \(notice.body)\(category.map { " [\($0)]" } ?? "")\(request.map { " request \($0)" } ?? "")\(content.sound == nil ? " [silent]" : "")")
         }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = notice.title
-            content.subtitle = notice.subtitle
-            content.body = notice.body
-            content.sound = sound ? .default : nil
-            var userInfo: [String: Any] = ["machine": machine, "pane": NSNumber(value: pane)]
-            if let request { userInfo["request"] = request }
-            content.userInfo = userInfo
-            if let category { content.categoryIdentifier = category }
-            // One notification per pane: a newer state replaces the older one.
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "agent.\(machine).\(pane)", content: content, trigger: nil))
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        // Authorization was requested once at startup (`setUpAgentNotifications`), never per banner.
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    /// Requests notification authorization once when enabled (never per posted banner).
+    func requestNotificationAuthorizationOnce() {
+        guard !notificationAuthorizationRequested, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: "AgentNotifications") == nil || defaults.bool(forKey: "AgentNotifications") else { return }
+        notificationAuthorizationRequested = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+            if let error { log("notifications: authorization failed: \(error.localizedDescription)") }
+            else if !granted { log("notifications: permission not granted") }
         }
     }
 
-    /// The dock shows how many agents need the user.
+    /// The Dock badge counts Tier-1 `action` (`needsYou`) agents ONLY — never plain `review`/`done`.
     func updateDockBadge(_ entries: [AgentEntry]) {
-        let count = entries.filter(\.info.needsAttention).count
+        let count = AlertCoordinator.badgeCount(of: entries.map(\.info))
         let label = count > 0 ? "\(count)" : nil
         if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
     }
@@ -495,14 +638,24 @@ extension AppDelegate {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return log("notifications: off (not an app bundle)") }
         UNUserNotificationCenter.current().delegate = notificationDelegate
         UNUserNotificationCenter.current().setNotificationCategories(Self.notificationCategories())
+        requestNotificationAuthorizationOnce()
         notificationDelegate.onOpen = { [weak self] machine, pane in self?.openAgent(machine: machine, pane: pane) }
         notificationDelegate.onAction = { [weak self] machine, pane, action, text, request in
             switch action {
-            case "allow" where request != nil: self?.decide(machine: machine, pane: pane, request: request!, .allow)
-            case "deny" where request != nil: self?.decide(machine: machine, pane: pane, request: request!, .deny)
-            case "approve": self?.reply(machine: machine, pane: pane, keys: ["1"])
-            case "deny": self?.reply(machine: machine, pane: pane, keys: ["escape"])
-            case "reply" where !(text ?? "").isEmpty: self?.reply(machine: machine, pane: pane, text: text, keys: ["enter"])
+            case "allow" where request != nil:
+                self?.decide(machine: machine, pane: pane, request: request!, .allow)
+            case "deny" where request != nil:
+                self?.decide(machine: machine, pane: pane, request: request!, .deny)
+            case "deny_reason" where request != nil:
+                self?.decide(machine: machine, pane: pane, request: request!, .deny, message: text)
+            case "reply" where !(text ?? "").isEmpty:
+                self?.reply(machine: machine, pane: pane, text: text, keys: ["enter"])
+            case "resolve":
+                self?.resolveAgent(machine: machine, pane: pane)
+            case "snooze_15m":
+                self?.snoozeNotify(scope: .pane, id: pane, on: machine, minutes: 15)
+            case "mute":
+                self?.muteAgent(machine: machine, pane: pane, muted: true)
             default: break
             }
         }
@@ -770,50 +923,32 @@ final class ActionsOverlay: NSView {
     }
 }
 
-/// Agent notifications waiting for the daemon's summary (clothod 0.1.29): the rise comes with
-/// `summary_pending`, and the rewrite follows in a `pane` event, usually in 1–3 s. A held notification
-/// goes out once, when the summary lands or after `wait` (with whatever summary there is then), and
-/// only if the agent still needs the user in the state it rose to.
+/// Mac adapter over ClothoKit's shared `AlertSummaryHold` (`PaneKey` <-> `AlertPaneKey`).
 @MainActor
 final class SummaryHold {
-    /// The agent as it is now, from the model.
-    var current: (PaneKey) -> AgentInfo?
-    var post: (PaneKey, AgentInfo) -> Void
-    var dropped: (PaneKey) -> Void = { _ in }
-    /// How long to wait (the push waits as long). The `SummaryWait` default overrides it, for tests.
-    var wait: TimeInterval = {
-        let override = UserDefaults.standard.double(forKey: "SummaryWait")
-        return override > 0 ? override : 6
-    }()
+    private let core: AlertSummaryHold
 
-    private var held: [PaneKey: (state: AgentInfo.State, timer: DispatchWorkItem)] = [:]
+    var dropped: (PaneKey) -> Void = { _ in } {
+        didSet { core.onDrop = { [weak self] key in self?.dropped(PaneKey(machine: key.machine, pane: key.pane)) } }
+    }
+    var wait: TimeInterval {
+        get { core.wait }
+        set { core.wait = newValue }
+    }
 
     init(current: @escaping (PaneKey) -> AgentInfo?, post: @escaping (PaneKey, AgentInfo) -> Void) {
-        self.current = current
-        self.post = post
+        core = AlertSummaryHold(
+            current: { current(PaneKey(machine: $0.machine, pane: $0.pane)) },
+            post: { post(PaneKey(machine: $0.machine, pane: $0.pane), $1) }
+        )
+        let override = UserDefaults.standard.double(forKey: "SummaryWait")
+        if override > 0 { core.wait = override }
     }
 
-    var isHolding: Bool { !held.isEmpty }
-    func isHolding(_ key: PaneKey) -> Bool { held[key] != nil }
-
-    func hold(_ key: PaneKey, state: AgentInfo.State) {
-        held[key]?.timer.cancel()
-        let timer = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.release(key) } }
-        held[key] = (state, timer)
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: timer)
-    }
-
-    /// The pane's agent changed: a held notification goes out once its summary is no longer pending.
-    func agentChanged(_ key: PaneKey, to info: AgentInfo?) {
-        guard held[key] != nil, info?.isSummaryPending != true else { return }
-        release(key)
-    }
-
-    /// Posts the held notification now, with the agent as it is (or drops it if the agent moved on).
-    func release(_ key: PaneKey) {
-        guard let entry = held.removeValue(forKey: key) else { return }
-        entry.timer.cancel()
-        guard let info = current(key), info.needsAttention, info.state == entry.state else { return dropped(key) }
-        post(key, info)
-    }
+    var isHolding: Bool { core.isHolding }
+    func isHolding(_ key: PaneKey) -> Bool { core.isHolding(AlertPaneKey(machine: key.machine, pane: key.pane)) }
+    func hold(_ key: PaneKey, state: AgentInfo.State) { core.hold(AlertPaneKey(machine: key.machine, pane: key.pane), state: state) }
+    func agentChanged(_ key: PaneKey, to info: AgentInfo?) { core.agentChanged(AlertPaneKey(machine: key.machine, pane: key.pane), to: info) }
+    func resolve(_ key: PaneKey) { core.resolve(AlertPaneKey(machine: key.machine, pane: key.pane)) }
+    func release(_ key: PaneKey) { core.release(AlertPaneKey(machine: key.machine, pane: key.pane)) }
 }

@@ -20,6 +20,8 @@ struct PaneChrome: Equatable {
     /// How far the pane's program says it is (clothod 0.1.33's `pane.progress`), when the machine's daemon
     /// has the feature: a bar along the header's bottom edge, with or without an agent.
     var progress: PaneProgress?
+    /// The pane's git info (folded into `PaneHeader` to reclaim the 20pt bottom `GitStrip` height).
+    var git: PaneGit? = nil
 
     /// The program's name for a pane with no agent: the spawn command's, so a shell running vim still
     /// reads "zsh". A login shell's leading "-" is dropped.
@@ -192,7 +194,16 @@ final class PaneHeader: NSView {
     /// The program's name, for a pane with no agent.
     let program = NSTextField(labelWithString: "")
     let elapsed = NSTextField(labelWithString: "")
+    /// Compact clickable git pill (`branch · +128 −32`): clicking opens the Changes inspector.
+    let gitPill = NSButton()
+    /// Compact clickable GitHub PR badge (`#42`): opens only verified `https://github.com/...` URLs.
+    let prButton = NSButton()
     let folder = NSTextField(labelWithString: "")
+    /// Opens the inspector on Changes when `gitPill` is clicked.
+    var onShowChanges: (() -> Void)?
+    /// Opens the PR URL in the browser (tests override this).
+    var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    private(set) var prURL: URL?
     /// Room kept free at the trailing end for the pane's ×, hovered or not, so nothing moves on hover.
     var trailingReserve: CGFloat = 0 {
         didSet { if trailingReserve != oldValue { needsLayout = true } }
@@ -203,6 +214,8 @@ final class PaneHeader: NSView {
     private let bottomLine = CALayer()
     /// The pane's progress, over the bottom line: the header's height never changes for it.
     let progressBar = ProgressBarView()
+    private var gitFullTitle: NSAttributedString?
+    private var gitShortTitle: NSAttributedString?
 
     override var isFlipped: Bool { true }
 
@@ -215,12 +228,38 @@ final class PaneHeader: NSView {
         folder.lineBreakMode = .byTruncatingHead
         // Its time is in the chip's description.
         elapsed.setAccessibilityElement(false)
-        for view in [chip, program, elapsed, folder, progressBar] as [NSView] { addSubview(view) }
+
+        gitPill.isBordered = false
+        gitPill.bezelStyle = .inline
+        gitPill.imagePosition = .imageLeading
+        gitPill.imageHugsTitle = true
+        gitPill.refusesFirstResponder = true
+        gitPill.target = self
+        gitPill.action = #selector(gitPillClicked)
+        gitPill.isHidden = true
+        gitPill.setAccessibilityRole(.button)
+
+        prButton.isBordered = false
+        prButton.bezelStyle = .inline
+        prButton.refusesFirstResponder = true
+        prButton.target = self
+        prButton.action = #selector(prButtonClicked)
+        prButton.isHidden = true
+        prButton.setAccessibilityRole(.button)
+
+        for view in [chip, program, elapsed, gitPill, prButton, folder, progressBar] as [NSView] { addSubview(view) }
         applyScale()
         show(chrome)
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func gitPillClicked() { onShowChanges?() }
+
+    @objc private func prButtonClicked() {
+        guard let prURL else { return }
+        openURL(prURL)
+    }
 
     /// Fonts at the current zoom.
     func applyScale() {
@@ -230,7 +269,11 @@ final class PaneHeader: NSView {
         elapsed.textColor = Theme.dimText
         folder.font = .systemFont(ofSize: s(11))
         folder.textColor = Theme.dimText
+        gitPill.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: s(9), weight: .medium))
+        gitPill.contentTintColor = Theme.faintText
         chip.apply()
+        updateGitControls()
         needsLayout = true
     }
 
@@ -247,8 +290,63 @@ final class PaneHeader: NSView {
         folder.stringValue = chrome.folder ?? ""
         folder.toolTip = chrome.cwd
         folder.setAccessibilityLabel(chrome.folder.map { "Folder \($0)" })
+        updateGitControls()
         refreshElapsed()
         needsLayout = true
+    }
+
+    /// Rebuilds the inline `gitPill` (`branch · +128 −32`) and `prButton` (`#42`) from `chrome.git`.
+    private func updateGitControls() {
+        guard let git = chrome.git else {
+            gitFullTitle = nil
+            gitShortTitle = nil
+            gitPill.isHidden = true
+            prButton.isHidden = true
+            prURL = nil
+            return
+        }
+        let branchFont = NSFont.systemFont(ofSize: s(11), weight: .regular)
+        let deltaFont = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .regular)
+        let short = NSAttributedString(string: git.place, attributes: [.font: branchFont, .foregroundColor: Theme.secondaryText])
+        let full = NSMutableAttributedString(attributedString: short)
+        if let total = git.changes?.total, total.files > 0 {
+            if let added = total.added, let removed = total.removed {
+                full.append(NSAttributedString(string: " · ", attributes: [.font: deltaFont, .foregroundColor: Theme.faintText]))
+                full.append(NSAttributedString(string: "+\(added)", attributes: [.font: deltaFont, .foregroundColor: Theme.success]))
+                full.append(NSAttributedString(string: " \u{2212}\(removed)", attributes: [.font: deltaFont, .foregroundColor: Theme.danger]))
+            } else {
+                full.append(NSAttributedString(string: " · \(total.files)f", attributes: [.font: deltaFont, .foregroundColor: Theme.secondaryText]))
+            }
+        }
+        gitShortTitle = short
+        gitFullTitle = full
+        gitPill.attributedTitle = full
+        let spokenChanges = ChangeCountText.spoken(git.changes)
+        let tip = [git.summary, spokenChanges.map { "\($0). Show changes" } ?? "Show changes"]
+            .filter { !$0.isEmpty }.joined(separator: " — ")
+        gitPill.toolTip = tip
+        gitPill.setAccessibilityLabel("Branch \(git.place)" + (spokenChanges.map { ", \($0)" } ?? "") + ". Show changes")
+
+        if let pr = git.pr {
+            let (word, color) = GitStrip.describe(pr.state)
+            let prTitle = NSMutableAttributedString(string: "#\(pr.number)", attributes: [
+                .font: NSFont.systemFont(ofSize: s(11), weight: .medium), .foregroundColor: Theme.accent,
+            ])
+            if !word.isEmpty {
+                prTitle.append(NSAttributedString(string: " \(word)", attributes: [
+                    .font: NSFont.systemFont(ofSize: s(10.5)), .foregroundColor: color,
+                ]))
+            }
+            prButton.attributedTitle = prTitle
+            prButton.toolTip = [pr.title, pr.url].compactMap { $0 }.joined(separator: "\n")
+            prButton.setAccessibilityLabel("Pull request #\(pr.number)" + (word.isEmpty ? "" : ", \(word)"))
+            // Only GitHub pull request pages open (same security invariant as GitStrip).
+            prURL = pr.url.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil }
+            prButton.isEnabled = prURL != nil
+        } else {
+            prURL = nil
+            prButton.isHidden = true
+        }
     }
 
     /// The time moved on (the app's 30 s clock, and every sync).
@@ -305,24 +403,96 @@ final class PaneHeader: NSView {
         let folderSize = folder.textSize
         let elapsedWidth = elapsed.stringValue.isEmpty ? 0 : elapsedSize.width.rounded(.up)
         let folderWidth = folder.stringValue.isEmpty ? 0 : folderSize.width.rounded(.up)
-        // The least of the folder worth showing.
         let folderLeast = min(folderWidth, s(56))
-        let showsElapsed = elapsedWidth > 0 && limit - x >= gap + elapsedWidth + (folderWidth > 0 ? gap + folderLeast : 0)
+
+        if chrome.git == nil {
+            gitPill.isHidden = true
+            prButton.isHidden = true
+            let showsElapsed = elapsedWidth > 0 && limit - x >= gap + elapsedWidth + (folderWidth > 0 ? gap + folderLeast : 0)
+            elapsed.isHidden = !showsElapsed
+            if showsElapsed {
+                place(elapsed, x: x + gap, width: elapsedWidth, height: elapsedSize.height)
+                x += gap + elapsedWidth
+            }
+            let room = limit - x - gap
+            let showsFolder = folderWidth > 0 && room >= folderLeast
+            folder.isHidden = !showsFolder
+            if showsFolder {
+                let width = min(folderWidth, room)
+                place(folder, x: limit - width, width: width, height: folderSize.height)
+            }
+            return
+        }
+
+        // With git info folded into the header: keep `lead` full-width, show `gitPill` (+ `prButton`
+        // when present), then `folder` and `elapsed` in whatever space remains.
+        var right = limit
+        let pillHeight = s(18)
+
+        // Measure git pill full & branch-only widths.
+        func pillWidth(for title: NSAttributedString?) -> CGFloat {
+            guard let title else { return 0 }
+            let iconW = gitPill.image?.size.width.rounded(.up) ?? 0
+            return title.size().width.rounded(.up) + (iconW > 0 ? iconW + s(4) : 0) + s(4)
+        }
+        let fullGitW = pillWidth(for: gitFullTitle)
+        let shortGitW = pillWidth(for: gitShortTitle)
+        let prSize = chrome.git?.pr != nil ? prButton.fittingSize : .zero
+        let prW = chrome.git?.pr != nil ? prSize.width.rounded(.up) : 0
+
+        // Reserve room for git pill (prefer full with +N −M, fall back to branch-only).
+        var chosenGitTitle: NSAttributedString?
+        var chosenGitW: CGFloat = 0
+        if fullGitW > 0 && limit - x >= gap + fullGitW {
+            chosenGitTitle = gitFullTitle
+            chosenGitW = fullGitW
+        } else if shortGitW > 0 && limit - x >= gap + shortGitW {
+            chosenGitTitle = gitShortTitle
+            chosenGitW = shortGitW
+        }
+
+        let showsPR = prW > 0 && chosenGitW > 0 && limit - x >= gap + chosenGitW + gap + prW
+        let gitBlockW = chosenGitW + (showsPR ? gap + prW : 0)
+
+        // Place elapsed on the left if it fits alongside the git block.
+        let showsElapsed = elapsedWidth > 0 && limit - x >= gap + elapsedWidth + (gitBlockW > 0 ? gap + gitBlockW : 0)
         elapsed.isHidden = !showsElapsed
         if showsElapsed {
             place(elapsed, x: x + gap, width: elapsedWidth, height: elapsedSize.height)
             x += gap + elapsedWidth
         }
-        let room = limit - x - gap
-        let showsFolder = folderWidth > 0 && room >= folderLeast
+
+        // Place folder at the trailing edge if there's room past the git block.
+        let folderRoom = right - x - (gitBlockW > 0 ? gap + gitBlockW : 0) - gap
+        let showsFolder = folderWidth > 0 && folderRoom >= folderLeast
         folder.isHidden = !showsFolder
         if showsFolder {
-            let width = min(folderWidth, room)
-            place(folder, x: limit - width, width: width, height: folderSize.height)
+            let width = min(folderWidth, folderRoom)
+            right -= width
+            place(folder, x: right, width: width, height: folderSize.height)
+            right -= gap
+        }
+
+        prButton.isHidden = !showsPR
+        if showsPR {
+            right -= prW
+            place(prButton, x: right, width: prW, height: pillHeight)
+            right -= gap
+        }
+
+        gitPill.isHidden = chosenGitW == 0
+        if let title = chosenGitTitle, chosenGitW > 0 {
+            if gitPill.attributedTitle != title { gitPill.attributedTitle = title }
+            right -= chosenGitW
+            place(gitPill, x: right, width: chosenGitW, height: pillHeight)
         }
     }
 
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+        if !gitPill.isHidden { addCursorRect(gitPill.frame, cursor: .pointingHand) }
+        if !prButton.isHidden, prURL != nil { addCursorRect(prButton.frame, cursor: .pointingHand) }
+    }
 }
 
 extension PaneHostView {

@@ -126,14 +126,22 @@ extension PermissionRequest {
 /// The sidebar's inbox: every agent with a mark, in three sections.
 enum AgentInbox {
     /// Needs you holds the agents that wait and the ones that failed, the longest wait first (one with no
-    /// time last). Done and Working have the most recent first. Agents with no mark are in none.
+    /// time last). Done and Working have the most recent first (no time last). Uses ClothoKit's
+    /// `AgentDirectory.comesBeforeWithinGroup` so Mac and iOS share identical deterministic ordering.
     static func sections(_ entries: [AgentEntry]) -> (needsYou: [AgentEntry], done: [AgentEntry], working: [AgentEntry]) {
-        func recent(_ mark: AgentMark) -> [AgentEntry] {
-            entries.filter { $0.info.mark == mark }.sorted { ($0.info.since ?? 0) > ($1.info.since ?? 0) }
+        func sort(_ items: [AgentEntry], group: AgentStatusGroup) -> [AgentEntry] {
+            items.sorted {
+                AgentDirectory.comesBeforeWithinGroup(
+                    group: group,
+                    aSince: $0.info.since, aKey: AlertPaneKey(machine: $0.machine, pane: $0.pane),
+                    bSince: $1.info.since, bKey: AlertPaneKey(machine: $1.machine, pane: $1.pane)
+                )
+            }
         }
-        let needsYou = entries.filter { $0.info.mark == .needsYou || $0.info.mark == .error }
-            .sorted { ($0.info.since ?? .infinity) < ($1.info.since ?? .infinity) }
-        return (needsYou, recent(.done), recent(.working))
+        let needsYou = sort(entries.filter { $0.info.mark == .needsYou || $0.info.mark == .error }, group: .needsYou)
+        let done = sort(entries.filter { $0.info.mark == .done }, group: .done)
+        let working = sort(entries.filter { $0.info.mark == .working }, group: .working)
+        return (needsYou, done, working)
     }
 }
 

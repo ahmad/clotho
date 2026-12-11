@@ -12,7 +12,8 @@ final class ActivityView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let table = NSTableView()
     let scroll = NSScrollView()
     let message = ChangesMessageView()
-    private(set) var entries: [AgentHistoryEntry] = []
+    private var historyStore = AgentHistoryStore()
+    var entries: [AgentHistoryEntry] { historyStore.entries.reversed() }
     /// The pane shown, and whether it has an agent.
     private(set) var target: (key: PaneKey, hasAgent: Bool, canList: Bool)?
     private var loading = false
@@ -71,7 +72,7 @@ final class ActivityView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         guard changed else { return }
         if moved {
             epoch += 1
-            entries = []
+            historyStore.clear()
         }
         show()
         refresh()
@@ -97,7 +98,7 @@ final class ActivityView: NSView, NSTableViewDataSource, NSTableViewDelegate {
             if asked == epoch {
                 switch result {
                 case let .success(history):
-                    entries = history.entries.reversed()
+                    historyStore.replace(with: history)
                     failure = nil
                 case let .failure(error):
                     failure = "Couldn't load the activity: \(PlainText.oneLine((error as? BackendError)?.message ?? error.localizedDescription))"
@@ -162,7 +163,8 @@ final class ActivityView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let detail = NSTextField(wrappingLabelWithString: described.detail)
         detail.font = .systemFont(ofSize: s(11))
         detail.textColor = Theme.secondaryText
-        detail.isSelectable = false
+        detail.isSelectable = true
+        detail.allowsEditingTextAttributes = false
         detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         detail.isHidden = described.detail.isEmpty
         let cell = NSView()

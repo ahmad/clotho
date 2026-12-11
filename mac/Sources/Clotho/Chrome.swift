@@ -868,6 +868,8 @@ final class SidebarView: NSView {
     private var rows: [String: (row: WorkspaceRow, name: String)] = [:]
     /// A workspace row's + (a new tab in that workspace).
     var onNewTab: ((MachineKey, WorkspaceID) -> Void)?
+    /// Optional Notifications policy submenu for a workspace row (`alerts.v2`).
+    var workspaceNotifyMenu: ((MachineKey, WorkspaceID) -> NSMenuItem?)?
     /// Esc in the sidebar: the terminal takes the keyboard back.
     var onFocusTerminal: (() -> Void)?
 
@@ -1352,6 +1354,9 @@ final class SidebarView: NSView {
             WorkspaceHighlights.set(color, machine, id)
             self?.rows[Self.rowKey(machine, id)]?.row.highlight = color?.color
         })
+        if let notifyItem = workspaceNotifyMenu?(machine, id) {
+            menu.addItem(notifyItem)
+        }
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "Close Workspace…") { [weak self] in self?.onClose?(machine, id) })
         return menu

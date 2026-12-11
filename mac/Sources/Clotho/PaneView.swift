@@ -314,8 +314,10 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
             updateChrome()
         }
     }
-    /// Answers a permission request by its id (the ask bar's buttons, ⌘↩ and ⌘.).
-    var onDecide: ((String, PermissionDecision) -> Void)?
+    /// Answers a permission request by its id (the ask bar's buttons, ⌘↩, ⌘., and ⇧⌘. Deny with Reason).
+    var onDecide: ((String, PermissionDecision, String?) -> Void)?
+    /// Sends a chosen `AskUserQuestion` choice to the pane (text + Enter).
+    var onChoose: ((String) -> Void)?
     /// The agent's menu, for the header's chip.
     var agentMenu: (() -> NSMenu?)?
     /// Gives the keyboard back when the find bar closes (the app's `returnKeyboard(to:)`).
@@ -379,6 +381,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         addSubview(terminal)
         addSubview(header)
         header.chip.onMenu = { [weak self] in self?.agentMenu?() }
+        header.onShowChanges = { [weak self] in self?.onShowChanges?() }
         // Until the first sync brings the rest.
         chrome = PaneChrome(command: pane.command, cwd: pane.cwd)
         header.show(chrome)

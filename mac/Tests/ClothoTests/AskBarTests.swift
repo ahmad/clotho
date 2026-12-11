@@ -118,12 +118,11 @@ final class AskBarTests: XCTestCase {
         host.isFocusedPane = true
         host.layoutSubtreeIfNeeded()
 
-        // Above the git strip, 8 pt in from the sides and from the strip.
-        let strip = try XCTUnwrap(host.gitStrip)
+        // At the pane's bottom (no bottom git strip), 8 pt in from the sides and bottom.
+        XCTAssertNil(host.gitStrip)
         XCTAssertEqual(bar.frame.minX, AskBar.margin, accuracy: 0.5)
         XCTAssertEqual(host.bounds.maxX - bar.frame.maxX, AskBar.margin, accuracy: 0.5)
-        XCTAssertEqual(strip.frame.minY - bar.frame.maxY, AskBar.margin, accuracy: 0.5)
-        XCTAssertFalse(bar.frame.intersects(strip.frame), "nothing overlaps the git strip")
+        XCTAssertEqual(host.bounds.maxY - bar.frame.maxY, AskBar.margin, accuracy: 0.5)
         XCTAssertFalse(bar.frame.intersects(host.header.frame))
 
         // The terminal loses the bar's rows, and the daemon hears the new viewport.
@@ -154,8 +153,8 @@ final class AskBarTests: XCTestCase {
 
     func testAllowAndDenyClicksDecideOnce() async throws {
         let (host, pane) = try await host()
-        host.onDecide = { [backend] request, decision in
-            Task { try? await backend!.decide(pane: pane, request: request, decision: decision, message: nil) }
+        host.onDecide = { [backend] request, decision, message in
+            Task { try? await backend!.decide(pane: pane, request: request, decision: decision, message: message) }
         }
         try await ask([npmTest, PermissionRequest(id: "r2", tool: "Edit", summary: "main.swift")], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
@@ -198,7 +197,7 @@ final class AskBarTests: XCTestCase {
         defer { AskBar.retryDelay = delay }
         let (host, pane) = try await host()
         var asked: [String] = []
-        host.onDecide = { request, _ in asked.append(request) }
+        host.onDecide = { request, _, _ in asked.append(request) }
         try await ask([npmTest], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
         bar.allow.performClick(nil)
@@ -217,8 +216,8 @@ final class AskBarTests: XCTestCase {
         let field = NSTextField(frame: NSRect(x: 0, y: 420, width: 200, height: 24))
         window.contentView!.addSubview(field)
         var decided: [String] = []
-        asking.onDecide = { request, decision in decided.append("\(request) \(decision.rawValue)") }
-        other.onDecide = { request, decision in decided.append("other \(request) \(decision.rawValue)") }
+        asking.onDecide = { request, decision, _ in decided.append("\(request) \(decision.rawValue)") }
+        other.onDecide = { request, decision, _ in decided.append("other \(request) \(decision.rawValue)") }
         try await ask([npmTest], in: asking, askingPane)
         XCTAssertNotNil(asking.askBar)
         XCTAssertNil(other.askBar)
@@ -297,7 +296,7 @@ final class AskBarTests: XCTestCase {
             XCTAssertLessThanOrEqual(bar.label.frame.maxX, bar.more.frame.minX)
             XCTAssertLessThanOrEqual(bar.more.frame.maxX, bar.deny.frame.minX)
         }
-        XCTAssertFalse(bar.frame.intersects(try XCTUnwrap(host.gitStrip).frame))
+        XCTAssertNil(host.gitStrip)
         XCTAssertFalse(bar.frame.intersects(host.header.frame))
 
         // Wider: the key comes back first with the short text, then the whole of it.
@@ -335,7 +334,7 @@ final class AskBarTests: XCTestCase {
     func testAHeldKeyAnswersOnlyTheRequestItWasPressedFor() async throws {
         let (host, pane) = try await host()
         var decided: [String] = []
-        host.onDecide = { request, decision in decided.append("\(request) \(decision.rawValue)") }
+        host.onDecide = { request, decision, _ in decided.append("\(request) \(decision.rawValue)") }
         let second = PermissionRequest(id: "r2", tool: "Bash", summary: "rm -rf build")
         func handled(_ event: NSEvent) -> Bool { PaneHostView.handleAskKey(event, firstResponder: window.firstResponder) }
         for (keyCode, characters, decision) in [(36, "\r", "allow"), (47, ".", "deny")] as [(UInt16, String, String)] {
@@ -368,7 +367,7 @@ final class AskBarTests: XCTestCase {
         AskBar.settleDelay = 0.3
         let (host, pane) = try await host()
         var decided: [String] = []
-        host.onDecide = { request, decision in decided.append("\(request) \(decision.rawValue)") }
+        host.onDecide = { request, decision, _ in decided.append("\(request) \(decision.rawValue)") }
         let second = PermissionRequest(id: "r2", tool: "Bash", summary: "rm -rf build")
         try await ask([npmTest, second], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
@@ -416,7 +415,7 @@ final class AskBarTests: XCTestCase {
         AskBar.settleDelay = 0.6
         let (host, pane) = try await host()
         var decided: [String] = []
-        host.onDecide = { request, decision in decided.append("\(request) \(decision.rawValue)") }
+        host.onDecide = { request, decision, _ in decided.append("\(request) \(decision.rawValue)") }
         let allow = key(36, "\r", .command), deny = key(47, ".", .command)
         func handled(_ event: NSEvent) -> Bool { PaneHostView.handleAskKey(event, firstResponder: window.firstResponder) }
 
@@ -506,7 +505,7 @@ final class AskBarTests: XCTestCase {
         let second = PermissionRequest(id: "r2", tool: "Bash", summary: "rm -rf build")
         let bar = AskBar(npmTest)
         var asked: [String] = []
-        bar.onDecide = { request, _ in asked.append(request.id) }
+        bar.onDecide = { request, _, _ in asked.append(request.id) }
         bar.decide(.allow)
         XCTAssertFalse(bar.isEnabled)
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -537,7 +536,7 @@ final class AskBarTests: XCTestCase {
         let (asking, askingPane) = try await host(frame: NSRect(x: 0, y: 0, width: 440, height: 400))
         let (other, _) = try await host(frame: NSRect(x: 450, y: 0, width: 440, height: 400))
         var decided: [String] = []
-        asking.onDecide = { request, decision in decided.append("\(request) \(decision.rawValue)") }
+        asking.onDecide = { request, decision, _ in decided.append("\(request) \(decision.rawValue)") }
         let allow = key(36, "\r", .command), deny = key(47, ".", .command)
         func handled(_ event: NSEvent) -> Bool { PaneHostView.handleAskKey(event, firstResponder: window.firstResponder) }
 

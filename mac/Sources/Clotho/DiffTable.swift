@@ -237,13 +237,13 @@ final class DiffRowView: NSView {
     private(set) var texts: [String] = []
     private var fills: [(view: NSView, color: NSColor)] = []
 
-    private static func label(_ text: String, font: NSFont, color: NSColor, wraps: Bool = false) -> NSTextField {
+    private static func label(_ text: String, font: NSFont, color: NSColor, wraps: Bool = false, selectable: Bool = true) -> NSTextField {
         let label = wraps ? NSTextField(wrappingLabelWithString: "") : NSTextField(labelWithString: "")
         // Plain text only. An empty line keeps its height.
         label.stringValue = text.isEmpty ? " " : text
         label.font = font
         label.textColor = color
-        label.isSelectable = false
+        label.isSelectable = selectable
         label.allowsEditingTextAttributes = false
         label.translatesAutoresizingMaskIntoConstraints = false
         if wraps {
@@ -305,9 +305,9 @@ final class DiffRowView: NSView {
     /// sign, the text.
     init(line: GitDiff.Line, font: NSFont, numberWidth: CGFloat, textWidth: CGFloat? = nil) {
         super.init(frame: .zero)
-        let number = Self.label((line.new ?? line.old).map(String.init) ?? "", font: font, color: Theme.faintText)
-        let sign = Self.label(line.kind == .added ? "+" : line.kind == .removed ? "\u{2212}" : "", font: font, color: Theme.secondaryText)
-        let text = Self.label(DiffTableView.display(line), font: font, color: Theme.foreground, wraps: true)
+        let number = Self.label((line.new ?? line.old).map(String.init) ?? "", font: font, color: Theme.faintText, selectable: false)
+        let sign = Self.label(line.kind == .added ? "+" : line.kind == .removed ? "\u{2212}" : "", font: font, color: Theme.secondaryText, selectable: false)
+        let text = Self.label(DiffTableView.display(line), font: font, color: Theme.foreground, wraps: true, selectable: true)
         number.alignment = .right
         if let textWidth { text.preferredMaxLayoutWidth = textWidth }
         if line.cut { text.toolTip = DiffTableView.cutTip }
@@ -372,10 +372,10 @@ final class DiffRowView: NSView {
         let half = NSView()
         half.translatesAutoresizingMaskIntoConstraints = false
         addSubview(half)
-        let numberLabel = Self.label(number.map(String.init) ?? "", font: font, color: Theme.faintText)
+        let numberLabel = Self.label(number.map(String.init) ?? "", font: font, color: Theme.faintText, selectable: false)
         numberLabel.alignment = .right
-        let sign = Self.label(changed == .added ? "+" : changed == .removed ? "\u{2212}" : "", font: font, color: Theme.secondaryText)
-        let text = Self.label(line.map(DiffTableView.display) ?? "", font: font, color: Theme.foreground, wraps: true)
+        let sign = Self.label(changed == .added ? "+" : changed == .removed ? "\u{2212}" : "", font: font, color: Theme.secondaryText, selectable: false)
+        let text = Self.label(line.map(DiffTableView.display) ?? "", font: font, color: Theme.foreground, wraps: true, selectable: true)
         if line?.cut == true { text.toolTip = DiffTableView.cutTip }
         if let textWidth { text.preferredMaxLayoutWidth = textWidth }
         texts += [numberLabel, sign, text].map(\.stringValue)

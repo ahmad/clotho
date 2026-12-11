@@ -60,6 +60,10 @@ extension AppDelegate {
             guard let self else { return }
             if fileBrowser == nil { showFileBrowser(on: machine) }
         }
+        if let notifyItem = notificationsMenuItem(scope: .pane, id: key.pane, on: key.machine) {
+            menu.addItem(.separator())
+            menu.addItem(notifyItem)
+        }
         return menu
     }
 }

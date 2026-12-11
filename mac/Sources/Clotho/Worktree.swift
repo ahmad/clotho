@@ -154,7 +154,8 @@ extension AppDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(newWorktreeTab(_:)): return canMakeWorktreeTab
-        case #selector(showInspectorChanges(_:)), #selector(showInspectorActivity(_:)): return store.features.contains(.gitChanges)
+        case #selector(showInspectorChanges(_:)): return store.features.contains(.gitChanges)
+        case #selector(showInspectorActivity(_:)): return store.features.contains(.agentHistory)
         default: return true
         }
     }

@@ -158,12 +158,20 @@ final class GeneralSettingsController: NSViewController {
     }
 
     private func notifications(_ app: AppDelegate) -> NSView {
-        let rows = [(AgentInfo.State.waiting, "An agent is waiting for you"), (.done, "An agent finishes"),
+        var rows = [(AgentInfo.State.waiting, "An agent is waiting for you"), (.done, "An agent finishes"),
                     (.error, "An agent hits an error")].map { state, title in
-            FormRow(title, control: toggle(app.notifies(state), title) { on in
+            FormRow(title, control: toggle(app.notifies(state), title) { [weak app] on in
                 UserDefaults.standard.set(on, forKey: "NotifyAgent.\(state.rawValue)")
+                if on { app?.requestNotificationAuthorizationOnce() }
             })
         }
+        let logButton = ClosureButton(title: "View Log…") { [weak app] in app?.showPushLog(nil) }
+        logButton.bezelStyle = .rounded
+        logButton.controlSize = .small
+        logButton.setAccessibilityLabel("View alert decision log")
+        rows.append(FormRow("Why didn't it alert?",
+                            caption: "Inspect recent privacy-safe alert and push decisions",
+                            control: logButton))
         return formSection("Notifications", FormGroup(rows), footnote: "From agents and programs that report their state.")
     }
 

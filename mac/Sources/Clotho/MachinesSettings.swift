@@ -438,8 +438,21 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         hooksKey = key
         if canAsk { app.refreshHookStatus(key) }
 
+        var alertRows: [FormRow] = []
+        if unavailable == nil, hello?.features.contains(.alertsV2) == true {
+            let daemonSettings = session?.store.settings
+            let modeControl = notifyModeControl(daemonSettings, key: key)
+            alertRows.append(FormRow("Notification default",
+                                     caption: "Default policy for workspaces and panes on \(name)",
+                                     control: modeControl))
+            let minTurnControl = minTurnSecsControl(daemonSettings, key: key)
+            alertRows.append(FormRow("Minimum turn length",
+                                     caption: "Ignore finished turns shorter than this in Smart mode (seconds)",
+                                     control: minTurnControl))
+        }
+
         let section = formSection(machine.isLocal ? "\(name) (this Mac)" : name,
-                                  FormGroup([agentsRow, scrollbackRow] + (rewriteRow.map { [$0] } ?? []) + [loginRow, hooksRow]))
+                                  FormGroup([agentsRow, scrollbackRow] + (rewriteRow.map { [$0] } ?? []) + alertRows + [loginRow, hooksRow]))
         details.addArrangedSubview(section)
         section.widthAnchor.constraint(equalTo: details.widthAnchor).isActive = true
 
@@ -476,6 +489,98 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         guard alerts, let health else { return (plain, false) }
         // The wording is ClothoKit's, shared with iOS.
         return health.problemCaption ?? (plain, false)
+    }
+
+    /// Machine-wide default notification mode (`notify.set` scope=machine, `alerts.v2`).
+    private func notifyModeControl(_ settings: DaemonSettings?, key: MachineKey) -> NSView {
+        let popup = NSPopUpButton()
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 12)
+        for mode in NotifyMode.allCases { popup.addItem(withTitle: mode.title) }
+        let current = settings?.notifyMode ?? .smart
+        popup.selectItem(at: NotifyMode.allCases.firstIndex(of: current) ?? 0)
+        popup.isEnabled = settings != nil
+        popup.setAccessibilityLabel("Default notification mode")
+        let target = ClosureTarget { [weak self] sender in
+            guard let index = (sender as? NSPopUpButton)?.indexOfSelectedItem,
+                  NotifyMode.allCases.indices.contains(index) else { return }
+            self?.setMachineNotifyMode(NotifyMode.allCases[index], on: key)
+        }
+        targets.append(target)
+        popup.target = target
+        popup.action = #selector(ClosureTarget.fire(_:))
+        return popup
+    }
+
+    /// Machine-wide `min_turn_secs` threshold (`settings.set`, `alerts.v2`).
+    private func minTurnSecsControl(_ settings: DaemonSettings?, key: MachineKey) -> NSView {
+        let current = settings?.minTurnSecs ?? settings?.limits.minTurnSecs?.default ?? 30
+        let field = NSTextField(string: settings != nil ? "\(current)" : "")
+        field.alignment = .right
+        field.controlSize = .small
+        field.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        field.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        field.setAccessibilityLabel("Minimum turn seconds")
+        let stepper = NSStepper()
+        stepper.controlSize = .small
+        stepper.increment = 5
+        guard let settings else {
+            field.isEnabled = false
+            stepper.isEnabled = false
+            return Self.row([field, stepper])
+        }
+        let limits = settings.limits.minTurnSecs ?? DaemonSettings.Range(min: 0, max: 3600, default: 30)
+        field.formatter = Self.lineFormatter(limits)
+        stepper.minValue = Double(limits.min)
+        stepper.maxValue = Double(limits.max)
+        stepper.integerValue = current
+        let apply = { [weak self] (value: Int) in self?.setMinTurnSecs(value, on: key) }
+        let fieldTarget = ClosureTarget { [weak stepper] sender in
+            guard let field = sender as? NSTextField else { return }
+            stepper?.integerValue = field.integerValue
+            apply(field.integerValue)
+        }
+        field.target = fieldTarget
+        field.action = #selector(ClosureTarget.fire(_:))
+        let stepperTarget = ClosureTarget { [weak field] sender in
+            guard let stepper = sender as? NSStepper else { return }
+            field?.integerValue = stepper.integerValue
+            apply(stepper.integerValue)
+        }
+        stepper.target = stepperTarget
+        stepper.action = #selector(ClosureTarget.fire(_:))
+        targets += [fieldTarget, stepperTarget]
+        return Self.row([field, stepper])
+    }
+
+    func setMachineNotifyMode(_ mode: NotifyMode, on key: MachineKey) {
+        guard let store = app?.connections[key]?.store else { return }
+        log("settings: \(key) notify_mode → \(mode.rawValue)")
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await store.setNotifyPolicy(scope: .machine, mode: .some(mode))
+                self?.errors[key] = nil
+            } catch {
+                self?.errors[key] = "Couldn't change notification default: \(error.localizedDescription)"
+                log("settings: \(key) notify_mode failed: \(error)")
+            }
+            self?.reloadDetails()
+        }
+    }
+
+    func setMinTurnSecs(_ seconds: Int, on key: MachineKey) {
+        guard let store = app?.connections[key]?.store, store.settings?.minTurnSecs != seconds else { return }
+        log("settings: \(key) min_turn_secs → \(seconds)")
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await store.changeSettings(.init(minTurnSecs: seconds))
+                self?.errors[key] = nil
+            } catch {
+                self?.errors[key] = "Couldn't change minimum turn length: \(error.localizedDescription)"
+                log("settings: \(key) min_turn_secs failed: \(error)")
+            }
+            self?.reloadDetails()
+        }
     }
 
     /// A number field and a stepper, within the daemon's limits; disabled without settings.

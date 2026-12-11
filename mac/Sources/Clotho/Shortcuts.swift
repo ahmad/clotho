@@ -109,10 +109,11 @@ extension AppDelegate {
             Shortcut(menu: "View", title: "Toggle Sidebar", key: "s", modifiers: [.command, .control], action: #selector(showOrHideSidebar(_:)),
                      hiddenInMenu: true, listed: false),
             Shortcut(menu: "View", title: "Toggle Inspector", key: "b", modifiers: [.command, .option], action: #selector(showOrHideFileSidebar(_:))),
-            // The inspector's three views (FileSidebar.swift). No keys of their own.
-            Shortcut(menu: "View", title: "Changes", key: "", action: #selector(showInspectorChanges(_:)), listed: false),
-            Shortcut(menu: "View", title: "Files", key: "", action: #selector(showInspectorFiles(_:)), listed: false),
-            Shortcut(menu: "View", title: "Activity", key: "", action: #selector(showInspectorActivity(_:)), listed: false),
+            // The inspector's three views (FileSidebar.swift): opening the inspector if closed.
+            Shortcut(menu: "View", title: "Changes", key: "1", modifiers: [.command, .option], action: #selector(showInspectorChanges(_:))),
+            Shortcut(menu: "View", title: "Files", key: "2", modifiers: [.command, .option], action: #selector(showInspectorFiles(_:))),
+            Shortcut(menu: "View", title: "Activity", key: "3", modifiers: [.command, .option], action: #selector(showInspectorActivity(_:))),
+            Shortcut(menu: "View", title: "Zen Mode", key: "z", modifiers: [.command, .shift], action: #selector(toggleZenMode(_:))),
             Shortcut(menu: "View", title: "Move Focus to Sidebar", key: "s", modifiers: [.command, .option], action: #selector(focusSidebar(_:))),
 
             Shortcut(menu: "Workspace", title: "New Workspace", key: "n", action: #selector(newWorkspace(_:))),
@@ -139,6 +140,8 @@ extension AppDelegate {
             Shortcut(menu: "Pane", title: "Split Up", key: "d", modifiers: [.command, .option, .shift], action: #selector(splitPane(_:)), tag: 2),
             Shortcut(menu: "Pane", title: "Close Pane", key: "w", action: #selector(closePane(_:))),
             Shortcut(menu: "Pane", title: "Maximize Pane", key: "\r", modifiers: [.command, .shift], action: #selector(maximizePane(_:))),
+            Shortcut(menu: "Pane", title: "Jump to Next Needs You", key: "j", modifiers: [.command, .shift], action: #selector(jumpToNextNeedsYou(_:))),
+            Shortcut(menu: "Pane", title: "Resolve Agent", key: "e", modifiers: [.command, .shift], action: #selector(resolveActiveAgent(_:))),
         ]
         // Tags index into Shortcut.arrows: left, right, up, down.
         for (i, arrow) in Shortcut.arrows.enumerated() {
@@ -157,6 +160,7 @@ extension AppDelegate {
             Shortcut(menu: "Window", title: "Zoom", key: "", action: #selector(zoomWindow(_:)), listed: false),
             Shortcut(menu: "Window", title: "Toggle Full Screen", key: "f", modifiers: [.command, .control], action: #selector(toggleFullScreen(_:))),
             Shortcut(menu: "Window", title: "Quick Open…", key: "p", action: #selector(showQuickOpen(_:))),
+            Shortcut(menu: "Window", title: "Command Palette…", key: "p", modifiers: [.command, .shift], action: #selector(showCommandPalette(_:))),
             Shortcut(menu: "Window", title: "File Browser", key: "o", modifiers: [.command, .shift], action: #selector(showFileBrowser(_:))),
 
             Shortcut(menu: "Help", title: "Welcome to Clotho", key: "", action: #selector(showOnboarding(_:)), listed: false),
@@ -466,12 +470,77 @@ extension AppDelegate {
         uncoverPanes()
         backend.sendInput(pane, Data([0x0c]))
     }
+
+    /// ⇧⌘J: Jump to the next `Needs you` agent across all connected monitored machines, cycling cleanly.
+    @objc func jumpToNextNeedsYou(_ sender: Any?) {
+        let snapshots = connections.compactMap { key, session -> AgentDirectory.MachineSnapshot? in
+            guard monitorsAgents(key) else { return nil }
+            return AgentDirectory.MachineSnapshot(
+                machineID: key,
+                machineName: session.title,
+                state: session.store.state,
+                features: session.store.features,
+                settings: session.store.settings
+            )
+        }
+        let directory = AgentDirectory.build(from: snapshots, activeOnly: true)
+        let current = store.focusedPane.map { AlertPaneKey(machine: focusedMachine, pane: $0.id) }
+        guard let next = directory.nextNeedsYou(after: current) else { return }
+        openAgent(machine: next.machineID, pane: next.paneID)
+    }
+
+    /// ⇧⌘E: Resolve the active pane's agent via `agent.ack`.
+    @objc func resolveActiveAgent(_ sender: Any?) {
+        guard let pane = focusedPaneForAction() else { return }
+        guard store.state.pane(pane)?.agent != nil else { return }
+        resolveAgent(machine: focusedMachine, pane: pane)
+    }
+
+    /// ⇧⌘Z: Zen / Focus Mode — toggles hiding both sidebars and maximizing the active pane, restoring
+    /// the prior layout state cleanly when toggled off.
+    @objc func toggleZenMode(_ sender: Any?) {
+        uncoverWindow()
+        if let saved = zenRestore {
+            zenRestore = nil
+            if !saved.sidebarHidden, isSidebarHidden { showOrHideSidebar(nil) }
+            if saved.inspectorShown, !isFileSidebarShown { showOrHideFileSidebar(nil) }
+            if let tk = saved.tabKey {
+                maximized[tk] = saved.previousMaximized
+                sync()
+            }
+            return
+        }
+        let currentTab = store.focusedTab
+        let tk = currentTab.map { tabKey($0.id) }
+        let prevMax = tk.flatMap { maximized[$0] }
+        zenRestore = (sidebarHidden: isSidebarHidden, inspectorShown: isFileSidebarShown, tabKey: tk, previousMaximized: prevMax)
+        if !isSidebarHidden { showOrHideSidebar(nil) }
+        if isFileSidebarShown { showOrHideFileSidebar(nil) }
+        if let currentTab, currentTab.layout.panes.count > 1, let pane = store.focusedPane?.id, let tk {
+            maximized[tk] = pane
+            sync()
+        }
+    }
 }
 
 // A Warp-style card listing every shortcut in two columns, drawn over the terminal on a dimmed backdrop.
 final class ShortcutsOverlay: NSView {
-    static let columns = [["Workspace", "Tab", "Pane"], ["Clotho", "File", "Edit", "View", "Window", "Help"]]
-    static let columnWidth: CGFloat = 300
+    static let columns = [["Workspace", "Tab", "Pane", "Permission Bar", "Overview"], ["Clotho", "File", "Edit", "View", "Window", "Help"]]
+    static var columnWidth: CGFloat { s(300) }
+    /// Contextual shortcuts that live outside the main menu bar (`AskBar` and `Overview`).
+    static let extraSections: [String: [(title: String, keys: String)]] = [
+        "Permission Bar": [
+            ("Allow Request", "⌘↩"),
+            ("Deny Request", "⌘."),
+            ("Deny with Reason…", "⇧⌘."),
+        ],
+        "Overview": [
+            ("Toggle Overview", Shortcut.overviewKeys),
+            ("Resolve Selected", "R"),
+            ("Mute / Unmute Selected", "M"),
+            ("Close Overview", "Esc"),
+        ],
+    ]
     var onDismiss: (() -> Void)?
     let card = NSView()
 
@@ -549,13 +618,19 @@ final class ShortcutsOverlay: NSView {
         stack.alignment = .leading
         stack.spacing = s(2)
         for menu in menus {
-            let rows = shortcuts.filter { $0.menu == menu && $0.listed }
-            guard !rows.isEmpty else { continue }
+            let menuRows: [(title: String, keys: String)]
+            if let extra = extraSections[menu] {
+                menuRows = extra
+            } else {
+                menuRows = shortcuts.filter { $0.menu == menu && $0.listed }
+                    .map { ($0.listTitle ?? $0.title, $0.displayKeys) }
+            }
+            guard !menuRows.isEmpty else { continue }
             let header = label((menu == "Clotho" ? "App" : menu).uppercased(), size: 11, weight: .semibold, color: Theme.accent)
             stack.addArrangedSubview(header)
             stack.setCustomSpacing(s(6), after: header)
-            for shortcut in rows {
-                let row = Self.row(title: shortcut.listTitle ?? shortcut.title, keys: shortcut.displayKeys)
+            for item in menuRows {
+                let row = Self.row(title: item.title, keys: item.keys)
                 stack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalToConstant: columnWidth).isActive = true
             }
@@ -591,7 +666,7 @@ final class ShortcutsOverlay: NSView {
 
     static func label(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
         let field = NSTextField(labelWithString: text)
-        field.font = NSFont.systemFont(ofSize: size, weight: weight)
+        field.font = NSFont.systemFont(ofSize: s(size), weight: weight)
         field.textColor = color
         return field
     }

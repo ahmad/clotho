@@ -120,13 +120,15 @@ extension AppDelegate {
             host.isFocusedPane = id == focusedPane
             host.showsFocusRing = shown.count > 1 && maximizedPane == nil
             host.restored = state.pane(id)?.restored
-            host.git = git(id, in: store)
+            let paneGit = git(id, in: store)
+            host.git = paneGit
             // The header, the outline and the ask bar. An agent on a machine whose agents aren't watched
             // shows nowhere, so not here either.
             let pane = state.pane(id)
             host.chrome = PaneChrome(agent: monitorsAgents(focusedMachine) ? pane?.agent : nil, command: pane?.command, cwd: pane?.cwd,
                                      home: store.hello?.machine?.home, canDecide: store.features.contains(.agentDecide),
-                                     progress: showsProgress(store) ? pane?.progress : nil)
+                                     progress: showsProgress(store) ? pane?.progress : nil,
+                                     git: paneGit)
             // The 30 s clock (`agentClock`) lands here, so the header's time moves on.
             host.refreshElapsed()
         }
@@ -195,8 +197,11 @@ extension AppDelegate {
         host.terminal.contextMenu = { [weak self] in self?.paneMenu(for: key) }
         host.terminal.isCovered = { [weak self] in self?.isPaneAreaCovered == true }
         host.onReturnKeyboard = { [weak self, weak host] in self?.returnKeyboard(to: host?.terminal) }
-        host.onDecide = { [weak self] request, decision in
-            self?.decide(machine: key.machine, pane: key.pane, request: request, decision)
+        host.onDecide = { [weak self] request, decision, message in
+            self?.decide(machine: key.machine, pane: key.pane, request: request, decision, message: message)
+        }
+        host.onChoose = { [weak self] choice in
+            self?.reply(machine: key.machine, pane: key.pane, text: choice, keys: ["enter"])
         }
         host.agentMenu = { [weak self, weak session] in
             guard let self else { return nil }
@@ -232,8 +237,24 @@ extension AppDelegate {
         focusNow(.pane(terminal.paneID), on: terminal.machine, trace: "pane \(terminal.paneID)")
     }
 
-    func bell(_ pane: PaneID) {
-        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+    /// Whether a terminal bell in `(machine, pane)` should bounce the Dock icon: never for muted,
+    /// `action_only`, snoozed, or unmonitored panes/workspaces/machines.
+    func shouldBounceForBell(machine: MachineKey, pane: PaneID, now: Date = Date()) -> Bool {
+        guard monitorsAgents(machine), let store = connections[machine]?.store else { return false }
+        let paneModel = store.state.pane(pane)
+        if paneModel?.agent?.isMuted == true { return false }
+        let workspace = store.state.location(of: pane)?.workspace
+        let settings = store.settings
+        if AlertCoordinator.isSnoozed(pane: paneModel, workspace: workspace, machine: settings, now: now) { return false }
+        let mode = AlertCoordinator.effectiveMode(pane: paneModel, workspace: workspace, machine: settings)
+        if mode == .muted || mode == .actionOnly { return false }
+        return true
+    }
+
+    func bell(_ pane: PaneID, on machine: MachineKey? = nil) {
+        let key = machine ?? focusedMachine
+        guard !NSApp.isActive, shouldBounceForBell(machine: key, pane: pane) else { return }
+        NSApp.requestUserAttention(.informationalRequest)
     }
 
     // MARK: Spawning

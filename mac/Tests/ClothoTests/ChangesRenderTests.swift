@@ -86,8 +86,9 @@ final class ChangesRenderTests: XCTestCase {
                 try await settle()
                 XCTAssertFalse(files.changesView.list.isHiddenOrHasHiddenAncestor)
                 XCTAssertGreaterThan(files.changesView.diffArea.table.items.count, 5)
-                let strip = try XCTUnwrap(app.paneHosts[PaneKey(machine: AppDelegate.localKey, pane: pane)]?.gitStrip)
-                XCTAssertNotEqual(strip.countForm, .hidden, "the strip's count, \(name)")
+                let host = try XCTUnwrap(app.paneHosts[PaneKey(machine: AppDelegate.localKey, pane: pane)])
+                XCTAssertNil(host.gitStrip)
+                XCTAssertFalse(host.header.gitPill.isHidden, "the header's git pill, \(name)")
                 saveSnapshot(of: app.container, to: "\(folder)/changes-\(name).png")
 
                 // The diff's own states, in the inspector alone.

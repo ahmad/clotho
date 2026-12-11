@@ -61,10 +61,23 @@ final class FileSidebarView: NSView {
     let activityView: ActivityView
     /// The view the user picked last (remembered). `shown` is what shows.
     private(set) var kind: Kind
-    /// Whether the focused machine's daemon lists changes: the three views, or Files alone.
-    private(set) var available = false
-    /// The view on screen: the picked one, or Files on a machine that has only that.
-    var shown: Kind { available ? kind : .files }
+    /// Whether the focused machine's daemon supports `git.changes`.
+    private(set) var changesAvailable = false
+    /// Whether the focused machine's daemon supports `agent.history`.
+    private(set) var activityAvailable = false
+    /// Whether the inspector shows the segmented control (either `Changes` or `Activity` is available).
+    var available: Bool { changesAvailable || activityAvailable }
+    /// Total changed files for the `Changes (N)` badge (0 hides the count).
+    private(set) var changesCount = 0
+    /// The view on screen: the picked one if supported by the current machine, else Files.
+    var shown: Kind {
+        guard available else { return .files }
+        switch kind {
+        case .changes: return changesAvailable ? .changes : .files
+        case .files: return .files
+        case .activity: return activityAvailable ? .activity : .files
+        }
+    }
     /// The picked view changed, or what the machine offers did.
     var onShownChange: (() -> Void)?
     private var titleCenter: NSLayoutConstraint!
@@ -193,19 +206,39 @@ final class FileSidebarView: NSView {
     }
 
     /// The width each label needs, and the least room kept around it.
-    static func segmentLabelWidths(font: NSFont?) -> [CGFloat] {
+    static func segmentLabelWidths(font: NSFont?, changesCount: Int = 0) -> [CGFloat] {
         let font = font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .small))
-        return Kind.allCases.map { ceil(($0.title as NSString).size(withAttributes: [.font: font]).width) }
+        let titles = Kind.allCases.map { $0 == .changes && changesCount > 0 ? "Changes (\(changesCount))" : $0.title }
+        return titles.map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }
     }
     static let segmentMinPadding: CGFloat = 10
+
+    /// Updates the `Changes (N)` badge count on the Changes segment.
+    func setChangesCount(_ count: Int) {
+        let clamped = max(0, count)
+        guard clamped != changesCount else { return }
+        changesCount = clamped
+        updateChangesSegmentLabel()
+        fitSegments()
+    }
+
+    private func updateChangesSegmentLabel(compact: Bool = false) {
+        let title = (changesCount > 0 && !compact) ? "Changes (\(changesCount))" : Kind.changes.title
+        if segmented.label(forSegment: 0) != title {
+            segmented.setLabel(title, forSegment: 0)
+        }
+    }
 
     /// Shares the control's width among the segments by what their labels need, so all three read whole
     /// beside the toggle even at the inspector's least width (equal segments don't fit there).
     private func fitSegments() {
         guard !segmented.isHidden, segmented.frame.width > 0 else { return }
-        let labels = Self.segmentLabelWidths(font: segmented.font)
-        // The control draws a point of border at each end and between segments.
-        let room = segmented.frame.width - CGFloat(labels.count + 1)
+        let room = segmented.frame.width - CGFloat(Kind.allCases.count + 1)
+        let badgedLabels = Self.segmentLabelWidths(font: segmented.font, changesCount: changesCount)
+        let badgedMinTotal = badgedLabels.reduce(0, +) + Self.segmentMinPadding * CGFloat(badgedLabels.count)
+        let compact = changesCount > 0 && badgedMinTotal > room
+        updateChangesSegmentLabel(compact: compact)
+        let labels = compact ? Self.segmentLabelWidths(font: segmented.font, changesCount: 0) : badgedLabels
         let padding = max(Self.segmentMinPadding, ((room - labels.reduce(0, +)) / CGFloat(labels.count)).rounded(.down))
         for (index, label) in labels.enumerated() where abs(segmented.width(forSegment: index) - (label + padding)) > 0.5 {
             segmented.setWidth(label + padding, forSegment: index)
@@ -224,18 +257,27 @@ final class FileSidebarView: NSView {
         apply()
     }
 
-    /// Whether the focused machine's daemon lists changes (every sync). Without it the inspector is the
-    /// file sidebar as it was; the remembered view isn't overwritten.
+    /// Convenience setter when both Changes and Activity availability move together.
     func setAvailable(_ on: Bool) {
-        guard on != available else { return }
-        available = on
+        setAvailability(changes: on, activity: on)
+    }
+
+    /// Updates feature-gated availability independently for Changes (`git.changes`) and Activity (`agent.history`).
+    /// Without either feature, the inspector falls back to the plain Files sidebar without overwriting the remembered tab.
+    func setAvailability(changes: Bool, activity: Bool) {
+        guard changes != changesAvailable || activity != activityAvailable else { return }
+        changesAvailable = changes
+        activityAvailable = activity
         apply()
     }
 
     private func apply() {
         let shown = shown
         segmented.isHidden = !available
-        segmented.selectedSegment = Kind.allCases.firstIndex(of: kind) ?? 0
+        segmented.setEnabled(changesAvailable, forSegment: 0)
+        segmented.setEnabled(true, forSegment: 1)
+        segmented.setEnabled(activityAvailable, forSegment: 2)
+        segmented.selectedSegment = Kind.allCases.firstIndex(of: shown) ?? 1
         // With the control in the band, Files' own line (the machine, Follow Pane) moves under it.
         titleCenter.constant = available ? Self.bandHeight + Self.filesRowHeight / 2 - s(2) : Self.bandHeight / 2
         paneTop.constant = available ? Self.bandHeight + Self.filesRowHeight : Self.bandHeight
@@ -248,6 +290,7 @@ final class FileSidebarView: NSView {
         activityView.isHidden = shown != .activity
         setAccessibilityLabel(available ? "Inspector" : "Files")
         if files { refollow() }
+        fitSegments()
         onShownChange?()
     }
 
@@ -416,17 +459,20 @@ extension AppDelegate {
         let session = focusedConnection
         let pane = store.focusedPane
         let listsChanges = store.features.contains(.gitChanges)
+        let listsActivity = store.features.contains(.agentHistory)
+        let paneGit = pane.flatMap { git($0.id, in: store) }
         // Changes hears of every sync, shown or not: the centre diff reads the same model.
         changesModel.setFocused(pane.map {
-            ChangesModel.Target(machine: session.key, machineName: session.title, pane: $0.id, git: git($0.id, in: store),
+            ChangesModel.Target(machine: session.key, machineName: session.title, pane: $0.id, git: paneGit,
                                 featureOn: listsChanges, connected: store.isConnected,
                                 tokenOn: store.features.contains(.gitChangesToken))
         })
-        fileSidebar.setAvailable(listsChanges)
+        fileSidebar.setAvailability(changes: listsChanges, activity: listsActivity)
+        fileSidebar.setChangesCount(listsChanges ? (paneGit?.changes?.total.files ?? 0) : 0)
         guard isFileSidebarShown else { return }
         fileSidebar.follow(machine: session.machine, folder: pane?.cwd)
         fileSidebar.activityView.follow(machine: session.key, pane: pane?.id, hasAgent: monitorsAgents(session.key) && pane?.agent != nil,
-                                        canList: store.features.contains(.agentHistory))
+                                        canList: listsActivity)
     }
 
     /// What of the inspector shows changed (slid in or out, another view, the centre diff): the views

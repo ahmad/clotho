@@ -63,12 +63,15 @@ extension AppDelegate {
         connections[session.key] = session
         session.store.backend.setTerminalColors(terminalColors)
         session.store.onChange = { [weak self] in ClickTrace.measure("sync") { self?.sync() } }
-        session.store.onBell = { [weak self] pane in self?.bell(pane) }
+        let key = session.key
+        session.store.onBell = { [weak self] pane in self?.bell(pane, on: key) }
         session.store.onSettings = { [weak self] _ in self?.settingsWindow?.reload() }
         session.store.onService = { [weak self] _ in self?.settingsWindow?.reload() }
-        let key = session.key
         session.store.onAgentChange = { [weak self] pane, before, after in
             self?.agentChanged(machine: key, pane: pane, from: before, to: after)
+        }
+        session.store.onAgentResolved = { [weak self] pane, attentionId in
+            self?.agentResolved(machine: key, pane: pane, attentionId: attentionId)
         }
         // The last lines of a pane's screen, for its card in the Overview: only while it shows.
         session.store.onPeek = { [weak self] pane, lines in

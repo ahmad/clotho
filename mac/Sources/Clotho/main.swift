@@ -3,6 +3,7 @@ import ClothoFake
 import ClothoKit
 import Network
 import SwiftTerm
+import UserNotifications
 
 // Colours for both appearances (ClothoKit's ClothoPalette, shared with iOS). Each token is a dynamic
 // NSColor, so text and tints follow the window's appearance on their own. Colours handed to CALayers are
@@ -455,7 +456,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var fileBrowser: FileBrowserOverlay?
     var keyMonitor: Any?
     var settingsWindow: SettingsWindowController?
+    var pushLogWindow: PushLogWindowController?
     var onboarding: OnboardingController?
+    /// Saved layout state while Zen / Focus Mode (`⇧⌘Z`) is active.
+    var zenRestore: (sidebarHidden: Bool, inspectorShown: Bool, tabKey: TabKey?, previousMaximized: PaneID?)?
+    /// Delivered-notification removal hook (overridden in tests).
+    var removeDeliveredNotifications: ([String]) -> Void = { ids in
+        guard !ids.isEmpty, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+    }
+    /// Notification delivery hook (overridden in tests to inspect built `UNNotificationRequest`s).
+    var postUserNotification: ((UNNotificationRequest) -> Void)?
+    var notificationAuthorizationRequested = false
     var agentHistoryWindows: [PaneKey: AgentHistoryWindowController] = [:]
     lazy var updates = Updates()
     let transfers = TransferManager()
@@ -618,6 +630,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.closeWorkspace(id)
         }
         sidebar.onNewTab = { [weak self] key, workspace in self?.newTab(in: workspace, on: key) }
+        sidebar.workspaceNotifyMenu = { [weak self] key, workspace in
+            self?.notificationsMenuItem(scope: .workspace, id: workspace, on: key)
+        }
         sidebar.onConnect = { [weak self] key in
             guard let self, let machine = remoteMachines.first(where: { $0.key == key }) else { return }
             // Shows the machine's workspaces; a first one only if it has none.
