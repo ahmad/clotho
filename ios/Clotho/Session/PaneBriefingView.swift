@@ -41,6 +41,13 @@ struct PaneBriefingView: View {
         self.onSwitchToTerminal = onSwitchToTerminal
         self.onPastePhoto = onPastePhoto
         self.onReplySheet = onReplySheet
+        _briefing = State(initialValue: AgentBriefingStore(pane: paneID))
+    }
+
+    /// Compound key re-triggering `agent.turns` whenever the pane switches OR the connection / `.agentTurns`
+    /// feature transitions into live (e.g. opened while connecting or after background reconnect).
+    private var turnsLoadKey: String {
+        "\(paneID)|\(store.isConnected)|\(store.isSaved)|\(store.hello?.instance ?? "")|\(store.features.contains(.agentTurns))"
     }
 
     private var pane: Pane? { store.state.pane(paneID) }
@@ -190,8 +197,14 @@ struct PaneBriefingView: View {
             inlineChanges.isVisible = false
             peeks.release(pane: paneID)
         }
-        .task(id: paneID) {
-            briefing = AgentBriefingStore(pane: paneID)
+        .onChange(of: paneID) { _, newPaneID in
+            briefing = AgentBriefingStore(pane: newPaneID)
+            briefing.updateGitChanges(pane?.git?.changes)
+        }
+        .task(id: turnsLoadKey) {
+            if briefing.pane != paneID {
+                briefing = AgentBriefingStore(pane: paneID)
+            }
             briefing.updateGitChanges(pane?.git?.changes)
             await loadTurns()
         }

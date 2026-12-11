@@ -22,7 +22,7 @@ struct GitStrip: View {
                 Image(systemName: "arrow.triangle.branch")
                     .font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
-                Text(git.summary)
+                Text(DiffText.display(git.summary))
                     .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .accessibilityIdentifier("gitSummary")
                 if let changes = ChangeCountText.strip(git.changes) {

@@ -30,7 +30,7 @@ struct PromptComposerBar: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(choices) { chip in
-                            Button(chip.label) {
+                            Button(DiffText.display(chip.label)) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 connection.reply(to: paneID, text: chip.text, keys: chip.keys)
                             }

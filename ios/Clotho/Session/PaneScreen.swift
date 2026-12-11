@@ -756,8 +756,8 @@ struct InPaneAgentBar: View {
     }
 
     private var headline: String {
-        if let req = activeRequest { return req.question }
-        return agent.headline ?? "\(agent.shortKindName) \(agent.state.alertVerb(needsUser: agent.needsUser))"
+        if let req = activeRequest { return DiffText.display(req.question) }
+        return DiffText.display(agent.headline ?? "\(agent.shortKindName) \(agent.state.alertVerb(needsUser: agent.needsUser))")
     }
 
     private var acceptsReply: Bool {
@@ -787,7 +787,7 @@ struct InPaneAgentBar: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(agent.pendingChoices.prefix(6).enumerated()), id: \.offset) { _, choice in
-                            Button(choice) {
+                            Button(DiffText.display(choice)) {
                                 connection.reply(to: pane.id, text: choice, keys: ["enter"])
                             }
                             .font(.caption.weight(.medium))
@@ -887,7 +887,7 @@ struct InPaneAgentBar: View {
             }
             Button("Cancel", role: .cancel) { denyingWithReason = nil }
         } message: {
-            if let req = denyingWithReason { Text(req.question) }
+            if let req = denyingWithReason { Text(DiffText.display(req.question)) }
         }
     }
 

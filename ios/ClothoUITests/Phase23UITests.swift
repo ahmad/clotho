@@ -12,6 +12,11 @@ final class Phase23UITests: XCTestCase {
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES"]
         app.launch()
 
+        // Open Local Mac (dev) so Back lands on MachineView where our newly created tab stays marked selected.
+        let machineRow = app.staticTexts["Local Mac (dev)"].firstMatch
+        XCTAssertTrue(machineRow.waitForExistence(timeout: 30))
+        machineRow.tap()
+
         let newWorkspace = app.buttons["New Workspace"].firstMatch
         XCTAssertTrue(newWorkspace.waitForExistence(timeout: 30))
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 30)
@@ -45,20 +50,17 @@ final class Phase23UITests: XCTestCase {
         app.buttons["triageDeckDone"].tap()
         XCTAssertTrue(triageButton.waitForExistence(timeout: 5))
 
-        // Clean up the workspace tab we opened.
+        // Clean up the exact 5-pane tab we created: Machines tab is still on MachineView where our newly
+        // created tab is marked selected, so reopening it guarantees we never close an unrelated row.
         app.showTab("Machines")
-        let firstTab = app.buttons.containing(.staticText, identifier: "Local Mac (dev)").firstMatch
-        if firstTab.exists { firstTab.tap() }
-        // Close via returning to the created tab if visible.
-        app.showTab("Agents")
-        let firstAgent = app.buttons["needsYouAgent"].firstMatch
-        if firstAgent.waitForExistence(timeout: 5) {
-            firstAgent.tap()
-            if actions.waitForExistence(timeout: 10) {
-                actions.tap()
-                app.buttons["Close tab"].tapWhenSettled()
-            }
-        }
+        let selectedTab = app.buttons.matching(NSPredicate(format: "identifier == 'machineTabRow' AND isSelected == true")).firstMatch
+        for _ in 0..<6 where !(selectedTab.exists && selectedTab.isHittable) { app.swipeUp() }
+        XCTAssertTrue(selectedTab.waitForExistence(timeout: 10), "newly created selected tab not found on Machines")
+        selectedTab.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 10), "failed to reopen created 5-pane tab for cleanup")
+        actions.tap()
+        app.buttons["Close tab"].tapWhenSettled()
+        XCTAssertTrue(actions.waitForNonExistence(timeout: 10), "Close tab did not close the 5-pane tab")
     }
 
     func testBriefingModeAndGitChangesDiffSheet() throws {
@@ -78,6 +80,7 @@ final class Phase23UITests: XCTestCase {
 
         // Create a temporary git repo with an uncommitted change AND report a Claude agent in this pane.
         let repo = "/tmp/cki-ios-p2-diff"
+        defer { try? FileManager.default.removeItem(atPath: repo) }
         app.typeText("rm -rf \(repo) && git init -q -b main \(repo) && cd \(repo)"
                      + " && printf 'let x = 1\\n' > app.swift"
                      + " && git add app.swift && git -c user.name=t -c user.email=t@t commit -q -m init"
@@ -107,12 +110,18 @@ final class Phase23UITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["paneBriefingView"].waitForExistence(timeout: 5), "Briefing view did not appear")
         XCTAssertTrue(app.descendants(matching: .any)["promptComposerBar"].waitForExistence(timeout: 5), "PromptComposerBar did not appear")
 
-        // Switch back to Terminal mode and clean up scratch repo + tab.
+        // Switch back to Terminal mode, wait for terminal focus to settle, then leave repo and close tab.
         modeToggle.buttons["Terminal"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["paneBriefingView"].waitForNonExistence(timeout: 5))
+        if !app.buttons["key.hideKeyboard"].waitForExistence(timeout: 2) {
+            app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42)).tap()
+            _ = app.buttons["key.hideKeyboard"].waitForExistence(timeout: 3)
+        }
         app.typeText("cd /tmp && rm -rf \(repo)\n")
         sleep(1)
         actions.tap()
         app.buttons["Close tab"].tapWhenSettled()
+        XCTAssertTrue(actions.waitForNonExistence(timeout: 10))
     }
 
     func testTerminalThemePickerInSettings() throws {

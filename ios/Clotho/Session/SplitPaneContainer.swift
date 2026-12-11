@@ -81,6 +81,7 @@ final class SplitPaneHostView: UIView {
     private var layout: Layout?
     private var lastDaemonLayout: Layout?
     private var focusedPane: PaneID?
+    private var prevFocusedPane: PaneID?
     private var hosts: [PaneID: PaneHostView] = [:]
     private var wrappers: [PaneID: LeafFrameView] = [:]
     private var dividers: [SplitID: SplitDividerView] = [:]
@@ -109,7 +110,9 @@ final class SplitPaneHostView: UIView {
 
     func update(layout: Layout, focusedPane: PaneID?, hosts: [PaneID: PaneHostView], interactivePanes: Set<PaneID>) {
         self.layout = layout
+        let focusChanged = focusedPane != prevFocusedPane
         self.focusedPane = focusedPane
+        self.prevFocusedPane = focusedPane
         self.hosts = hosts
         backgroundColor = Theme.background
 
@@ -140,8 +143,19 @@ final class SplitPaneHostView: UIView {
                     wrapper.install(host: host)
                 }
                 bindCallbacks(for: host, paneID: id, isFocused: isFocused)
-                if isFocused && interactivePanes.contains(id) && host.glanceMode && !host.readOnly {
-                    host.engageInteractive(showKeyboard: host.window != nil)
+                if !isFocused && focusChanged && host.terminal.isFirstResponder {
+                    _ = host.terminal.resignFirstResponder()
+                }
+                if isFocused {
+                    if interactivePanes.contains(id) && host.glanceMode && !host.readOnly {
+                        host.engageInteractive(showKeyboard: host.window != nil)
+                    } else if focusChanged && !host.glanceMode && !host.readOnly && host.window != nil && !host.terminal.isFirstResponder {
+                        DispatchQueue.main.async { [weak self, weak host] in
+                            guard let self, let host, self.focusedPane == id,
+                                  !host.glanceMode, !host.readOnly, host.window != nil else { return }
+                            _ = host.terminal.becomeFirstResponder()
+                        }
+                    }
                 }
             }
         }

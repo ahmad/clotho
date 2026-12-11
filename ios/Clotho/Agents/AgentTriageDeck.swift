@@ -180,7 +180,7 @@ private struct TriageDeckCardView: View {
                             .foregroundStyle(row.statusColor)
                             .frame(width: 28)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("\(row.workspace) › \(row.title)")
+                            Text("\(DiffText.display(row.workspace)) › \(DiffText.display(row.title))")
                                 .font(.headline)
                                 .lineLimit(2)
                             TimelineView(.everyMinute) { ctx in

@@ -161,7 +161,7 @@ private struct FlowChips: View {
             HStack(spacing: 8) {
                 ForEach(chips) { chip in
                     Button { tap(chip) } label: {
-                        Text(chip.label)
+                        Text(DiffText.display(chip.label))
                             .font(.subheadline.weight(.medium))
                             .lineLimit(2)
                             .padding(.horizontal, 14)
