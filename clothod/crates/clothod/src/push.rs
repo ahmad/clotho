@@ -2,7 +2,7 @@
 //! the sender: an HPKE-sealed record per attention rise, POSTed to the phone's relay, with
 //! coalescing, rate limits and retries.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,13 @@ use sha2::{Digest, Sha256};
 pub const INFO: &[u8] = b"clotho push v1";
 const MAX_MSG: usize = 400;
 const PER_DEVICE_HOUR: usize = 60;
+const CLEAR_PER_DEVICE_HOUR: usize = 15;
+pub const PUSH_LOG_MAX: usize = 200;
+pub const MAX_NY: usize = 16;
+pub const MAX_BATCH: usize = 4;
+const MAX_GC: usize = 32;
+const MAX_BATCH_TB: usize = 48;
+const MAX_BATCH_SM: usize = 120;
 
 /// Timings, shortened by `CLOTHOD_TEST_PUSH_FAST` so tests don't wait minutes.
 struct Timing {
@@ -28,16 +35,66 @@ struct Timing {
     backoff: Duration,
     backoff_max: Duration,
     give_up: Duration,
+    /// Debounce window for HPKE-encrypted `/v1/clear` background pushes (4s prod).
+    clear_debounce: Duration,
+    /// Workspace coalescing window for Tier-2 `review` turns (5s prod).
+    review_coalesce: Duration,
+}
+
+fn ms_env(k: &str) -> Option<Duration> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis)
 }
 
 fn timing() -> Timing {
     if std::env::var_os("CLOTHOD_TEST_PUSH_FAST").is_some() {
         let ms = Duration::from_millis;
-        let ttl = std::env::var("CLOTHOD_TEST_ACTIVITY_TTL_MS").ok().and_then(|v| v.parse().ok()).map(ms).unwrap_or(Duration::from_secs(8 * 3600));
-        return Timing { per_pane: ms(1000), activity_gap: ms(1000), activity_ttl: ttl, backoff: ms(100), backoff_max: ms(400), give_up: ms(3000) };
+        let ttl = ms_env("CLOTHOD_TEST_ACTIVITY_TTL_MS").unwrap_or(Duration::from_secs(8 * 3600));
+        let clear_debounce = ms_env("CLOTHOD_TEST_CLEAR_DEBOUNCE_MS").unwrap_or(ms(150));
+        let review_coalesce = ms_env("CLOTHOD_TEST_COALESCE_MS").unwrap_or(Duration::ZERO);
+        return Timing { per_pane: ms(1000), activity_gap: ms(1000), activity_ttl: ttl, backoff: ms(100), backoff_max: ms(400), give_up: ms(3000), clear_debounce, review_coalesce };
     }
     let s = Duration::from_secs;
-    Timing { per_pane: s(30), activity_gap: s(10), activity_ttl: s(8 * 3600), backoff: s(2), backoff_max: s(60), give_up: s(600) }
+    let clear_debounce = ms_env("CLOTHOD_TEST_CLEAR_DEBOUNCE_MS").unwrap_or(s(4));
+    let review_coalesce = ms_env("CLOTHOD_TEST_COALESCE_MS").unwrap_or(s(5));
+    Timing { per_pane: s(30), activity_gap: s(10), activity_ttl: s(8 * 3600), backoff: s(2), backoff_max: s(60), give_up: s(600), clear_debounce, review_coalesce }
+}
+
+/// Canonical 3-tier alert classification (feature `alerts.v2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertTier {
+    Action,
+    Review,
+    Passive,
+}
+
+impl AlertTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertTier::Action => "action",
+            AlertTier::Review => "review",
+            AlertTier::Passive => "passive",
+        }
+    }
+
+    /// Compact encrypted wire token (`tr`).
+    pub fn wire(self) -> Option<&'static str> {
+        match self {
+            AlertTier::Action => Some("a"),
+            AlertTier::Review => Some("r"),
+            AlertTier::Passive => None,
+        }
+    }
+}
+
+/// One coalesced Tier-2 `review` entry in an encrypted push's `batch` array.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchItem {
+    pub p: u64,
+    pub tb: String,
+    pub k: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sm: Option<String>,
 }
 
 pub struct Error {
@@ -78,6 +135,27 @@ pub struct Alert {
     /// Whether the user has something to do (true for `waiting` and `error`; for `done` the
     /// rewrite's or the heuristic's call). None: not known.
     pub needs_user: Option<bool>,
+    /// Canonical alert tier (feature `alerts.v2`). None for `push.test` and legacy callers.
+    pub tier: Option<AlertTier>,
+    /// True when `watch_once` or `notify_done` upgrades a `review` turn to active delivery
+    /// (omits `silent: true` and skips workspace coalescing).
+    pub active_review: bool,
+    /// Agent source ("hook", "detected", "osc"), so iOS stops guessing from `k`.
+    pub src: Option<String>,
+    /// Whether the agent accepts replies from clients/notifications.
+    pub replyable: Option<bool>,
+    /// Compact git diff summary (e.g. "+128 -32 · 6f", <= 32 chars).
+    pub git_changes: Option<String>,
+    /// Structured choices from `AskUserQuestion` (omitted when empty).
+    pub choices: Vec<String>,
+    /// Current Tier-1 (`action`) pane IDs on this machine (<= 16), for NSE reconciliation.
+    pub ny: Option<Vec<u64>>,
+    /// Coalesced Tier-2 `review` turns in the same workspace (<= 4).
+    pub batch: Vec<BatchItem>,
+}
+
+fn default_done_push() -> String {
+    "auto".into()
 }
 
 impl Alert {
@@ -101,6 +179,12 @@ struct Reg {
     /// The relay refused the handle (400/403); skipped until the phone registers again.
     #[serde(default)]
     blocked: bool,
+    /// Opt-in encrypted `/v1/clear` background pushes for stale alert dismissal.
+    #[serde(default)]
+    clear_enabled: bool,
+    /// Per-device policy for Tier-2 `review` (`done`) pushes: "auto" | "always" | "never".
+    #[serde(default = "default_done_push")]
+    done_push: String,
 }
 
 #[derive(Default)]
@@ -156,6 +240,10 @@ pub struct Live {
     pub detail: Option<String>,
     /// Done: its last message. Error: the error. Waiting: what it asks.
     pub msg: Option<String>,
+    /// Agent source ("hook", "detected", "osc").
+    pub src: Option<String>,
+    /// Whether the agent accepts replies.
+    pub replyable: Option<bool>,
 }
 
 /// The relay's limits on the detail keys (it refuses more with a 400). Counted in bytes of the
@@ -217,6 +305,12 @@ impl Live {
                 c[k] = json!(v);
             }
         }
+        if let Some(src) = self.src.as_deref().filter(|s| matches!(*s, "hook" | "detected" | "osc")) {
+            c["src"] = json!(src);
+        }
+        if let Some(replyable) = self.replyable {
+            c["replyable"] = json!(replyable);
+        }
         c
     }
 
@@ -237,6 +331,25 @@ struct ActivitySend {
     timestamp: u64,
 }
 
+/// One privacy-safe push decision entry for `push.log` (ZERO plaintext messages, commands,
+/// summaries, prompts, workspaces, tabs, or machine labels).
+#[derive(Clone, Debug, Serialize)]
+pub struct PushLogEntry {
+    pub at: f64,
+    pub decision: String,
+    pub pane: u64,
+    pub agent: String,
+    pub state: String,
+    pub tier: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub devices: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     activities: Vec<Activity>,
@@ -249,6 +362,19 @@ struct Inner {
     /// rises for them any more. Gone from here with the pane ([`Push::pane_gone`]).
     closing: std::collections::HashSet<u64>,
     sent: HashMap<String, VecDeque<Instant>>,
+    /// Per-device `/v1/clear` timestamps (capped at `CLEAR_PER_DEVICE_HOUR` = 15/hr/handle).
+    clear_sent: HashMap<String, VecDeque<Instant>>,
+    /// Panes currently in Tier-1 (`action`) attention, for `ny` reconciliation.
+    action_panes: BTreeSet<u64>,
+    /// Panes cleared during the current 4s `/v1/clear` debounce window.
+    pending_clears: BTreeSet<u64>,
+    clear_armed: bool,
+    /// Connected clients currently in foreground on a registered `device_id` (suppresses APNs).
+    foreground_devices: HashMap<u64, String>,
+    /// Workspace-scoped 5s coalescing queues for Tier-2 `review` alerts: wid -> [(pane, rise, alert)].
+    review_batches: HashMap<u64, Vec<(u64, u64, Alert)>>,
+    /// Privacy-safe decision ring buffer (`push.log`).
+    log: VecDeque<PushLogEntry>,
 }
 
 pub struct Push {
@@ -264,24 +390,29 @@ pub struct Push {
 
 /// A plain finished turn: delivered without a sound (`silent` on `/v1/push`).
 fn silent(a: &Alert) -> bool {
-    a.state == "done" && a.needs_user == Some(false)
+    match a.tier {
+        Some(AlertTier::Review) => !a.active_review,
+        Some(AlertTier::Action) => false,
+        Some(AlertTier::Passive) => true,
+        None => a.state == "done" && a.needs_user == Some(false),
+    }
+}
+
+fn safe_word(w: &str) -> String {
+    let w: String = w.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
+    if w.is_empty() { "-".into() } else { w }
 }
 
 /// One push decision for clothod.log:
 /// `push <sent|held|dropped> pane=<id> agent=<kind> state=<state> label=<needs-you|done|unknown>
 /// [silent] [devices=<n>] [reason=<...>]`. Never the alert's texts or the machine's label.
 fn decision(what: &str, pane: u64, kind: &str, state: &str, needs_user: Option<bool>, devices: Option<usize>, reason: Option<&str>) -> String {
-    // Kind and state are short words, but a reported kind is any text: keep the line one line.
-    let word = |w: &str| -> String {
-        let w: String = w.chars().take(32).map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
-        if w.is_empty() { "-".into() } else { w }
-    };
     let label = match needs_user {
         Some(true) => "needs-you",
         Some(false) => "done",
         None => "unknown",
     };
-    let mut line = format!("push {what} pane={pane} agent={} state={} label={label}", word(kind), word(state));
+    let mut line = format!("push {what} pane={pane} agent={} state={} label={label}", safe_word(kind), safe_word(state));
     // Only a push that went out was silent.
     if what == "sent" && state == "done" && needs_user == Some(false) {
         line.push_str(" silent");
@@ -295,9 +426,40 @@ fn decision(what: &str, pane: u64, kind: &str, state: &str, needs_user: Option<b
     line
 }
 
-/// Log a decision about `alert` (None: an agent that is gone).
-fn log_alert(what: &str, pane: u64, alert: Option<&Alert>, devices: Option<usize>, reason: Option<&str>) {
-    let (kind, state, nu) = alert.map(|a| (a.kind.as_str(), a.state.as_str(), a.needs_user)).unwrap_or(("-", "-", None));
+fn push_log_entry(g: &mut Inner, what: &str, pane: u64, kind: &str, state: &str, tier: Option<AlertTier>, needs_user: Option<bool>, is_silent: bool, devices: Option<usize>, reason: Option<&str>) {
+    let label = match needs_user {
+        Some(true) => "needs-you",
+        Some(false) => "done",
+        None => "unknown",
+    };
+    let tier_str = tier.map(AlertTier::as_str).unwrap_or_else(|| match (state, needs_user) {
+        ("waiting" | "error", _) | ("done", Some(true)) => "action",
+        ("done", Some(false)) => "review",
+        _ => "unknown",
+    });
+    if g.log.len() >= PUSH_LOG_MAX {
+        g.log.pop_front();
+    }
+    g.log.push_back(PushLogEntry {
+        at: unix_now(),
+        decision: what.into(),
+        pane,
+        agent: safe_word(kind),
+        state: safe_word(state),
+        tier: tier_str.into(),
+        label: label.into(),
+        silent: (what == "sent" && is_silent).then_some(true),
+        devices,
+        reason: reason.map(String::from),
+    });
+}
+
+/// Log a decision about `alert` (None: an agent that is gone) to both `clothod.log` and `push.log`.
+fn log_alert_in(g: &mut Inner, what: &str, pane: u64, alert: Option<&Alert>, devices: Option<usize>, reason: Option<&str>) {
+    let (kind, state, nu, tier, is_silent) = alert
+        .map(|a| (a.kind.as_str(), a.state.as_str(), a.needs_user, a.tier, silent(a)))
+        .unwrap_or(("-", "-", None, None, false));
+    push_log_entry(g, what, pane, kind, state, tier, nu, is_silent, devices, reason);
     crate::log::line(decision(what, pane, kind, state, nu, devices, reason));
 }
 
@@ -308,6 +470,12 @@ fn unix_now() -> f64 {
 /// First 32 hex digits of SHA-256(label + "/" + pane): stable per pane, so alerts replace each other.
 pub fn collapse_id(label: &str, pane: u64) -> String {
     Sha256::digest(format!("{label}/{pane}").as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// First 32 hex digits of SHA-256(label + "/clear"): per-machine collapse id for `/v1/clear`,
+/// never colliding with any numeric pane's alert collapse id.
+pub fn clear_collapse_id(label: &str) -> String {
+    Sha256::digest(format!("{label}/clear").as_bytes())[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn public_key(b64: &str) -> Option<<X25519HkdfSha256 as Kem>::PublicKey> {
@@ -335,12 +503,13 @@ pub fn open(private_b64: &str, ciphertext_b64: &str, aad: &[u8]) -> Option<Vec<u
 }
 
 /// The record a phone decrypts: `{"v":1, "m", "p", "k", "s", "msg", "t"}`, plus what of
-/// `w`, `wid`, `tb`, `pj`, `q`, `tool`, `cmd`, `sm`, `d`, `rq`, `nu` the alert has (docs/push.md).
+/// `w`, `wid`, `tb`, `pj`, `q`, `tool`, `cmd`, `sm`, `d`, `rq`, `nu`, and v2 fields (`tr`, `src`,
+/// `replyable`, `gc`, `choices`, `ny`, `batch`) the alert has (docs/push.md).
 ///
 /// Each text is first held to its own cap (bytes, on a char boundary). If the record would still
-/// pass MAX_RECORD padded (long names, escape-heavy text), texts are halved in this order until
-/// it fits: the result (`msg`), the prompt (`q`), the tool input (`cmd`), the summary (`sm`),
-/// the project, tab and workspace names, and last the label.
+/// pass MAX_RECORD padded (long names, escape-heavy text), optional batch/choices and then texts
+/// are trimmed in order until it fits: `batch`, `choices`, `msg`, `q`, `cmd`, `sm`, `gc`, `pj`,
+/// `tb`, `w`, and last the label `m`.
 fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
     let cut = cut_to;
     let capped = |t: &Option<String>, max: usize| t.as_deref().map(|t| cut(t, max));
@@ -350,12 +519,26 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         ("q", capped(&a.prompt, MAX_PROMPT)),
         ("cmd", capped(&a.tool_input, MAX_TOOL_INPUT)),
         ("sm", capped(&a.summary, MAX_SUMMARY)),
+        ("gc", a.git_changes.as_deref().map(|g| g.chars().take(MAX_GC).collect::<String>()).filter(|g| !g.is_empty())),
         ("pj", capped(&a.project, MAX_NAME)),
         ("tb", capped(&a.tab, MAX_NAME)),
         ("w", capped(&a.workspace, MAX_NAME)),
     ];
+    let mut choices: Vec<String> = a.choices.iter().take(crate::agents::MAX_CHOICES).map(|c| cut(c, 120)).filter(|c| !c.is_empty()).collect();
+    let mut batch: Vec<BatchItem> = a
+        .batch
+        .iter()
+        .take(MAX_BATCH)
+        .map(|b| BatchItem {
+            p: b.p,
+            tb: cut(&b.tb, MAX_BATCH_TB),
+            k: cut(&b.k, 32),
+            sm: b.sm.as_deref().map(|s| cut(s, MAX_BATCH_SM)).filter(|s| !s.is_empty()),
+        })
+        .collect();
+    let ny: Option<Vec<u64>> = a.ny.as_ref().map(|v| v.iter().copied().take(MAX_NY).collect());
     let mut label = label.to_string();
-    let record = |label: &str, texts: &[(&str, Option<String>)]| {
+    let record = |label: &str, texts: &[(&str, Option<String>)], choices: &[String], batch: &[BatchItem]| {
         let mut v = json!({"v": 1, "m": label, "p": pane, "k": a.kind, "s": a.state, "msg": texts[0].1, "t": a.since});
         for (k, t) in &texts[1..] {
             if let Some(t) = t {
@@ -377,25 +560,77 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         if let Some(nu) = a.needs_user {
             v["nu"] = json!(nu);
         }
+        if let Some(tr) = a.tier.and_then(AlertTier::wire) {
+            v["tr"] = json!(tr);
+        }
+        if let Some(src) = a.src.as_deref().filter(|s| matches!(*s, "hook" | "detected" | "osc")) {
+            v["src"] = json!(src);
+        }
+        if let Some(replyable) = a.replyable {
+            v["replyable"] = json!(replyable);
+        }
+        if !choices.is_empty() {
+            v["choices"] = json!(choices);
+        }
+        if let Some(ny) = &ny {
+            v["ny"] = json!(ny);
+        }
+        if !batch.is_empty() {
+            v["batch"] = json!(batch);
+        }
         v
     };
     let pad_key = r#","pad":"""#.len();
     // At most MAX_RECORD padded (the relay refuses bigger ciphertexts).
     loop {
-        let len = serde_json::to_vec(&record(&label, &texts)).unwrap().len() + pad_key;
+        let len = serde_json::to_vec(&record(&label, &texts, &choices, &batch)).unwrap().len() + pad_key;
         if len <= MAX_RECORD {
             break;
         }
-        match texts.iter_mut().find(|(_, t)| t.as_ref().is_some_and(|t| !t.is_empty())) {
-            Some((_, t)) => *t = t.as_deref().map(|t| cut(t, t.len() / 2)),
-            None => label = cut(&label, label.len() / 2),
+        if let Some(item) = batch.iter_mut().find(|b| b.sm.as_ref().is_some_and(|s| !s.is_empty())) {
+            item.sm = item.sm.as_deref().map(|s| cut(s, s.len() / 2)).filter(|s| !s.is_empty());
+        } else if !batch.is_empty() {
+            batch.pop();
+        } else if !choices.is_empty() {
+            choices.pop();
+        } else if let Some((_, t)) = texts.iter_mut().find(|(_, t)| t.as_ref().is_some_and(|t| !t.is_empty())) {
+            *t = t.as_deref().map(|t| cut(t, t.len() / 2));
+        } else {
+            label = cut(&label, label.len() / 2);
         }
     }
-    let mut v = record(&label, &texts);
+    let mut v = record(&label, &texts, &choices, &batch);
     // Padded to a multiple of PAD_TO bytes with a `pad` of spaces, so the ciphertext's length
     // (which the relay and APNs see) doesn't tell how long the texts are.
     let len = serde_json::to_vec(&v).unwrap().len() + pad_key;
     v["pad"] = json!(" ".repeat(len.div_ceil(PAD_TO) * PAD_TO - len));
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Encrypted `/v1/clear` plaintext: `{"v":2,"op":"clear","m":<label>,"cleared":[...],"ny":[...],"pad":"..."}`,
+/// always padded strictly to 1024 bytes (`PAD_TO`) so ciphertext is 1432 base64 chars (<= relay's 1600 cap).
+pub fn clear_plaintext(label: &str, cleared: &[u64], ny: &[u64]) -> Vec<u8> {
+    let mut label = cut_to(label, 500);
+    let mut cleared: Vec<u64> = cleared.iter().copied().take(MAX_NY).collect();
+    let ny: Vec<u64> = ny.iter().copied().take(MAX_NY).collect();
+    let pad_key = r#","pad":"""#.len();
+    let make = |label: &str, cleared: &[u64]| json!({"v": 2, "op": "clear", "m": label, "cleared": cleared, "ny": ny});
+    loop {
+        let len = serde_json::to_vec(&make(&label, &cleared)).unwrap().len() + pad_key;
+        if len <= PAD_TO {
+            break;
+        }
+        if cleared.len() > 1 {
+            cleared.pop();
+        } else if !label.is_empty() {
+            label = cut_to(&label, label.len() / 2);
+        } else {
+            break;
+        }
+    }
+    let mut v = make(&label, &cleared);
+    let len = serde_json::to_vec(&v).unwrap().len() + pad_key;
+    v["pad"] = json!(" ".repeat(PAD_TO.saturating_sub(len)));
     serde_json::to_vec(&v).unwrap()
 }
 
@@ -591,6 +826,17 @@ impl Push {
                 if !matches!(env, "sandbox" | "production") {
                     return Err(bad("env must be sandbox or production"));
                 }
+                let clear_enabled = match p.get("clear_enabled") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or_else(|| bad("clear_enabled must be a boolean"))?,
+                };
+                let done_push = match p.get("done_push") {
+                    None | Some(Value::Null) => "auto",
+                    Some(v) => match v.as_str() {
+                        Some(m @ ("auto" | "always" | "never")) => m,
+                        _ => return Err(bad("done_push must be auto, always or never")),
+                    },
+                };
                 if device.len() > 200 || handle.len() > 2048 || label.len() > 500 {
                     return Err(bad("device, handle or label too long"));
                 }
@@ -598,7 +844,19 @@ impl Push {
                     return Err(bad("key must be a base64 X25519 public key"));
                 }
                 check_relay(&relay)?;
-                let reg = Reg { device, handle, key, label, relay, env: env.into(), created: unix_now(), last_error: None, blocked: false };
+                let reg = Reg {
+                    device,
+                    handle,
+                    key,
+                    label,
+                    relay,
+                    env: env.into(),
+                    created: unix_now(),
+                    last_error: None,
+                    blocked: false,
+                    clear_enabled,
+                    done_push: done_push.into(),
+                };
                 let mut g = self.inner.lock().unwrap();
                 g.regs.retain(|r| r.device != reg.device);
                 g.regs.push(reg);
@@ -656,7 +914,18 @@ impl Push {
                 let devices: Vec<Value> = g
                     .regs
                     .iter()
-                    .map(|r| json!({"device": r.device, "label": r.label, "relay": r.relay, "env": r.env, "created": r.created, "last_error": r.last_error}))
+                    .map(|r| {
+                        json!({
+                            "device": r.device,
+                            "label": r.label,
+                            "relay": r.relay,
+                            "env": r.env,
+                            "created": r.created,
+                            "last_error": r.last_error,
+                            "clear_enabled": r.clear_enabled,
+                            "done_push": r.done_push,
+                        })
+                    })
                     .collect();
                 let ttl = timing().activity_ttl.as_secs_f64();
                 let activities: Vec<Value> = g
@@ -666,6 +935,16 @@ impl Push {
                     .map(|a| json!({"pane": a.pane, "device": a.device, "created": a.created, "last_error": a.last_error}))
                     .collect();
                 Ok(json!({"devices": devices, "activities": activities}))
+            }
+            "push.log" => {
+                let limit = match p.get("limit") {
+                    None | Some(Value::Null) => 50usize,
+                    Some(v) => v.as_u64().ok_or_else(|| bad("limit must be a non-negative integer"))?.clamp(1, PUSH_LOG_MAX as u64) as usize,
+                };
+                let g = self.inner.lock().unwrap();
+                let skip = g.log.len().saturating_sub(limit);
+                let entries: Vec<&PushLogEntry> = g.log.iter().skip(skip).collect();
+                Ok(json!({"entries": entries, "max": PUSH_LOG_MAX}))
             }
             "push.test" => {
                 let device = s("device").ok_or_else(|| bad("missing device"))?;
@@ -752,6 +1031,129 @@ impl Push {
         }
     }
 
+    /// Mark a connected client as foreground on `device_id` (`Some`), or clear it (`None`).
+    /// APNs alert and clear pushes to that device are suppressed while it is foreground.
+    pub fn set_foreground_device(&self, client: u64, device: Option<String>) {
+        let mut g = self.inner.lock().unwrap();
+        match device {
+            Some(d) if !d.is_empty() => {
+                g.foreground_devices.insert(client, d);
+            }
+            _ => {
+                g.foreground_devices.remove(&client);
+            }
+        }
+    }
+
+    /// Track whether `pane` currently has Tier-1 (`action`) attention, for `ny` reconciliation
+    /// inside encrypted `/v1/push` and `/v1/clear` records.
+    pub fn set_action_pane(&self, pane: u64, is_action: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if is_action {
+            g.action_panes.insert(pane);
+        } else {
+            g.action_panes.remove(&pane);
+        }
+    }
+
+    /// Re-trigger a fresh push for a pane whose attention stayed up (e.g. a queued FIFO
+    /// permission request became head after `agent.decide` answered the earlier one).
+    pub fn retrigger(
+        self: &Arc<Self>,
+        pane: u64,
+        alert: Alert,
+        rewrite: Option<tokio::sync::watch::Receiver<Option<crate::summary::Rewrite>>>,
+        hold: Option<Duration>,
+    ) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(ps) = g.panes.get_mut(&pane) {
+                self.unhold(ps);
+                ps.attention = false;
+                ps.pending = false;
+                ps.last_sent = None;
+            }
+        }
+        self.rise(pane, true, Some(alert), false, rewrite, hold, None);
+    }
+
+    /// Schedule a debounced (4s, capped <=15/hr/handle) HPKE-encrypted `POST /v1/clear`
+    /// for registered devices with `clear_enabled == true`.
+    pub fn notify_cleared(self: &Arc<Self>, pane: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if !g.regs.iter().any(|r| r.clear_enabled && !r.blocked) {
+            return;
+        }
+        g.pending_clears.insert(pane);
+        if g.clear_armed {
+            return;
+        }
+        g.clear_armed = true;
+        let wait = timing().clear_debounce;
+        drop(g);
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            me.flush_clears();
+        });
+    }
+
+    fn flush_clears(self: &Arc<Self>) {
+        let mut g = self.inner.lock().unwrap();
+        g.clear_armed = false;
+        let cleared: Vec<u64> = std::mem::take(&mut g.pending_clears).into_iter().collect();
+        if cleared.is_empty() {
+            return;
+        }
+        let ny: Vec<u64> = g.action_panes.iter().copied().take(MAX_NY).collect();
+        let hour = Duration::from_secs(3600);
+        let mut sends: Vec<(Reg, Value)> = Vec::new();
+        let mut limited = 0usize;
+        for i in 0..g.regs.len() {
+            if g.regs[i].blocked || !g.regs[i].clear_enabled {
+                continue;
+            }
+            if g.foreground_devices.values().any(|d| d == &g.regs[i].device) {
+                continue;
+            }
+            let key = g.regs[i].handle.clone();
+            let sent = g.clear_sent.entry(key).or_default();
+            while sent.front().is_some_and(|at| at.elapsed() >= hour) {
+                sent.pop_front();
+            }
+            if sent.len() >= CLEAR_PER_DEVICE_HOUR {
+                limited += 1;
+                continue;
+            }
+            sent.push_back(Instant::now());
+            let reg = g.regs[i].clone();
+            if let Some(b) = clear_body(&reg, &cleared, &ny) {
+                sends.push((reg, b));
+            }
+        }
+        let first_pane = cleared[0];
+        if !sends.is_empty() {
+            push_log_entry(&mut g, "cleared", first_pane, "-", "clear", None, None, false, Some(sends.len()), None);
+        }
+        if limited > 0 {
+            push_log_entry(&mut g, "dropped", first_pane, "-", "clear", None, None, false, Some(limited), Some("clear rate limited"));
+        }
+        drop(g);
+        for (reg, b) in sends {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let relay = reg.relay.clone();
+                let outcome = tokio::task::spawn_blocking(move || post_to(&relay, "/v1/clear", &b)).await.unwrap_or(Outcome::Failed("send failed".into()));
+                match outcome {
+                    Outcome::Gone | Outcome::Refused(_) => {
+                        me.settle(&reg, outcome);
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rise(
         self: &Arc<Self>,
@@ -768,51 +1170,69 @@ impl Push {
         if g.closing.contains(&pane) {
             return;
         }
+        if !on {
+            for batch in g.review_batches.values_mut() {
+                batch.retain(|(p, _, _)| *p != pane);
+            }
+        }
         if g.regs.is_empty() && !on {
             if let Some(mut ps) = g.panes.remove(&pane) {
                 if self.unhold(&mut ps) {
-                    log_alert("dropped", pane, ps.alert.as_ref(), None, Some("attention cleared"));
+                    log_alert_in(&mut g, "dropped", pane, ps.alert.as_ref(), None, Some("attention cleared"));
                 }
             }
             return;
         }
         // Without a phone there is nothing to hold (or to log).
         let hold = hold.filter(|_| !g.regs.is_empty());
-        let ps = g.panes.entry(pane).or_default();
-        let rose = on && !ps.attention;
-        ps.attention = on;
-        if !on {
-            ps.pending = false;
-            if self.unhold(ps) {
-                log_alert("dropped", pane, ps.alert.as_ref(), None, Some("attention cleared"));
+        let (rose, dropped_alert) = {
+            let ps = g.panes.entry(pane).or_default();
+            let rose = on && !ps.attention;
+            ps.attention = on;
+            let mut dropped_alert = None;
+            if !on {
+                ps.pending = false;
+                if self.unhold(ps) {
+                    dropped_alert = ps.alert.clone();
+                }
             }
+            (rose, dropped_alert)
+        };
+        if let Some(a) = dropped_alert {
+            log_alert_in(&mut g, "dropped", pane, Some(&a), None, Some("attention cleared"));
         }
         if !rose {
             return;
         }
-        ps.rise += 1;
-        ps.alert = alert;
-        ps.quiet = quiet;
-        ps.pending = !quiet;
-        ps.rewrite_stale = false;
+        // A new rise cancels any pending debounced clear for this pane.
+        g.pending_clears.remove(&pane);
+        let (rise, alert_for_log) = {
+            let ps = g.panes.entry(pane).or_default();
+            ps.rise += 1;
+            ps.alert = alert;
+            ps.quiet = quiet;
+            ps.pending = !quiet;
+            ps.rewrite_stale = false;
+            (ps.rise, ps.alert.clone())
+        };
         if quiet {
-            log_alert("dropped", pane, ps.alert.as_ref(), None, Some("quiet"));
+            log_alert_in(&mut g, "dropped", pane, alert_for_log.as_ref(), None, Some("quiet"));
             return;
         }
         // Held from the rise on (the wait for the rewrite included), so looking at the pane
         // right away drops it.
         if let Some(hold) = hold {
+            let ps = g.panes.get_mut(&pane).unwrap();
             self.unhold(ps);
             ps.held = Some((ps.rise, unix_now() + hold.as_secs_f64()));
             self.held.fetch_add(1, Ordering::Relaxed);
             self.hold_changed();
-            log_alert("held", pane, ps.alert.as_ref(), None, hold_reason);
+            log_alert_in(&mut g, "held", pane, alert_for_log.as_ref(), None, hold_reason);
         }
         if rewrite.is_none() && hold.is_none() {
             self.schedule(&mut g, pane);
             return;
         }
-        let rise = ps.rise;
         drop(g);
         let me = self.clone();
         tokio::spawn(async move {
@@ -827,24 +1247,43 @@ impl Push {
                 }
             }
             let mut g = me.inner.lock().unwrap();
-            let Some(ps) = g.panes.get_mut(&pane) else { return };
-            if ps.rise != rise || !ps.attention || ps.quiet {
-                return;
-            }
-            if hold.is_some() {
-                // Seen at the Mac or cleared in the meantime: dropped, and logged, there.
-                if !ps.held.is_some_and(|(r, _)| r == rise) {
+            let mut upgraded_action = None;
+            {
+                let Some(ps) = g.panes.get_mut(&pane) else { return };
+                if ps.rise != rise || !ps.attention || ps.quiet {
                     return;
                 }
-                me.unhold(ps);
+                if hold.is_some() {
+                    // Seen at the Mac or cleared in the meantime: dropped, and logged, there.
+                    if !ps.held.is_some_and(|(r, _)| r == rise) {
+                        return;
+                    }
+                    me.unhold(ps);
+                }
+                // The rewrite as it is now: the latest text and label go out (unless the message
+                // it was made from has been replaced since).
+                let done = rewrite.filter(|_| !ps.rewrite_stale).and_then(|rx| rx.borrow().clone());
+                if let (Some(r), Some(a)) = (done, ps.alert.as_mut()) {
+                    a.summary = Some(r.text);
+                    if let Some(nu) = r.needs_user {
+                        a.needs_user = Some(nu);
+                        if a.tier.is_some() {
+                            if nu {
+                                a.tier = Some(AlertTier::Action);
+                                upgraded_action = Some(true);
+                            } else if a.state == "done" {
+                                a.tier = Some(AlertTier::Review);
+                                upgraded_action = Some(false);
+                            }
+                        }
+                    }
+                }
             }
-            // The rewrite as it is now: the latest text and label go out (unless the message
-            // it was made from has been replaced since).
-            let done = rewrite.filter(|_| !ps.rewrite_stale).and_then(|rx| rx.borrow().clone());
-            if let (Some(r), Some(a)) = (done, ps.alert.as_mut()) {
-                a.summary = Some(r.text);
-                if r.needs_user.is_some() {
-                    a.needs_user = r.needs_user;
+            if let Some(is_action) = upgraded_action {
+                if is_action {
+                    g.action_panes.insert(pane);
+                } else {
+                    g.action_panes.remove(&pane);
                 }
             }
             me.schedule(&mut g, pane);
@@ -869,18 +1308,32 @@ impl Push {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        let Some(ps) = g.panes.get_mut(&pane) else { return };
-        if self.unhold(ps) {
-            // This rise is not sent, now or delayed.
-            ps.quiet = true;
-            ps.pending = false;
-            log_alert("dropped", pane, ps.alert.as_ref(), None, Some("seen at the Mac"));
+        for batch in g.review_batches.values_mut() {
+            batch.retain(|(p, _, _)| *p != pane);
+        }
+        let dropped = {
+            let Some(ps) = g.panes.get_mut(&pane) else { return };
+            if self.unhold(ps) {
+                // This rise is not sent, now or delayed.
+                ps.quiet = true;
+                ps.pending = false;
+                ps.alert.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(a) = dropped {
+            log_alert_in(&mut g, "dropped", pane, Some(&a), None, Some("seen at the Mac"));
         }
     }
 
     /// The daemon decided not to raise attention for an agent that would have alerted
-    /// (`settled away`, `muted`): logged, so the log explains why nothing arrived.
+    /// (`settled away`, `muted`, `trivial turn`, `action_only`, `snoozed`): logged, so both
+    /// `clothod.log` and `push.log` explain why nothing arrived.
     pub fn dropped(&self, pane: u64, kind: &str, state: &str, needs_user: Option<bool>, reason: &str) {
+        let mut g = self.inner.lock().unwrap();
+        push_log_entry(&mut g, "dropped", pane, kind, state, Some(AlertTier::Passive), needs_user, false, None, Some(reason));
+        drop(g);
         crate::log::line(decision("dropped", pane, kind, state, needs_user, None, Some(reason)));
     }
 
@@ -915,17 +1368,85 @@ impl Push {
         }
     }
 
-    /// Send the pane's current alert to every phone, within each one's hourly budget.
+    /// Send the pane's current alert (or enqueue into its workspace's 5s Tier-2 `review`
+    /// coalescing window).
     fn dispatch(self: &Arc<Self>, g: &mut Inner, pane: u64) {
         let Some(ps) = g.panes.get_mut(&pane) else { return };
         ps.pending = false;
         let Some(alert) = ps.alert.clone() else { return };
-        ps.last_sent = Some(Instant::now());
         let rise = ps.rise;
+        let coalesce = timing().review_coalesce;
+        if !coalesce.is_zero() && alert.tier == Some(AlertTier::Review) && !alert.active_review {
+            if let Some(wid) = alert.workspace_id {
+                let entry = g.review_batches.entry(wid).or_default();
+                let arm = entry.is_empty();
+                entry.retain(|(p, _, _)| *p != pane);
+                entry.push((pane, rise, alert));
+                if arm {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(coalesce).await;
+                        me.flush_review_batch(wid);
+                    });
+                }
+                return;
+            }
+        }
+        self.send_alert(g, pane, rise, alert);
+    }
+
+    fn flush_review_batch(self: &Arc<Self>, wid: u64) {
+        let mut g = self.inner.lock().unwrap();
+        let Some(items) = g.review_batches.remove(&wid) else { return };
+        let live: Vec<(u64, u64, Alert)> = items
+            .into_iter()
+            .filter(|(p, rise, _)| g.panes.get(p).is_some_and(|ps| ps.attention && !ps.quiet && ps.rise == *rise))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        if live.len() == 1 {
+            let (pane, rise, alert) = live.into_iter().next().unwrap();
+            self.send_alert(&mut g, pane, rise, alert);
+            return;
+        }
+        let batch: Vec<BatchItem> = live
+            .iter()
+            .take(MAX_BATCH)
+            .map(|(p, _, a)| BatchItem {
+                p: *p,
+                tb: a.tab.clone().unwrap_or_default(),
+                k: a.kind.clone(),
+                sm: a.summary.clone().or_else(|| a.message.clone()),
+            })
+            .collect();
+        let (pane, rise, mut primary) = live.into_iter().next().unwrap();
+        primary.batch = batch;
+        self.send_alert(&mut g, pane, rise, primary);
+    }
+
+    /// Send `alert` for `pane` to every eligible registered phone, within each one's hourly budget.
+    fn send_alert(self: &Arc<Self>, g: &mut Inner, pane: u64, rise: u64, mut alert: Alert) {
+        if let Some(ps) = g.panes.get_mut(&pane) {
+            ps.last_sent = Some(Instant::now());
+        }
+        // Populate live Tier-1 pane IDs (`ny`) on alerts v2 records (<=16).
+        if alert.tier.is_some() && alert.ny.is_none() {
+            alert.ny = Some(g.action_panes.iter().copied().take(MAX_NY).collect());
+        }
         let hour = Duration::from_secs(3600);
-        let (mut devices, mut limited) = (0, 0);
+        let (mut devices, mut limited, mut fg_suppressed, mut done_skipped) = (0, 0, 0, 0);
+        let is_plain_review = alert.tier == Some(AlertTier::Review) && !alert.active_review;
         for i in 0..g.regs.len() {
             if g.regs[i].blocked {
+                continue;
+            }
+            if g.foreground_devices.values().any(|d| d == &g.regs[i].device) {
+                fg_suppressed += 1;
+                continue;
+            }
+            if is_plain_review && g.regs[i].done_push == "never" {
+                done_skipped += 1;
                 continue;
             }
             let sent = g.sent.entry(g.regs[i].device.clone()).or_default();
@@ -946,11 +1467,17 @@ impl Push {
         }
         // Nothing logged without a phone to send to.
         if devices > 0 {
-            log_alert("sent", pane, Some(&alert), Some(devices), None);
+            log_alert_in(g, "sent", pane, Some(&alert), Some(devices), None);
         }
         if limited > 0 {
-            log_alert("dropped", pane, Some(&alert), Some(limited), Some("rate limited"));
+            log_alert_in(g, "dropped", pane, Some(&alert), Some(limited), Some("rate limited"));
             self.save(&g.regs);
+        }
+        if devices == 0 && fg_suppressed > 0 {
+            log_alert_in(g, "dropped", pane, Some(&alert), Some(fg_suppressed), Some("foreground device"));
+        }
+        if devices == 0 && fg_suppressed == 0 && done_skipped > 0 {
+            log_alert_in(g, "dropped", pane, Some(&alert), Some(done_skipped), Some("done_push=never"));
         }
     }
 
@@ -1020,10 +1547,14 @@ impl Push {
     /// rewrite or for the per-pane interval) is dropped and logged: the tasks waiting to send
     /// it, and the retries of one on its way, find no pane and send nothing.
     fn forget(&self, g: &mut Inner, pane: u64) {
+        g.action_panes.remove(&pane);
+        for batch in g.review_batches.values_mut() {
+            batch.retain(|(p, _, _)| *p != pane);
+        }
         let Some(mut ps) = g.panes.remove(&pane) else { return };
         let held = self.unhold(&mut ps);
         if held || (ps.attention && ps.pending && !g.regs.is_empty()) {
-            log_alert("dropped", pane, ps.alert.as_ref(), None, Some("pane closed"));
+            log_alert_in(g, "dropped", pane, ps.alert.as_ref(), None, Some("pane closed"));
         }
     }
 
@@ -1196,6 +1727,11 @@ fn body(reg: &Reg, pane: u64, alert: &Alert) -> Option<Value> {
     let collapse = collapse_id(&reg.label, pane);
     let ciphertext = seal(&reg.key, &plaintext(&reg.label, pane, alert), collapse.as_bytes())?;
     let mut body = json!({"handle": reg.handle, "ciphertext": ciphertext, "collapse_id": collapse});
+    if let Some(tier) = alert.tier {
+        if tier != AlertTier::Passive {
+            body["tier"] = json!(tier.as_str());
+        }
+    }
     // In the clear, so the relay can leave the sound out: it tells the relay and Apple that a
     // turn finished with nothing for the user to do, and no more.
     //
@@ -1203,10 +1739,16 @@ fn body(reg: &Reg, pane: u64, alert: &Alert) -> Option<Value> {
     // 400 to anything that is not a boolean (a `null`), and a 400 blocks the registration until
     // the phone registers again. So it is set here by hand and never goes through a struct
     // field or an `Option`, which would serialise as `null` when absent.
-    if silent(alert) {
+    if silent(alert) && reg.done_push != "always" {
         body["silent"] = json!(true);
     }
     Some(body)
+}
+
+fn clear_body(reg: &Reg, cleared: &[u64], ny: &[u64]) -> Option<Value> {
+    let collapse = clear_collapse_id(&reg.label);
+    let ciphertext = seal(&reg.key, &clear_plaintext(&reg.label, cleared, ny), collapse.as_bytes())?;
+    Some(json!({"handle": reg.handle, "ciphertext": ciphertext, "collapse_id": collapse}))
 }
 
 #[cfg(test)]
@@ -1283,6 +1825,7 @@ mod tests {
             project: Some("clotho".into()),
             summary: None,
             needs_user: None,
+            ..Default::default()
         }
     }
 
@@ -1316,9 +1859,25 @@ mod tests {
         }
     }
 
+    fn test_reg() -> Reg {
+        Reg {
+            device: "d".into(),
+            handle: "h".into(),
+            key: PK.into(),
+            label: LABEL.into(),
+            relay: "https://relay.example".into(),
+            env: "production".into(),
+            created: 0.0,
+            last_error: None,
+            blocked: false,
+            clear_enabled: false,
+            done_push: "auto".into(),
+        }
+    }
+
     #[test]
     fn only_a_plain_done_is_silent() {
-        let reg = Reg { device: "d".into(), handle: "h".into(), key: PK.into(), label: LABEL.into(), relay: "https://relay.example".into(), env: "production".into(), created: 0.0, last_error: None, blocked: false };
+        let reg = test_reg();
         let body_of = |state: &str, nu: Option<bool>| body(&reg, 7, &Alert { state: state.into(), needs_user: nu, ..full() }).unwrap();
         let b = body_of("done", Some(false));
         assert_eq!(b["silent"], json!(true));
@@ -1335,7 +1894,7 @@ mod tests {
     /// to a `null`, which blocks the registration.
     #[test]
     fn silent_is_true_or_absent() {
-        let reg = Reg { device: "d".into(), handle: "h".into(), key: PK.into(), label: LABEL.into(), relay: "https://relay.example".into(), env: "production".into(), created: 0.0, last_error: None, blocked: false };
+        let reg = test_reg();
         for state in ["starting", "running", "waiting", "done", "error", "idle", ""] {
             for nu in [None, Some(true), Some(false)] {
                 let b = body(&reg, 7, &Alert { state: state.into(), needs_user: nu, ..full() }).unwrap();
@@ -1741,7 +2300,7 @@ mod tests {
     #[test]
     fn live_activity_detail_fits_the_relay() {
         let live = |tool: Option<&str>, detail: Option<&str>, msg: Option<&str>| {
-            Live { kind: "claude".into(), state: "waiting".into(), since: 1, started: 1, tool: tool.map(Into::into), detail: detail.map(Into::into), msg: msg.map(Into::into) }.content()
+            Live { kind: "claude".into(), state: "waiting".into(), since: 1, started: 1, tool: tool.map(Into::into), detail: detail.map(Into::into), msg: msg.map(Into::into), ..Default::default() }.content()
         };
         // Absent keys are left out: older apps decode the rest.
         let bare = live(None, None, None);
@@ -1813,5 +2372,105 @@ mod tests {
         for no in ["http://example.com", "http://127.0.0.1.evil.com", "ftp://x", "https://", "http://localhostx:1"] {
             assert!(check_relay(no).is_err(), "{no}");
         }
+    }
+
+    #[test]
+    fn v2_push_record_fields_padding_and_trim_order() {
+        let a = Alert {
+            tier: Some(AlertTier::Action),
+            src: Some("hook".into()),
+            replyable: Some(true),
+            git_changes: Some("+128 -32 · 6f".into()),
+            choices: vec!["Postgres".into(), "SQLite".into()],
+            ny: Some((1..=30).collect()),
+            batch: (1..=6).map(|i| BatchItem { p: i, tb: format!("Tab {i}"), k: "claude".into(), sm: Some("Finished work.".into()) }).collect(),
+            ..full()
+        };
+        let rec = plaintext(LABEL, 7, &a);
+        assert!(rec.len() <= MAX_RECORD && rec.len() % PAD_TO == 0, "{}", rec.len());
+        let ct = seal(PK, &rec, collapse_id(LABEL, 7).as_bytes()).unwrap();
+        assert!(ct.len() <= 3000);
+        let opened: Value = serde_json::from_slice(&open(SK, &ct, collapse_id(LABEL, 7).as_bytes()).unwrap()).unwrap();
+        assert_eq!(opened["tr"], "a");
+        assert_eq!(opened["src"], "hook");
+        assert_eq!(opened["replyable"], true);
+        assert_eq!(opened["gc"], "+128 -32 · 6f");
+        assert_eq!(opened["choices"], json!(["Postgres", "SQLite"]));
+        assert_eq!(opened["ny"].as_array().unwrap().len(), MAX_NY);
+        assert_eq!(opened["batch"].as_array().unwrap().len(), MAX_BATCH);
+    }
+
+    #[test]
+    fn clear_record_is_strictly_1024_bytes_and_capped() {
+        let cleared: Vec<u64> = (1..=50).collect();
+        let ny: Vec<u64> = (100..=150).collect();
+        let plain = clear_plaintext(LABEL, &cleared, &ny);
+        assert_eq!(plain.len(), PAD_TO, "clear record must be strictly 1024B");
+        let cid = clear_collapse_id(LABEL);
+        assert_eq!(cid.len(), 32);
+        assert_ne!(cid, collapse_id(LABEL, 0));
+        let ct = seal(PK, &plain, cid.as_bytes()).unwrap();
+        assert_eq!(ct.len(), 1432, "1024B HPKE ciphertext must fit relay MAX_CLEAR_CIPHERTEXT (1600)");
+        let v: Value = serde_json::from_slice(&open(SK, &ct, cid.as_bytes()).unwrap()).unwrap();
+        assert_eq!(v["v"], 2);
+        assert_eq!(v["op"], "clear");
+        assert_eq!(v["m"], LABEL);
+        assert_eq!(v["cleared"].as_array().unwrap().len(), MAX_NY);
+        assert_eq!(v["ny"].as_array().unwrap().len(), MAX_NY);
+    }
+
+    #[test]
+    fn outer_body_tier_and_done_push_semantics() {
+        let mut reg = Reg {
+            device: "d1".into(),
+            handle: "h1".into(),
+            key: PK.into(),
+            label: LABEL.into(),
+            relay: "https://relay.example".into(),
+            env: "production".into(),
+            created: 0.0,
+            last_error: None,
+            blocked: false,
+            clear_enabled: true,
+            done_push: "auto".into(),
+        };
+        let action = Alert { tier: Some(AlertTier::Action), ..alert() };
+        let b = body(&reg, 7, &action).unwrap();
+        assert_eq!(b["tier"], "action");
+        assert!(b.get("silent").is_none());
+
+        let review = Alert { state: "done".into(), needs_user: Some(false), tier: Some(AlertTier::Review), ..alert() };
+        let b = body(&reg, 7, &review).unwrap();
+        assert_eq!(b["tier"], "review");
+        assert_eq!(b["silent"], true);
+
+        let watch = Alert { active_review: true, ..review.clone() };
+        let b = body(&reg, 7, &watch).unwrap();
+        assert_eq!(b["tier"], "review");
+        assert!(b.get("silent").is_none());
+
+        reg.done_push = "always".into();
+        let b = body(&reg, 7, &review).unwrap();
+        assert_eq!(b["tier"], "review");
+        assert!(b.get("silent").is_none());
+    }
+
+    #[test]
+    fn live_activity_includes_src_and_replyable() {
+        let c = Live {
+            kind: "claude".into(),
+            state: "waiting".into(),
+            since: 10,
+            started: 5,
+            src: Some("hook".into()),
+            replyable: Some(true),
+            ..Default::default()
+        }
+        .content();
+        assert_eq!(c["src"], "hook");
+        assert_eq!(c["replyable"], true);
+        // Invalid src is omitted.
+        let bad = Live { kind: "claude".into(), state: "running".into(), since: 1, started: 1, src: Some("bogus".into()), ..Default::default() }.content();
+        assert!(bad.get("src").is_none());
     }
 }

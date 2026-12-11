@@ -78,6 +78,13 @@ pub struct SavedPane {
     /// The agent the pane ran and its session, to resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<SavedAgent>,
+    /// Per-pane notification policy (`notify.set`, feature `alerts.v2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_mode: Option<crate::model::NotifyMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_once: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -230,8 +237,8 @@ mod tests {
         let tab = m.create_tab(ws, 3).unwrap();
         m.rename_tab(tab, Some("logs".into()));
         let mut panes = HashMap::new();
-        panes.insert("1".into(), SavedPane { cwd: Some("/tmp".into()), command: vec!["/bin/zsh".into(), "-l".into()], cols: 80, rows: 24, agent: Some(SavedAgent { kind: "claude".into(), session: Some("abc-123".into()) }) });
-        panes.insert("2".into(), SavedPane { cwd: None, command: vec![], cols: 80, rows: 24, agent: None });
+        panes.insert("1".into(), SavedPane { cwd: Some("/tmp".into()), command: vec!["/bin/zsh".into(), "-l".into()], cols: 80, rows: 24, agent: Some(SavedAgent { kind: "claude".into(), session: Some("abc-123".into()) }), ..Default::default() });
+        panes.insert("2".into(), SavedPane { cwd: None, command: vec![], cols: 80, rows: 24, agent: None, ..Default::default() });
         Saved { version: VERSION, host: "h".into(), runtime_dir: "/run/x".into(), saved_at: 1.0, model: m, panes }
     }
 

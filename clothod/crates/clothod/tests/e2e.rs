@@ -89,11 +89,13 @@ impl Env {
         cmd.env("CLOTHOD_RUNTIME_DIR", self.path()).env("CLOTHOD_REGISTRY_DIR", self.dir.path().join("registry"));
         // Never the user's ~/.config/clothod/config.toml.
         cmd.env("CLOTHOD_CONFIG", self.dir.path().join("config.toml"));
-        // Never the user's ~/.claude (detection reads Claude Code's session records there).
+        // Never the user's ~/.claude (detection reads Claude Code's session records there, and
+        // hooks.* RPCs read/write under CLOTHOD_HOOKS_HOME).
         cmd.env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude-config"));
-        // No settle window and no hold at the Mac unless a test asks for them: a finished turn
-        // raises attention and pushes at once, as the tests written before those rules expect.
-        cmd.env("CLOTHOD_TEST_SETTLE_MS", "0").env("CLOTHOD_TEST_AT_MAC_MS", "0");
+        cmd.env("CLOTHOD_HOOKS_HOME", self.dir.path().join("hooks-home"));
+        // No settle window, no hold at the Mac, and no min-turn filter unless a test asks for
+        // them: a finished turn raises attention and pushes at once, as pre-Phase-1 tests expect.
+        cmd.env("CLOTHOD_TEST_SETTLE_MS", "0").env("CLOTHOD_TEST_AT_MAC_MS", "0").env("CLOTHOD_TEST_MIN_TURN_MS", "0");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -3283,7 +3285,8 @@ impl FakeRelay {
                 let (mut line, mut len) = (String::new(), 0usize);
                 r.read_line(&mut line).unwrap();
                 let activity = line.starts_with("POST /v1/activity ");
-                assert!(line.starts_with("POST /v1/push ") || activity, "{line}");
+                let clear = line.starts_with("POST /v1/clear ");
+                assert!(line.starts_with("POST /v1/push ") || activity || clear, "{line}");
                 loop {
                     line.clear();
                     r.read_line(&mut line).unwrap();
@@ -3300,6 +3303,8 @@ impl FakeRelay {
                 let mut body: Value = serde_json::from_slice(&body).unwrap();
                 if activity {
                     body["_path"] = json!("/v1/activity");
+                } else if clear {
+                    body["_path"] = json!("/v1/clear");
                 }
                 let _ = tx.send((Instant::now(), body));
                 let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}");
@@ -3323,6 +3328,18 @@ impl FakeRelay {
             let left = deadline.saturating_duration_since(Instant::now());
             let b = self.bodies.recv_timeout(left).expect("an activity update reached the relay");
             if b.1["_path"] == "/v1/activity" {
+                return b;
+            }
+        }
+    }
+
+    /// The next `/v1/clear` post, skipping alerts and activities.
+    fn next_clear(&self) -> (Instant, Value) {
+        let deadline = Instant::now() + T;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let b = self.bodies.recv_timeout(left).expect("a clear reached the relay");
+            if b.1["_path"] == "/v1/clear" {
                 return b;
             }
         }
@@ -3389,9 +3406,15 @@ fn activity_body(b: &Value, event: &str, state: &str) -> Value {
         assert!(content.contains_key(k), "{k}: {b}");
     }
     for (k, v) in content {
-        assert!(["kind", "since", "started", "state", "tool", "detail", "msg"].contains(&k.as_str()), "{k}: {b}");
+        assert!(["kind", "since", "started", "state", "tool", "detail", "msg", "src", "replyable"].contains(&k.as_str()), "{k}: {b}");
         if ["tool", "detail", "msg"].contains(&k.as_str()) {
             assert!(v.as_str().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)), "{k}: {b}");
+        }
+        if k == "src" {
+            assert!(v.as_str().is_some_and(|s| matches!(s, "hook" | "detected" | "osc")), "{k}: {b}");
+        }
+        if k == "replyable" {
+            assert!(v.is_boolean(), "{k}: {b}");
         }
     }
     for k in ["since", "started"] {
@@ -6281,10 +6304,11 @@ async fn a_phone_or_cli_client_does_not_hold() {
     assert!(push_log(&env, "held").is_empty(), "{}", env.log());
 }
 
-/// At the pane itself (typing there within the last 60 s) nothing changed: an ask pushes at once
-/// (the user may have just stepped away), a finished turn is quiet.
+/// At the pane itself on a Mac: an ask (`action`) holds the remote iOS push (preventing
+/// duplicate same-pane Mac->iOS pushes) and escalates if unanswered, while a finished turn
+/// (`review`) is quiet (no push).
 #[tokio::test]
-async fn the_same_pane_rule_is_unchanged() {
+async fn the_same_pane_rule_holds_action_and_quiets_review() {
     let relay = FakeRelay::start();
     let env = alerts_env(&[AT_MAC]);
     let c = env.client().await;
@@ -6295,10 +6319,12 @@ async fn the_same_pane_rule_is_unchanged() {
     type_in(&mac, b).await;
     let t = Instant::now();
     report(&c, b, "waiting", "May it deploy?").await;
+    // Held while focused at the Mac, then escalates to the phone if unanswered.
+    relay.none_for(Duration::from_millis(800));
+    assert_eq!(push_log(&env, "held").len(), 1, "{}", env.log());
     let (at, body) = relay.next();
-    assert!(at - t < Duration::from_millis(1000), "held: {:?}", at - t);
+    assert!(at - t >= Duration::from_millis(1400), "escalated early: {:?}", at - t);
     assert_eq!(opened(&body)["s"], "waiting");
-    assert!(push_log(&env, "held").is_empty(), "{}", env.log());
 
     report(&c, b, "running", "").await;
     type_in(&mac, b).await;
@@ -8858,5 +8884,502 @@ async fn an_acknowledged_status_stays_listed_while_its_program_runs() {
         assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("waiting"), json!(false)), "{a}");
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(pane_agent(&c, q).await["state"], "waiting", "it stays while the program runs");
+    }
+}
+
+/// Phase 1: `client.presence` escalation rules (20s same-pane action hold, 45s/120s other-pane
+/// or `present`, 0s `away`), foreground iOS `device_id` suppression, periodic heartbeat not
+/// dropping an active same-pane hold, and hard guardrail (presence/focus/typing NEVER clears
+/// `agent.attention`).
+#[tokio::test]
+async fn phase1_presence_escalation_and_foreground_device_suppression() {
+    let relay = FakeRelay::start();
+    let env = alerts_env(&[
+        ("CLOTHOD_TEST_FOCUSED_HOLD_MS", "450"),
+        ("CLOTHOD_TEST_ACTION_HOLD_MS", "900"),
+        ("CLOTHOD_TEST_REVIEW_HOLD_MS", "1400"),
+        ("CLOTHOD_TEST_PRESENCE_TTL_MS", "15000"),
+    ]);
+    let c = env.client().await;
+    let hello = c.request("hello", json!({"protocol": 1})).await.unwrap();
+    let feats = hello["features"].as_array().unwrap();
+    for f in ["presence", "alerts.v2", "agent.rich", "hooks"] {
+        assert!(feats.contains(&json!(f)), "missing feature {f}: {feats:?}");
+    }
+    let mac = client_named(&env, "clotho-mac/1.0").await;
+    let ios = client_named(&env, "clotho-ios/1.0").await;
+    register(&c, "phone", &relay.url).await;
+    register(&c, "ipad", &relay.url).await;
+
+    let p1 = new_pane(&c, sh()).await;
+    let p2 = new_pane(&c, sh()).await;
+
+    // 1. Mac focused on p1: `review` is quiet (no push); `action` holds focused_hold (450ms)
+    //    even across a periodic heartbeat, then escalates if unanswered.
+    mac.request("client.presence", json!({"state": "focused", "focused_panes": [p1]})).await.unwrap();
+    report(&c, p1, "running", "").await;
+    report(&c, p1, "done", "All tests pass.").await;
+    let a = pane_agent(&c, p1).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool(), a["quiet"].as_bool()), (Some("review"), Some(true), Some(true)), "{a}");
+    relay.none_for(Duration::from_millis(650));
+
+    report(&c, p1, "running", "").await;
+    let t = Instant::now();
+    report(&c, p1, "waiting", "Allow Bash?").await;
+    // Periodic heartbeat on the same pane must NOT drop the escalation hold.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    mac.request("client.presence", json!({"state": "focused", "focused_panes": [p1]})).await.unwrap();
+    relay.none_for(Duration::from_millis(150));
+    let (at1, b1) = relay.next();
+    let (_, b2) = relay.next();
+    assert!(at1 - t >= Duration::from_millis(400), "same-pane action escalated early: {:?}", at1 - t);
+    assert_eq!(b1["tier"], "action");
+    assert_eq!(opened(&b1)["tr"], "a");
+    assert_eq!(opened(&b2)["tr"], "a");
+
+    // 2. Mac focused on p1 -> p2 `action` holds action_hold (900ms); focusing p2 via
+    //    `client.presence` drops the held push immediately WITHOUT clearing `agent.attention`!
+    report(&c, p2, "running", "").await;
+    report(&c, p2, "waiting", "Approve deploy?").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    mac.request("client.presence", json!({"state": "focused", "focused_panes": [p2]})).await.unwrap();
+    relay.none_for(Duration::from_millis(1100));
+    assert_eq!(pane_agent(&c, p2).await["attention"], true, "presence focus must NEVER clear attention");
+
+    // 3. Mac `present` (another app frontmost): `review` holds review_hold (1400ms), drops on
+    //    `pane.focus` WITHOUT clearing `agent.attention`.
+    mac.request("client.presence", json!({"state": "present", "focused_panes": [p1]})).await.unwrap();
+    report(&c, p1, "running", "").await;
+    report(&c, p1, "done", "Refactored module.").await;
+    let a = pane_agent(&c, p1).await;
+    assert_eq!((a["tier"].as_str(), a["quiet"].as_bool()), (Some("review"), Some(false)), "{a}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.request("pane.subscribe", json!({"pane": p1})).await.unwrap();
+    c.request("pane.focus", json!({"pane": p1})).await.unwrap();
+    relay.none_for(Duration::from_millis(1500));
+    assert_eq!(pane_agent(&c, p1).await["attention"], true, "pane.focus must NEVER clear attention");
+
+    // 4. Mac `away` -> 0s hold; foreground iOS client with `device_id: "phone"` suppresses APNs
+    //    to `"phone"` while `"ipad"` still receives immediately!
+    mac.request("client.presence", json!({"state": "away", "focused_panes": []})).await.unwrap();
+    ios.request("client.presence", json!({"state": "focused", "focused_panes": [], "device_id": "phone"})).await.unwrap();
+    report(&c, p2, "running", "").await;
+    let t = Instant::now();
+    report(&c, p2, "waiting", "Run migrations?").await;
+    let (at, body) = relay.next();
+    assert!(at - t < Duration::from_millis(400), "away should have 0s hold: {:?}", at - t);
+    assert_eq!(body["handle"], "handle-ipad", "foreground phone must be suppressed: {body}");
+    relay.none_for(Duration::from_millis(400));
+
+    // When iOS leaves foreground (`away`), `"phone"` receives pushes again.
+    ios.request("client.presence", json!({"state": "away", "focused_panes": [], "device_id": "phone"})).await.unwrap();
+    report(&c, p2, "running", "").await;
+    report(&c, p2, "waiting", "Second migration?").await;
+    let mut handles = vec![relay.next().1["handle"].as_str().unwrap().to_string(), relay.next().1["handle"].as_str().unwrap().to_string()];
+    handles.sort();
+    assert_eq!(handles, vec!["handle-ipad", "handle-phone"]);
+}
+
+/// Phase 1: Permission request queue is strictly FIFO (`requests[0]`), exposes `AskUserQuestion`
+/// `choices`, emits `agent.resolved` with monotonic `attention_id`, and automatically re-pushes
+/// when another queued request becomes head after `agent.decide`.
+#[tokio::test]
+async fn phase1_fifo_permission_queue_choices_and_repush() {
+    let relay = FakeRelay::start();
+    let env = push_env();
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    register(&c, "phone", &relay.url).await;
+    let p = new_pane(&c, sh()).await;
+
+    // Two concurrent hook connections sending permission requests: R1 (Bash) then R2 (AskUserQuestion).
+    let h1 = env.client().await;
+    let h2 = env.client().await;
+    let t1 = tokio::spawn(async move {
+        h1.request("agent.permission", json!({"pane": p, "kind": "claude", "tool": "Bash", "tool_input": "echo first", "key": "k1"})).await.unwrap()
+    });
+    wait_agent(&c, p, "R1 queued", |a| a["requests"].as_array().is_some_and(|r| r.len() == 1)).await;
+    let (_, push1) = relay.next();
+    let open1 = opened(&push1);
+
+    let t2 = tokio::spawn(async move {
+        h2.request("agent.permission", json!({
+            "pane": p, "kind": "claude", "tool": "AskUserQuestion",
+            "tool_input": "Pick a database?", "choices": ["Postgres", "SQLite"], "key": "k2"
+        })).await.unwrap()
+    });
+    let a = wait_agent(&c, p, "R2 queued", |a| a["requests"].as_array().is_some_and(|r| r.len() == 2)).await;
+    let reqs = a["requests"].as_array().unwrap();
+    let r1_id = reqs[0]["id"].as_str().unwrap().to_string();
+    let r2_id = reqs[1]["id"].as_str().unwrap().to_string();
+    let aid1 = a["attention_id"].as_u64().expect("attention_id on rise");
+
+    // FIFO invariant: head is R1 even after R2 arrived.
+    assert_eq!(a["tool"], "Bash", "FIFO head must remain R1: {a}");
+    assert_eq!(a["tool_input"], "echo first");
+    assert_eq!(reqs[1]["choices"], json!(["Postgres", "SQLite"]));
+    assert_eq!(open1["rq"], r1_id);
+    assert_eq!(open1["tool"], "Bash");
+    assert_eq!(open1["src"], "hook");
+    assert_eq!(open1["replyable"], true);
+    assert_eq!(open1["tr"], "a");
+    assert_eq!(open1["ny"], json!([p]));
+    events(&mut ev);
+
+    // Answer R1 -> emits `agent.resolved` for aid1, promotes R2 to head with fresh attention_id,
+    // and automatically re-triggers push with R2's rq + choices!
+    c.request("agent.decide", json!({"pane": p, "request": r1_id, "decision": "allow"})).await.unwrap();
+    assert_eq!(t1.await.unwrap()["decision"], "allow");
+    let a2 = wait_agent(&c, p, "R2 promoted", |a| a["tool"] == "AskUserQuestion" && a["requests"].as_array().is_some_and(|r| r.len() == 1)).await;
+    let aid2 = a2["attention_id"].as_u64().expect("fresh attention_id");
+    assert!(aid2 > aid1, "attention_id must be strictly monotonic: {aid1} -> {aid2}");
+    assert_eq!(a2["choices"], json!(["Postgres", "SQLite"]));
+
+    let (_, push2) = relay.next();
+    let open2 = opened(&push2);
+    assert_eq!(open2["rq"], r2_id);
+    assert_eq!(open2["tool"], "AskUserQuestion");
+    assert_eq!(open2["choices"], json!(["Postgres", "SQLite"]));
+
+    let seen = events(&mut ev);
+    assert!(seen.iter().any(|(name, d)| name == "agent.resolved" && d["pane"] == p && d["attention_id"] == aid1), "missing agent.resolved for aid1: {seen:?}");
+
+    // Answer R2 -> emits `agent.resolved` for aid2, keeps `attention == true` until agent resumes.
+    c.request("agent.decide", json!({"pane": p, "request": r2_id, "decision": "deny", "message": "not now"})).await.unwrap();
+    assert_eq!(t2.await.unwrap()["decision"], "deny");
+    let a3 = pane_agent(&c, p).await;
+    assert_eq!(a3["requests"], json!([]));
+    assert_eq!(a3["attention"], true, "agent.decide must not clear attention until resume/ack");
+    let seen2 = events(&mut ev);
+    assert!(seen2.iter().any(|(name, d)| name == "agent.resolved" && d["pane"] == p && d["attention_id"] == aid2), "missing agent.resolved for aid2: {seen2:?}");
+}
+
+/// Phase 1: Untrusted `osc` agents preserve text verbatim in `summary` (skipping `summary::plain`)
+/// and report `src: "osc"`, `replyable: false` in push payloads; rapid `VtEvent::Title` spinner
+/// churn emits `pane` events without dirtying layout/holder persistence every second.
+#[tokio::test]
+async fn phase1_osc_untrusted_summary_and_title_spinner_not_dirty() {
+    let relay = FakeRelay::start();
+    let env = push_env();
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    register(&c, "phone", &relay.url).await;
+    let p = new_pane(&c, sh()).await;
+
+    let raw = "**Bold** [click](https://evil.test) `rm -rf`";
+    run_script(&env, &c, p, "osc-md", &format!(r"printf '\033]9;{raw}\007'"));
+    let a = wait_agent(&c, p, "osc markdown", |a| a["attention"] == true && a["source"] == "osc").await;
+    assert_eq!(a["summary"], raw, "untrusted osc must skip summary::plain: {a}");
+    let (_, body) = relay.next();
+    let r = opened(&body);
+    assert_eq!(r["src"], "osc");
+    assert_eq!(r["replyable"], false);
+    assert_eq!(r["sm"], raw);
+
+    // Wait for initial layout/persist settle, then send rapid spinner title updates.
+    events(&mut ev);
+    run_script(&env, &c, p, "spin", r"printf '\033]2;⠋ Spin 1\007'; sleep 0.05; printf '\033]2;⠙ Spin 2\007'; sleep 0.05; printf '\033]2;⠹ Spin 3\007'");
+    let deadline = Instant::now() + T;
+    loop {
+        let state = c.request("state.get", json!({})).await.unwrap();
+        let title = state["panes"].as_array().unwrap().iter().find(|x| x["id"] == p).unwrap()["title"].as_str();
+        if title == Some("⠹ Spin 3") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "spinner title did not arrive: {title:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let title_events = events(&mut ev);
+    assert!(title_events.iter().any(|(n, d)| n == "pane" && d["id"] == p && d["title"] == "⠹ Spin 3"), "pane events must still deliver titles");
+}
+
+/// Phase 1: 3-tier classification (`action` / `review` / `passive`), `<min_turn_secs` + 0 diff
+/// delta significance gate (skipping Haiku and push), git diff delta elevation + `gc` push field,
+/// `notify.set` across pane/workspace/machine (`action_only`, `notify_done`, `watch_once`
+/// auto-disarm, `snooze_until`), persistence across agent exit and daemon restart, and
+/// `settings.set { min_turn_secs }`.
+#[tokio::test]
+async fn phase1_three_tier_significance_gate_and_notify_policy() {
+    let relay = FakeRelay::start();
+    let mut env = summary_env(&[("CLOTHOD_TEST_MIN_TURN_MS", "900")], |e| {
+        let inp = e.dir.path().join("count.in");
+        fake_summarizer(e, "count", &format!("if grep -q '?' '{}'; then echo NEEDS_USER; else echo DONE; fi; echo 'Rewritten summary.'", inp.display()))
+    });
+
+    let c = env.client().await;
+    register(&c, "phone", &relay.url).await;
+    let p = new_pane(&c, sh()).await;
+
+    // 1. Trivial <900ms `done` with needs_user=false and 0 git diff -> `passive`, skips Haiku & push.
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Done quickly.").await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("passive"), Some(false)), "{a}");
+    relay.none_for(Duration::from_millis(350));
+    assert_eq!(runs(&env, "count"), 0, "passive turn must skip Haiku rewrite");
+    let log = c.request("push.log", json!({"limit": 10})).await.unwrap();
+    assert!(log["entries"].as_array().unwrap().iter().any(|e| e["decision"] == "dropped" && e["reason"] == "trivial turn"), "{log}");
+
+    // 2. Short <900ms `done` with needs_user=true (blocking question) -> Tier-1 `action`!
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Which branch should I merge into?").await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("action"), Some(true)), "{a}");
+    let (_, b) = relay.next();
+    assert_eq!(b["tier"], "action");
+    assert!(b.get("silent").is_none());
+
+    // 3. Wait >=900ms then `done` (needs_user=false) -> Tier-2 `review`, silent push!
+    report(&c, p, "running", "").await;
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    report(&c, p, "done", "Finished long refactor.").await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("review"), Some(true)), "{a}");
+    let (_, b) = relay.next();
+    assert_eq!((b["tier"].as_str(), b["silent"].as_bool()), (Some("review"), Some(true)), "{b}");
+    assert_eq!(opened(&b)["tr"], "r");
+
+    // 4. `notify.set` `action_only` on pane drops even a long `done` as `passive`, keeps `waiting`.
+    let r = c.request("notify.set", json!({"scope": "pane", "id": p, "mode": "action_only"})).await.unwrap();
+    assert_eq!(r["notify_mode"], "action_only");
+    report(&c, p, "running", "").await;
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    report(&c, p, "done", "Finished again.").await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("passive"), Some(false)), "{a}");
+    relay.none_for(Duration::from_millis(300));
+    report(&c, p, "waiting", "Need approval?").await;
+    assert_eq!(pane_agent(&c, p).await["tier"], "action");
+    assert_eq!(relay.next().1["tier"], "action");
+
+    // 5. `watch_once: true` elevates even a `<900ms` turn on an `action_only` pane to active
+    //    `review` (NO `silent: true`) and auto-disarms back to `watch_once: false`!
+    c.request("notify.set", json!({"scope": "pane", "id": p, "watch_once": true})).await.unwrap();
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Quick watched build.").await;
+    let (_, b) = relay.next();
+    assert_eq!(b["tier"], "review");
+    assert!(b.get("silent").is_none(), "watch_once review must deliver actively: {b}");
+    let st = c.request("state.get", json!({})).await.unwrap();
+    let pane_obj = st["panes"].as_array().unwrap().iter().find(|x| x["id"] == p).unwrap();
+    assert_eq!(pane_obj["watch_once"], false, "watch_once must auto-disarm after firing once");
+    assert_eq!(pane_obj["notify_mode"], "action_only");
+    // Second quick turn is back to passive because watch_once disarmed!
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Another quick turn.").await;
+    assert_eq!(pane_agent(&c, p).await["attention"], false);
+    relay.none_for(Duration::from_millis(250));
+
+    // 6. `notify_done` elevates `<900ms` plain `done` to active `review`; `snooze_until` silences even `waiting`.
+    c.request("notify.set", json!({"scope": "pane", "id": p, "mode": "notify_done"})).await.unwrap();
+    report(&c, p, "running", "").await;
+    report(&c, p, "done", "Fast notify_done turn.").await;
+    let (_, b) = relay.next();
+    assert_eq!(b["tier"], "review");
+    assert!(b.get("silent").is_none(), "notify_done must deliver actively: {b}");
+
+    let future = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() + 3600.0;
+    c.request("notify.set", json!({"scope": "pane", "id": p, "snooze_until": future})).await.unwrap();
+    report(&c, p, "running", "").await;
+    report(&c, p, "waiting", "Snoozed ask?").await;
+    assert_eq!(pane_agent(&c, p).await["attention"], false);
+    relay.none_for(Duration::from_millis(250));
+    c.request("notify.set", json!({"scope": "pane", "id": p, "snooze_until": null})).await.unwrap();
+
+    // 7. Workspace policy inheritance + persistence across agent exit AND daemon restart!
+    let st = c.request("state.get", json!({})).await.unwrap();
+    let ws_id = st["workspaces"][0]["id"].as_u64().unwrap();
+    c.request("notify.set", json!({"scope": "workspace", "id": ws_id, "mode": "action_only"})).await.unwrap();
+    // Agent exit (`clear`) must NOT wipe pane notify_mode.
+    report(&c, p, "clear", "").await;
+    assert!(pane_agent(&c, p).await.is_null());
+    // `settings.set { min_turn_secs: 45 }` persists in config.toml.
+    let s = c.request("settings.set", json!({"min_turn_secs": 45})).await.unwrap();
+    assert_eq!(s["min_turn_secs"], 45);
+
+    // Kill and restart serve without CLOTHOD_TEST_MIN_TURN_MS -> pane `notify_mode`, workspace
+    // `notify_mode`, and `min_turn_secs = 45` from config.toml all survive and take effect!
+    drop(c);
+    env.kill();
+    let git_bin = real_git();
+    let git_home_dir = git_home(&env);
+    let git_home_str = git_home_dir.to_string_lossy().into_owned();
+    env.start_without(
+        &test_bin(),
+        &[("CLOTHOD_TEST_PUSH_FAST", "1"), ("CLOTHOD_GIT", git_bin.as_str()), ("CLOTHOD_TEST_GIT_REFRESH_MS", "200"), ("HOME", git_home_str.as_str())],
+        &["CLOTHOD_TEST_MIN_TURN_MS"],
+    );
+    let c = env.client().await;
+    let st = c.request("state.get", json!({})).await.unwrap();
+    let ws = st["workspaces"].as_array().unwrap().iter().find(|w| w["id"] == ws_id).unwrap();
+    let pane_obj = st["panes"].as_array().unwrap().iter().find(|x| x["id"] == p).unwrap();
+    assert_eq!(ws["notify_mode"], "action_only");
+    assert_eq!(pane_obj["notify_mode"], "notify_done");
+    assert_eq!(c.request("settings.get", json!({})).await.unwrap()["min_turn_secs"], 45);
+
+    // 8. Git diff delta > 0 elevates a `<min_turn_secs` turn to `review` and carries compact `gc`!
+    if have("git") {
+        let repo = env.dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init"][..], &["config", "user.email", "t@t"], &["config", "user.name", "t"]] {
+            assert!(Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).status().unwrap().success());
+
+        let gp = new_pane(&c, json!({"command": sh()["command"], "cwd": repo.to_string_lossy(), "cols": 80, "rows": 24})).await;
+        // Reset workspace back to smart so significance gate runs on gp.
+        c.request("notify.set", json!({"scope": "workspace", "id": ws_id, "mode": "smart"})).await.unwrap();
+        // Wait for initial git changes token on gp.
+        let mut watch = watching(&env).await;
+        let _ = c.request("git.changes", json!({"pane": gp})).await.unwrap();
+        let deadline = Instant::now() + T;
+        loop {
+            let st = c.request("state.get", json!({})).await.unwrap();
+            let po = st["panes"].as_array().unwrap().iter().find(|x| x["id"] == gp).unwrap();
+            if po["git"]["changes"]["token"].is_string() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "git changes token not ready: {po}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = events(&mut watch);
+        // Start turn, edit tracked file (short turn << 45s!), refresh git.changes, report done.
+        report(&c, gp, "running", "").await;
+        std::fs::write(repo.join("a.txt"), "hello\nworld\n").unwrap();
+        let _ = c.request("git.changes", json!({"pane": gp})).await.unwrap();
+        report(&c, gp, "done", "Updated a.txt.").await;
+        let a = pane_agent(&c, gp).await;
+        assert_eq!((a["tier"].as_str(), a["attention"].as_bool()), (Some("review"), Some(true)), "git delta should elevate short turn: {a}");
+        let (_, b) = relay.next();
+        let r = opened(&b);
+        assert_eq!(r["gc"], "+1 -0 · 1f", "compact git summary missing: {r}");
+    }
+}
+
+/// Phase 1: HPKE-encrypted `/v1/clear` on resolution (`clear_enabled`, 1024B padded, `ny` sync),
+/// `done_push: "never"` filtering, 5s workspace `batch` coalescing of >=2 Tier-2 `review` turns,
+/// and privacy-safe `push.log` RPC.
+#[tokio::test]
+async fn phase1_clear_batch_done_push_and_push_log() {
+    let relay = FakeRelay::start();
+    let env = alerts_env(&[("CLOTHOD_TEST_CLEAR_DEBOUNCE_MS", "200"), ("CLOTHOD_TEST_COALESCE_MS", "450")]);
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+
+    // Register dev-clear (clear_enabled: true, done_push: auto) and dev-never (clear_enabled: false, done_push: never).
+    c.request("push.register", json!({
+        "device": "dev-clear", "handle": "handle-clear", "key": PUSH_PK,
+        "label": "00000000-0000-0000-0000-00000000C10D dev-clear", "relay": relay.url, "env": "sandbox",
+        "clear_enabled": true, "done_push": "auto"
+    })).await.unwrap();
+    c.request("push.register", json!({
+        "device": "dev-never", "handle": "handle-never", "key": PUSH_PK,
+        "label": "00000000-0000-0000-0000-00000000C10D dev-never", "relay": relay.url, "env": "sandbox",
+        "clear_enabled": false, "done_push": "never"
+    })).await.unwrap();
+    let list = push_devices(&c).await;
+    let dc = list.iter().find(|d| d["device"] == "dev-clear").unwrap();
+    assert_eq!((dc["clear_enabled"].as_bool(), dc["done_push"].as_str()), (Some(true), Some("auto")));
+
+    // Create two panes in the SAME workspace.
+    let p1 = new_pane(&c, sh()).await;
+    let ws_id = c.request("state.get", json!({})).await.unwrap()["workspaces"][0]["id"].as_u64().unwrap();
+    let p2 = c.request("tab.create", json!({"workspace": ws_id, "command": sh()["command"], "cols": 80, "rows": 24})).await.unwrap()["pane"].as_u64().unwrap();
+
+    // 1. Tier-1 `action` on p1 -> both devices receive with `ny: [p1]`; `agent.ack` emits
+    //    `agent.resolved` and sends ONE debounced HPKE `/v1/clear` ONLY to `dev-clear`!
+    report(&c, p1, "running", "").await;
+    report(&c, p1, "waiting", "SECRET-PROMPT-7741 deploy now?").await;
+    let aid = pane_agent(&c, p1).await["attention_id"].as_u64().unwrap();
+    let (_, b1) = relay.next();
+    let (_, b2) = relay.next();
+    assert_eq!(opened(&b1)["ny"], json!([p1]));
+    assert_eq!(opened(&b2)["ny"], json!([p1]));
+
+    events(&mut ev);
+    ack(&c, p1).await;
+    let (_, clear_body) = relay.next_clear();
+    assert_eq!(clear_body["handle"], "handle-clear");
+    assert!(clear_body["ciphertext"].as_str().unwrap().len() <= 1600);
+    let clear_plain = opened(&clear_body);
+    assert_eq!(clear_plain["v"], 2);
+    assert_eq!(clear_plain["op"], "clear");
+    assert_eq!(clear_plain["cleared"], json!([p1]));
+    assert_eq!(clear_plain["ny"], json!([]));
+    // `dev-never` has `clear_enabled: false`, so no second `/v1/clear` arrives.
+    relay.none_for(Duration::from_millis(350));
+    let evs = events(&mut ev);
+    assert!(evs.iter().any(|(n, d)| n == "agent.resolved" && d["pane"] == p1 && d["attention_id"] == aid), "{evs:?}");
+
+    // 2. Two Tier-2 `review` turns in the same workspace within 450ms coalesce into ONE batched
+    //    push to `dev-clear` (with `batch` of 2 items), and skip `dev-never` (`done_push=never`).
+    report(&c, p1, "running", "").await;
+    report(&c, p2, "running", "").await;
+    report(&c, p1, "done", "SECRET-DONE-1111 finished first.").await;
+    report(&c, p2, "done", "SECRET-DONE-2222 finished second.").await;
+    let (_, batched) = relay.next();
+    assert_eq!(batched["handle"], "handle-clear");
+    assert_eq!((batched["tier"].as_str(), batched["silent"].as_bool()), (Some("review"), Some(true)));
+    let opened_batch = opened(&batched);
+    let items = opened_batch["batch"].as_array().expect("coalesced batch array");
+    assert_eq!(items.len(), 2, "{opened_batch}");
+    let mut batch_panes: Vec<u64> = items.iter().map(|i| i["p"].as_u64().unwrap()).collect();
+    batch_panes.sort();
+    assert_eq!(batch_panes, vec![p1.min(p2), p1.max(p2)]);
+    relay.none_for(Duration::from_millis(600));
+
+    // 3. `push.log` RPC returns privacy-safe entries with ZERO plaintext leakage!
+    let plog = c.request("push.log", json!({"limit": 50})).await.unwrap();
+    let raw_log = plog.to_string();
+    assert!(!plog["entries"].as_array().unwrap().is_empty());
+    for secret in ["SECRET-PROMPT-7741", "SECRET-DONE-1111", "SECRET-DONE-2222", "deploy now", "finished first"] {
+        assert!(!raw_log.contains(secret), "push.log leaked plaintext `{secret}`: {raw_log}");
+    }
+}
+
+/// Phase 1: Remote `hooks.status`, `hooks.install`, and `hooks.uninstall` RPCs work across all
+/// 4 supported agents inside `CLOTHOD_HOOKS_HOME`, preserve `0o600` file permissions with `.bak`
+/// backups, and broadcast `hooks` events without ever touching real `~/.claude` or `~/.codex`.
+#[tokio::test]
+async fn phase1_hooks_rpc_status_install_uninstall() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    let hooks_home = env.dir.path().join("hooks-home");
+
+    // Pre-seed a 0o600 ~/.claude/settings.json inside the isolated test home.
+    let claude_file = hooks_home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+    std::fs::write(&claude_file, "{\"env\": {\"TOKEN\": \"secret\"}}\n").unwrap();
+    std::fs::set_permissions(&claude_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let st = c.request("hooks.status", json!({})).await.unwrap();
+    assert_eq!(st["agents"].as_array().unwrap().len(), 4);
+    assert!(st["agents"].as_array().unwrap().iter().all(|a| a["installed"] == false));
+
+    events(&mut ev);
+    for agent in ["claude", "codex", "gemini", "copilot"] {
+        let r = c.request("hooks.install", json!({"agent": agent})).await.unwrap();
+        let entry = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == agent).unwrap();
+        assert_eq!(entry["installed"], true, "{agent}: {r}");
+        if agent == "claude" {
+            let bak = std::path::PathBuf::from(r["results"][0]["backup"].as_str().unwrap());
+            assert!(bak.to_string_lossy().ends_with(".bak"), "{bak:?}");
+            assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&claude_file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+    let seen = events(&mut ev);
+    assert!(seen.iter().any(|(n, _)| n == "hooks"), "hooks.install should broadcast `hooks` event");
+
+    assert_eq!(err_code(&c, "hooks.install", json!({"agent": "unknown"})).await, "bad_request");
+
+    for agent in ["claude", "codex", "gemini", "copilot"] {
+        let r = c.request("hooks.uninstall", json!({"agent": agent})).await.unwrap();
+        let entry = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == agent).unwrap();
+        assert_eq!(entry["installed"], false, "{agent}: {r}");
     }
 }

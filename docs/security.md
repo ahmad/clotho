@@ -144,7 +144,11 @@ confirmation. Each wrote a temp file with the umask's mode and renamed it over t
 A 0600 file came back 0644. `~/.claude/settings.json` can hold API keys in its `env` block.
 
 Fix: one `write_atomic` for all of them. The temp file is created exclusively, 0600, and gets the
-original's mode before the rename. Test: `write_atomic_keeps_the_files_mode`.
+original's mode before the rename. Backup copies (`<file>.clotho-backup-<unix>.bak`) are also
+created exclusively at 0600 and given the original's mode before replacing anything. The remote
+`hooks.install` and `hooks.uninstall` RPCs use the same code path and trust model as `service.*`,
+are only invoked on explicit user confirmation, and refuse to write outside `CLOTHOD_HOOKS_HOME`
+when running under `--ephemeral`. Test: `write_atomic_keeps_the_files_mode`.
 
 ### 6. Hook command quoting (Low, fixed)
 
@@ -243,9 +247,9 @@ agent just built. What that text can and can't do:
   are decoded first and cleaned after; an OSC 7501 report whose decoded text holds a control
   character, or isn't UTF-8, is discarded whole.
 - **It is never markup.** The daemon doesn't read Markdown, links or HTML in it, and
-  `summary` is the text itself. Clients draw it as plain text (see For client authors): no
-  link is made from it, and nothing in it is a button or an action. OSC 99's action, button
-  and icon keys are ignored.
+  `summary` is the trimmed text itself (skipping `summary::plain()`). Clients draw it as plain
+  text (see For client authors): no link is made from it, and nothing in it is a button or an
+  action. OSC 99's action, button and icon keys are ignored.
 - **It is never sent to the model.** The rewrite that turns an agent's reply into a
   notification (docs/protocol.md, "Notification text") is skipped wherever the text came from
   the pane's output: for source `osc`, and for a detected agent (an unhooked `claude`,

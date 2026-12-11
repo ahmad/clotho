@@ -18,6 +18,10 @@ pub const DEFAULT_SCROLLBACK: usize = clotho_vt::DEFAULT_SCROLLBACK;
 /// Per pane. 50000 full lines at 120 columns are 142 MB of serve heap (measured), already a
 /// third of the 400 MB the soak allows serve; 100000 were 282 MB.
 pub const MAX_SCROLLBACK: usize = 50_000;
+/// Minimum turn duration (seconds) for a plain `done` with 0 diff delta to classify as `review`
+/// rather than `passive` (feature `alerts.v2`).
+pub const DEFAULT_MIN_TURN_SECS: u64 = 30;
+pub const MAX_MIN_TURN_SECS: u64 = 3600;
 
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CLOTHOD_CONFIG").filter(|p| !p.is_empty()) {
@@ -80,6 +84,85 @@ pub fn set_scrollback_lines(n: usize) -> Result<PathBuf, String> {
         return Err(format!("scrollback_lines must be 0..={MAX_SCROLLBACK}"));
     }
     set_value("scrollback_lines", toml_edit::value(n as i64))
+}
+
+/// `min_turn_secs` (default 30): turns shorter than this with 0 git diff delta and
+/// `needs_user == false` classify as `passive`.
+pub fn min_turn_secs() -> u64 {
+    let Some(path) = path() else { return DEFAULT_MIN_TURN_SECS };
+    let Ok(text) = std::fs::read_to_string(&path) else { return DEFAULT_MIN_TURN_SECS };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return DEFAULT_MIN_TURN_SECS };
+    match doc.get("min_turn_secs").map(|v| v.as_integer()) {
+        None => DEFAULT_MIN_TURN_SECS,
+        Some(Some(n)) if (0..=MAX_MIN_TURN_SECS as i64).contains(&n) => n as u64,
+        Some(Some(n)) if n > MAX_MIN_TURN_SECS as i64 => {
+            eprintln!("clothod: {}: min_turn_secs {n} is over the limit; using {MAX_MIN_TURN_SECS}", path.display());
+            MAX_MIN_TURN_SECS
+        }
+        Some(_) => {
+            eprintln!("clothod: {}: min_turn_secs must be an integer 0..={MAX_MIN_TURN_SECS}; using {DEFAULT_MIN_TURN_SECS}", path.display());
+            DEFAULT_MIN_TURN_SECS
+        }
+    }
+}
+
+pub fn set_min_turn_secs(n: u64) -> Result<PathBuf, String> {
+    if n > MAX_MIN_TURN_SECS {
+        return Err(format!("min_turn_secs must be 0..={MAX_MIN_TURN_SECS}"));
+    }
+    set_value("min_turn_secs", toml_edit::value(n as i64))
+}
+
+/// Machine-level `notify_mode` (default `Smart`).
+pub fn notify_mode() -> crate::model::NotifyMode {
+    let Some(path) = path() else { return crate::model::NotifyMode::Smart };
+    let Ok(text) = std::fs::read_to_string(&path) else { return crate::model::NotifyMode::Smart };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return crate::model::NotifyMode::Smart };
+    match doc.get("notify_mode").and_then(|v| v.as_str()) {
+        None => crate::model::NotifyMode::Smart,
+        Some(s) => match crate::model::NotifyMode::parse(s) {
+            Some(m) => m,
+            None => {
+                eprintln!("clothod: {}: unknown notify_mode `{s}`; using smart", path.display());
+                crate::model::NotifyMode::Smart
+            }
+        },
+    }
+}
+
+pub fn set_notify_mode(mode: crate::model::NotifyMode) -> Result<PathBuf, String> {
+    set_value("notify_mode", toml_edit::value(mode.as_str()))
+}
+
+/// Machine-level `snooze_until` (unix seconds).
+pub fn snooze_until() -> Option<f64> {
+    let path = path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let v = doc.get("snooze_until")?;
+    v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|t| t.is_finite() && *t >= 0.0)
+}
+
+pub fn set_snooze_until(until: Option<f64>) -> Result<PathBuf, String> {
+    match until {
+        Some(t) => set_value("snooze_until", toml_edit::value(t)),
+        None => remove_value("snooze_until"),
+    }
+}
+
+fn remove_value(key: &str) -> Result<PathBuf, String> {
+    let path = path().ok_or("no config path (HOME is not set)")?;
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} is not valid TOML, not changing it: {e}", path.display()))?;
+    if doc.remove(key).is_some() {
+        crate::write_atomic(&path, doc.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(path)
 }
 
 /// Store one key in the config file (created if missing), keeping everything else in it.

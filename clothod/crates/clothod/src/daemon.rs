@@ -23,7 +23,8 @@ use clotho_proto::listen::HealingListener;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use crate::model::{Direction, Model};
+use crate::model::{Direction, Model, NotifyMode, NotifyPolicy};
+use crate::push::AlertTier;
 
 pub const SOCKET_NAME: &str = "clothod.sock";
 
@@ -99,6 +100,51 @@ pub(crate) struct Client {
     colors: Mutex<Option<(Arc<clotho_vt::Palette>, u64)>>,
     /// Its peek subscription (`peek.subscribe`), if it has one.
     peek: Mutex<Option<PeekSub>>,
+    /// Explicit client presence (`client.presence`), if reported.
+    presence: Mutex<Option<ClientPresence>>,
+}
+
+/// Client foreground/idle presence state (`client.presence`, feature `presence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresenceState {
+    Focused,
+    Present,
+    Away,
+}
+
+impl PresenceState {
+    fn parse(s: &str) -> Option<PresenceState> {
+        match s {
+            "focused" => Some(PresenceState::Focused),
+            "present" => Some(PresenceState::Present),
+            "away" => Some(PresenceState::Away),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClientPresence {
+    state: PresenceState,
+    focused_panes: Vec<u64>,
+    updated_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacPresence {
+    /// A focused Mac client is directly looking at this pane.
+    FocusedPane,
+    /// A Mac client is focused (on another pane) or present (another app frontmost, screen unlocked).
+    AtMac,
+    /// Mac is away or absent.
+    Away,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchScope {
+    Pane,
+    Workspace,
+    Machine,
 }
 
 /// One client's peek subscription: the last lines of the panes it names, sent as `peek` events
@@ -275,6 +321,16 @@ struct Agent {
     /// `message` is text the pane's output gave (a notification taken by a detected agent, or
     /// carried over from an `osc` one): like an `osc` agent's, it is never sent to the model.
     message_from_output: bool,
+    /// Canonical 3-tier classification ("action" | "review" | "passive", feature `alerts.v2`).
+    tier: AlertTier,
+    /// Monotonic id stamped on each attention rise (`agent.resolved` references it).
+    attention_id: Option<u64>,
+    /// Structured options from `AskUserQuestion` (feature `agent.rich`).
+    choices: Vec<String>,
+    /// Snapshot of `git.changes.token` taken when the current turn started, for diff-delta gating.
+    turn_git_token: Option<String>,
+    /// True when `watch_once` or `notify_done` elevated a `review` turn to active delivery.
+    active_review: bool,
 }
 
 /// A tool call the agent asks permission for, answerable from a client (`agent.decide`) while
@@ -286,6 +342,8 @@ struct Request {
     summary: Option<String>,
     /// Hash of the tool call (name and input): a PostToolUse for the same call retires it.
     key: String,
+    /// Structured choices (e.g. `AskUserQuestion` option labels).
+    choices: Vec<String>,
 }
 
 /// The waiting hook's side of a request: where its answer goes.
@@ -424,7 +482,18 @@ impl Agent {
             silent: false,
             needs_user_fixed: None,
             message_from_output: false,
+            tier: AlertTier::Passive,
+            attention_id: None,
+            choices: Vec::new(),
+            turn_git_token: None,
+            active_review: false,
         }
+    }
+
+    /// Whether clients and notifications can reply directly to this agent (matches ClothoKit
+    /// `AgentNotice.swift`: only hook-reported known coding agents).
+    fn replyable(&self) -> bool {
+        self.source == "hook" && crate::kinds::known(&self.kind)
     }
 
     /// Who a pane-bound agent ends with.
@@ -475,6 +544,10 @@ impl Agent {
             seen: pane_bound && flag("seen"),
             silent: flag("silent"),
             needs_user_fixed: v.get("needs_user_fixed").and_then(Value::as_bool),
+            message_from_output: flag("message_from_output"),
+            attention_id: v.get("attention_id").and_then(Value::as_u64),
+            choices: parse_choices(v),
+            active_review: flag("active_review"),
             // The kind is printed in the decision log: held to a name here too.
             ..Agent::blank(&crate::kinds::normalise(&text("kind")?), &state, if pane_bound && v.get("source").and_then(Value::as_str) == Some("osc") { "osc" } else { "hook" })
         };
@@ -483,6 +556,22 @@ impl Agent {
         if a.attention && a.needs_user.is_none() {
             a.needs_user = Some(a.state != "done" || crate::summary::needs_user_guess(a.message.as_deref(), None));
         }
+        a.tier = match v.get("tier").and_then(Value::as_str) {
+            Some("action") => AlertTier::Action,
+            Some("review") => AlertTier::Review,
+            Some("passive") => AlertTier::Passive,
+            _ => {
+                if !a.attention || a.muted || a.settling || a.silent {
+                    AlertTier::Passive
+                } else if matches!(a.state.as_str(), "waiting" | "error") || a.needs_user == Some(true) {
+                    AlertTier::Action
+                } else if a.state == "done" {
+                    AlertTier::Review
+                } else {
+                    AlertTier::Passive
+                }
+            }
+        };
         Some(a)
     }
 
@@ -505,41 +594,69 @@ impl Agent {
         if let Some(n) = self.needs_user_fixed {
             v["needs_user_fixed"] = json!(n);
         }
+        if self.message_from_output {
+            v["message_from_output"] = json!(true);
+        }
+        if self.active_review {
+            v["active_review"] = json!(true);
+        }
         v
     }
 
     fn json_base(&self) -> Value {
-        json!({
+        let requests: Vec<Value> = self
+            .requests
+            .iter()
+            .map(|r| {
+                let mut o = json!({"id": r.id, "tool": r.tool, "summary": r.summary});
+                if !r.choices.is_empty() {
+                    o["choices"] = json!(r.choices);
+                }
+                o
+            })
+            .collect();
+        let mut v = json!({
             "kind": self.kind,
             "state": self.state,
             "source": self.source,
             "message": self.message,
             "since": self.since,
             "attention": self.attention,
+            "tier": self.tier.as_str(),
+            "attention_id": self.attention_id,
             "muted": self.muted,
             "quiet": self.quiet,
             "prompt": self.prompt,
             "tool": self.tool,
             "tool_input": self.tool_input,
             "turn_started": self.turn_started,
-            "requests": self.requests.iter().map(|r| json!({"id": r.id, "tool": r.tool, "summary": r.summary})).collect::<Vec<_>>(),
+            "requests": requests,
             "session": self.session,
             "summary": self.summary(),
             "summary_pending": self.rewrite_pending,
             "needs_user": self.needs_user,
             "settling": self.settling,
-        })
+        });
+        if !self.choices.is_empty() {
+            v["choices"] = json!(self.choices);
+        }
+        v
     }
 
     /// The notification text: the rewrite, else the message cleaned of Markdown.
+    /// Untrusted output (`osc` or `message_from_output`) is never parsed as markup
+    /// (docs/security.md): `summary` is the text itself (trimmed if non-empty).
     fn summary(&self) -> Option<String> {
+        if self.untrusted_text() {
+            return self.message.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+        }
         self.rewrite.clone().or_else(|| self.message.as_deref().map(crate::summary::plain).filter(|t| !t.is_empty()))
     }
 
     /// What the rewrite is made from.
     fn summary_input(&self) -> crate::summary::Input {
         let waiting = self.state == "waiting";
-        let req = self.requests.last().filter(|_| waiting);
+        let req = self.requests.first().filter(|_| waiting);
         crate::summary::Input {
             kind: self.kind.clone(),
             state: self.state.clone(),
@@ -560,15 +677,25 @@ impl Agent {
             _ => return None,
         };
         let since = self.since as u64;
-        // Waiting on a permission request: what it asks about, as the alert says it.
-        let req = self.requests.last().filter(|_| state == "waiting");
+        // Waiting on a permission request: oldest queued request (FIFO), as the alert says it.
+        let req = self.requests.first().filter(|_| state == "waiting");
         let (tool, detail) = match (state, req) {
             (_, Some(r)) => (Some(r.tool.clone()), r.summary.clone()),
             ("running" | "waiting", None) => (self.tool.clone(), self.tool_input.clone()),
             _ => (None, None),
         };
         let msg = self.summary().filter(|_| state != "running");
-        Some(crate::push::Live { kind: self.kind.clone(), state: state.into(), since, started: self.turn_started.map(|t| t as u64).unwrap_or(since), tool, detail, msg })
+        Some(crate::push::Live {
+            kind: self.kind.clone(),
+            state: state.into(),
+            since,
+            started: self.turn_started.map(|t| t as u64).unwrap_or(since),
+            tool,
+            detail,
+            msg,
+            src: Some(self.source.into()),
+            replyable: Some(self.replyable()),
+        })
     }
 }
 
@@ -640,6 +767,8 @@ struct Pane {
     progress: Option<clotho_vt::Progress>,
     /// Who `progress` ends with (`crate::owner`).
     progress_owner: Owner,
+    /// Per-pane notification policy (`notify.set`), persisted across agent exits and restarts.
+    notify: NotifyPolicy,
 }
 
 /// What a notification, progress or status sequence in a pane's output asks for (`osc_state`).
@@ -764,13 +893,49 @@ fn settle() -> Duration {
     std::env::var("CLOTHOD_TEST_SETTLE_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(SETTLE)
 }
 
-/// The user used a Mac app (typed in a pane, the app gained focus there, or it said
-/// `client.active`) within this long: they
-/// are at the Mac, and a push to the phone is held that long (`at_mac_hold`). 0: never.
-const AT_MAC: Duration = Duration::from_secs(120);
+/// Focused Mac on the same pane: Tier-1 `action` holds remote iOS push this long before escalating.
+const FOCUSED_HOLD: Duration = Duration::from_secs(20);
+/// Mac focused on another pane or `present` (screen unlocked): Tier-1 `action` hold.
+const ACTION_HOLD: Duration = Duration::from_secs(45);
+/// Mac focused on another pane or `present`: Tier-2 `review` hold.
+const REVIEW_HOLD: Duration = Duration::from_secs(120);
+/// How long a client's presence heartbeat or legacy `desktop_seen` remains fresh.
+const PRESENCE_TTL: Duration = Duration::from_secs(120);
 
-fn at_mac() -> Duration {
-    std::env::var("CLOTHOD_TEST_AT_MAC_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(AT_MAC)
+fn env_ms(k: &str) -> Option<Duration> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).map(Duration::from_millis)
+}
+
+fn focused_hold() -> Duration {
+    env_ms("CLOTHOD_TEST_FOCUSED_HOLD_MS").or_else(|| env_ms("CLOTHOD_TEST_AT_MAC_MS")).unwrap_or(FOCUSED_HOLD)
+}
+
+fn action_hold() -> Duration {
+    env_ms("CLOTHOD_TEST_ACTION_HOLD_MS").or_else(|| env_ms("CLOTHOD_TEST_AT_MAC_MS")).unwrap_or(ACTION_HOLD)
+}
+
+fn review_hold() -> Duration {
+    env_ms("CLOTHOD_TEST_REVIEW_HOLD_MS").or_else(|| env_ms("CLOTHOD_TEST_AT_MAC_MS")).unwrap_or(REVIEW_HOLD)
+}
+
+fn presence_ttl() -> Duration {
+    env_ms("CLOTHOD_TEST_PRESENCE_TTL_MS")
+        .or_else(|| env_ms("CLOTHOD_TEST_AT_MAC_MS").filter(|d| !d.is_zero()))
+        .unwrap_or(PRESENCE_TTL)
+}
+
+fn parse_choices(p: &Value) -> Vec<String> {
+    p.get("choices")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| clotho_vt::printable(s, 80))
+                .filter(|s| !s.is_empty())
+                .take(crate::agents::MAX_CHOICES)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Longest `tail` kept from an `agent.report` (chars, its end).
@@ -845,6 +1010,13 @@ impl Pane {
             }
             false
         });
+        if a.requests.len() != before && a.state == "waiting" {
+            if let Some(head) = a.requests.first() {
+                a.tool = Some(head.tool.clone());
+                a.tool_input = head.summary.clone();
+                a.choices = head.choices.clone();
+            }
+        }
         a.requests.len() != before
     }
 
@@ -898,6 +1070,7 @@ impl Pane {
             osc: OscLimit::new(),
             progress: None,
             progress_owner: Owner::Unknown,
+            notify: NotifyPolicy::default(),
         }
     }
 
@@ -929,17 +1102,22 @@ impl Pane {
             }),
             "restored": self.restored,
             "git": self.git,
+            "notify_mode": self.notify.mode,
+            "watch_once": self.notify.watch_once,
+            "snooze_until": self.notify.snooze_until,
         })
     }
 }
 
-/// Where a pane is, for alerts: its Workspace, its Tab's own title and the Tab's active pane.
+/// Where a pane is, for alerts: its Workspace, its Tab's own title, the Tab's active pane,
+/// and its Workspace's notification policy (cached here so `set_agent` never takes the model lock).
 #[derive(Clone, Default)]
 struct Place {
     workspace_id: Option<u64>,
     workspace: Option<String>,
     tab: Option<String>,
     active_pane: Option<u64>,
+    workspace_notify: NotifyPolicy,
 }
 
 pub struct Daemon {
@@ -991,6 +1169,15 @@ pub struct Daemon {
     /// When a Mac app's user was last seen at it (and which client): typing in a pane, or the app
     /// saying so (`client.active`, no pane), and which client.
     desktop_seen: Mutex<Option<(Instant, u64)>>,
+    /// Minimum turn duration (seconds) for plain `done` significance gate (`settings.get`/`set`).
+    min_turn_secs: AtomicU64,
+    /// Effective minimum turn duration in ms (may be overridden by `CLOTHOD_TEST_MIN_TURN_MS` until
+    /// updated by `settings.set`).
+    min_turn_ms: AtomicU64,
+    /// Machine-level notification policy (`notify.set { scope: "machine" }`).
+    machine_notify: Mutex<NotifyPolicy>,
+    /// Monotonic id stamped on each attention rise (`agent.resolved`).
+    next_attention_id: AtomicU64,
 }
 
 /// Work trees panes are in, and pull request lookups, shared by every pane on them.
@@ -1412,6 +1599,13 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
     };
 
     let scrollback = crate::config::scrollback_lines();
+    let min_turn_secs = crate::config::min_turn_secs();
+    let min_turn_ms = env_ms("CLOTHOD_TEST_MIN_TURN_MS").map(|d| d.as_millis() as u64).unwrap_or(min_turn_secs * 1000);
+    let machine_notify = NotifyPolicy {
+        mode: Some(crate::config::notify_mode()),
+        watch_once: false,
+        snooze_until: crate::config::snooze_until(),
+    };
     let d = Arc::new(Daemon {
         dir: dir.clone(),
         instance,
@@ -1457,6 +1651,10 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         summary: crate::summary::Summarizer::new(&dir, crate::config::notification_rewrite()),
         me: std::sync::OnceLock::new(),
         desktop_seen: Mutex::new(None),
+        min_turn_secs: AtomicU64::new(min_turn_secs),
+        min_turn_ms: AtomicU64::new(min_turn_ms),
+        machine_notify: Mutex::new(machine_notify),
+        next_attention_id: AtomicU64::new(1),
         layout: crate::layout::path().map(|path| LayoutWriter {
             path,
             host: platform::hostname(),
@@ -1712,6 +1910,16 @@ impl Daemon {
 
     /// `pane` event for event subscribers, plus the pane's own subscribers (they need `exited`).
     fn pane_event(&self, p: &Pane) {
+        self.pane_event_inner(p, true);
+    }
+
+    /// Transient `pane` event (title spinner churn, progress bar): notifies clients without
+    /// marking `Daemon.dirty` so the holder state and layout file aren't rewritten every second.
+    fn pane_event_transient(&self, p: &Pane) {
+        self.pane_event_inner(p, false);
+    }
+
+    fn pane_event_inner(&self, p: &Pane, mark_dirty: bool) {
         let mut data = p.json();
         data["rev"] = json!(self.next_rev());
         let frame = Frame::Json(json!({"event": "pane", "data": data})).encode();
@@ -1725,7 +1933,9 @@ impl Daemon {
                 s.client.control(frame.clone());
             }
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        if mark_dirty {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     fn state_json(&self) -> Value {
@@ -1758,7 +1968,23 @@ impl Daemon {
         *self.places.lock().unwrap() = model
             .workspaces
             .iter()
-            .flat_map(|w| w.tabs.iter().flat_map(move |t| t.panes().into_iter().map(move |p| (p, Place { workspace_id: Some(w.id), workspace: Some(w.name.clone()), tab: t.title.clone(), active_pane: Some(t.active_pane) }))))
+            .flat_map(|w| {
+                let ws_notify = NotifyPolicy { mode: w.notify_mode, watch_once: w.watch_once, snooze_until: w.snooze_until };
+                w.tabs.iter().flat_map(move |t| {
+                    t.panes().into_iter().map(move |p| {
+                        (
+                            p,
+                            Place {
+                                workspace_id: Some(w.id),
+                                workspace: Some(w.name.clone()),
+                                tab: t.title.clone(),
+                                active_pane: Some(t.active_pane),
+                                workspace_notify: ws_notify,
+                            },
+                        )
+                    })
+                })
+            })
             .collect();
         let meta: HashMap<String, Value> = self
             .panes
@@ -1771,6 +1997,7 @@ impl Daemon {
                     .or_else(|| p.muted_agent.as_ref().map(|(k, pid, s)| json!({"kind": k, "pid": pid, "session": s})));
                 (id.to_string(), json!({"title": p.title, "cwd": p.cwd, "scrollback_lines": p.vt.scrollback(), "scrollback_own": p.own_scrollback,
                     "agent_muted": muted, "agent_history": p.history, "restored": p.restored,
+                    "notify_mode": p.notify.mode, "watch_once": p.notify.watch_once, "snooze_until": p.notify.snooze_until,
                     // Its push is held at the Mac until then (unix seconds); see `restore_model`.
                     "push_held_until": self.push.held_until(*id),
                     "agent": p.agent.as_ref().filter(|a| (a.source == "hook" && a.pid.is_some()) || a.pane_bound).map(Agent::saved)}))
@@ -1779,7 +2006,13 @@ impl Daemon {
         if let Some(w) = &self.layout {
             w.offer(self.saved_layout(&model, w));
         }
-        let state = json!({"model": model, "meta": meta});
+        let mn = *self.machine_notify.lock().unwrap();
+        let state = json!({
+            "model": model,
+            "meta": meta,
+            "next_attention_id": self.next_attention_id.load(Ordering::SeqCst),
+            "machine_notify": {"notify_mode": mn.mode, "watch_once": mn.watch_once, "snooze_until": mn.snooze_until},
+        });
         self.to_holder(&ToHolder::SetState { state });
     }
 
@@ -1840,7 +2073,19 @@ impl Daemon {
                     }
                 }
             }
-            panes.insert(id.to_string(), crate::layout::SavedPane { cwd, command: p.command.clone(), cols: p.cols, rows: p.rows, agent });
+            panes.insert(
+                id.to_string(),
+                crate::layout::SavedPane {
+                    cwd,
+                    command: p.command.clone(),
+                    cols: p.cols,
+                    rows: p.rows,
+                    agent,
+                    notify_mode: p.notify.mode,
+                    watch_once: p.notify.watch_once,
+                    snooze_until: p.notify.snooze_until,
+                },
+            );
         }
         w.st.lock().unwrap().agents.retain(|id, _| panes.contains_key(&id.to_string()));
         crate::layout::Saved {
@@ -1900,7 +2145,9 @@ impl Daemon {
                 w.st.lock().unwrap().agents.insert(new, (a.clone(), None));
             }
             if let Some(p) = self.pane(new) {
-                p.lock().unwrap().restored = Some(json!({"at": at, "agent": agent.as_ref().map(|a| &a.kind), "session": agent.as_ref().and_then(|a| a.session.as_ref()), "continued": continued}));
+                let mut p = p.lock().unwrap();
+                p.restored = Some(json!({"at": at, "agent": agent.as_ref().map(|a| &a.kind), "session": agent.as_ref().and_then(|a| a.session.as_ref()), "continued": continued}));
+                p.notify = NotifyPolicy { mode: sp.notify_mode, watch_once: sp.watch_once, snooze_until: sp.snooze_until };
             }
             if let Some(line) = line {
                 resumed += 1;
@@ -1935,6 +2182,21 @@ impl Daemon {
 
     fn restore_model(&self, state: Option<Value>) {
         let state = state.unwrap_or(Value::Null);
+        if let Some(next_id) = state.get("next_attention_id").and_then(Value::as_u64) {
+            self.next_attention_id.fetch_max(next_id, Ordering::SeqCst);
+        }
+        if let Some(mn) = state.get("machine_notify").and_then(Value::as_object) {
+            let mut cur = self.machine_notify.lock().unwrap();
+            if let Some(m) = mn.get("notify_mode").and_then(Value::as_str).and_then(NotifyMode::parse) {
+                cur.mode = Some(m);
+            }
+            if let Some(w) = mn.get("watch_once").and_then(Value::as_bool) {
+                cur.watch_once = w;
+            }
+            if let Some(s) = mn.get("snooze_until").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0) {
+                cur.snooze_until = Some(s);
+            }
+        }
         // Panes whose push was held at the Mac when the previous process stopped, and when
         // each hold ends (unix seconds).
         let mut held_pushes: Vec<(u64, f64)> = Vec::new();
@@ -1950,11 +2212,19 @@ impl Daemon {
                     p.cwd = m.get("cwd").and_then(Value::as_str).map(String::from);
                 }
                 p.restored = m.get("restored").filter(|r| r.is_object()).cloned();
+                p.notify = NotifyPolicy {
+                    mode: m.get("notify_mode").and_then(Value::as_str).and_then(NotifyMode::parse),
+                    watch_once: m.get("watch_once").and_then(Value::as_bool).unwrap_or(false),
+                    snooze_until: m.get("snooze_until").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0),
+                };
                 // The hook-reported agent, while its process lives: a restart (an upgrade) keeps
                 // what it reported, its session above all, instead of waiting for its next hook.
                 // Taken back as it was, without events or pushes: nothing changed.
                 if p.agent.is_none() {
                     if let Some(a) = m.get("agent").and_then(Agent::from_saved).filter(|a| a.pane_bound || a.pid.is_some_and(platform::process_alive)) {
+                        if let Some(aid) = a.attention_id {
+                            self.next_attention_id.fetch_max(aid.saturating_add(1), Ordering::SeqCst);
+                        }
                         if a.muted {
                             p.muted_agent = None;
                         }
@@ -1967,6 +2237,9 @@ impl Daemon {
                         // Its push was held at the Mac: held again below, for the time left.
                         if let Some(until) = m.get("push_held_until").and_then(Value::as_f64).filter(|_| a.attention && !a.quiet && !a.muted) {
                             held_pushes.push((p.id, until));
+                        }
+                        if a.attention && a.tier == AlertTier::Action {
+                            self.push.set_action_pane(p.id, true);
                         }
                         p.agent = Some(a);
                     }
@@ -2029,18 +2302,49 @@ impl Daemon {
         // Tab). A restart never loses a held push: the phone hears when the hold ends unless
         // the pane is seen or stops asking first, and at once if it ended meanwhile. The hold
         // never grows: at most `at_mac()` from now, whatever the clock did.
+        let max_hold = focused_hold().max(action_hold()).max(review_hold());
         for (id, until) in held_pushes {
             let Some(pp) = self.pane(id) else { continue };
             let p = pp.lock().unwrap();
             let Some(a) = p.agent.as_ref().filter(|a| a.attention) else { continue };
-            let left = Duration::try_from_secs_f64(until - unix_now()).unwrap_or_default().min(at_mac());
+            let left = Duration::try_from_secs_f64(until - unix_now()).unwrap_or_default().min(max_hold);
             self.push.restore_held(id, self.alert_of(&p, a), left);
         }
     }
 
+    /// Latest cached git `changes` summary for pane `p`.
+    fn pane_git_changes(&self, p: &Pane) -> Option<Value> {
+        if let Some(loc) = &p.git_loc {
+            if let Some(c) = self.git.lock().unwrap().changes.get(&loc.gitdir).and_then(|e| e.value.as_ref()).and_then(|s| s.changes.clone()) {
+                return Some(c);
+            }
+        }
+        p.git.as_ref()?.get("changes").cloned()
+    }
+
+    /// Compact git diff summary for encrypted push `gc` (e.g. "+128 -32 · 6f", <= 32 chars).
+    fn compact_git_summary(&self, p: &Pane) -> Option<String> {
+        let changes = self.pane_git_changes(p)?;
+        let fmt_group = |g: &Value| -> Option<String> {
+            let files = g.get("files").and_then(Value::as_u64)?;
+            let added = g.get("added").and_then(Value::as_u64).unwrap_or(0);
+            let removed = g.get("removed").and_then(Value::as_u64).unwrap_or(0);
+            if files == 0 && added == 0 && removed == 0 {
+                return None;
+            }
+            let s = format!("+{added} -{removed} · {files}f");
+            if s.chars().count() <= 32 {
+                Some(s)
+            } else {
+                Some(format!("+{added} -{removed}").chars().take(32).collect())
+            }
+        };
+        fmt_group(changes.get("uncommitted")?).or_else(|| changes.get("branch").and_then(fmt_group))
+    }
+
     /// The push alert for the pane's agent as it is now.
     fn alert_of(&self, p: &Pane, a: &Agent) -> crate::push::Alert {
-        let Place { workspace_id, workspace, tab, active_pane } = self.places.lock().unwrap().get(&p.id).cloned().unwrap_or_default();
+        let Place { workspace_id, workspace, tab, active_pane, .. } = self.places.lock().unwrap().get(&p.id).cloned().unwrap_or_default();
         let dir = p.cwd.clone().or_else(|| a.pid.and_then(platform::process_cwd).map(|c| c.display().to_string()));
         // The Tab as the apps name it: the user's title, else its active pane's title or
         // folder. Another pane's lock is only tried (this one is held, and two alerts could
@@ -2054,16 +2358,21 @@ impl Daemon {
         // Pane titles come from the pane's output: no control characters reach the record.
         let tab = clotho_vt::printable(&crate::push::shown_title(tab.as_deref(), title.as_deref(), cwd.as_deref()), 200);
         let dir = dir.and_then(|d| std::path::Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()));
+        // Strictly FIFO: oldest queued permission request first.
+        let head_req = a.requests.first().filter(|_| a.state == "waiting");
+        let choices = head_req
+            .map(|r| r.choices.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| a.choices.clone());
         crate::push::Alert {
             kind: a.kind.clone(),
             state: a.state.clone(),
             message: a.message.clone(),
             since: a.since,
             prompt: a.prompt.clone(),
-            // A permission request says exactly what it asks about, and can be answered.
-            tool: a.requests.last().map(|r| r.tool.clone()).or(a.tool.clone()).filter(|_| a.state == "waiting"),
-            tool_input: a.requests.last().map(|r| r.summary.clone()).unwrap_or(a.tool_input.clone()).filter(|_| a.state == "waiting"),
-            request: a.requests.last().map(|r| r.id.clone()).filter(|_| a.state == "waiting"),
+            tool: head_req.map(|r| r.tool.clone()).or(a.tool.clone()).filter(|_| a.state == "waiting"),
+            tool_input: head_req.map(|r| r.summary.clone()).unwrap_or(a.tool_input.clone()).filter(|_| a.state == "waiting"),
+            request: head_req.map(|r| r.id.clone()),
             duration: a.turn_started.filter(|_| a.state != "waiting").map(|t| (a.since - t).max(0.0).round() as u64),
             workspace_id,
             workspace,
@@ -2071,6 +2380,14 @@ impl Daemon {
             project: dir,
             summary: a.summary(),
             needs_user: a.needs_user,
+            tier: Some(a.tier),
+            active_review: a.active_review,
+            src: Some(a.source.into()),
+            replyable: Some(a.replyable()),
+            git_changes: self.compact_git_summary(p),
+            choices,
+            ny: None,
+            batch: Vec::new(),
         }
     }
 
@@ -2220,7 +2537,8 @@ impl Daemon {
 
     fn on_vt_events(&self, p: &mut Pane, events: Vec<VtEvent>) {
         let live = self.live.load(Ordering::Relaxed);
-        let mut changed = false;
+        let mut title_changed = false;
+        let mut cwd_changed = false;
         for ev in events {
             match ev {
                 VtEvent::Reply(bytes) => {
@@ -2232,13 +2550,13 @@ impl Daemon {
                 VtEvent::Title(t) => {
                     if p.title != t {
                         p.title = t;
-                        changed = true;
+                        title_changed = true;
                     }
                 }
                 VtEvent::Cwd(c) => {
                     if p.cwd.as_deref() != Some(&c) {
                         p.cwd = Some(c);
-                        changed = true;
+                        cwd_changed = true;
                     }
                 }
                 VtEvent::Bell if p.agent.as_ref().is_some_and(|a| a.source == "detected") => {
@@ -2284,8 +2602,9 @@ impl Daemon {
                 VtEvent::Status(status) => self.osc_status(p, status),
             }
         }
-        if changed && live {
-            self.pane_event(p);
+        if live && (title_changed || cwd_changed) {
+            // Title spinner churn notifies clients without dirtying persisted state every second.
+            self.pane_event_inner(p, cwd_changed);
         }
     }
 
@@ -2450,7 +2769,7 @@ impl Daemon {
     fn progress_event(&self, p: &mut Pane) {
         p.osc.progress_at = Some(Instant::now());
         p.osc.progress_dirty = false;
-        self.pane_event(p);
+        self.pane_event_transient(p);
     }
 
     /// Once a second: what the pane's limits held back.
@@ -2497,16 +2816,24 @@ impl Daemon {
             Some((ws, tab)) => log(format_args!("pane {pane} ended ({how}); its tab {tab} in workspace {ws} loses it")),
             None => log(format_args!("pane {pane} ended ({how})")),
         }
-        {
+        let resolved = {
             let mut p = p.lock().unwrap();
+            let resolved = p.agent.as_ref().filter(|a| a.attention).map(|a| (a.attention_id, a.quiet));
             p.exited = Some(status);
             self.pane_event(&p);
-        }
+            resolved
+        };
         self.panes.lock().unwrap().remove(&pane);
         if let Some(w) = &self.layout {
             w.st.lock().unwrap().last_exit = Some(Instant::now());
         }
         self.push.pane_gone(pane);
+        if let Some((aid, quiet)) = resolved {
+            self.broadcast("agent.resolved", json!({"pane": pane, "attention_id": aid}));
+            if !quiet {
+                self.push.notify_cleared(pane);
+            }
+        }
         self.to_holder(&ToHolder::Forget { pane });
         let removed = self.model.lock().unwrap().remove_pane(pane);
         if removed {
@@ -2630,14 +2957,209 @@ impl Daemon {
         }
     }
 
-    /// How long a push for the pane is held because the user is at a Mac: a Mac app that is
-    /// still connected saw them within `at_mac()`, and they are not at this pane right now
-    /// (`user_present`, which lasts `presence()`: after that the pane they typed in last is held
-    /// like any other). None: not at a Mac, or at this pane.
-    fn at_mac_hold(&self, p: &Pane) -> Option<Duration> {
-        let hold = at_mac();
-        let (at, client) = (*self.desktop_seen.lock().unwrap())?;
-        (at.elapsed() < hold && !p.user_present() && self.clients.lock().unwrap().contains_key(&client)).then_some(hold)
+    /// Mac presence relative to pane `p`:
+    /// - `FocusedPane`: a connected Mac client has `client.presence` `focused` on `p`, or a
+    ///   legacy Mac client without explicit presence typed in `p` within `presence()` while still
+    ///   within `presence_ttl()`.
+    /// - `AtMac`: a connected Mac client is `focused` (on another pane) or `present` (another app
+    ///   frontmost, screen unlocked), or legacy `desktop_seen` is fresh.
+    /// - `Away`: Mac is explicitly `away`, stale, or absent.
+    fn mac_presence(&self, p: &Pane) -> MacPresence {
+        let ttl = presence_ttl();
+        let clients = self.clients.lock().unwrap();
+        let mut at_mac = false;
+        for c in clients.values() {
+            if !c.mac.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(cp) = c.presence.lock().unwrap().as_ref() {
+                if cp.updated_at.elapsed() >= ttl {
+                    continue;
+                }
+                match cp.state {
+                    PresenceState::Focused if cp.focused_panes.contains(&p.id) => return MacPresence::FocusedPane,
+                    PresenceState::Focused | PresenceState::Present => at_mac = true,
+                    PresenceState::Away => {}
+                }
+            }
+        }
+        // Legacy Mac fallback (`client.active` or typing without newer `client.presence`).
+        if let Some((at, cid)) = *self.desktop_seen.lock().unwrap() {
+            if at.elapsed() < ttl {
+                if let Some(c) = clients.get(&cid) {
+                    let overridden = c.presence.lock().unwrap().as_ref().is_some_and(|cp| cp.updated_at >= at);
+                    if !overridden {
+                        if p.user_present() && p.last_input_client == Some(cid) {
+                            return MacPresence::FocusedPane;
+                        }
+                        at_mac = true;
+                    }
+                }
+            }
+        }
+        if at_mac { MacPresence::AtMac } else { MacPresence::Away }
+    }
+
+    /// Whether the user is actively viewing pane `p` on any connected client (used to make
+    /// Tier-2 `review` turns quiet).
+    fn user_present_at(&self, p: &Pane) -> bool {
+        let ttl = presence_ttl();
+        let clients = self.clients.lock().unwrap();
+        for c in clients.values() {
+            if let Some(cp) = c.presence.lock().unwrap().as_ref() {
+                if cp.updated_at.elapsed() < ttl && cp.state == PresenceState::Focused && cp.focused_panes.contains(&p.id) {
+                    return true;
+                }
+            }
+        }
+        if p.user_present() {
+            let superseded = p.last_input_client.and_then(|cid| clients.get(&cid)).is_some_and(|c| {
+                c.presence.lock().unwrap().as_ref().is_some_and(|cp| p.last_input_at.is_none_or(|t| cp.updated_at >= t))
+            });
+            if !superseded {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How long a remote iOS push for `p` is held based on Mac presence and alert tier:
+    /// - Mac focused on `p`: `review` is quiet; `action` holds 20s (`focused_hold`) then escalates.
+    /// - Mac focused on another pane or `present`: `action` holds 45s (`action_hold`), `review` holds 120s (`review_hold`).
+    /// - Mac `away` or absent: 0s hold (`None`).
+    fn hold_for(&self, p: &Pane, tier: AlertTier) -> Option<Duration> {
+        let d = match (self.mac_presence(p), tier) {
+            (MacPresence::FocusedPane, AlertTier::Action) => focused_hold(),
+            (MacPresence::FocusedPane, AlertTier::Review | AlertTier::Passive) => return None,
+            (MacPresence::AtMac, AlertTier::Action) => action_hold(),
+            (MacPresence::AtMac, AlertTier::Review) => review_hold(),
+            (MacPresence::AtMac, AlertTier::Passive) => return None,
+            (MacPresence::Away, _) => return None,
+        };
+        (!d.is_zero()).then_some(d)
+    }
+
+    fn min_turn_duration(&self) -> Duration {
+        Duration::from_millis(self.min_turn_ms.load(Ordering::Relaxed))
+    }
+
+    /// Effective `(mode, watch_once_scope, snoozed)` for pane `p` by inheriting
+    /// pane -> workspace -> machine.
+    fn effective_policy(&self, p: &Pane, now: f64) -> (NotifyMode, Option<WatchScope>, bool) {
+        let ws = self.places.lock().unwrap().get(&p.id).map(|pl| pl.workspace_notify).unwrap_or_default();
+        let m = *self.machine_notify.lock().unwrap();
+        let mode = p.notify.mode.or(ws.mode).or(m.mode).unwrap_or(NotifyMode::Smart);
+        let watch = if p.notify.watch_once {
+            Some(WatchScope::Pane)
+        } else if ws.watch_once {
+            Some(WatchScope::Workspace)
+        } else if m.watch_once {
+            Some(WatchScope::Machine)
+        } else {
+            None
+        };
+        let snoozed = [p.notify.snooze_until, ws.snooze_until, m.snooze_until].into_iter().flatten().any(|t| t > now);
+        (mode, watch, snoozed)
+    }
+
+    /// Classify an alerting state (`waiting`, `error`, or `done`) into `(tier, active_review,
+    /// passive_drop_reason, watch_scope_to_disarm)`.
+    fn classify_turn(&self, p: &Pane, a: &Agent, needs_user: bool, now: f64) -> (AlertTier, bool, Option<&'static str>, Option<WatchScope>) {
+        if a.muted {
+            return (AlertTier::Passive, false, Some("muted"), None);
+        }
+        let (mode, watch, snoozed) = self.effective_policy(p, now);
+        if mode == NotifyMode::Muted {
+            return (AlertTier::Passive, false, Some("muted"), None);
+        }
+        if snoozed {
+            return (AlertTier::Passive, false, Some("snoozed"), None);
+        }
+        if a.silent || matches!(a.state.as_str(), "running" | "starting") {
+            return (AlertTier::Passive, false, None, None);
+        }
+        if matches!(a.state.as_str(), "waiting" | "error") {
+            return (AlertTier::Action, false, None, None);
+        }
+        if a.state == "done" {
+            if needs_user {
+                return (AlertTier::Action, false, None, watch);
+            }
+            if watch.is_some() {
+                return (AlertTier::Review, true, None, watch);
+            }
+            if mode == NotifyMode::NotifyDone {
+                return (AlertTier::Review, true, None, None);
+            }
+            if mode == NotifyMode::ActionOnly {
+                return (AlertTier::Passive, false, Some("action_only"), None);
+            }
+            let min_dur = self.min_turn_duration();
+            let turn_long_enough = if min_dur.is_zero() {
+                true
+            } else if let Some(ts) = a.turn_started {
+                (a.since - ts).max(0.0) >= min_dur.as_secs_f64()
+            } else {
+                // Unknown turn start (e.g. Codex `notify`-only or standalone report): don't filter.
+                true
+            };
+            let current_token = self.pane_git_changes(p).and_then(|c| c.get("token").and_then(Value::as_str).map(String::from));
+            let git_delta = match (&a.turn_git_token, &current_token) {
+                (Some(before), Some(after)) => before != after,
+                _ => false,
+            };
+            if turn_long_enough || git_delta {
+                return (AlertTier::Review, false, None, None);
+            }
+            return (AlertTier::Passive, false, Some("trivial turn"), None);
+        }
+        (AlertTier::Passive, false, None, None)
+    }
+
+    /// Auto-disarm `watch_once` after firing once.
+    fn disarm_watch(&self, p: &mut Pane, scope: WatchScope) {
+        match scope {
+            WatchScope::Pane => {
+                p.notify.watch_once = false;
+                self.persist_soon();
+            }
+            WatchScope::Workspace => {
+                let wid = {
+                    let mut places = self.places.lock().unwrap();
+                    let wid = places.get(&p.id).and_then(|pl| pl.workspace_id);
+                    if let Some(wid) = wid {
+                        for pl in places.values_mut() {
+                            if pl.workspace_id == Some(wid) {
+                                pl.workspace_notify.watch_once = false;
+                            }
+                        }
+                    }
+                    wid
+                };
+                if let (Some(wid), Some(me)) = (wid, self.me.get().and_then(std::sync::Weak::upgrade)) {
+                    tokio::spawn(async move {
+                        let changed = {
+                            let mut m = me.model.lock().unwrap();
+                            if let Some(w) = m.workspace_mut(wid) {
+                                let was = w.watch_once;
+                                w.watch_once = false;
+                                was
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            me.model_changed();
+                        }
+                    });
+                }
+            }
+            WatchScope::Machine => {
+                self.machine_notify.lock().unwrap().watch_once = false;
+                self.broadcast("settings", self.settings_json());
+                self.persist_soon();
+            }
+        }
     }
 
     /// The colors applications in the pane get when they ask (OSC 4/10/11/12): those of the
@@ -2704,6 +3226,7 @@ impl Daemon {
         let mut rewrite = None;
         // The rewrite's run starts here (None: none started); its end is awaited below.
         let mut started = None;
+        let mut disarm: Option<WatchScope> = None;
         if let Some(a) = new.as_mut() {
             // Muting belongs to this agent: kept while it's the same one, restored after a
             // restart when it shows up again, gone with a new one.
@@ -2717,7 +3240,24 @@ impl Daemon {
             // reads a quiet agent as waiting before its hook says it waits for permission.
             let hook_took_over = a.source == "hook" && old.as_ref().is_some_and(|o| o.source != "hook");
             let had = old.as_ref().is_some_and(|o| o.attention);
-            if changed || hook_took_over {
+            let now = unix_now();
+            a.since = match &old {
+                Some(o) if !changed => o.since,
+                _ => now,
+            };
+            // A second `done` with new text after an earlier `done` was dropped as passive
+            // re-evaluates whether the updated reply needs the user.
+            let re_evaluate_done = a.state == "done"
+                && a.source != "detected"
+                && !had
+                && !a.settling
+                && !a.silent
+                && old.as_ref().is_some_and(|o| !o.settling && (o.message != a.message || o.tail != a.tail || o.needs_user_fixed != a.needs_user_fixed));
+            // What the reporter said about its finished step stands.
+            if let Some(fixed) = a.needs_user_fixed.filter(|_| a.state == "done") {
+                a.needs_user = Some(fixed);
+            }
+            if changed || hook_took_over || re_evaluate_done {
                 // Raised only by exact signals: a hook's report of waiting/done/error, or a BEL
                 // (handled by the caller). Cleared only by the agent working again, told by a
                 // hook or by Claude's title, never by a guess from output (or by input: the
@@ -2725,30 +3265,86 @@ impl Daemon {
                 // cleared by agent.ack and when the agent goes away.
                 // The pane's own output (`osc`) is as exact as a hook.
                 let hook = a.source != "detected";
-                // A hook's `done` settles first (`settle()`): agents often go on by themselves
-                // right after a turn ends, and that is no reason to call the user. Waiting and
-                // errors raise at once; so does a `done` when settling is off.
-                let settle_now = hook && a.state == "done" && !had && !settle().is_zero() && !a.muted && !a.silent;
-                let raise = hook && matches!(a.state.as_str(), "waiting" | "done" | "error") && !settle_now && !a.silent;
                 let working = !a.guess && matches!(a.state.as_str(), "running" | "starting");
-                a.attention = raise || (had && !working);
-                a.settling = settle_now;
-                a.present_at_done = a.state == "done" && p.user_present();
+                a.present_at_done = a.state == "done" && self.user_present_at(p);
                 // Waiting and errors need the user. A finished turn may: the rewrite says (or
                 // the guess below, once attention is up).
-                a.needs_user = (hook && matches!(a.state.as_str(), "waiting" | "error")).then_some(true);
-            }
-            // What the reporter said about its finished step stands.
-            if let Some(fixed) = a.needs_user_fixed.filter(|_| a.state == "done") {
-                a.needs_user = Some(fixed);
-            }
-            if a.muted {
-                // Nothing raises a muted agent's attention (hooks, BEL), so it never pushes.
-                if a.attention && !had {
-                    self.push.dropped(p.id, &a.kind, &a.state, a.needs_user, "muted");
+                if hook && matches!(a.state.as_str(), "waiting" | "error") {
+                    a.needs_user = Some(true);
+                } else if a.state != "done" {
+                    a.needs_user = None;
                 }
-                a.attention = false;
-                a.settling = false;
+                if hook && matches!(a.state.as_str(), "waiting" | "done" | "error") && !a.silent {
+                    let provisional_nu = if a.state == "done" {
+                        a.needs_user.unwrap_or_else(|| crate::summary::needs_user_guess(a.message.as_deref(), a.tail.as_deref()))
+                    } else {
+                        true
+                    };
+                    let (class_tier, active_rev, drop_reason, watch_scope) = self.classify_turn(p, a, provisional_nu, now);
+                    if class_tier == AlertTier::Passive {
+                        if !had {
+                            if let Some(reason) = drop_reason {
+                                self.push.dropped(p.id, &a.kind, &a.state, a.needs_user.or(Some(provisional_nu)), reason);
+                            }
+                        }
+                        a.attention = false;
+                        a.settling = false;
+                        a.tier = AlertTier::Passive;
+                        a.active_review = false;
+                    } else {
+                        // A hook's `done` settles first (`settle()`): agents often go on by
+                        // themselves right after a turn ends, and that is no reason to call the
+                        // user. Waiting and errors raise at once; so does `done` when settling is off.
+                        let settle_now = a.state == "done" && !had && !settle().is_zero();
+                        let raise = !settle_now;
+                        a.attention = raise || (had && !working);
+                        a.settling = settle_now;
+                        a.tier = if settle_now { AlertTier::Passive } else { class_tier };
+                        a.active_review = !settle_now && active_rev;
+                        if !settle_now && a.attention && !had {
+                            disarm = watch_scope;
+                        }
+                    }
+                } else {
+                    a.attention = had && !working;
+                    a.settling = false;
+                    a.active_review = false;
+                    a.tier = if a.attention {
+                        old.as_ref().map(|o| o.tier).filter(|t| *t != AlertTier::Passive).unwrap_or(AlertTier::Action)
+                    } else {
+                        AlertTier::Passive
+                    };
+                }
+            } else if a.attention {
+                if had && a.guess {
+                    // Detection's output-only guess never clears or reclassifies an already-raised
+                    // attention (e.g. a BEL followed by redraw output).
+                    a.tier = old.as_ref().map(|o| o.tier).filter(|t| *t != AlertTier::Passive).unwrap_or(AlertTier::Action);
+                    a.active_review = old.as_ref().is_some_and(|o| o.active_review);
+                } else {
+                    let provisional_nu = a.needs_user.unwrap_or_else(|| a.state != "done" || crate::summary::needs_user_guess(a.message.as_deref(), a.tail.as_deref()));
+                    let (class_tier, active_rev, drop_reason, watch_scope) = self.classify_turn(p, a, provisional_nu, now);
+                    if class_tier == AlertTier::Passive {
+                        if !had {
+                            if let Some(reason) = drop_reason {
+                                self.push.dropped(p.id, &a.kind, &a.state, a.needs_user.or(Some(provisional_nu)), reason);
+                            }
+                        }
+                        a.attention = false;
+                        a.settling = false;
+                        a.tier = AlertTier::Passive;
+                        a.active_review = false;
+                    } else {
+                        a.tier = class_tier;
+                        a.active_review = active_rev;
+                        if !had {
+                            disarm = watch_scope;
+                        }
+                    }
+                }
+            } else {
+                a.tier = AlertTier::Passive;
+                a.active_review = false;
             }
             // Never unknown while attention is up.
             if a.attention && a.needs_user.is_none() {
@@ -2758,15 +3354,23 @@ impl Daemon {
             if let Some(o) = old.as_ref().filter(|o| o.settling && matches!(a.state.as_str(), "running" | "starting")) {
                 self.push.dropped(p.id, &o.kind, &o.state, o.needs_user, "settled away");
             }
-            // A turn that ends while the user is at the pane needs no push or notification:
-            // they see it end (at the pane when it ended, or when it settled). Waiting (a
-            // permission prompt, a question) and errors always do: the user may have stepped
-            // away right after typing, and the agent is stuck until they answer.
-            let rose = a.attention && !old.as_ref().is_some_and(|o| o.attention);
-            a.quiet = if rose { a.state == "done" && (p.user_present() || a.present_at_done) } else { old.as_ref().is_some_and(|o| o.quiet) };
-            a.since = match &old {
-                Some(o) if !changed => o.since,
-                _ => unix_now(),
+            // A Tier-2 `review` turn that ends while the user is at the pane is quiet (no banner,
+            // no push). Tier-1 `action` (permission prompt, blocking question, error, or `done`
+            // with `needs_user == true`) is never quiet: it alerts on Mac and holds remote iOS
+            // push for 20s before escalating.
+            let rose = a.attention && !had;
+            a.quiet = if rose {
+                a.tier == AlertTier::Review && (self.user_present_at(p) || a.present_at_done)
+            } else {
+                old.as_ref().is_some_and(|o| o.quiet)
+            };
+            // Stamp monotonic `attention_id` on each attention rise; clear when attention clears.
+            a.attention_id = if rose {
+                Some(self.next_attention_id.fetch_add(1, Ordering::SeqCst))
+            } else if a.attention {
+                old.as_ref().and_then(|o| o.attention_id).or(a.attention_id)
+            } else {
+                None
             };
             // A rewrite belongs to its state and text (the message and the reply's end): kept
             // while they are, gone with them.
@@ -2774,14 +3378,14 @@ impl Daemon {
                 Some(o) => (a.rewrite, a.rewrite_pending, a.rewrite_tried) = (o.rewrite.clone(), o.rewrite_pending, o.rewrite_tried),
                 None => (a.rewrite, a.rewrite_pending, a.rewrite_tried) = (None, false, false),
             }
-            // Each rise that notifies gets its text rewritten (crate::summary), and so does a
-            // turn's end as it starts to settle (unless the user is at the pane: its rise will
-            // be quiet), so the text and the label are there when it rises. The rise doesn't
-            // start a second one for the same state, message and time.
+            // Each non-passive rise that notifies gets its text rewritten (crate::summary), and
+            // so does a turn's end as it starts to settle (unless the user is at the pane: its
+            // rise will be quiet), so the text and the label are there when it rises. Passive
+            // turns skip Haiku rewrite altogether.
             let entered = a.settling && !old.as_ref().is_some_and(|o| o.settling && o.since == a.since);
             // Never for text from the pane's output (an `osc` agent's, or a notification a
             // detected agent took): it is shown as it came, and not sent to a model.
-            if ((rose && !a.quiet) || (entered && !a.present_at_done)) && !a.rewrite_tried && !a.untrusted_text() {
+            if ((rose && !a.quiet && a.tier != AlertTier::Passive) || (entered && !a.present_at_done)) && !a.rewrite_tried && !a.untrusted_text() {
                 started = self.summary.start(a.summary_input());
                 a.rewrite_pending = started.is_some();
                 a.rewrite_tried = started.is_some();
@@ -2802,6 +3406,11 @@ impl Daemon {
             return;
         }
         p.agent = new;
+        if let Some(scope) = disarm {
+            self.disarm_watch(p, scope);
+        }
+        // Keep `ny` (current Tier-1 `action` panes on this machine) strictly synchronized.
+        self.push.set_action_pane(p.id, p.agent.as_ref().is_some_and(|a| a.attention && a.tier == AlertTier::Action));
         // Leaving the settle window (the agent works again or went away, the rise, an ack) is
         // stored at once, as entering it is: a daemon killed right after must not come back
         // with a window to finish, and push for a working agent or push a second time.
@@ -2838,29 +3447,42 @@ impl Daemon {
             (None, None) => {}
         }
         let attention = |a: &Option<Agent>| a.as_ref().is_some_and(|a| a.attention);
-        if attention(&old) != attention(&p.agent) {
+        let cleared_resolved = if attention(&old) != attention(&p.agent) {
             let alert = p.agent.as_ref().map(|a| self.alert_of(p, a));
             let quiet = p.agent.as_ref().is_some_and(|a| a.quiet);
-            // At a Mac, but not at this pane: the phone hears of it only if they don't look.
-            let hold = if attention(&p.agent) { self.at_mac_hold(p) } else { None };
+            let hold = p.agent.as_ref().filter(|a| a.attention).and_then(|a| self.hold_for(p, a.tier));
             self.push.attention(p.id, attention(&p.agent), alert, quiet, rewrite, hold);
-        } else if let (Some(o), Some(a)) = (&old, &p.agent) {
-            // Attention stays up and the agent says something else (a second `done`): a push
-            // for this rise that has not gone out yet (held, waiting for its rewrite or for the
-            // per-pane interval) goes out with the new text and its label.
-            // Only for a state that alerts: detection's output-only guess (`running` while
-            // attention stays up) is not what the push says.
-            let alerts = !a.guess && matches!(a.state.as_str(), "waiting" | "done" | "error");
-            let other_text = o.state != a.state || o.message != a.message || o.tail != a.tail;
-            if a.attention && alerts && (other_text || o.needs_user != a.needs_user) {
-                self.push.refresh(p.id, self.alert_of(p, a), other_text);
+            if attention(&old) && !attention(&p.agent) {
+                old.as_ref().map(|o| (o.attention_id, o.quiet))
+            } else {
+                None
             }
-        }
+        } else {
+            if let (Some(o), Some(a)) = (&old, &p.agent) {
+                // Attention stays up and the agent says something else (a second `done`): a push
+                // for this rise that has not gone out yet (held, waiting for its rewrite or for the
+                // per-pane interval) goes out with the new text and its label.
+                // Only for a state that alerts: detection's output-only guess (`running` while
+                // attention stays up) is not what the push says.
+                let alerts = !a.guess && matches!(a.state.as_str(), "waiting" | "done" | "error");
+                let other_text = o.state != a.state || o.message != a.message || o.tail != a.tail;
+                if a.attention && alerts && (other_text || o.needs_user != a.needs_user || o.tier != a.tier) {
+                    self.push.refresh(p.id, self.alert_of(p, a), other_text);
+                }
+            }
+            None
+        };
         // A state change, or attention newly raised in the same state (a hook taking over).
         let transition = from.as_deref() != p.agent.as_ref().map(|a| a.state.as_str()) || (!attention(&old) && attention(&p.agent));
         self.pane_event(p);
         if transition {
             self.broadcast("agent", json!({"pane": p.id, "agent": p.agent.as_ref().map(Agent::json), "from": from}));
+        }
+        if let Some((aid, was_quiet)) = cleared_resolved {
+            self.broadcast("agent.resolved", json!({"pane": p.id, "attention_id": aid}));
+            if !was_quiet {
+                self.push.notify_cleared(p.id);
+            }
         }
     }
 
@@ -2891,10 +3513,15 @@ impl Daemon {
                 // The model's label decides for a finished turn; waiting and errors stay true.
                 if a.state == "done" && a.needs_user_fixed.is_none() {
                     a.needs_user = r.needs_user.or(a.needs_user);
+                    if a.attention {
+                        a.tier = if a.needs_user == Some(true) { AlertTier::Action } else { AlertTier::Review };
+                    }
                 }
             }
+            let is_action = a.attention && a.tier == AlertTier::Action;
             let live = a.live();
             p.rewrite_rx = None;
+            me.push.set_action_pane(pane, is_action);
             me.push.agent(pane, live);
             me.pane_event(&p);
         });
@@ -2954,14 +3581,24 @@ impl Daemon {
             }
             a.attention = false;
             a.settling = false;
+            a.tier = AlertTier::Passive;
+            a.attention_id = None;
+            a.active_review = false;
         }
         p.agent = Some(a);
         p.record(if on { "mute" } else { "unmute" }, Some(&old.state), None);
         if old.attention && on {
+            self.push.set_action_pane(p.id, false);
             self.push.attention(p.id, false, None, false, None, None);
         }
         self.pane_event(p);
         self.broadcast("agent", json!({"pane": p.id, "agent": p.agent.as_ref().map(Agent::json), "from": old.state}));
+        if old.attention && on {
+            self.broadcast("agent.resolved", json!({"pane": p.id, "attention_id": old.attention_id}));
+            if !old.quiet {
+                self.push.notify_cleared(p.id);
+            }
+        }
     }
 
     /// Detection (no hooks): who is in the foreground of the pane's terminal, and is it busy.
@@ -3014,7 +3651,7 @@ impl Daemon {
                 let busy = p.last_output.elapsed() < AGENT_ACTIVE;
                 let mut a = current.filter(|a| a.kind == kind && a.source == "detected").unwrap_or(Agent { pid: fg.as_ref().map(|f| f.pgrp), ..Agent::blank(kind, "starting", "detected") });
                 if let Some(o) = &carried {
-                    (a.attention, a.quiet, a.needs_user) = (o.attention, o.quiet, o.needs_user.filter(|_| o.attention));
+                    (a.attention, a.quiet, a.needs_user, a.tier, a.attention_id) = (o.attention, o.quiet, o.needs_user.filter(|_| o.attention), o.tier, o.attention_id);
                 }
                 // Another process of that kind (quit and started again): not the same agent.
                 let pgrp = fg.as_ref().map(|f| f.pgrp);
@@ -3069,11 +3706,12 @@ impl Daemon {
         let tool = p.get("tool").and_then(Value::as_str).map(|t| clotho_vt::printable(t, AGENT_TOOL_NAME_MAX)).filter(|t| !t.is_empty()).ok_or_else(|| err("bad_request", "missing tool"))?;
         let key = p.get("key").and_then(Value::as_str).map(|k| clotho_vt::printable(k, 64)).filter(|k| !k.is_empty()).ok_or_else(|| err("bad_request", "missing key"))?;
         let summary = p.get("tool_input").and_then(Value::as_str).map(|t| clotho_vt::printable(t, AGENT_TOOL_MAX)).filter(|t| !t.is_empty());
+        let choices = parse_choices(p);
         let id = request_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut params = p.clone();
         params["state"] = json!("waiting");
-        let r = self.agent_report_with(&params, Some((Request { id, tool, summary, key }, Pending { tx, client })))?;
+        let r = self.agent_report_with(&params, Some((Request { id, tool, summary, key, choices }, Pending { tx, client })))?;
         if r.get("ignored").is_some() {
             return Err(err("ignored", "nested agent"));
         }
@@ -3081,6 +3719,8 @@ impl Daemon {
     }
 
     /// `agent.decide`: answer a pending request. Only the one the id names, only once.
+    /// Strict FIFO: if the head request is answered and another request remains queued, promote
+    /// the next queued request with a fresh `attention_id` and re-trigger notification/push.
     fn agent_decide(&self, p: &Value) -> RpcResult {
         let pane = param_u64(p, "pane")?;
         let id = p.get("request").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing request"))?;
@@ -3090,9 +3730,59 @@ impl Daemon {
         let mut pp = pp.lock().unwrap();
         let stale = || err("stale", "that request was already answered or is gone");
         let pend = pp.pending.remove(id).ok_or_else(stale)?;
+        // Answering drops any held remote push for this pane immediately.
+        self.push.seen(pane);
         if let Some(mut a) = pp.agent.clone() {
+            let was_head = a.requests.first().is_some_and(|r| r.id == id);
+            let old_aid = a.attention_id;
+            let was_quiet = a.quiet;
             a.requests.retain(|r| r.id != id);
-            self.set_agent(&mut pp, Some(a));
+            if was_head && old_aid.is_some() {
+                self.broadcast("agent.resolved", json!({"pane": pane, "attention_id": old_aid}));
+            }
+            if was_head && !a.requests.is_empty() && a.attention && !a.muted {
+                // Next FIFO request becomes head: update active tool/choices, stamp a fresh
+                // `attention_id`, start a rewrite for it, and re-trigger remote push/attention.
+                let next = a.requests[0].clone();
+                a.tool = Some(next.tool);
+                a.tool_input = next.summary;
+                a.choices = next.choices;
+                a.tier = AlertTier::Action;
+                a.attention_id = Some(self.next_attention_id.fetch_add(1, Ordering::SeqCst));
+                a.rewrite = None;
+                a.rewrite_pending = false;
+                a.rewrite_tried = false;
+                pp.rewrite_rx = None;
+                let mut rewrite_rx = None;
+                if !a.quiet && !a.untrusted_text() {
+                    if let Some(rx) = self.summary.start(a.summary_input()) {
+                        a.rewrite_pending = true;
+                        a.rewrite_tried = true;
+                        pp.rewrite_rx = Some((a.since, rx.clone()));
+                        rewrite_rx = Some(rx);
+                    }
+                }
+                let state = a.state.clone();
+                let live = a.live();
+                let alert = self.alert_of(&pp, &a);
+                let hold = self.hold_for(&pp, a.tier);
+                let agent_json = a.json();
+                let rewrite_for_await = rewrite_rx.clone();
+                pp.agent = Some(a);
+                if let (Some(rx), Some(a_ref)) = (rewrite_for_await, pp.agent.as_ref()) {
+                    self.await_rewrite(pane, a_ref, rx);
+                }
+                self.push.set_action_pane(pane, true);
+                self.push.agent(pane, live);
+                self.push.retrigger(pane, alert, rewrite_rx, hold);
+                self.pane_event(&pp);
+                self.broadcast("agent", json!({"pane": pane, "agent": agent_json, "from": state}));
+            } else {
+                if was_head && a.requests.is_empty() && !was_quiet {
+                    self.push.notify_cleared(pane);
+                }
+                self.set_agent(&mut pp, Some(a));
+            }
         }
         pend.tx.send(json!({"decision": decision, "message": message})).map_err(|_| stale())?;
         Ok(json!({}))
@@ -3112,6 +3802,13 @@ impl Daemon {
             }
             if let Some(mut a) = p.agent.clone() {
                 a.requests.retain(|r| !gone.contains(&r.id));
+                if a.state == "waiting" {
+                    if let Some(head) = a.requests.first() {
+                        a.tool = Some(head.tool.clone());
+                        a.tool_input = head.summary.clone();
+                        a.choices = head.choices.clone();
+                    }
+                }
                 self.set_agent(&mut p, Some(a));
             }
         }
@@ -3195,13 +3892,43 @@ impl Daemon {
         };
         // A tool report brings both (the input may be absent); otherwise the turn's last stays.
         // An empty tool clears it (a wait that isn't about a tool).
-        let (tool, tool_input) = match text("tool", AGENT_TOOL_NAME_MAX) {
-            Some(t) if t.is_empty() => (None, None),
-            Some(t) => (Some(t), text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty())),
-            None if new_turn => (None, None),
-            None => (prev.as_ref().and_then(|a| a.tool.clone()), prev.as_ref().and_then(|a| a.tool_input.clone())),
+        let (mut tool, mut tool_input, mut choices) = match text("tool", AGENT_TOOL_NAME_MAX) {
+            Some(t) if t.is_empty() => (None, None, Vec::new()),
+            Some(t) => (Some(t), text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty()), parse_choices(p)),
+            None if new_turn => (None, None, Vec::new()),
+            None => (
+                prev.as_ref().and_then(|a| a.tool.clone()),
+                prev.as_ref().and_then(|a| a.tool_input.clone()),
+                if state == "waiting" {
+                    let parsed = parse_choices(p);
+                    if !parsed.is_empty() { parsed } else { prev.as_ref().map(|a| a.choices.clone()).unwrap_or_default() }
+                } else {
+                    Vec::new()
+                },
+            ),
         };
         let turn_started = if fresh { None } else if new_turn { Some(unix_now()) } else { prev.as_ref().and_then(|a| a.turn_started) };
+        let turn_git_token = if new_turn {
+            self.pane_git_changes(&pp).and_then(|c| c.get("token").and_then(Value::as_str).map(String::from))
+        } else {
+            prev.as_ref().and_then(|a| a.turn_git_token.clone())
+        };
+        let requests: Vec<Request> = match request {
+            Some((r, pend)) => {
+                pp.pending.insert(r.id.clone(), pend);
+                pp.agent.as_ref().map(|a| a.requests.clone()).unwrap_or_default().into_iter().chain([r]).collect()
+            }
+            None => pp.agent.as_ref().map(|a| a.requests.clone()).unwrap_or_default(),
+        };
+        // Strict FIFO: while waiting with queued permission requests, `tool`/`tool_input`/`choices`
+        // reflect the oldest queued request (`requests.first()`).
+        if state == "waiting" {
+            if let Some(head) = requests.first() {
+                tool = Some(head.tool.clone());
+                tool_input = head.summary.clone();
+                choices = head.choices.clone();
+            }
+        }
         // What `set_agent` keeps only while the state stays: a second `done` keeps its timer.
         let same = prev.as_ref().filter(|a| a.state == state);
         // The end of the reply that finished the turn (its last AGENT_TAIL_MAX chars).
@@ -3242,13 +3969,7 @@ impl Daemon {
             tool,
             tool_input,
             turn_started,
-            requests: match request {
-                Some((r, pend)) => {
-                    pp.pending.insert(r.id.clone(), pend);
-                    pp.agent.as_ref().map(|a| a.requests.clone()).unwrap_or_default().into_iter().chain([r]).collect()
-                }
-                None => pp.agent.as_ref().map(|a| a.requests.clone()).unwrap_or_default(),
-            },
+            requests,
             rewrite: None,
             rewrite_pending: false,
             rewrite_tried: false,
@@ -3258,6 +3979,8 @@ impl Daemon {
             present_at_done,
             pane_bound,
             needs_user_fixed,
+            choices,
+            turn_git_token,
             ..Agent::blank("", "", "hook")
         };
         self.set_agent(&mut pp, Some(a));
@@ -3701,6 +4424,7 @@ impl Daemon {
             peer_pid,
             colors: Mutex::new(None),
             peek: Mutex::new(None),
+            presence: Mutex::new(None),
         });
         self.clients.lock().unwrap().insert(id, client.clone());
 
@@ -3842,6 +4566,7 @@ impl Daemon {
 
         // Transfers end with the connection (part files of resumable writes are kept).
         crate::fs::close_all(&client);
+        self.push.set_foreground_device(id, None);
         let none_left = {
             let mut clients = self.clients.lock().unwrap();
             clients.remove(&id);
@@ -3888,7 +4613,7 @@ impl Daemon {
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -3910,12 +4635,21 @@ impl Daemon {
                 Ok(json!({}))
             }
             "client.active" => {
-                // A Mac app: its user is at it (not in any pane of this machine).
+                // Backwards-compat alias to `focused` for a Mac app (not in any pane of this machine).
                 if client.mac.load(Ordering::Relaxed) {
-                    *self.desktop_seen.lock().unwrap() = Some((Instant::now(), client.id));
+                    let now = Instant::now();
+                    *self.desktop_seen.lock().unwrap() = Some((now, client.id));
+                    let mut pres = client.presence.lock().unwrap();
+                    if let Some(cp) = pres.as_mut() {
+                        cp.state = PresenceState::Focused;
+                        cp.focused_panes.clear();
+                        cp.updated_at = now;
+                    }
                 }
                 Ok(json!({}))
             }
+            "client.presence" => self.client_presence(client, p),
+            "notify.set" => self.notify_set(p),
             "debug.stats" => {
                 let mut v = self.stats();
                 if p.get("maps").and_then(Value::as_bool).unwrap_or(false) {
@@ -4308,6 +5042,18 @@ impl Daemon {
                 Ok(json!({"lines": pp.vt.screen_text(), "cursor": [col, row], "cols": pp.cols, "rows": pp.rows, "seq": pp.vt_seq,
                     "modes": {"kitty_flags": m.kitty, "bracketed_paste": m.bracketed_paste, "app_cursor": m.app_cursor, "app_keypad": m.app_keypad}}))
             }
+            m if m.starts_with("hooks.") => {
+                let op = m["hooks.".len()..].to_string();
+                let params = p.clone();
+                let (r, mutated) = tokio::task::spawn_blocking(move || crate::agents::hooks_request(&op, &params))
+                    .await
+                    .map_err(|e| err("internal", e.to_string()))?
+                    .map_err(|e| err(e.code, e.message))?;
+                if mutated {
+                    self.broadcast("hooks", r.clone());
+                }
+                Ok(r)
+            }
             m if m.starts_with("service.") => {
                 let (dir, op) = (self.dir.clone(), m["service.".len()..].to_string());
                 // launchctl / systemctl can take a moment; keep them off the runtime threads.
@@ -4337,13 +5083,207 @@ impl Daemon {
         }
     }
 
+    fn client_presence(&self, client: &Client, p: &Value) -> RpcResult {
+        let state_str = p.get("state").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing state"))?;
+        let state = PresenceState::parse(state_str).ok_or_else(|| err("bad_request", "state must be focused, present or away"))?;
+        let focused_panes: Vec<u64> = match p.get("focused_panes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) if a.len() <= PEEK_PANES => a
+                .iter()
+                .map(Value::as_u64)
+                .collect::<Option<Vec<u64>>>()
+                .ok_or_else(|| err("bad_request", "focused_panes must be an array of pane ids"))?,
+            _ => return Err(err("bad_request", format!("focused_panes must be an array of at most {PEEK_PANES} pane ids"))),
+        };
+        let device_id = match p.get("device_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 200 => Some(s.clone()),
+            Some(Value::String(s)) if s.is_empty() => None,
+            _ => return Err(err("bad_request", "device_id must be a string up to 200 bytes")),
+        };
+        let prev = {
+            let mut cur = client.presence.lock().unwrap();
+            let prev = cur.clone();
+            *cur = Some(ClientPresence {
+                state,
+                focused_panes: focused_panes.clone(),
+                updated_at: Instant::now(),
+            });
+            prev
+        };
+        // Foreground iOS/iPad client suppresses APNs pushes to its own registered `device_id`.
+        self.push.set_foreground_device(client.id, (state == PresenceState::Focused).then_some(device_id).flatten());
+        // Focusing a pane drops any held remote push for it (never clearing `agent.attention`).
+        // Periodic heartbeats for an already-focused pane do NOT drop a same-pane escalation hold.
+        if state == PresenceState::Focused {
+            let prev_focused: &[u64] = match &prev {
+                Some(cp) if cp.state == PresenceState::Focused => &cp.focused_panes,
+                _ => &[],
+            };
+            for &pane in &focused_panes {
+                if !prev_focused.contains(&pane) {
+                    self.push.seen(pane);
+                }
+            }
+        }
+        Ok(json!({}))
+    }
+
+    /// `notify.set`: set notification policy (`mode`, `watch_once`, `snooze_until`) on a
+    /// machine, workspace, or pane. Persisted across agent exits and daemon restarts.
+    fn notify_set(&self, p: &Value) -> RpcResult {
+        let obj = p.as_object().ok_or_else(|| err("bad_request", "params must be an object"))?;
+        let scope = obj.get("scope").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing scope"))?;
+        if !matches!(scope, "machine" | "workspace" | "pane") {
+            return Err(err("bad_request", "scope must be machine, workspace or pane"));
+        }
+        let mode_update: Option<Option<NotifyMode>> = match obj.get("mode") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(Some(
+                NotifyMode::parse(s).ok_or_else(|| err("bad_request", "mode must be smart, action_only, notify_done or muted"))?,
+            )),
+            Some(_) => return Err(err("bad_request", "mode must be smart, action_only, notify_done, muted or null")),
+        };
+        let watch_update: Option<bool> = match obj.get("watch_once") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or_else(|| err("bad_request", "watch_once must be true or false"))?),
+        };
+        let snooze_update: Option<Option<f64>> = match obj.get("snooze_until") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => {
+                let ts = v.as_f64().filter(|t| t.is_finite() && *t >= 0.0).ok_or_else(|| err("bad_request", "snooze_until must be a non-negative number or null"))?;
+                Some(Some(ts))
+            }
+        };
+        let now = unix_now();
+        let silenced = mode_update == Some(Some(NotifyMode::Muted)) || snooze_update.flatten().is_some_and(|t| t > now);
+        match scope {
+            "pane" => {
+                let id = param_u64(p, "id")?;
+                let pp = self.pane(id).ok_or_else(|| err("not_found", format!("no pane {id}")))?;
+                let policy = {
+                    let mut pp = pp.lock().unwrap();
+                    if let Some(m) = mode_update {
+                        pp.notify.mode = m;
+                    }
+                    if let Some(w) = watch_update {
+                        pp.notify.watch_once = w;
+                    }
+                    if let Some(s) = snooze_update {
+                        pp.notify.snooze_until = s;
+                    }
+                    let policy = pp.notify;
+                    self.pane_event(&pp);
+                    policy
+                };
+                if silenced {
+                    self.push.seen(id);
+                }
+                self.persist();
+                Ok(json!({
+                    "scope": "pane",
+                    "id": id,
+                    "notify_mode": policy.mode,
+                    "watch_once": policy.watch_once,
+                    "snooze_until": policy.snooze_until,
+                }))
+            }
+            "workspace" => {
+                let id = param_u64(p, "id")?;
+                let (policy, pane_ids) = {
+                    let mut m = self.model.lock().unwrap();
+                    let w = m.workspace_mut(id).ok_or_else(|| err("not_found", format!("no workspace {id}")))?;
+                    if let Some(mode) = mode_update {
+                        w.notify_mode = mode;
+                    }
+                    if let Some(watch) = watch_update {
+                        w.watch_once = watch;
+                    }
+                    if let Some(snooze) = snooze_update {
+                        w.snooze_until = snooze;
+                    }
+                    let policy = NotifyPolicy { mode: w.notify_mode, watch_once: w.watch_once, snooze_until: w.snooze_until };
+                    let pane_ids: Vec<u64> = w.tabs.iter().flat_map(|t| t.panes()).collect();
+                    (policy, pane_ids)
+                };
+                {
+                    let mut places = self.places.lock().unwrap();
+                    for &pid in &pane_ids {
+                        if let Some(pl) = places.get_mut(&pid) {
+                            pl.workspace_notify = policy;
+                        }
+                    }
+                }
+                if silenced {
+                    for pid in pane_ids {
+                        self.push.seen(pid);
+                    }
+                }
+                self.model_changed();
+                Ok(json!({
+                    "scope": "workspace",
+                    "id": id,
+                    "notify_mode": policy.mode,
+                    "watch_once": policy.watch_once,
+                    "snooze_until": policy.snooze_until,
+                }))
+            }
+            "machine" => {
+                if let Some(m) = mode_update {
+                    crate::config::set_notify_mode(m.unwrap_or(NotifyMode::Smart)).map_err(|e| err("config_failed", e))?;
+                }
+                if let Some(s) = snooze_update {
+                    crate::config::set_snooze_until(s).map_err(|e| err("config_failed", e))?;
+                }
+                let policy = {
+                    let mut mn = self.machine_notify.lock().unwrap();
+                    if let Some(m) = mode_update {
+                        mn.mode = Some(m.unwrap_or(NotifyMode::Smart));
+                    }
+                    if let Some(w) = watch_update {
+                        mn.watch_once = w;
+                    }
+                    if let Some(s) = snooze_update {
+                        mn.snooze_until = s;
+                    }
+                    *mn
+                };
+                if silenced {
+                    let ids: Vec<u64> = self.panes.lock().unwrap().keys().copied().collect();
+                    for pid in ids {
+                        self.push.seen(pid);
+                    }
+                }
+                self.broadcast("settings", self.settings_json());
+                self.persist();
+                Ok(json!({
+                    "scope": "machine",
+                    "notify_mode": policy.mode.unwrap_or(NotifyMode::Smart),
+                    "watch_once": policy.watch_once,
+                    "snooze_until": policy.snooze_until,
+                }))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn settings_json(&self) -> Value {
+        let mn = *self.machine_notify.lock().unwrap();
         json!({
             "scrollback_lines": self.scrollback.load(Ordering::Relaxed),
             "notification_rewrite": self.summary.enabled(),
             // Read-only: whether rewrites work (`settings.set` rejects it).
             "notification_rewrite_health": self.summary.health_json(),
-            "limits": {"scrollback_lines": {"min": 0, "max": crate::config::MAX_SCROLLBACK, "default": crate::config::DEFAULT_SCROLLBACK}},
+            "min_turn_secs": self.min_turn_secs.load(Ordering::Relaxed),
+            "notify_mode": mn.mode.unwrap_or(NotifyMode::Smart),
+            "watch_once": mn.watch_once,
+            "snooze_until": mn.snooze_until,
+            "limits": {
+                "scrollback_lines": {"min": 0, "max": crate::config::MAX_SCROLLBACK, "default": crate::config::DEFAULT_SCROLLBACK},
+                "min_turn_secs": {"min": 0, "max": crate::config::MAX_MIN_TURN_SECS, "default": crate::config::DEFAULT_MIN_TURN_SECS},
+            },
             "config": crate::config::path().map(|p| p.to_string_lossy().into_owned()),
         })
     }
@@ -4353,7 +5293,7 @@ impl Daemon {
     /// created from here on; panes spawned with their own `scrollback_lines` keep it.
     fn set_settings(&self, p: &Value) -> RpcResult {
         let Some(obj) = p.as_object() else { return Err(err("bad_request", "params must be an object")) };
-        if let Some(k) = obj.keys().find(|k| !["scrollback_lines", "notification_rewrite"].contains(&k.as_str())) {
+        if let Some(k) = obj.keys().find(|k| !["scrollback_lines", "notification_rewrite", "min_turn_secs"].contains(&k.as_str())) {
             return Err(err("bad_request", format!("unknown setting `{k}`")));
         }
         let rewrite = match obj.get("notification_rewrite") {
@@ -4368,9 +5308,23 @@ impl Daemon {
                     as usize,
             ),
         };
+        let max_turn = crate::config::MAX_MIN_TURN_SECS;
+        let min_turn = match obj.get("min_turn_secs") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| *n <= max_turn)
+                    .ok_or_else(|| err("bad_request", format!("min_turn_secs must be an integer 0..={max_turn}")))?,
+            ),
+        };
         if let Some(on) = rewrite {
             crate::config::set_notification_rewrite(on).map_err(|e| err("config_failed", e))?;
             self.summary.set_enabled(on);
+        }
+        if let Some(secs) = min_turn {
+            crate::config::set_min_turn_secs(secs).map_err(|e| err("config_failed", e))?;
+            self.min_turn_secs.store(secs, Ordering::Relaxed);
+            self.min_turn_ms.store(secs.saturating_mul(1000), Ordering::Relaxed);
         }
         let mut changed = Vec::new();
         if let Some(n) = lines {
@@ -4486,8 +5440,24 @@ impl Daemon {
     fn hang_up(&self, panes: &[u64]) {
         for &pane in panes {
             // Closed: no push for it from here on, also while its process takes time to end.
-            if self.pane(pane).is_some() {
+            if let Some(pp) = self.pane(pane) {
+                let resolved = {
+                    let mut p = pp.lock().unwrap();
+                    let r = p.agent.as_ref().filter(|a| a.attention).map(|a| (a.attention_id, a.quiet));
+                    if let Some(a) = p.agent.as_mut() {
+                        a.attention = false;
+                        a.tier = AlertTier::Passive;
+                        a.attention_id = None;
+                    }
+                    r
+                };
                 self.push.pane_closing(pane);
+                if let Some((aid, quiet)) = resolved {
+                    self.broadcast("agent.resolved", json!({"pane": pane, "attention_id": aid}));
+                    if !quiet {
+                        self.push.notify_cleared(pane);
+                    }
+                }
             }
             self.to_holder(&ToHolder::Kill { pane, signal: "HUP".into() });
         }
@@ -4644,5 +5614,39 @@ mod tests {
         let mut stored = saved("done", true, "All tests pass.");
         stored["needs_user"] = json!(true);
         assert_eq!(label(stored), Some(true));
+    }
+
+    #[test]
+    fn untrusted_osc_summary_skips_markdown_cleaning() {
+        let raw = "  **Deploy** [link](https://example.com) `rm -rf`  ";
+        let mut osc = Agent::blank("other", "waiting", "osc");
+        osc.message = Some(raw.into());
+        assert_eq!(osc.summary().as_deref(), Some("**Deploy** [link](https://example.com) `rm -rf`"));
+
+        let mut det = Agent::blank("codex", "waiting", "detected");
+        det.message = Some(raw.into());
+        det.message_from_output = true;
+        assert_eq!(det.summary().as_deref(), Some("**Deploy** [link](https://example.com) `rm -rf`"));
+
+        let mut hook = Agent::blank("claude", "done", "hook");
+        hook.message = Some(raw.into());
+        assert_eq!(hook.summary().as_deref(), Some("Deploy link rm -rf"));
+    }
+
+    #[test]
+    fn fifo_requests_head_drives_summary_input_and_live() {
+        let mut a = Agent::blank("claude", "waiting", "hook");
+        a.requests = vec![
+            Request { id: "req1".into(), tool: "Bash".into(), summary: Some("echo first".into()), key: "k1".into(), choices: vec![] },
+            Request { id: "req2".into(), tool: "Edit".into(), summary: Some("src/main.rs".into()), key: "k2".into(), choices: vec![] },
+        ];
+        let inp = a.summary_input();
+        assert_eq!(inp.tool.as_deref(), Some("Bash"));
+        assert_eq!(inp.tool_input.as_deref(), Some("echo first"));
+        let live = a.live().unwrap();
+        assert_eq!(live.tool.as_deref(), Some("Bash"));
+        assert_eq!(live.detail.as_deref(), Some("echo first"));
+        assert_eq!(live.src.as_deref(), Some("hook"));
+        assert_eq!(live.replyable, Some(true));
     }
 }

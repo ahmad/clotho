@@ -163,6 +163,7 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
     };
     // Turn context: what the user asked, the tool in use (agent.report's prompt/tool/tool_input).
     let mut extra: Vec<(&str, String)> = Vec::new();
+    let mut choices: Vec<String> = Vec::new();
     match hook {
         Some(HookInput::Claude) => {
             let Some(v) = stdin_json() else { return Ok(()) };
@@ -174,6 +175,11 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
             let (m, e) = claude_hook_context(&v);
             if m.is_some() {
                 message = m;
+            }
+            if v["hook_event_name"] == "PreToolUse" {
+                if let Some(name) = v["tool_name"].as_str() {
+                    choices = tool_choices(name, &v["tool_input"]);
+                }
             }
             extra = e;
         }
@@ -217,6 +223,9 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
     for (k, v) in extra {
         params[k] = json!(v);
     }
+    if !choices.is_empty() {
+        params["choices"] = json!(choices);
+    }
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
     for sock in sockets() {
@@ -251,6 +260,10 @@ fn try_permission() -> Result<()> {
     let mut params = json!({"pane": pane, "pid": std::process::id(), "kind": "claude", "tool": tool.chars().take(64).collect::<String>(), "key": tool_key(tool, &v["tool_input"])});
     if let Some(i) = tool_input(tool, &v["tool_input"]) {
         params["tool_input"] = json!(i);
+    }
+    let choices = tool_choices(tool, &v["tool_input"]);
+    if !choices.is_empty() {
+        params["choices"] = json!(choices);
     }
     if let Some(s) = v["session_id"].as_str().filter(|s| safe_session(s)) {
         params["session"] = json!(s);
@@ -340,6 +353,9 @@ const TOOL_INPUT_MAX: usize = 160;
 /// Longest end of a reply sent (agent.report's `tail`), in chars: where a long reply asks its
 /// question or says what's left, which the first RESULT_MAX chars miss.
 const TAIL_MAX: usize = 600;
+/// Most choices extracted from `AskUserQuestion`, and longest choice label (chars).
+pub const MAX_CHOICES: usize = 6;
+pub const CHOICE_MAX: usize = 80;
 
 /// `text` on one line: whitespace runs (newlines too) become one space; at most `max` chars.
 fn one_line(text: &str, max: usize) -> String {
@@ -380,8 +396,109 @@ fn user_prompt(prompt: &str) -> String {
     one_line(t.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), PROMPT_MAX)
 }
 
-/// A tool call's key input: the command, the file, the pattern, the URL... else its first text.
-fn tool_input(name: &str, input: &Value) -> Option<String> {
+fn count_text_lines(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.lines().count() }
+}
+
+/// Choice labels from structured question tools (`AskUserQuestion`), bounded and one-line.
+pub fn tool_choices(name: &str, input: &Value) -> Vec<String> {
+    if name != "AskUserQuestion" {
+        return Vec::new();
+    }
+    let options = input
+        .get("questions")
+        .and_then(Value::as_array)
+        .and_then(|q| q.first())
+        .and_then(|q| q.get("options"))
+        .and_then(Value::as_array)
+        .or_else(|| input.get("options").and_then(Value::as_array))
+        .or_else(|| input.get("choices").and_then(Value::as_array));
+    let Some(options) = options else { return Vec::new() };
+    options
+        .iter()
+        .filter_map(|opt| {
+            opt.as_str()
+                .or_else(|| opt.get("label").and_then(Value::as_str))
+                .or_else(|| opt.get("title").and_then(Value::as_str))
+                .or_else(|| opt.get("value").and_then(Value::as_str))
+        })
+        .map(|s| clotho_vt::printable(&one_line(s, CHOICE_MAX), CHOICE_MAX))
+        .filter(|s| !s.is_empty())
+        .take(MAX_CHOICES)
+        .collect()
+}
+
+/// A tool call's key input: the command, the file (with diff/line summary for Edit/Write/MultiEdit),
+/// the question (`AskUserQuestion`), plan summary (`ExitPlanMode`), the pattern, the URL... else
+/// its first text.
+pub fn tool_input(name: &str, input: &Value) -> Option<String> {
+    match name {
+        "AskUserQuestion" => {
+            let q = input
+                .get("questions")
+                .and_then(Value::as_array)
+                .and_then(|qs| qs.first())
+                .and_then(|q| q.get("question"))
+                .and_then(Value::as_str)
+                .or_else(|| input.get("question").and_then(Value::as_str))
+                .or_else(|| input.as_object()?.values().find_map(Value::as_str))?;
+            let line = one_line(q, TOOL_INPUT_MAX);
+            return (!line.is_empty()).then_some(line);
+        }
+        "ExitPlanMode" => {
+            if let Some(plan) = input.get("plan").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) {
+                let first = plan.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(plan);
+                let clean = first.trim_start_matches('#').trim_start();
+                let line = one_line(if clean.is_empty() { plan } else { clean }, TOOL_INPUT_MAX);
+                if !line.is_empty() {
+                    return Some(line);
+                }
+            }
+            if let Some(prompts) = input.get("allowedPrompts").and_then(Value::as_array) {
+                let joined: Vec<&str> = prompts.iter().filter_map(|p| p.get("prompt").and_then(Value::as_str)).filter(|s| !s.trim().is_empty()).collect();
+                if !joined.is_empty() {
+                    return Some(one_line(&joined.join("; "), TOOL_INPUT_MAX));
+                }
+            }
+            if let Some(text) = input.as_object().and_then(|o| o.values().find_map(Value::as_str)) {
+                let line = one_line(text, TOOL_INPUT_MAX);
+                if !line.is_empty() {
+                    return Some(line);
+                }
+            }
+            return Some("Review and approve plan".into());
+        }
+        "Edit" => {
+            if let Some(path) = input.get("file_path").and_then(Value::as_str) {
+                if let (Some(old), Some(new)) = (input.get("old_string").and_then(Value::as_str), input.get("new_string").and_then(Value::as_str)) {
+                    let (old_n, new_n) = (count_text_lines(old), count_text_lines(new));
+                    return Some(one_line(&format!("{path} (+{new_n} -{old_n})"), TOOL_INPUT_MAX));
+                }
+                return Some(one_line(path, TOOL_INPUT_MAX));
+            }
+        }
+        "Write" => {
+            if let Some(path) = input.get("file_path").and_then(Value::as_str) {
+                if let Some(content) = input.get("content").and_then(Value::as_str) {
+                    let n = count_text_lines(content);
+                    let unit = if n == 1 { "line" } else { "lines" };
+                    return Some(one_line(&format!("{path} ({n} {unit})"), TOOL_INPUT_MAX));
+                }
+                return Some(one_line(path, TOOL_INPUT_MAX));
+            }
+        }
+        "MultiEdit" => {
+            if let Some(path) = input.get("file_path").and_then(Value::as_str) {
+                if let Some(edits) = input.get("edits").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+                    let n = edits.len();
+                    let unit = if n == 1 { "edit" } else { "edits" };
+                    return Some(one_line(&format!("{path} ({n} {unit})"), TOOL_INPUT_MAX));
+                }
+                return Some(one_line(path, TOOL_INPUT_MAX));
+            }
+        }
+        _ => {}
+    }
     let key = match name {
         "Bash" | "run_shell_command" => "command",
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "file_path",
@@ -545,28 +662,48 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn claude_settings_in(base: &Path) -> PathBuf {
+    base.join(".claude").join("settings.json")
+}
+
+fn gemini_settings_in(base: &Path) -> PathBuf {
+    base.join(".gemini").join("settings.json")
+}
+
+fn codex_config_in(base: &Path) -> PathBuf {
+    base.join(".codex").join("config.toml")
+}
+
+fn copilot_hooks_file_in(base: &Path, honor_copilot_home: bool) -> PathBuf {
+    let dir = if honor_copilot_home {
+        match std::env::var_os("COPILOT_HOME").filter(|d| !d.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => base.join(".copilot"),
+        }
+    } else {
+        base.join(".copilot")
+    };
+    dir.join("hooks").join("clotho.json")
+}
+
 fn claude_settings() -> Result<PathBuf> {
-    Ok(home()?.join(".claude").join("settings.json"))
+    Ok(claude_settings_in(&home()?))
 }
 
 /// Gemini CLI's user settings, whose `hooks` object has Claude Code's shape (its
 /// docs/hooks/index.md).
 fn gemini_settings() -> Result<PathBuf> {
-    Ok(home()?.join(".gemini").join("settings.json"))
+    Ok(gemini_settings_in(&home()?))
 }
 
 /// Our own file among Copilot CLI's user-level hook files: it loads every `*.json` in
 /// `$COPILOT_HOME/hooks/`, by default `~/.copilot/hooks/` (GitHub's hooks reference).
 fn copilot_hooks_file() -> Result<PathBuf> {
-    let base = match std::env::var_os("COPILOT_HOME").filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d),
-        None => home()?.join(".copilot"),
-    };
-    Ok(base.join("hooks").join("clotho.json"))
+    Ok(copilot_hooks_file_in(&home()?, true))
 }
 
 fn codex_config() -> Result<PathBuf> {
-    Ok(home()?.join(".codex").join("config.toml"))
+    Ok(codex_config_in(&home()?))
 }
 
 /// Claude Code events and their matcher (tool events need one).
@@ -673,12 +810,26 @@ fn is_ours(hook: &Value) -> bool {
     hook["command"].as_str().is_some_and(|c| c.contains(MARKER))
 }
 
-fn backup(path: &Path) -> Result<()> {
-    if path.exists() {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-        std::fs::copy(path, path.with_file_name(format!("{}.clotho-backup-{t}", path.file_name().unwrap().to_string_lossy())))?;
+fn backup(path: &Path) -> Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
     }
-    Ok(())
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let name = path.file_name().unwrap().to_string_lossy();
+    let mut bak = path.with_file_name(format!("{name}.clotho-backup-{t}.bak"));
+    let mut n = 1u32;
+    while bak.exists() {
+        bak = path.with_file_name(format!("{name}.clotho-backup-{t}-{n}.bak"));
+        n += 1;
+    }
+    let mode = std::fs::metadata(path)?.mode() & 0o7777;
+    let data = std::fs::read(path)?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&bak)?;
+    f.write_all(&data)?;
+    f.sync_all()?;
+    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    Ok(Some(bak))
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -795,6 +946,10 @@ fn uninstall_claude() -> Result<String> {
 /// Merge `snippet`'s hooks into the settings file at `path` (Claude Code's, or Gemini CLI's),
 /// keeping everything else in it, after a backup.
 fn install_hooks(path: &Path, snippet: &Value) -> Result<String> {
+    Ok(install_hooks_detail(path, snippet)?.0)
+}
+
+fn install_hooks_detail(path: &Path, snippet: &Value) -> Result<(String, bool, Option<PathBuf>)> {
     let mut settings = read_json(path)?;
     if !settings.is_object() {
         bail!("{} is not a JSON object; not touching it", path.display());
@@ -810,27 +965,31 @@ fn install_hooks(path: &Path, snippet: &Value) -> Result<String> {
         list.extend(groups.as_array().unwrap().iter().cloned());
     }
     if settings == before {
-        return Ok(format!("{}: already installed", path.display()));
+        return Ok((format!("{}: already installed", path.display()), false, None));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    backup(path)?;
+    let bak = backup(path)?;
     write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&settings)?).as_bytes())?;
-    Ok(format!("{}: installed", path.display()))
+    Ok((format!("{}: installed", path.display()), true, bak))
 }
 
 fn uninstall_hooks(path: &Path) -> Result<String> {
+    Ok(uninstall_hooks_detail(path)?.0)
+}
+
+fn uninstall_hooks_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
     if !path.exists() {
-        return Ok(format!("{}: not installed", path.display()));
+        return Ok((format!("{}: not installed", path.display()), false, None));
     }
     let mut settings = read_json(path)?;
     if !claude_remove(&mut settings) {
-        return Ok(format!("{}: not installed", path.display()));
+        return Ok((format!("{}: not installed", path.display()), false, None));
     }
-    backup(path)?;
+    let bak = backup(path)?;
     write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&settings)?).as_bytes())?;
-    Ok(format!("{}: uninstalled", path.display()))
+    Ok((format!("{}: uninstalled", path.display()), true, bak))
 }
 
 /// Whether a Copilot hooks file is the one we wrote: all its commands are ours.
@@ -851,30 +1010,39 @@ fn copilot_status(path: &Path) -> &'static str {
 /// Write our Copilot hooks file. It is ours alone, so the user's other hook files are never
 /// read or changed; a file of that name that isn't ours is left alone.
 fn install_copilot(path: &Path) -> Result<String> {
+    Ok(install_copilot_detail(path)?.0)
+}
+
+fn install_copilot_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
     let ours = copilot_snippet();
+    let mut bak = None;
     if path.exists() {
         let current = read_json(path)?;
         if current == ours {
-            return Ok(format!("{}: already installed", path.display()));
+            return Ok((format!("{}: already installed", path.display()), false, None));
         }
         if !copilot_is_ours(&current) {
             bail!("{} is not clotho's; not touching it", path.display());
         }
-        backup(path)?;
+        bak = backup(path)?;
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&ours)?).as_bytes())?;
-    Ok(format!("{}: installed", path.display()))
+    Ok((format!("{}: installed", path.display()), true, bak))
 }
 
 fn uninstall_copilot(path: &Path) -> Result<String> {
+    Ok(uninstall_copilot_detail(path)?.0)
+}
+
+fn uninstall_copilot_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
     if !path.exists() || !read_json(path).is_ok_and(|f| copilot_is_ours(&f)) {
-        return Ok(format!("{}: not installed", path.display()));
+        return Ok((format!("{}: not installed", path.display()), false, None));
     }
     std::fs::remove_file(path)?;
-    Ok(format!("{}: uninstalled", path.display()))
+    Ok((format!("{}: uninstalled", path.display()), true, None))
 }
 
 fn read_toml(path: &Path) -> Result<toml_edit::DocumentMut> {
@@ -911,8 +1079,11 @@ fn set_notify(doc: &mut toml_edit::DocumentMut, notify: Option<Vec<String>>) {
 }
 
 fn install_codex() -> Result<String> {
-    let path = codex_config()?;
-    let mut doc = read_toml(&path)?;
+    Ok(install_codex_at(&codex_config()?)?.0)
+}
+
+fn install_codex_at(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
+    let mut doc = read_toml(path)?;
     let current = codex_notify(&doc);
     // Ours inside another program's notify: bring it up to date where it is, rather than wrap
     // that program (which would then call ours twice).
@@ -920,14 +1091,14 @@ fn install_codex() -> Result<String> {
         let mut ours = vec!["/bin/sh".to_string(), "-c".into(), codex_script(), CODEX_ARG0.into()];
         ours.extend(inner[4..].iter().cloned());
         if inner == ours {
-            return Ok(format!("{}: already installed (chained)", path.display()));
+            return Ok((format!("{}: already installed (chained)", path.display()), false, None));
         }
         let mut n = current.unwrap();
         n[i] = serde_json::to_string(&ours)?;
         set_notify(&mut doc, Some(n));
-        backup(&path)?;
-        write_atomic(&path, doc.to_string().as_bytes())?;
-        return Ok(format!("{}: installed (chained)", path.display()));
+        let bak = backup(path)?;
+        write_atomic(path, doc.to_string().as_bytes())?;
+        return Ok((format!("{}: installed (chained)", path.display()), true, bak));
     }
     // Chain to the user's own program (unwrapping our old wrapper first, after an upgrade).
     let user = match &current {
@@ -938,24 +1109,27 @@ fn install_codex() -> Result<String> {
     let mut ours = vec!["/bin/sh".to_string(), "-c".into(), codex_script(), CODEX_ARG0.into()];
     ours.extend(user);
     if current.as_ref() == Some(&ours) {
-        return Ok(format!("{}: already installed", path.display()));
+        return Ok((format!("{}: already installed", path.display()), false, None));
     }
     set_notify(&mut doc, Some(ours));
-    backup(&path)?;
-    write_atomic(&path, doc.to_string().as_bytes())?;
-    Ok(format!("{}: installed", path.display()))
+    let bak = backup(path)?;
+    write_atomic(path, doc.to_string().as_bytes())?;
+    Ok((format!("{}: installed", path.display()), true, bak))
 }
 
 fn uninstall_codex() -> Result<String> {
-    let path = codex_config()?;
-    let mut doc = read_toml(&path)?;
+    Ok(uninstall_codex_at(&codex_config()?)?.0)
+}
+
+fn uninstall_codex_at(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
+    let mut doc = read_toml(path)?;
     match codex_notify(&doc) {
         Some(n) if codex_is_ours(&n) => {
             let user = n[4..].to_vec();
             set_notify(&mut doc, (!user.is_empty()).then_some(user));
-            backup(&path)?;
-            write_atomic(&path, doc.to_string().as_bytes())?;
-            Ok(format!("{}: uninstalled", path.display()))
+            let bak = backup(path)?;
+            write_atomic(path, doc.to_string().as_bytes())?;
+            Ok((format!("{}: uninstalled", path.display()), true, bak))
         }
         // Chained: what ours chained to takes its place, or the option goes.
         Some(mut n) if codex_chained(&n).is_some() => {
@@ -966,11 +1140,199 @@ fn uninstall_codex() -> Result<String> {
                 n.drain(i - 1..=i);
             }
             set_notify(&mut doc, Some(n));
-            backup(&path)?;
-            write_atomic(&path, doc.to_string().as_bytes())?;
-            Ok(format!("{}: uninstalled", path.display()))
+            let bak = backup(path)?;
+            write_atomic(path, doc.to_string().as_bytes())?;
+            Ok((format!("{}: uninstalled", path.display()), true, bak))
         }
-        _ => Ok(format!("{}: not installed", path.display())),
+        _ => Ok((format!("{}: not installed", path.display()), false, None)),
+    }
+}
+
+/// Errors from `hooks.*` RPCs (mirroring `service::Error`).
+#[derive(Debug)]
+pub struct HooksError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn hooks_err(code: &'static str, message: impl Into<String>) -> HooksError {
+    HooksError { code, message: message.into() }
+}
+
+const HOOK_AGENT_LIST: [&str; 4] = ["claude", "codex", "gemini", "copilot"];
+
+fn hooks_base(params: &Value, write: bool) -> std::result::Result<(PathBuf, bool), HooksError> {
+    // Tests may override the base home via CLOTHOD_HOOKS_HOME (or ephemeral `home` param).
+    if let Some(h) = params.get("home").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if platform::ephemeral().is_none() {
+            return Err(hooks_err("bad_request", "home override is only allowed on ephemeral instances"));
+        }
+        return Ok((PathBuf::from(h), false));
+    }
+    if let Some(d) = std::env::var_os("CLOTHOD_HOOKS_HOME").filter(|d| !d.is_empty()) {
+        return Ok((PathBuf::from(d), false));
+    }
+    if write && platform::ephemeral().is_some() {
+        return Err(hooks_err("bad_request", "ephemeral instance refuses to modify real user hook configs; set CLOTHOD_HOOKS_HOME"));
+    }
+    let h = home().map_err(|e| hooks_err("unsupported", e.to_string()))?;
+    Ok((h, true))
+}
+
+fn agent_hook_path(agent: &str, base: &Path, honor_copilot_home: bool) -> PathBuf {
+    match agent {
+        "claude" => claude_settings_in(base),
+        "codex" => codex_config_in(base),
+        "gemini" => gemini_settings_in(base),
+        "copilot" => copilot_hooks_file_in(base, honor_copilot_home),
+        _ => unreachable!(),
+    }
+}
+
+fn agent_hook_status_json(agent: &str, base: &Path, honor_copilot_home: bool) -> Value {
+    let path = agent_hook_path(agent, base, honor_copilot_home);
+    let exists = path.is_file();
+    let dir_exists = path.parent().is_some_and(Path::is_dir);
+    let (status, chained, error): (&str, bool, Option<String>) = match agent {
+        "claude" => match read_json(&path) {
+            Ok(s) => (match claude_status(&s) { "installed" => "installed", "outdated" => "outdated", _ => "not_installed" }, false, None),
+            Err(e) => ("invalid", false, Some(e.to_string())),
+        },
+        "gemini" => match read_json(&path) {
+            Ok(s) => (match hooks_status(&s, &gemini_snippet()) { "installed" => "installed", "outdated" => "outdated", _ => "not_installed" }, false, None),
+            Err(e) => ("invalid", false, Some(e.to_string())),
+        },
+        "codex" => match read_toml(&path) {
+            Ok(d) => {
+                let raw = codex_status(codex_notify(&d).as_deref());
+                let chained = raw.ends_with(" (chained)");
+                let s = if raw.starts_with("installed") { "installed" } else if raw.starts_with("outdated") { "outdated" } else { "not_installed" };
+                (s, chained, None)
+            }
+            Err(e) => ("invalid", false, Some(e.to_string())),
+        },
+        "copilot" => {
+            if !exists {
+                ("not_installed", false, None)
+            } else {
+                match read_json(&path) {
+                    Ok(f) if f == copilot_snippet() => ("installed", false, None),
+                    Ok(f) if copilot_is_ours(&f) => ("outdated", false, None),
+                    Ok(_) => ("conflict", false, Some(format!("{} is not clotho's", path.display()))),
+                    Err(e) => ("invalid", false, Some(e.to_string())),
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+    let installed = matches!(status, "installed" | "outdated");
+    let up_to_date = status == "installed";
+    let mut obj = json!({
+        "agent": agent,
+        "status": status,
+        "chained": chained,
+        "installed": installed,
+        "up_to_date": up_to_date,
+        "file": path.to_string_lossy(),
+        "exists": exists,
+        "dir_exists": dir_exists,
+    });
+    if let Some(err) = error {
+        obj["error"] = json!(err);
+    }
+    obj
+}
+
+fn hooks_status_list(base: &Path, honor_copilot_home: bool) -> Vec<Value> {
+    HOOK_AGENT_LIST.iter().map(|a| agent_hook_status_json(a, base, honor_copilot_home)).collect()
+}
+
+fn parse_hook_agents(params: &Value) -> std::result::Result<Vec<&'static str>, HooksError> {
+    let mut requested: Vec<&'static str> = Vec::new();
+    let resolve = |s: &str| -> std::result::Result<&'static str, HooksError> {
+        HOOK_AGENT_LIST
+            .iter()
+            .copied()
+            .find(|a| *a == s)
+            .ok_or_else(|| hooks_err("bad_request", format!("unknown hook agent `{s}` (expected one of {HOOK_AGENTS})")))
+    };
+    if let Some(arr) = params.get("agents") {
+        let arr = arr.as_array().ok_or_else(|| hooks_err("bad_request", "agents must be an array of agent names"))?;
+        if arr.is_empty() {
+            return Err(hooks_err("bad_request", "agents must not be empty"));
+        }
+        for item in arr {
+            let s = item.as_str().ok_or_else(|| hooks_err("bad_request", "agents entries must be strings"))?;
+            let a = resolve(s)?;
+            if !requested.contains(&a) {
+                requested.push(a);
+            }
+        }
+    } else if let Some(one) = params.get("agent") {
+        let s = one.as_str().ok_or_else(|| hooks_err("bad_request", "agent must be a string"))?;
+        requested.push(resolve(s)?);
+    } else {
+        return Err(hooks_err("bad_request", format!("missing agent or agents ({HOOK_AGENTS})")));
+    }
+    Ok(requested)
+}
+
+/// `hooks.status`, `hooks.install`, `hooks.uninstall` RPC handler (feature `hooks`).
+/// Strictly only invoked on explicit user-confirmed client RPC. Returns `(result, any_changed)`.
+pub fn hooks_request(op: &str, params: &Value) -> std::result::Result<(Value, bool), HooksError> {
+    let write = matches!(op, "install" | "uninstall");
+    if !matches!(op, "status" | "install" | "uninstall") {
+        return Err(hooks_err("unknown_method", format!("unknown hooks operation `{op}`")));
+    }
+    let (base, honor_copilot) = hooks_base(params, write)?;
+    hooks_request_in(&base, honor_copilot, op, params)
+}
+
+fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) -> std::result::Result<(Value, bool), HooksError> {
+    match op {
+        "status" => Ok((json!({"agents": hooks_status_list(base, honor_copilot)}), false)),
+        "install" | "uninstall" => {
+            let agents = parse_hook_agents(params)?;
+            let mut results = Vec::new();
+            let mut any_changed = false;
+            for agent in agents {
+                let path = agent_hook_path(agent, base, honor_copilot);
+                let res = if op == "install" {
+                    match agent {
+                        "claude" => install_hooks_detail(&path, &claude_snippet()),
+                        "codex" => install_codex_at(&path),
+                        "gemini" => install_hooks_detail(&path, &gemini_snippet()),
+                        "copilot" => install_copilot_detail(&path),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match agent {
+                        "claude" => uninstall_hooks_detail(&path),
+                        "codex" => uninstall_codex_at(&path),
+                        "gemini" => uninstall_hooks_detail(&path),
+                        "copilot" => uninstall_copilot_detail(&path),
+                        _ => unreachable!(),
+                    }
+                };
+                let (message, changed, backup) = res.map_err(|e| {
+                    let msg = e.to_string();
+                    let code = if msg.contains("not clotho's") { "conflict" } else { "hooks_failed" };
+                    hooks_err(code, msg)
+                })?;
+                any_changed |= changed;
+                let st = agent_hook_status_json(agent, base, honor_copilot);
+                results.push(json!({
+                    "agent": agent,
+                    "file": path.to_string_lossy(),
+                    "changed": changed,
+                    "status": st["status"],
+                    "backup": backup.map(|b| b.to_string_lossy().into_owned()),
+                    "message": message,
+                }));
+            }
+            Ok((json!({"results": results, "agents": hooks_status_list(base, honor_copilot)}), any_changed))
+        }
+        _ => Err(hooks_err("unknown_method", format!("unknown hooks operation `{op}`"))),
     }
 }
 
@@ -1439,5 +1801,93 @@ mod tests {
         assert_eq!(s["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
         assert_eq!(s["hooks"]["disabled"], json!(["x"]));
         assert_eq!(s["hooks"].as_object().unwrap().len(), 2, "`Stop` held only ours after install, so it goes: {s}");
+    }
+
+    #[test]
+    fn rich_tool_input_and_choices_extraction() {
+        let ask = json!({
+            "questions": [{
+                "question": "Which database should we use?",
+                "options": [
+                    {"label": "Postgres", "description": "Relational"},
+                    {"label": "SQLite"},
+                    {"label": "DuckDB"},
+                ]
+            }]
+        });
+        assert_eq!(tool_input("AskUserQuestion", &ask).as_deref(), Some("Which database should we use?"));
+        assert_eq!(tool_choices("AskUserQuestion", &ask), vec!["Postgres", "SQLite", "DuckDB"]);
+
+        // Choices capped at MAX_CHOICES and control chars stripped.
+        let many = json!({
+            "questions": [{
+                "question": "Pick one",
+                "options": (0..10).map(|i| json!({"label": format!("Opt\x1b[31m {i}")})).collect::<Vec<_>>()
+            }]
+        });
+        let choices = tool_choices("AskUserQuestion", &many);
+        assert_eq!(choices.len(), MAX_CHOICES);
+        assert!(choices.iter().all(|c| !c.chars().any(char::is_control)));
+
+        // ExitPlanMode extracts plan first line / fallback.
+        assert_eq!(tool_input("ExitPlanMode", &json!({"plan": "# Implement auth\nDetails..."})).as_deref(), Some("Implement auth"));
+        assert_eq!(tool_input("ExitPlanMode", &json!({})).as_deref(), Some("Review and approve plan"));
+
+        // Edit with both old_string and new_string includes (+N -M) summary.
+        assert_eq!(
+            tool_input("Edit", &json!({"file_path": "src/main.rs", "old_string": "a\nb", "new_string": "x\ny\nz"})).as_deref(),
+            Some("src/main.rs (+3 -2)")
+        );
+        // Edit with only old_string stays path-only.
+        assert_eq!(tool_input("Edit", &json!({"file_path": "src/main.rs", "old_string": "a"})).as_deref(), Some("src/main.rs"));
+        // Write shows line count.
+        assert_eq!(tool_input("Write", &json!({"file_path": "src/lib.rs", "content": "a\nb\nc\n"})).as_deref(), Some("src/lib.rs (3 lines)"));
+        // MultiEdit shows edit count.
+        assert_eq!(
+            tool_input("MultiEdit", &json!({"file_path": "src/app.rs", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]})).as_deref(),
+            Some("src/app.rs (2 edits)")
+        );
+    }
+
+    #[test]
+    fn hooks_rpc_status_install_uninstall_preserves_modes_and_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let claude_path = home.path().join(".claude").join("settings.json");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        std::fs::write(&claude_path, "{\"env\": {\"SECRET\": \"x\"}}\n").unwrap();
+        std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (st, mutated) = hooks_request_in(home.path(), false, "status", &json!({})).unwrap();
+        assert!(!mutated);
+        let agents = st["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 4);
+        assert!(agents.iter().all(|a| a["installed"] == false));
+
+        for a in ["claude", "codex", "gemini", "copilot"] {
+            let (r, mutated) = hooks_request_in(home.path(), false, "install", &json!({"agent": a})).unwrap();
+            assert!(mutated, "{a}");
+            let entry = r["agents"].as_array().unwrap().iter().find(|e| e["agent"] == a).unwrap();
+            assert_eq!(entry["installed"], true, "{a}: {entry}");
+            if a == "claude" {
+                let bak = PathBuf::from(r["results"][0]["backup"].as_str().unwrap());
+                assert!(bak.to_string_lossy().ends_with(".bak"), "{bak:?}");
+                assert_eq!(std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(std::fs::metadata(&claude_path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+        // Idempotent second install makes no change.
+        let (_, mutated) = hooks_request_in(home.path(), false, "install", &json!({"agent": "claude"})).unwrap();
+        assert!(!mutated);
+
+        // Unknown agent is bad_request.
+        assert_eq!(hooks_request_in(home.path(), false, "install", &json!({"agent": "aider"})).unwrap_err().code, "bad_request");
+
+        for a in ["claude", "codex", "gemini", "copilot"] {
+            let (r, mutated) = hooks_request_in(home.path(), false, "uninstall", &json!({"agent": a})).unwrap();
+            assert!(mutated, "{a}");
+            let entry = r["agents"].as_array().unwrap().iter().find(|e| e["agent"] == a).unwrap();
+            assert_eq!(entry["installed"], false, "{a}: {entry}");
+        }
     }
 }

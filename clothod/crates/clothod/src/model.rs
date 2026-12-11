@@ -17,6 +17,51 @@ pub struct Focus {
     pub pane: Option<u64>,
 }
 
+/// Per-scope notification policy (`notify.set`, feature `alerts.v2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    Smart,
+    ActionOnly,
+    NotifyDone,
+    Muted,
+}
+
+impl NotifyMode {
+    pub fn parse(s: &str) -> Option<NotifyMode> {
+        Some(match s {
+            "smart" => NotifyMode::Smart,
+            "action_only" => NotifyMode::ActionOnly,
+            "notify_done" => NotifyMode::NotifyDone,
+            "muted" => NotifyMode::Muted,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotifyMode::Smart => "smart",
+            NotifyMode::ActionOnly => "action_only",
+            NotifyMode::NotifyDone => "notify_done",
+            NotifyMode::Muted => "muted",
+        }
+    }
+}
+
+/// Persisted notification override for a machine, workspace or pane.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct NotifyPolicy {
+    /// None inherits from the enclosing scope (for machine, defaults to `Smart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NotifyMode>,
+    /// One-shot "watch until done": upgrades the next finished turn to an active alert and disarms.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_once: bool,
+    /// Unix seconds until which alerts are snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_until: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Workspace {
     pub id: u64,
@@ -25,6 +70,12 @@ pub struct Workspace {
     #[serde(default)]
     pub active_tab: Option<u64>,
     pub tabs: Vec<Tab>,
+    #[serde(default)]
+    pub notify_mode: Option<NotifyMode>,
+    #[serde(default)]
+    pub watch_once: bool,
+    #[serde(default)]
+    pub snooze_until: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -200,7 +251,7 @@ impl Model {
         self.workspaces.iter().find(|w| w.id == id)
     }
 
-    fn workspace_mut(&mut self, id: u64) -> Option<&mut Workspace> {
+    pub fn workspace_mut(&mut self, id: u64) -> Option<&mut Workspace> {
         self.workspaces.iter_mut().find(|w| w.id == id)
     }
 
@@ -229,6 +280,9 @@ impl Model {
             name,
             active_tab: Some(tab),
             tabs: vec![Tab { id: tab, title: None, active_pane: pane, layout: Node::Pane { pane } }],
+            notify_mode: None,
+            watch_once: false,
+            snooze_until: None,
         });
         self.focus = Focus { workspace: Some(ws), tab: Some(tab), pane: Some(pane) };
         (ws, tab)

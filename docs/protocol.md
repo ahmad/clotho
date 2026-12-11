@@ -103,7 +103,8 @@ The first request on a connection must be `hello`. Any other request gets `hands
                   "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors",
                   "restore", "move", "git", "pane.move", "pane.focus",
                   "summary", "alerts", "git.changes", "worktree", "peek",
-                  "agent.osc", "pane.progress", "agent.kinds", "git.changes.token"],
+                  "agent.osc", "pane.progress", "agent.kinds", "git.changes.token",
+                  "presence", "alerts.v2", "agent.rich", "hooks"],
      "daemon": "clothod", "version": "0.1.0",
      "instance": "7f3a9c2e5b104d8a",
      "pid": 4242,
@@ -158,6 +159,14 @@ The first request on a connection must be `hello`. Any other request gets `hands
   (`changes.token` in a pane's `git` and `token` in the `git.changes` reply, see
   [Changes](#changes)). The last four are since 0.1.33; see
   [What changes for clients in 0.1.33](#what-changes-for-clients-in-0133).
+  Since Phase 1: `presence` (`client.presence` cross-device arbitration and foreground device
+  suppression, see [Presence-aware arbitration](#presence-aware-arbitration)), `alerts.v2`
+  (3-tier `tier`, `attention_id`, `agent.resolved`, `notify.set`, `min_turn_secs`, `push.log`,
+  `push.register` `clear_enabled`/`done_push`, encrypted `/v1/clear`, and upgraded push/activity
+  fields, see [3-tier alerts and policy](#3-tier-alerts-and-policy)), `agent.rich` (structured
+  `tool_input` details and `choices` for `AskUserQuestion`, `ExitPlanMode`, `Edit`/`Write`), and
+  `hooks` (`hooks.status`, `hooks.install`, `hooks.uninstall` RPCs and `hooks` event, see
+  [Hooks RPC](#hooks-rpc)).
   Builds share version numbers, so check
   `features` rather than `version`, and treat a missing list as none of them.
 - `protocol` is an integer. The daemon accepts protocol versions in `[protocol_min,
@@ -329,6 +338,14 @@ the life of the object and never reused within an `instance`.
   - `restored` is `null`, or `{"at", "agent", "session"}` for a pane brought back after a
     restart; see [Restore after restart](#restore-after-restart).
   - `git` is `null` outside a git work tree; see [Git](#git).
+  - `notify_mode`, `watch_once`, `snooze_until` (feature `alerts.v2`): per-pane notification
+    policy set via `notify.set` (`notify_mode`: `"smart" | "action_only" | "notify_done" |
+    "muted" | null` where `null` inherits from the workspace/machine; `watch_once`: boolean,
+    auto-disarms after firing once; `snooze_until`: unix seconds float or `null`). Workspaces
+    carry the same three fields (`notify_mode`, `watch_once`, `snooze_until`). All persist across
+    agent exits and daemon restarts (holder state and `layout.json`).
+  - Title changes (`OSC 0`/`2`) emit `pane` events to clients without marking daemon persistence
+    dirty on every spinner tick; titles are persisted alongside real state changes and on shutdown.
   - `progress` (feature `pane.progress`, since 0.1.33) is `null`, or what the pane's program says about how
     far it is: `{"state": "running" | "error" | "indeterminate" | "paused", "percent": 0..100 |
     null}`. `percent` is a whole number, `null` when the program gave none (always for
@@ -852,9 +869,16 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `git.diff` | `pane`, `path`, `group` (`"uncommitted"` or `"branch"`), `old_path?`, `context?` | one file's diff as hunks; see [Changes](#changes) |
 | `peek.subscribe` | `panes?` (ids; all panes when left out), `lines?` (1–8, default 2) | `{"peeks": [{"pane", "lines": [..]}]}`, then `peek` events; see [Peek](#peek) (since 0.1.32, feature `peek`) |
 | `peek.unsubscribe` | – | `{}` |
-| `client.active` | – | `{}`: a Mac app says the user is at it right now (since 0.1.31, feature `alerts`); see [Fewer, clearer alerts](#fewer-clearer-alerts) |
+| `client.active` | – | `{}`: backwards-compat alias to `client.presence {state: "focused", focused_panes: []}` for a Mac app (since 0.1.31, feature `alerts`) |
+| `client.presence` | `state` (`"focused" \| "present" \| "away"`), `focused_panes?` (`[u64]`), `device_id?` (`string \| null`) | `{}`: explicit cross-device presence from Mac, iOS, and iPad clients (feature `presence`); see [Presence-aware arbitration](#presence-aware-arbitration) |
+| `notify.set` | `scope` (`"machine" \| "workspace" \| "pane"`), `id?` (required for workspace/pane), `mode?` (`"smart" \| "action_only" \| "notify_done" \| "muted" \| null`), `watch_once?` (bool), `snooze_until?` (`number \| null`) | `{"scope", "id"?, "notify_mode", "watch_once", "snooze_until"}` (feature `alerts.v2`); see [3-tier alerts and policy](#3-tier-alerts-and-policy) |
+| `push.register` | `device`, `handle`, `key`, `label`, `relay`, `env?`, `clear_enabled?` (bool, default false), `done_push?` (`"auto" \| "always" \| "never"`, default `"auto"`) | `{}`: register or update a phone for encrypted push alerts (and optional `/v1/clear` dismissal) |
+| `push.log` | `limit?` (1–200, default 50) | `{"entries": [...], "max": 200}`: privacy-safe ring buffer of push decisions (zero plaintext messages/commands; feature `alerts.v2`) |
+| `hooks.status` | – | `{"agents": [{"agent", "status", "chained", "installed", "up_to_date", "file", "exists", "dir_exists", "error"?}]}` (feature `hooks`); see [Hooks RPC](#hooks-rpc) |
+| `hooks.install` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (only call after explicit user confirmation; feature `hooks`) |
+| `hooks.uninstall` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (feature `hooks`) |
 | `settings.get` | – | the settings object; see [Settings](#settings) |
-| `settings.set` | any settings to change, e.g. `scrollback_lines`, `notification_rewrite` | the settings object, plus `applied_panes`; see [Settings](#settings) |
+| `settings.set` | any settings to change, e.g. `scrollback_lines`, `notification_rewrite`, `min_turn_secs` | the settings object, plus `applied_panes`; see [Settings](#settings) |
 | `service.status` | – | the service object; see [Start at login](#start-at-login) |
 | `service.install` | – | the service object, after the login unit is written and registered |
 | `service.uninstall` | – | the service object, after the login unit is removed (the daemon keeps running) |
@@ -878,8 +902,8 @@ INPUT frames for a pane that doesn't exist are dropped silently. There is no rep
 frame.
 
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
-| `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?` and `tool_input?` (`tool: ""` clears both), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `choices?` (`[string]`, at most 6, 80 chars each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?}`, or `{"retired": true}` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `choices?` (`[string]`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.mute` | `pane`, `muted` (bool) | `{"agent": <agent>}`: mutes or unmutes the pane's agent; see [Agents](#agents). `not_found` if the pane has no agent |
@@ -951,15 +975,17 @@ it:
 | `state` | full model | right after `events.subscribe`, and after any structural change (workspace/tab/pane created or closed, layout or ratio changed, rename, focus) |
 | `pane` | one pane object, plus `"rev"` | a pane's fields changed (title, cwd, size, exit) |
 | `bell` | `{"pane"}` | BEL from the pane |
-| `agent` | `{"pane", "agent": <agent or null>, "from": <previous state or null>}` | an agent appeared, changed `state`, or went away (`agent: null`); see [Agents](#agents) |
+| `agent` | `{"pane", "agent": <agent or null>, "from": <previous state or null>}` | an agent appeared, changed `state`, rose `attention`, promoted the next queued permission request, or went away (`agent: null`); see [Agents](#agents) |
+| `agent.resolved` | `{"pane", "attention_id": <u64 or null>}` | an attention rise was resolved (clear, `agent.ack`, `agent.decide` on head request, `agent.mute`, agent resuming `running`/`starting`, or pane close/exit); clients should remove delivered local notifications for `pane` (feature `alerts.v2`) |
 | `pane.resized` | `{"pane", "cols", "rows", "seq"}` | the pane's PTY size changed; see [Resize](#resize) |
 | `pane.resync` | `{"pane"}` | the client fell behind on this pane, and a SNAPSHOT follows; see [Output](#output) |
 | `pane.clipboard` | `{"pane", "target", "text"}` | the pane's application copied text with OSC 52; see [Clipboard](#clipboard-osc-52) |
-| `settings` | the settings object | a client changed a setting (`settings.set`), or `notification_rewrite_health` changed; see [Settings](#settings) |
+| `settings` | the settings object | a client changed a setting (`settings.set` or machine `notify.set`), or `notification_rewrite_health` changed; see [Settings](#settings) |
 | `service` | the service object | a client installed or removed the login unit; see [Start at login](#start-at-login) |
+| `hooks` | the hooks status object | a client installed or uninstalled agent hooks (`hooks.install`/`hooks.uninstall`); see [Hooks RPC](#hooks-rpc) |
 | `peek` | `{"pane", "lines": [..]}` | the last lines of a pane changed; only to connections with a peek subscription; see [Peek](#peek) |
 
-`state`, `pane`, `bell`, `agent`, `settings` and `service` go only to connections that called `events.subscribe`. `pane.resized`,
+`state`, `pane`, `bell`, `agent`, `agent.resolved`, `settings`, `service` and `hooks` go only to connections that called `events.subscribe`. `pane.resized`,
 `pane.resync` and `pane.clipboard` are part of a pane's data stream: they go to every subscriber of that pane,
 whether or not it subscribed to events, in order with that pane's OUTPUT and SNAPSHOT frames.
 
@@ -1011,7 +1037,14 @@ them per machine, like "Start at login".
      "scrollback_lines": 2000,
      "notification_rewrite": true,
      "notification_rewrite_health": {"state": "ok", "reason": null, "at": 1763900000.5},
-     "limits": {"scrollback_lines": {"min": 0, "max": 50000, "default": 2000}},
+     "min_turn_secs": 30,
+     "notify_mode": "smart",
+     "watch_once": false,
+     "snooze_until": null,
+     "limits": {
+       "scrollback_lines": {"min": 0, "max": 50000, "default": 2000},
+       "min_turn_secs": {"min": 0, "max": 3600, "default": 30}
+     },
      "config": "/home/me/.config/clothod/config.toml"}}
 
 → {"id": 8, "method": "settings.set", "params": {"scrollback_lines": 10000}}
@@ -1072,6 +1105,13 @@ them per machine, like "Start at login".
     working: " and the `reason` for `failing` (for example "Not working: Not logged in"); and
     that Claude Code wasn't found for `unavailable`. While it fails, notifications still arrive,
     with the agent's own words cleaned of Markdown.
+- **`min_turn_secs`** (feature `alerts.v2`): minimum turn duration in seconds (`0..=3600`, default
+  `30`, persisted in `config.toml`) for a plain `done` turn with `needs_user: false` and zero git
+  changes delta to classify as `review` instead of `passive`. Configurable via `settings.set`.
+- **`notify_mode`, `watch_once`, `snooze_until`** (feature `alerts.v2`): machine-level defaults
+  for notification policy (read-only in `settings.get` and `settings` events; updated via
+  `notify.set {scope: "machine", ...}`). `notify_mode` and `snooze_until` persist in `config.toml`
+  and holder state; `watch_once` persists in holder state and auto-disarms after firing once.
 - `settings.set` takes only the keys it changes. It checks all of them first, so a bad value
   (`bad_request`: unknown key, wrong type, out of range) changes nothing. Then it writes the
   config file atomically, keeping its comments and other keys, and applies the change. A config
@@ -1170,17 +1210,20 @@ otherwise:
 | `source` | `"hook"` (the agent reports through `clothod report`), `"detected"` (inferred from the pane's processes and output) or `"osc"` (a program in the pane sent a terminal notification or status sequence: OSC 9, 99, 777 or 7501; since 0.1.33, feature `agent.osc`, see [Notifications from any program](#notifications-from-any-program)). Since 0.1.22 a hook-reported agent, with its session, state and turn, is kept across serve restarts and upgrades while its process lives, without new events; before, it reappeared only with its next hook report. Its `requests` are not kept: their hooks were connected to the previous process |
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
-| `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command, the file of Read/Write/Edit, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. Cleared by a new turn and by a wait that isn't a permission prompt, so while `waiting` they say what the permission is for |
-| `requests` | permission requests the agent is waiting on, oldest first: `[{"id", "tool", "summary"}]` (`"Bash"`, `"npm test"` or `null`). A client can answer one with `agent.decide` (Allow/Deny from the phone or the app). Empty when none. See [Permission requests](#permission-requests). Feature flag: `agent.decide` |
+| `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command; for `Edit` `<path> +N -M` when both `old_string` and `new_string` are given; for `Write` `<path> (N lines)`; for `MultiEdit` `<path> (N edits)`; for `AskUserQuestion` the question text; for `ExitPlanMode` the plan summary/title; the file of Read, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. While `waiting` with queued `requests`, reflects the oldest queued request (`requests[0]`, FIFO). Cleared by a new turn and by a wait that isn't a permission prompt |
+| `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Feature flag: `agent.rich` |
+| `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "choices"?}]` (`"Bash"`, `"npm test"` or `null`). A client can answer one with `agent.decide` (Allow/Deny from the phone or the app). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. See [Permission requests](#permission-requests). Feature flag: `agent.decide` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
-| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first; a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), or when the agent goes away. Input never clears it: opening a pane makes a client send focus and mouse reports, and looking is not resolving. A typed reply clears it through the agent going back to work. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
+| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
+| `tier` | canonical 3-tier classification (feature `alerts.v2`): `"action"` (permission ask, `AskUserQuestion`, `waiting`/blocking question, `error`, or `done` with `needs_user: true`), `"review"` (`done` with `needs_user: false` passing the significance gate: turn duration `>= min_turn_secs`, or git `changes.token` delta `> 0`, or pane/workspace/machine in `notify_done` or `watch_once` mode), or `"passive"` (trivial `< min_turn_secs` `done` with 0 git delta and `needs_user: false`, `running`/`starting`, `settling`, `muted`, `snoozed`, `silent`, or `action_only` panes on plain `done` — skips Haiku rewrite and skips push/banner). See [3-tier alerts and policy](#3-tier-alerts-and-policy) |
+| `attention_id` | monotonic unsigned integer stamped on each `attention` rise (and when a queued FIFO permission request becomes head after `agent.decide`); `null` when `attention` is false. Referenced by `agent.resolved` events. Persisted across daemon restarts. Feature flag: `alerts.v2` |
 | `needs_user` | whether the user has to do something (`true`) or the agent only finished (`false`); `null` when not known: while the agent works, and possibly while a finished turn is still `settling`. Always `true` for `waiting` and `error`. For `done` it is decided from how the reply ends: a question to the user or a blocked turn is `true`, a plain finished turn `false`. The small model that writes `summary` decides it in the same call; until it answers, and when it can't, a text heuristic does. **Never `null` while `attention` is true on a hook-reported agent.** It may change together with `summary` while `summary_pending` is true (a `pane` event brings both) and is final after. Clients word the notification by it ("Needs you" or "Done") and play no sound for `false`; see [Fewer, clearer alerts](#fewer-clearer-alerts). Absent (older daemons) means not known: word the notification by `state`, with its sound, as before. Feature flag: `alerts` |
-| `settling` | a hook reported `done` and the settle window is running: `attention` has not risen for this turn yet. It turns false when the window ends (and `attention` rises, unless the agent is muted), when the agent works again or goes away, or on `agent.ack`. Clients show the agent as `done` meanwhile, without a badge or notification. Absent (older daemons) means false. Feature flag: `alerts` |
-| `quiet` | the last rise of `attention` was quiet: the agent's turn ended (`done`) while the user was at the pane, meaning a client that shows the pane (subscribed) sent it input within the last 60 s. For a rise after the settle window, that is decided when the window ends, and it is quiet if the user was at the pane when `done` was reported **or** is at the rise (otherwise a prompt typed 40 s before the turn ended would stop counting). The user sees that turn end, so `attention` is raised (badge it, show it in the pane) but the daemon sends no push, and **clients must not post a notification for it** either. Kept until the next rise (through `agent.ack`), so it is in the `agent` and `pane` events of that rise. Always false for a rise into `waiting` or `error`: those notify even when the user just typed, since they may have stepped away and the agent is stuck until they answer. Absent (older daemons) means false |
+| `settling` | a hook reported `done` and the settle window is running: `attention` has not risen for this turn yet. It turns false when the window ends (and `attention` rises, unless the agent is muted or the turn classifies as `passive`), when the agent works again or goes away, or on `agent.ack`. Clients show the agent as `done` meanwhile, without a badge or notification. Absent (older daemons) means false. Feature flag: `alerts` |
+| `quiet` | the last rise of `attention` was quiet: a Tier-2 `review` turn ended (`done` with `needs_user: false`) while the user was actively viewing the pane (`client.presence` `focused` containing the pane, or legacy pane input within 60 s). For a rise after the settle window, that is decided when the window ends, and it is quiet if the user was at the pane when `done` was reported **or** is at the rise. The user sees that turn end, so `attention` is raised (show it in the pane) but the daemon sends no push, and **clients must not post a notification for it** either. Kept until the next rise (through `agent.ack`). Always false for Tier-1 `action` (`waiting`, `error`, or `done` with `needs_user: true`): on a focused Mac pane those alert locally and hold remote iOS push for 20 s before escalating. Absent (older daemons) means false |
 | `muted` | the user muted this agent (`agent.mute`). While muted, nothing raises its `attention` (hook `waiting`/`done`/`error`, BEL, the end of a settle window), so it never notifies or pushes; its `state` still updates as usual. Muting clears `attention`. It lasts for this agent: through restarts and upgrades of the daemon while the agent's process lives, and until `agent.mute` with `muted: false`. It is gone when the agent goes away (session end, exit), and a new agent in the pane starts unmuted. Owned by the daemon, like `attention`: muting on one device mutes it everywhere. Absent (older daemons) means false. Feature flag: `agent.mute` |
 | `session` | the agent's own session id, if it reports one |
-| `summary` | what a notification about this agent should say: `message` as one or two plain sentences (at most 200 chars, no Markdown, one line), or `null` when there is no `message`. A small model's rewrite once it's ready, before that (and when there is none) `message` cleaned of Markdown. **Clients show `summary` in notifications and the Agents list, and fall back to `message` (cleaned of Markdown themselves) when it is absent** (older daemons). See [Notification text](#notification-text). Feature flag: `summary` |
+| `summary` | what a notification about this agent should say: `message` as one or two plain sentences (at most 200 chars, no Markdown, one line), or `null` when there is no `message`. A small model's rewrite once it's ready, before that (and when there is none) `message` cleaned of Markdown — **except** for untrusted pane output (`source: "osc"` or `message_from_output`), where `summary` is the trimmed message verbatim without Markdown parsing (docs/security.md). **Clients show `summary` in notifications and the Agents list, and fall back to `message` when it is absent** (older daemons). See [Notification text](#notification-text). Feature flag: `summary` |
 | `summary_pending` | a rewrite of this rise's text is under way, so `summary` may still change (a `pane` event brings it). Absent (older daemons) means false |
 
 Changes reach clients in two ways. Every change to the field comes as a `pane` event, because
@@ -1743,9 +1786,120 @@ The rules:
   settle window), and `rate limited`. `sent` and `held` are logged only when a phone is registered. The log never
   carries a message, summary, prompt, tool input, or a Workspace, Tab or machine name.
 - **Test timings**, like `CLOTHOD_TEST_PRESENCE_MS`: `CLOTHOD_TEST_SETTLE_MS` (default 30000;
-  0 means no settle, the behaviour before 0.1.31) and `CLOTHOD_TEST_AT_MAC_MS` (default 120000,
-  both the "within 2 minutes" and the hold; 0 turns the hold off). Client test suites that wait
-  for the rise after a `done` report set the first on their dev daemons.
+  0 means no settle, the behaviour before 0.1.31), `CLOTHOD_TEST_AT_MAC_MS` (legacy fallback for
+  all Mac holds; 0 turns holds off), `CLOTHOD_TEST_FOCUSED_HOLD_MS` (default 20000),
+  `CLOTHOD_TEST_ACTION_HOLD_MS` (default 45000), `CLOTHOD_TEST_REVIEW_HOLD_MS` (default 120000),
+  `CLOTHOD_TEST_PRESENCE_TTL_MS` (default 120000), `CLOTHOD_TEST_MIN_TURN_MS` (overrides
+  `min_turn_secs` at startup until `settings.set`), `CLOTHOD_TEST_CLEAR_DEBOUNCE_MS` (default
+  4000; 150 under `CLOTHOD_TEST_PUSH_FAST`), and `CLOTHOD_TEST_COALESCE_MS` (default 5000; 0
+  under `CLOTHOD_TEST_PUSH_FAST`). Client test suites that wait for the rise after a `done`
+  report set `CLOTHOD_TEST_SETTLE_MS=0` and `CLOTHOD_TEST_MIN_TURN_MS=0` on their dev daemons.
+
+### Presence-aware arbitration
+
+Feature flag: `presence`. Replaces the older all-or-nothing Mac hold with explicit presence
+reported by Mac, iOS, and iPad clients:
+
+```json
+→ {"id": 12, "method": "client.presence",
+   "params": {"state": "focused", "focused_panes": [3, 5], "device_id": "iphone-uuid"}}
+← {"id": 12, "result": {}}
+```
+
+- `state`: `"focused"` (app frontmost and interactive), `"present"` (another app frontmost,
+  screen unlocked), or `"away"` (screen locked / idle / backgrounded).
+- `focused_panes` (optional, default `[]`): pane IDs currently visible and focused in this
+  client.
+- `device_id` (optional, nullable): the registered push device ID (`push.register`'s `device`).
+  When an iOS/iPad client reports `state: "focused"` with its `device_id`, APNs alert and clear
+  pushes to that `device_id` are suppressed while connected and focused (cleared when state leaves
+  `focused` or the connection drops).
+- **`client.active`** remains as a backwards-compatible alias to `focused` (with no
+  `focused_panes`) for Mac clients.
+- **Escalation rules:**
+  - **Pane in `focused_panes` of a `focused` Mac client** (or legacy Mac with `user_present` on
+    that pane): `review` is `quiet` (no banner, no push); `action` alerts locally and holds
+    remote iOS push for **20 s** (`CLOTHOD_TEST_FOCUSED_HOLD_MS`) then escalates to iOS if
+    unanswered. Periodic presence heartbeats for an already-focused pane do not drop an active
+    same-pane escalation hold.
+  - **Mac is `focused` (on another pane) or `present`**: Mac alerts immediately; remote iOS push
+    is held **45 s** (`CLOTHOD_TEST_ACTION_HOLD_MS`) for `action` and **120 s**
+    (`CLOTHOD_TEST_REVIEW_HOLD_MS`) for `review`. Held pushes drop immediately on `pane.focus`,
+    typing, newly focusing that pane in `client.presence`, `agent.ack`, `agent.decide`, or the
+    agent resuming `running`/`starting`.
+  - **Mac is `away` or absent**: **0 s** hold (pushes immediately).
+- **Hard guardrail:** Presence, viewing, focusing, or typing **never** clears `agent.attention`.
+  Only the agent resuming (`running`/`starting`), explicit `agent.ack`, `agent.mute`, or agent
+  exit clears `attention`.
+
+### 3-tier alerts and policy
+
+Feature flag: `alerts.v2`.
+
+- **Canonical `tier` on `agent`:**
+  - `"action"`: permission ask, `AskUserQuestion`, `waiting`/blocking question, `error`, or `done`
+    with `needs_user: true`.
+  - `"review"`: `done` with `needs_user: false` AND (`turn_duration >= min_turn_secs` [default
+    30 s, configurable in `config.toml` and `settings.set`] OR git `changes.token` delta between
+    turn start and `done` OR pane/workspace/machine in `notify_done` or `watch_once` mode). When
+    `turn_started` is `null` (e.g. Codex `notify`-only), duration is unknown and passes the gate.
+  - `"passive"`: trivial `< min_turn_secs` `done` with 0 diff delta and `needs_user: false`,
+    routine exits, `running`/`starting`, `settling`, `muted`, `snoozed`, `silent`, or
+    `action_only` panes on plain `done` — skips Haiku rewrite and skips push/banner.
+- **Policy RPC (`notify.set`):**
+  ```json
+  → {"id": 13, "method": "notify.set",
+     "params": {"scope": "pane", "id": 3, "mode": "action_only", "watch_once": true, "snooze_until": null}}
+  ← {"id": 13, "result": {"scope": "pane", "id": 3, "notify_mode": "action_only", "watch_once": true, "snooze_until": null}}
+  ```
+  - `scope`: `"machine"`, `"workspace"`, or `"pane"` (`id` required for `workspace` and `pane`).
+  - `mode`: `"smart"`, `"action_only"`, `"notify_done"`, `"muted"`, or `null` (clears override to
+    inherit; resets `machine` to `"smart"`). Inheritance order: pane → workspace → machine.
+  - `watch_once`: boolean; elevates the next finished turn to an active `review` alert (even on
+    `< 30 s` or `action_only` panes) and **auto-disarms** back to `false` after firing once.
+  - `snooze_until`: unix seconds float or `null`; while `now < snooze_until` at pane, workspace,
+    or machine scope, new rises classify as `passive` (`reason=snoozed`).
+  - Persisted in holder meta, `layout.json`, and `config.toml` (survives agent exit and restarts).
+- **Cross-device resolution (`attention_id`, `agent.resolved`, `/v1/clear`):**
+  - Each `attention` rise stamps a monotonic `attention_id: u64` on `agent`.
+  - When attention resolves (clear, `agent.ack`, `agent.decide` on head request, `agent.mute`,
+    resume `running`/`starting`, or pane close/exit), the daemon emits
+    `{"event": "agent.resolved", "data": {"pane": <id>, "attention_id": <u64|null>}}` to all
+    `events.subscribe` clients, AND schedules a debounced (4 s, capped at 15/hr/handle)
+    HPKE-encrypted `POST /v1/clear` (`{handle, ciphertext, collapse_id}` where `collapse_id` is
+    `SHA-256(label + "/clear")[..16]` hex and plaintext is `{"v": 2, "op": "clear", "m": <label>,
+    "cleared": [<pane>...], "ny": [<tier1-pane>...], "pad": "..."}` padded to 1024 bytes, arrays
+    capped at 16 IDs each) for every registered device with `clear_enabled: true`.
+- **Upgraded `/v1/push` and Live Activities:**
+  - `push.register` accepts optional `clear_enabled?: bool` (default `false`) and
+    `done_push?: "auto" | "always" | "never"` (default `"auto"`). Both are echoed in `push.list`.
+  - Outer `/v1/push` JSON sends `tier: "action" | "review"` alongside legacy `silent: true` when
+    `tier == "review"` and not elevated by `watch_once`/`notify_done` (and not `done_push: "always"`).
+  - Encrypted `/v1/push` plaintext (preserving 1024/2048-byte HPKE padding and all v1 keys) adds
+    optional `tr` (`"a"` | `"r"`), `src` (`"hook" | "detected" | "osc"`), `replyable` (bool),
+    `gc` (compact git diff summary e.g. `"+128 -32 · 6f"`, <= 32 chars), `choices` (`[String]`),
+    `ny` (`[u64]`, <= 16 current Tier-1 pane IDs on this machine), and `batch` (`[{p, tb, k, sm}]`,
+    <= 4 entries for 5 s workspace coalescing of >= 2 plain Tier-2 `review` turns).
+  - Live Activity `POST /v1/activity` `content` adds optional `src` and `replyable`.
+- **Privacy-safe decision log (`push.log`):**
+  - `push.log {limit?}` returns the daemon's in-memory ring buffer (up to 200 entries) of push
+    decisions: `{at, decision, pane, agent, state, tier, label, silent?, devices?, reason?}` —
+    zero plaintext messages, summaries, commands, prompts, or workspace/tab/machine names.
+
+### Hooks RPC
+
+Feature flag: `hooks`. Mirrors the `service.*` trust model so Mac and iOS clients can inspect and
+install agent hooks remotely (only after explicit user confirmation):
+
+- `hooks.status`: returns `{"agents": [{"agent": "claude"|"codex"|"gemini"|"copilot", "status": "installed"|"outdated"|"not_installed"|"conflict"|"invalid", "chained": bool, "installed": bool, "up_to_date": bool, "file": "<path>", "exists": bool, "dir_exists": bool, "error"?: "<msg>"}]}`.
+- `hooks.install {agent | agents}` / `hooks.uninstall {agent | agents}`: atomically updates the
+  named agent config file(s) preserving file mode, writes a mode-preserving
+  `<file>.clotho-backup-<unix>.bak` backup first, broadcasts a `hooks` event to `events.subscribe`
+  clients when any file changed, and returns `{"results": [{"agent", "file", "changed", "status",
+  "backup": "<path>"|null, "message"}], "agents": [...]}`.
+- Errors: `bad_request` (missing/unknown agent), `conflict` (foreign `copilot` `clotho.json`),
+  `hooks_failed` (I/O or parse error). Ephemeral test daemons refuse hook writes unless
+  `CLOTHOD_HOOKS_HOME` is set so tests never touch `~/.claude` or `~/.codex`.
 
 What a client does:
 
@@ -1918,8 +2072,8 @@ Gemini CLI and Copilot CLI (feature `agent.kinds`, since 0.1.33):
   their names with its usage line.
 
 `install` also installs the running binary (and `current`) if needed. It is idempotent and keeps
-the user's existing hooks. It backs the file up to
-`<file>.clotho-backup-<unix time>` before changing it. For Codex, which allows only one `notify`
+the user's existing hooks. It backs the file up atomically (preserving permissions) to
+`<file>.clotho-backup-<unix time>.bak` before changing it. For Codex, which allows only one `notify`
 program, an existing one is kept and called after clotho's. `uninstall` puts it back.
 
 `hooks status` prints one `<agent>: <status>` line per agent (`claude`, `codex`, `gemini`,
@@ -1937,16 +2091,26 @@ Claude Code asks before it runs a tool, in a dialog in the terminal. With the ho
 its PermissionRequest hook (`clothod report --claude-permission`) also tells the daemon, so a
 client can answer from anywhere:
 
-1. The hook sends `agent.permission` with the tool, its key input and `key` (a hash of the tool
-   call: name and input). The agent becomes `waiting` with `tool`/`tool_input` set, and the
-   request is added to its `requests` with a fresh `id`. Attention and pushes follow the usual
-   rules (a permission wait is never `quiet`); the push names the request (`rq`, docs/push.md)
-   so it can be answered from the notification. A second request while the agent already
-   waits raises nothing new: it shows in `requests`.
-2. A client calls `agent.decide` with that id. The daemon passes the decision to the waiting
-   hook, which prints it for Claude Code (`allow`, or `deny` with the message) and exits. The
-   request leaves `requests`. A second `agent.decide` for the same id answers `stale`; an id
-   only ever names its own request, so a decision can never reach another one.
+1. The hook sends `agent.permission` with the tool, its key input, optional `choices` (for
+   `AskUserQuestion`), and `key` (a hash of the tool call: name and input). The agent becomes
+   `waiting` and the request is appended to `requests` (strictly FIFO, oldest first) with a fresh
+   `id`. While `waiting` with queued requests, `tool`, `tool_input`, `choices`, Live Activity
+   detail, and the push record (`rq`, `tool`, `cmd`, `choices`) all represent the oldest queued
+   request (`requests[0]`). Attention and pushes follow the usual rules (a permission wait is
+   Tier-1 `action`, never `quiet`). A second request while the agent already waits stays queued
+   behind the head in `requests`.
+2. A client calls `agent.decide` with that id. The daemon drops any held remote push for the pane,
+   emits `agent.resolved` for the answered head request's `attention_id`, passes the decision to
+   the waiting hook (`allow`, or `deny` with the message), and removes the request from `requests`.
+   - If the head request was answered and **another queued request remains** in `requests`, the
+     next FIFO request is promoted to head (`tool`, `tool_input`, `choices`), stamped with a fresh
+     `attention_id`, broadcast as `pane` + `agent` events, and pushed immediately via a fresh push
+     trigger (respecting presence holds).
+   - If `requests` is now empty, `agent.attention` stays up until the agent resumes `running` or
+     the user calls `agent.ack` (hard guardrail), and `/v1/clear` is scheduled for registered
+     `clear_enabled` devices.
+   - A second `agent.decide` for the same id answers `stale`; an id only ever names its own
+     request, so a decision can never reach another one.
 3. Claude's own dialog shows the whole time, and the user can answer it in the terminal first.
    Claude does not stop the hook then, so the daemon retires requests itself. The hook prints
    nothing and exits, and a later `agent.decide` answers `stale`:
@@ -2462,3 +2626,26 @@ client that knows none of it keeps working against 0.1.33.
   only a name the user gave the Tab), and `k` may be any kind name. A phone that builds its
   title from `tb` needs no change beyond not expecting it to be absent. docs/push.md has the
   record.
+
+### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
+
+All additions are additive under protocol v1 and gated by `hello.features`:
+
+- **`presence`:** Clients report `client.presence {state, focused_panes?, device_id?}` (`focused`
+  | `present` | `away`). Same-pane Mac `review` is `quiet`; same-pane Mac `action` holds remote
+  iOS push 20 s then escalates; other-pane / `present` Mac holds `action` 45 s and `review` 120 s;
+  `away` / absent pushes immediately; foreground iOS/iPad suppresses pushes to its own `device_id`.
+  Presence/focus/typing never clears `agent.attention`.
+- **`alerts.v2`:** Agents expose `tier` (`"action" | "review" | "passive"`) and monotonic
+  `attention_id`. Panes and Workspaces expose `notify_mode`, `watch_once`, `snooze_until`, managed
+  via `notify.set` (and `settings.get`/`set` adds `min_turn_secs`, default 30 s). Resolving
+  attention emits `agent.resolved {pane, attention_id}` and schedules debounced HPKE `/v1/clear`
+  for `clear_enabled` devices. `push.register` accepts `clear_enabled` and `done_push`; `push.log`
+  returns the privacy-safe push decision buffer. Push alerts add `tier` (plus compat `silent: true`)
+  and encrypted `tr`, `src`, `replyable`, `gc`, `choices`, `ny`, `batch`; Live Activities add
+  `src` and `replyable`. Permission queues are strictly FIFO (`requests[0]`) and re-push queued
+  requests after `agent.decide`.
+- **`agent.rich`:** `AskUserQuestion` exposes `choices` on `Agent` and `requests[*]`; `Edit`,
+  `Write`, `MultiEdit`, and `ExitPlanMode` carry richer `tool_input` summaries.
+- **`hooks`:** `hooks.status`, `hooks.install`, `hooks.uninstall` RPCs (and `hooks` event) allow
+  explicit user-confirmed hook setup on local and remote machines with atomic `.bak` backups.
