@@ -61,6 +61,8 @@ public final class ModelStore: ObservableObject {
     /// Hook installation status as last fetched or announced (`loadHooks()`, `hooks` events).
     @Published public private(set) var hooks: [AgentHookStatus]?
     public var onHooks: ((HooksMutationResult) -> Void)?
+    /// A hooked agent turn finalized (`agent.turn`, clothod 0.1.35).
+    public var onAgentTurn: ((PaneID, AgentTurn) -> Void)?
     /// The last lines of a pane's screen arrived (`SessionEvent.peek`, after `backend.peekSubscribe`).
     /// Peeks aren't model: `state` doesn't change and `onChange` isn't called.
     public var onPeek: ((PaneID, [String]) -> Void)?
@@ -182,6 +184,42 @@ public final class ModelStore: ObservableObject {
         let result = try await backend.hooksUninstall(agents: agents)
         hooks = result.agents
         return result
+    }
+
+    /// Fetches structured turns for `pane` (`agent.turns`, clothod 0.1.35).
+    public func agentTurns(_ pane: PaneID, limit: Int? = nil, sinceTurn: UInt64? = nil) async throws -> AgentTurnsResult {
+        try await backend.agentTurns(pane, limit: limit, sinceTurn: sinceTurn)
+    }
+
+    /// Fetches recent OSC 133 command marks for `pane` (`pane.commands`, clothod 0.1.35).
+    public func paneCommands(_ pane: PaneID, limit: Int? = nil) async throws -> PaneCommandsResult {
+        try await backend.paneCommands(pane, limit: limit)
+    }
+
+    /// Fetches plain-text output of one OSC 133 command (`pane.command_output`, clothod 0.1.35).
+    public func paneCommandOutput(_ pane: PaneID, index: UInt64? = nil) async throws -> CommandOutput {
+        try await backend.paneCommandOutput(pane, index: index)
+    }
+
+    /// Fetches recent commits for `pane`'s git repository (`git.commits`, clothod 0.1.35).
+    public func gitCommits(_ pane: PaneID, limit: Int? = nil) async throws -> GitCommitsResult {
+        try await backend.gitCommits(pane, limit: limit)
+    }
+
+    /// Lists git worktrees for `pane`'s repository (`worktree.list`, clothod 0.1.35).
+    public func worktreeList(_ pane: PaneID) async throws -> [WorktreeInfo] {
+        try await backend.worktreeList(pane)
+    }
+
+    /// Removes a git worktree (`worktree.remove`, clothod 0.1.35).
+    public func worktreeRemove(_ pane: PaneID, path: String, force: Bool = false) async throws -> WorktreeRemoveResult {
+        try await backend.worktreeRemove(pane, path: path, force: force)
+    }
+
+    /// Searches across all panes on this machine (`pane.search_all`, clothod 0.1.35).
+    public func searchAllPanes(query: String, regex: Bool = false, caseSensitive: Bool = false,
+                               limit: Int? = nil) async throws -> SearchAllResult {
+        try await backend.searchAllPanes(query: query, regex: regex, caseSensitive: caseSensitive, limit: limit)
     }
 
     public func stop() {
@@ -422,6 +460,9 @@ public final class ModelStore: ObservableObject {
         case .hooks(let mutation):
             hooks = mutation.agents
             onHooks?(mutation)
+        case .agentTurn(let pane, let turn):
+            guard phase == .live else { return }
+            onAgentTurn?(pane, turn)
         case .peek(let pane, let lines):
             onPeek?(pane, lines)
         }

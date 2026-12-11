@@ -6,6 +6,12 @@ public enum PeekLines {
     /// How many lines to ask the daemon for (`peekSubscribe`), so that something is left to show
     /// once an input box and its hints are cut.
     public static let requested = 8
+    /// Maximum lines accepted by `clothod 0.1.32–0.1.34`.
+    public static let maxLegacyLines = 8
+    /// Maximum lines accepted by `clothod 0.1.35+` (Phase 2).
+    public static let maxLines = 12
+    /// Lines requested by rich detail surfaces (Overview Quick Look, Briefing).
+    public static let detailRequested = 12
 
     /// How far from the end an input box's last row can be: hint rows may sit under it.
     static let boxReach = 5

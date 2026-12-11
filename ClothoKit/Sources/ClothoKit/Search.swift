@@ -74,6 +74,40 @@ public struct PaneSearchResult: Codable, Equatable, Sendable {
     }
 }
 
+/// One match from `pane.search_all` (`search.all`, clothod 0.1.35).
+public struct SearchAllMatch: Codable, Hashable, Sendable {
+    public var pane: PaneID
+    public var start: CellPosition
+    public var end: CellPosition
+    public var text: String
+    public var lineText: String
+
+    enum CodingKeys: String, CodingKey {
+        case pane, start, end, text
+        case lineText = "line_text"
+    }
+
+    public init(pane: PaneID, start: CellPosition, end: CellPosition, text: String, lineText: String) {
+        self.pane = pane
+        self.start = start
+        self.end = end
+        self.text = text
+        self.lineText = lineText
+    }
+}
+
+/// Result of machine-wide scrollback search (`pane.search_all`, feature `search.all`, clothod 0.1.35).
+public struct SearchAllResult: Codable, Equatable, Sendable {
+    public var matches: [SearchAllMatch]
+    /// True when the daemon's 200 ms wall-clock budget or `limit` stopped the scan early.
+    public var truncated: Bool
+
+    public init(matches: [SearchAllMatch], truncated: Bool = false) {
+        self.matches = matches
+        self.truncated = truncated
+    }
+}
+
 /// One change in an agent's life, as `agent.history` records it.
 public struct AgentHistoryEntry: Codable, Equatable, Sendable {
     public enum Event: String, Sendable {

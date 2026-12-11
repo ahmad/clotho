@@ -168,4 +168,214 @@ public enum CommandList {
         guard trimmed.first == ">" else { return nil }
         return String(trimmed.dropFirst())
     }
+
+    // MARK: Phase 2 Extended Palette Commands (All 8 AgentKinds + Triage + Inspector)
+
+    /// Launch specification for each of Clotho's 8 built-in coding agents.
+    public struct AgentLaunch: Equatable, Hashable, Sendable, Identifiable {
+        public var id: String { kind }
+        public var kind: String
+        public var title: String
+        public var command: String
+        public var keywords: [String]
+        public var symbolName: String
+
+        public init(kind: String, title: String, command: String, keywords: [String], symbolName: String) {
+            self.kind = kind
+            self.title = title
+            self.command = command
+            self.keywords = keywords
+            self.symbolName = symbolName
+        }
+    }
+
+    /// All 8 built-in coding agents supported by Clotho, ready for command palettes on Mac and iOS.
+    public static let allAgentLaunches: [AgentLaunch] = [
+        AgentLaunch(kind: "claude", title: "Claude Here", command: "claude",
+                    keywords: ["agent", "claude code", "anthropic", "ai"], symbolName: AgentKind.of("claude").symbolName),
+        AgentLaunch(kind: "codex", title: "Codex Here", command: "codex",
+                    keywords: ["agent", "openai", "ai"], symbolName: AgentKind.of("codex").symbolName),
+        AgentLaunch(kind: "opencode", title: "OpenCode Here", command: "opencode",
+                    keywords: ["agent", "open code", "ai"], symbolName: AgentKind.of("opencode").symbolName),
+        AgentLaunch(kind: "gemini", title: "Gemini Here", command: "gemini",
+                    keywords: ["agent", "gemini cli", "google", "ai"], symbolName: AgentKind.of("gemini").symbolName),
+        AgentLaunch(kind: "copilot", title: "Copilot Here", command: "copilot",
+                    keywords: ["agent", "github copilot", "ai"], symbolName: AgentKind.of("copilot").symbolName),
+        AgentLaunch(kind: "aider", title: "Aider Here", command: "aider",
+                    keywords: ["agent", "ai", "pair"], symbolName: AgentKind.of("aider").symbolName),
+        AgentLaunch(kind: "amp", title: "Amp Here", command: "amp",
+                    keywords: ["agent", "sourcegraph", "ai"], symbolName: AgentKind.of("amp").symbolName),
+        AgentLaunch(kind: "cursor", title: "Cursor Agent Here", command: "cursor-agent",
+                    keywords: ["agent", "cursor", "ai"], symbolName: AgentKind.of("cursor").symbolName),
+    ]
+
+    /// Extended Phase 2 palette actions (additive alongside `CommandListItem.ID` so older iOS switches stay compatible).
+    public enum PaletteAction: Hashable, Sendable {
+        case legacy(CommandListItem.ID)
+        case launchAgent(kind: String, command: String)
+        case inspectorChanges
+        case inspectorFiles
+        case inspectorActivity
+        case resolveAgent
+        case toggleMuteAgent
+        case snooze15m
+        case toggleZenMode
+        case toggleOverview
+        case newWorktreeTab
+        case clearPane
+        case turnReview
+    }
+
+    public struct PaletteItem: Hashable, Sendable, Identifiable {
+        public var id: String
+        public var action: PaletteAction
+        public var title: String
+        public var keywords: [String]
+        public var symbolName: String
+        public var target: CommandListItem.Target?
+
+        public init(id: String, action: PaletteAction, title: String, keywords: [String] = [],
+                    symbolName: String = "command", target: CommandListItem.Target? = nil) {
+            self.id = id
+            self.action = action
+            self.title = title
+            self.keywords = keywords
+            self.symbolName = symbolName
+            self.target = target
+        }
+    }
+
+    /// Context for building Phase 2 extended palette commands (extends `CommandContext`).
+    public struct PaletteContext: Equatable, Sendable {
+        public var base: CommandContext
+        public var hasAttention: Bool
+        public var hasAgent: Bool
+        public var isMuted: Bool
+        public var canWorktree: Bool
+        public var canInspectChanges: Bool
+        public var canInspectActivity: Bool
+        public var canTurnReview: Bool
+        public var isZenMode: Bool
+
+        public init(base: CommandContext, hasAttention: Bool = false, hasAgent: Bool = false,
+                    isMuted: Bool = false, canWorktree: Bool = false, canInspectChanges: Bool = false,
+                    canInspectActivity: Bool = false, canTurnReview: Bool = false, isZenMode: Bool = false) {
+            self.base = base
+            self.hasAttention = hasAttention
+            self.hasAgent = hasAgent
+            self.isMuted = isMuted
+            self.canWorktree = canWorktree
+            self.canInspectChanges = canInspectChanges
+            self.canInspectActivity = canInspectActivity
+            self.canTurnReview = canTurnReview
+            self.isZenMode = isZenMode
+        }
+    }
+
+    /// Returns the full Phase 2 command palette list: all legacy commands, all 8 `AgentKind`s,
+    /// Inspector views, Resolve, Mute, Snooze 15m, Zen Mode, Overview, New Worktree Tab, Turn Review, and Clear.
+    public static func paletteItems(for context: PaletteContext,
+                                    supportedLegacy: Set<CommandListItem.ID> = Set(CommandListItem.ID.allCases)) -> [PaletteItem] {
+        var out: [PaletteItem] = []
+        let base = context.base
+        let live = base.connected && base.enabled
+
+        // Legacy items (excluding claudeHere/codexHere which we replace with the unified 8-agent list).
+        let legacySupported = supportedLegacy.subtracting([.claudeHere, .codexHere])
+        for item in items(for: base, supported: legacySupported) {
+            out.append(PaletteItem(id: "legacy.\(item.id.rawValue)", action: .legacy(item.id),
+                                   title: item.title, keywords: item.keywords,
+                                   symbolName: defaultSymbol(for: item.id), target: item.target))
+        }
+
+        // All 8 coding agents
+        if live, base.workspace != nil {
+            for launch in allAgentLaunches {
+                out.append(PaletteItem(id: "agent.\(launch.kind)",
+                                       action: .launchAgent(kind: launch.kind, command: launch.command),
+                                       title: launch.title, keywords: launch.keywords, symbolName: launch.symbolName))
+            }
+        }
+
+        if live, context.canWorktree {
+            out.append(PaletteItem(id: "worktree.new", action: .newWorktreeTab,
+                                   title: "New Worktree Tab", keywords: ["git", "branch", "worktree", "tab"],
+                                   symbolName: "arrow.triangle.branch"))
+        }
+
+        // Agent triage actions
+        if live, context.hasAttention {
+            out.append(PaletteItem(id: "agent.resolve", action: .resolveAgent,
+                                   title: "Resolve Agent", keywords: ["ack", "dismiss", "done", "clear", "agent"],
+                                   symbolName: "checkmark.circle"))
+        }
+        if live, context.hasAgent {
+            out.append(PaletteItem(id: "agent.mute", action: .toggleMuteAgent,
+                                   title: context.isMuted ? "Unmute Agent" : "Mute Agent",
+                                   keywords: ["silence", "quiet", "notifications", "agent"],
+                                   symbolName: context.isMuted ? "bell" : "bell.slash"))
+            out.append(PaletteItem(id: "agent.snooze15", action: .snooze15m,
+                                   title: "Snooze Notifications 15m",
+                                   keywords: ["pause", "quiet", "mute", "snooze", "alerts"],
+                                   symbolName: "moon.zzz"))
+        }
+
+        // Inspector views & drawers
+        if context.canInspectChanges {
+            out.append(PaletteItem(id: "inspector.changes", action: .inspectorChanges,
+                                   title: "Show Inspector: Changes", keywords: ["git", "diff", "inspector", "changes"],
+                                   symbolName: "doc.text.magnifyingglass"))
+        }
+        out.append(PaletteItem(id: "inspector.files", action: .inspectorFiles,
+                               title: "Show Inspector: Files", keywords: ["files", "tree", "inspector", "sidebar"],
+                               symbolName: "folder"))
+        if context.canInspectActivity {
+            out.append(PaletteItem(id: "inspector.activity", action: .inspectorActivity,
+                                   title: "Show Inspector: Activity", keywords: ["turns", "history", "activity", "inspector"],
+                                   symbolName: "clock.arrow.circlepath"))
+        }
+        if context.canTurnReview {
+            out.append(PaletteItem(id: "turn.review", action: .turnReview,
+                                   title: "Turn Review Drawer", keywords: ["summary", "diff", "review", "turn", "briefing"],
+                                   symbolName: "text.bubble"))
+        }
+
+        // Workspace & pane controls
+        out.append(PaletteItem(id: "view.overview", action: .toggleOverview,
+                               title: "Toggle Overview", keywords: ["agents", "grid", "mission", "control", "overview"],
+                               symbolName: "square.grid.2x2"))
+        out.append(PaletteItem(id: "view.zen", action: .toggleZenMode,
+                               title: context.isZenMode ? "Exit Zen Mode" : "Enter Zen Mode",
+                               keywords: ["focus", "maximize", "distraction", "zen"],
+                               symbolName: "arrow.up.left.and.arrow.down.right"))
+        if live, base.tab != nil {
+            out.append(PaletteItem(id: "pane.clear", action: .clearPane,
+                                   title: "Clear Terminal", keywords: ["scrollback", "cls", "clear", "pane"],
+                                   symbolName: "eraser"))
+        }
+
+        return out
+    }
+
+    public static func defaultSymbol(for id: CommandListItem.ID) -> String {
+        switch id {
+        case .newTab: return "plus.rectangle"
+        case .newWorkspace: return "plus.rectangle.on.rectangle"
+        case .closeTab, .closeWorkspace: return "xmark.rectangle"
+        case .splitRight: return "rectangle.split.2x1"
+        case .splitDown: return "rectangle.split.1x2"
+        case .claudeHere, .codexHere: return "sparkles"
+        case .resumeClaude: return "arrow.uturn.backward"
+        case .rename: return "pencil"
+        case .moveTab: return "arrow.right.square"
+        case .openBeside: return "rectangle.righthalf.inset.filled"
+        case .files: return "folder"
+        case .settings: return "gearshape"
+        case .machines: return "server.rack"
+        case .toggleSidebar: return "sidebar.left"
+        case .appearanceSystem, .appearanceLight, .appearanceDark: return "circle.lefthalf.filled"
+        case .machineOn, .machineOff: return "power"
+        case .reconnect: return "arrow.clockwise"
+        }
+    }
 }

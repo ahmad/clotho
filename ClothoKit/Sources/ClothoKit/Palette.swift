@@ -25,6 +25,21 @@ public struct ClothoPalette: Equatable, Sendable {
     /// ANSI colours 0–15.
     public var ansi: [UInt32]
 
+    public init(background: UInt32, foreground: UInt32, caret: UInt32, selection: UInt32? = nil,
+                chrome: UInt32, hover: UInt32, divider: UInt32, dimText: UInt32, accent: UInt32,
+                ansi: [UInt32]) {
+        self.background = background
+        self.foreground = foreground
+        self.caret = caret
+        self.selection = selection
+        self.chrome = chrome
+        self.hover = hover
+        self.divider = divider
+        self.dimText = dimText
+        self.accent = accent
+        self.ansi = ansi
+    }
+
     public static let dark = ClothoPalette(
         background: 0x1D2022, foreground: 0xC5CDD4, caret: 0x6C96B4, selection: nil,
         chrome: 0x191C1E, hover: 0x24282B, divider: 0x343A3F, dimText: 0x7F888F, accent: 0x6C96B4,

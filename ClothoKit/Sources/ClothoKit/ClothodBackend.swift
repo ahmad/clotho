@@ -412,16 +412,18 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     /// `unknown_method`, and nothing is sent or kept. Otherwise the subscription is kept even when
     /// sending fails, and goes out after the next hello.
     public func peekSubscribe(panes: [PaneID]?, lines: Int) async throws -> [PanePeek] {
-        let lines = min(max(lines, 1), 8)
-        let generation: Int = try locked {
-            guard lastHello?.features.contains(.peek) == true else {
+        let (clamped, generation): (Int, Int) = try locked {
+            guard let features = lastHello?.features, features.contains(.peek) else {
                 throw BackendError(code: "unknown_method", message: "this clothod can't peek at panes")
             }
+            let maxLines = (features.contains(.agentTurns) || features.contains(.searchAll))
+                ? PeekLines.maxLines : PeekLines.maxLegacyLines
+            let clamped = min(max(lines, 1), maxLines)
             peekGeneration += 1
-            peekSubscription = (panes, lines)
-            return peekGeneration
+            peekSubscription = (panes, clamped)
+            return (clamped, peekGeneration)
         }
-        return try await sendPeekSubscription(panes: panes, lines: lines, generation: generation)
+        return try await sendPeekSubscription(panes: panes, lines: clamped, generation: generation)
     }
 
     /// Forgets the subscription first, so it isn't sent again whatever happens to the request, then
@@ -572,6 +574,49 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     public func hooksUninstall(agents: [String]? = nil) async throws -> HooksMutationResult {
         let targets = agents ?? AgentHookStatus.supportedAgents
         return try Self.decode(HooksMutationResult.self, from: try await request("hooks.uninstall", ["agents": targets]))
+    }
+
+    public func agentTurns(_ pane: PaneID, limit: Int? = nil, sinceTurn: UInt64? = nil) async throws -> AgentTurnsResult {
+        var params: [String: Any] = ["pane": pane]
+        if let limit { params["limit"] = limit }
+        if let sinceTurn { params["since_turn"] = sinceTurn }
+        return try Self.decode(AgentTurnsResult.self, from: try await request("agent.turns", params))
+    }
+
+    public func paneCommands(_ pane: PaneID, limit: Int? = nil) async throws -> PaneCommandsResult {
+        var params: [String: Any] = ["pane": pane]
+        if let limit { params["limit"] = limit }
+        return try Self.decode(PaneCommandsResult.self, from: try await request("pane.commands", params))
+    }
+
+    public func paneCommandOutput(_ pane: PaneID, index: UInt64? = nil) async throws -> CommandOutput {
+        var params: [String: Any] = ["pane": pane]
+        if let index { params["index"] = index }
+        return try Self.decode(CommandOutput.self, from: try await request("pane.command_output", params))
+    }
+
+    public func gitCommits(_ pane: PaneID, limit: Int? = nil) async throws -> GitCommitsResult {
+        var params: [String: Any] = ["pane": pane]
+        if let limit { params["limit"] = limit }
+        return try Self.decode(GitCommitsResult.self, from: try await request("git.commits", params))
+    }
+
+    public func worktreeList(_ pane: PaneID) async throws -> [WorktreeInfo] {
+        let result = try await request("worktree.list", ["pane": pane]) as? [String: Any]
+        return try Self.decode([WorktreeInfo].self, from: result?["worktrees"] ?? [Any]())
+    }
+
+    public func worktreeRemove(_ pane: PaneID, path: String, force: Bool = false) async throws -> WorktreeRemoveResult {
+        var params: [String: Any] = ["pane": pane, "path": path]
+        if force { params["force"] = true }
+        return try Self.decode(WorktreeRemoveResult.self, from: try await request("worktree.remove", params))
+    }
+
+    public func searchAllPanes(query: String, regex: Bool = false, caseSensitive: Bool = false,
+                               limit: Int? = nil) async throws -> SearchAllResult {
+        var params: [String: Any] = ["query": query, "regex": regex, "case_sensitive": caseSensitive]
+        if let limit { params["limit"] = limit }
+        return try Self.decode(SearchAllResult.self, from: try await request("pane.search_all", params))
     }
 
     public func setViewport(_ pane: PaneID, _ size: Size) async throws {
@@ -860,6 +905,12 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
             event = pane.map { .agentResolved($0, attentionId: attentionId) }
         case "hooks":
             event = (try? Self.decode(HooksMutationResult.self, from: data)).map { .hooks($0) }
+        case "agent.turn":
+            if let pane, let raw = data["turn"], let turn = try? Self.decode(AgentTurn.self, from: raw) {
+                event = .agentTurn(pane, turn)
+            } else {
+                event = nil
+            }
         default:
             // Unknown events are ignored.
             event = nil

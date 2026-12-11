@@ -139,6 +139,15 @@ public struct Hello: Codable, Equatable, Sendable {
         /// Daemon-managed hook inspection & installation (`hooks.status`, `hooks.install`, `hooks.uninstall`,
         /// and `hooks` events, 0.1.34).
         case hooks
+        /// Structured per-pane turn timeline (`agent.turns` RPC, `agent.turn` event, `PostToolUseFailure`,
+        /// stall detection, and `stall_timeout_secs`, 0.1.35).
+        case agentTurns = "agent.turns"
+        /// Opt-in OSC 133 shell command marks & output (`pane.commands`, `pane.command_output`, 0.1.35).
+        case paneCommands = "pane.commands"
+        /// Read-only commit log and worktree lifecycle (`git.commits`, `worktree.list`, `worktree.remove`, 0.1.35).
+        case gitV2 = "git.v2"
+        /// Machine-wide bounded scrollback search (`pane.search_all`, 0.1.35).
+        case searchAll = "search.all"
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -340,6 +349,9 @@ public enum SessionEvent: Sendable {
 
     /// Hook installation status changed on this machine (`hooks` event, clothod 0.1.34).
     case hooks(HooksMutationResult)
+
+    /// A hooked agent turn finalized (`agent.turn` lightweight event, clothod 0.1.35).
+    case agentTurn(PaneID, AgentTurn)
 
     /// The last lines of a pane's screen (`peek`), oldest first: from a `peekSubscribe` reply, then
     /// whenever they change. Not part of the model: no `rev`, nothing stored.
@@ -585,6 +597,21 @@ public protocol SessionBackend: AnyObject, Sendable {
     func peekSubscribe(panes: [PaneID]?, lines: Int) async throws -> [PanePeek]
     /// Ends the peek subscription (`peek.unsubscribe`). Harmless without one.
     func peekUnsubscribe() async throws
+
+    /// Bounded structured turn timeline (`agent.turns`, clothod 0.1.35) when hello's `features` contains `.agentTurns`.
+    func agentTurns(_ pane: PaneID, limit: Int?, sinceTurn: UInt64?) async throws -> AgentTurnsResult
+    /// Recent OSC 133 command marks (`pane.commands`, clothod 0.1.35) when hello's `features` contains `.paneCommands`.
+    func paneCommands(_ pane: PaneID, limit: Int?) async throws -> PaneCommandsResult
+    /// Plain-text output of one OSC 133 command (`pane.command_output`, clothod 0.1.35).
+    func paneCommandOutput(_ pane: PaneID, index: UInt64?) async throws -> CommandOutput
+    /// Read-only commit history for the pane's repository (`git.commits`, clothod 0.1.35) when `features` contains `.gitV2`.
+    func gitCommits(_ pane: PaneID, limit: Int?) async throws -> GitCommitsResult
+    /// Worktrees belonging to the pane's repository (`worktree.list`, clothod 0.1.35).
+    func worktreeList(_ pane: PaneID) async throws -> [WorktreeInfo]
+    /// Hardened removal of a worktree (`worktree.remove`, clothod 0.1.35).
+    func worktreeRemove(_ pane: PaneID, path: String, force: Bool) async throws -> WorktreeRemoveResult
+    /// Machine-wide scrollback search across all panes (`pane.search_all`, clothod 0.1.35).
+    func searchAllPanes(query: String, regex: Bool, caseSensitive: Bool, limit: Int?) async throws -> SearchAllResult
 }
 
 public extension SessionBackend {
@@ -633,6 +660,34 @@ public extension SessionBackend {
 
     func hooksUninstall(agents: [String]?) async throws -> HooksMutationResult {
         throw BackendError(code: "unknown_method", message: "this backend doesn't manage agent hooks")
+    }
+
+    func agentTurns(_ pane: PaneID, limit: Int?, sinceTurn: UInt64?) async throws -> AgentTurnsResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't record agent turns")
+    }
+
+    func paneCommands(_ pane: PaneID, limit: Int?) async throws -> PaneCommandsResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't track shell commands")
+    }
+
+    func paneCommandOutput(_ pane: PaneID, index: UInt64?) async throws -> CommandOutput {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't track shell commands")
+    }
+
+    func gitCommits(_ pane: PaneID, limit: Int?) async throws -> GitCommitsResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't list git commits")
+    }
+
+    func worktreeList(_ pane: PaneID) async throws -> [WorktreeInfo] {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't list worktrees")
+    }
+
+    func worktreeRemove(_ pane: PaneID, path: String, force: Bool) async throws -> WorktreeRemoveResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't remove worktrees")
+    }
+
+    func searchAllPanes(query: String, regex: Bool, caseSensitive: Bool, limit: Int?) async throws -> SearchAllResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't search across all panes")
     }
 
     func muteAgent(_ pane: PaneID, muted: Bool) async throws {
@@ -857,19 +912,24 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
     public var watchOnce: Bool?
     /// Machine-wide snooze deadline in unix seconds (`alerts.v2`, 0.1.34).
     public var snoozeUntil: Double?
+    /// Seconds of silence before a running hooked agent escalates to a stalled alert (`agent.turns`, 0.1.35; 0 disables).
+    public var stallTimeoutSecs: Int?
 
     public struct Limits: Codable, Equatable, Sendable {
         public var scrollbackLines: Range
         public var minTurnSecs: Range?
+        public var stallTimeoutSecs: Range?
 
-        public init(scrollbackLines: Range, minTurnSecs: Range? = nil) {
+        public init(scrollbackLines: Range, minTurnSecs: Range? = nil, stallTimeoutSecs: Range? = nil) {
             self.scrollbackLines = scrollbackLines
             self.minTurnSecs = minTurnSecs
+            self.stallTimeoutSecs = stallTimeoutSecs
         }
 
         enum CodingKeys: String, CodingKey {
             case scrollbackLines = "scrollback_lines"
             case minTurnSecs = "min_turn_secs"
+            case stallTimeoutSecs = "stall_timeout_secs"
         }
     }
 
@@ -926,10 +986,13 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         public var scrollbackLines: Int?
         public var notificationRewrite: Bool?
         public var minTurnSecs: Int?
-        public init(scrollbackLines: Int? = nil, notificationRewrite: Bool? = nil, minTurnSecs: Int? = nil) {
+        public var stallTimeoutSecs: Int?
+        public init(scrollbackLines: Int? = nil, notificationRewrite: Bool? = nil, minTurnSecs: Int? = nil,
+                    stallTimeoutSecs: Int? = nil) {
             self.scrollbackLines = scrollbackLines
             self.notificationRewrite = notificationRewrite
             self.minTurnSecs = minTurnSecs
+            self.stallTimeoutSecs = stallTimeoutSecs
         }
 
         var params: [String: Any] {
@@ -937,13 +1000,14 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
             if let scrollbackLines { params["scrollback_lines"] = scrollbackLines }
             if let notificationRewrite { params["notification_rewrite"] = notificationRewrite }
             if let minTurnSecs { params["min_turn_secs"] = minTurnSecs }
+            if let stallTimeoutSecs { params["stall_timeout_secs"] = stallTimeoutSecs }
             return params
         }
     }
 
     public init(scrollbackLines: Int, limits: Limits, notificationRewrite: Bool? = nil, config: String? = nil, appliedPanes: [PaneID]? = nil,
                 notificationRewriteHealth: RewriteHealth? = nil, minTurnSecs: Int? = nil, notifyMode: NotifyMode? = nil,
-                watchOnce: Bool? = nil, snoozeUntil: Double? = nil) {
+                watchOnce: Bool? = nil, snoozeUntil: Double? = nil, stallTimeoutSecs: Int? = nil) {
         self.scrollbackLines = scrollbackLines
         self.limits = limits
         self.notificationRewrite = notificationRewrite
@@ -954,6 +1018,7 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         self.notifyMode = notifyMode
         self.watchOnce = watchOnce
         self.snoozeUntil = snoozeUntil
+        self.stallTimeoutSecs = stallTimeoutSecs
     }
 
     public init(from decoder: Decoder) throws {
@@ -968,6 +1033,7 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         notifyMode = try? c.decodeIfPresent(NotifyMode.self, forKey: .notifyMode)
         watchOnce = try c.decodeIfPresent(Bool.self, forKey: .watchOnce)
         snoozeUntil = try c.decodeIfPresent(Double.self, forKey: .snoozeUntil)
+        stallTimeoutSecs = try c.decodeIfPresent(Int.self, forKey: .stallTimeoutSecs)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -978,6 +1044,7 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
         case notifyMode = "notify_mode"
         case watchOnce = "watch_once"
         case snoozeUntil = "snooze_until"
+        case stallTimeoutSecs = "stall_timeout_secs"
     }
 }
 

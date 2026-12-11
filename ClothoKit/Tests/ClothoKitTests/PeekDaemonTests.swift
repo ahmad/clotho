@@ -105,8 +105,10 @@ final class PeekDaemonTests: XCTestCase {
         backend.sendInput(pane, Data("for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo row-''-$i; done\n".utf8))
         try await waitFor("the rows") { Self.peeked("row--12", pane, in: collector) }
 
-        let most = try await backend.peekSubscribe(panes: [pane], lines: 9)
-        XCTAssertEqual(most.first?.lines.count, 8, "9 lines asked, 8 sent for")
+        let most = try await backend.peekSubscribe(panes: [pane], lines: 20)
+        let expectedMax = (backend.lastHello?.features.contains(.agentTurns) == true
+                           || backend.lastHello?.features.contains(.searchAll) == true) ? 12 : 8
+        XCTAssertEqual(most.first?.lines.count, expectedMax, "20 lines asked, \(expectedMax) sent for")
         let least = try await backend.peekSubscribe(panes: [pane], lines: 0)
         XCTAssertEqual(least.first?.lines.count, 1, "0 lines asked, 1 sent for")
         let below = try await backend.peekSubscribe(panes: nil, lines: -3)

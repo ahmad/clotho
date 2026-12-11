@@ -418,9 +418,13 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var attentionId: UInt64?
     /// Structured answer options from `AskUserQuestion` or similar rich prompts (`agent.rich`, clothod 0.1.34).
     public var choices: [String]?
+    /// True when a hooked running agent stayed silent beyond `stall_timeout_secs` (`agent.turns`, clothod 0.1.35).
+    public var stalled: Bool?
 
     /// Whether a better summary is still coming.
     public var isSummaryPending: Bool { summaryPending == true }
+    /// Whether this agent has triggered stalled-agent escalation.
+    public var isStalled: Bool { stalled == true }
 
     enum CodingKeys: String, CodingKey {
         case kind, state, source, message, since, attention, session, muted, prompt, tool, requests, summary
@@ -433,6 +437,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         case tier
         case attentionId = "attention_id"
         case choices
+        case stalled
     }
 
     public init(kind: String, state: State, source: String? = nil, message: String? = nil, since: Double? = nil,
@@ -440,7 +445,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
                 prompt: String? = nil, tool: String? = nil, toolInput: String? = nil, turnStarted: Double? = nil,
                 requests: [PermissionRequest]? = nil, summary: String? = nil, summaryPending: Bool? = nil,
                 needsUser: Bool? = nil, settling: Bool? = nil, tier: AlertTier? = nil,
-                attentionId: UInt64? = nil, choices: [String]? = nil) {
+                attentionId: UInt64? = nil, choices: [String]? = nil, stalled: Bool? = nil) {
         self.kind = kind
         self.state = state
         self.source = source
@@ -462,6 +467,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         self.tier = tier
         self.attentionId = attentionId
         self.choices = choices
+        self.stalled = stalled
     }
 
     /// Tolerates unknown future `tier` strings without failing to decode the pane/state event.
@@ -488,6 +494,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         tier = try? c.decodeIfPresent(AlertTier.self, forKey: .tier)
         attentionId = try c.decodeIfPresent(UInt64.self, forKey: .attentionId)
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
+        stalled = try c.decodeIfPresent(Bool.self, forKey: .stalled)
     }
 
     /// The permission requests waiting for an answer; empty when none.
@@ -500,10 +507,11 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         return []
     }
 
-    /// Server tier when reported, otherwise derived from `needsAttention`, `state`, and `needsUser`.
+    /// Server tier when reported, otherwise derived from `needsAttention`, `state`, `stalled`, and `needsUser`.
     public var effectiveTier: AlertTier {
         if let tier { return tier }
         guard needsAttention else { return .passive }
+        if isStalled { return .action }
         return state == .done && needsUser != true ? .review : .action
     }
 
@@ -1056,5 +1064,365 @@ public struct ModelState: Codable, Equatable, Sendable {
 
     public func workspace(containing tab: TabID) -> Workspace? {
         workspaces.first { $0.tabs.contains { $0.id == tab } }
+    }
+}
+
+// MARK: - Phase 2 Protocol Models (clothod 0.1.35)
+
+/// One tool invocation recorded inside a structured agent turn (`agent.turns`, clothod 0.1.35).
+public struct AgentTurnTool: Codable, Equatable, Sendable {
+    public var name: String
+    public var input: String?
+    public var ok: Bool
+    public var ms: UInt64?
+
+    public init(name: String, input: String? = nil, ok: Bool = true, ms: UInt64? = nil) {
+        self.name = name
+        self.input = input
+        self.ok = ok
+        self.ms = ms
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        input = try c.decodeIfPresent(String.self, forKey: .input)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        ms = try c.decodeIfPresent(UInt64.self, forKey: .ms)
+    }
+}
+
+/// Net git diff produced during a single turn (`agent.turns`, clothod 0.1.35).
+public struct TurnDiffDelta: Codable, Equatable, Sendable {
+    public var files: Int
+    public var added: Int
+    public var removed: Int
+    public var paths: [String]
+
+    public var isEmpty: Bool { files == 0 && added == 0 && removed == 0 && paths.isEmpty }
+
+    /// Compact badge text, e.g. `"+128 −32 · 6f"` or `"3f"`.
+    public var compactText: String? {
+        guard !isEmpty else { return nil }
+        let lines = ChangeCountText.lines(added: added, removed: removed)
+        let filesPart = files > 0 ? "\(files)f" : nil
+        return [lines, filesPart].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    public init(files: Int, added: Int, removed: Int, paths: [String] = []) {
+        self.files = files
+        self.added = added
+        self.removed = removed
+        self.paths = paths
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
+        added = try c.decodeIfPresent(Int.self, forKey: .added) ?? 0
+        removed = try c.decodeIfPresent(Int.self, forKey: .removed) ?? 0
+        paths = try c.decodeIfPresent([String].self, forKey: .paths) ?? []
+    }
+}
+
+/// One structured turn in an agent's bounded timeline (`agent.turns` / `agent.turn`, clothod 0.1.35).
+public struct AgentTurn: Codable, Equatable, Sendable, Identifiable {
+    public var id: UInt64 { turnId }
+    public var turnId: UInt64
+    public var session: String?
+    public var prompt: String?
+    public var startedAt: Double
+    public var endedAt: Double?
+    public var state: String
+    public var tier: AlertTier
+    public var summary: String?
+    public var fullReply: String?
+    /// Set on lightweight `agent.turn` events when `full_reply` was omitted on the wire but is
+    /// available via `agent.turns`.
+    public var hasFullReply: Bool?
+    public var tools: [AgentTurnTool]
+    public var diffDelta: TurnDiffDelta?
+
+    enum CodingKeys: String, CodingKey {
+        case turnId = "turn_id"
+        case session, prompt
+        case startedAt = "started_at"
+        case endedAt = "ended_at"
+        case state, tier, summary
+        case fullReply = "full_reply"
+        case hasFullReply = "has_full_reply"
+        case tools
+        case diffDelta = "diff_delta"
+    }
+
+    public var startedDate: Date { Date(timeIntervalSince1970: startedAt) }
+    public var endedDate: Date? { endedAt.map { Date(timeIntervalSince1970: $0) } }
+    public var duration: TimeInterval? {
+        guard let endedAt, endedAt >= startedAt else { return nil }
+        return endedAt - startedAt
+    }
+    public var failedToolCount: Int { tools.filter { !$0.ok }.count }
+    public var needsFullReplyFetch: Bool { hasFullReply == true && fullReply == nil }
+
+    public init(turnId: UInt64, session: String? = nil, prompt: String? = nil, startedAt: Double,
+                endedAt: Double? = nil, state: String, tier: AlertTier = .passive, summary: String? = nil,
+                fullReply: String? = nil, hasFullReply: Bool? = nil, tools: [AgentTurnTool] = [],
+                diffDelta: TurnDiffDelta? = nil) {
+        self.turnId = turnId
+        self.session = session
+        self.prompt = prompt
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.state = state
+        self.tier = tier
+        self.summary = summary
+        self.fullReply = fullReply
+        self.hasFullReply = hasFullReply
+        self.tools = tools
+        self.diffDelta = diffDelta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        turnId = try c.decode(UInt64.self, forKey: .turnId)
+        session = try c.decodeIfPresent(String.self, forKey: .session)
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt)
+        startedAt = try c.decode(Double.self, forKey: .startedAt)
+        endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "running"
+        tier = (try? c.decodeIfPresent(AlertTier.self, forKey: .tier)) ?? .passive
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        fullReply = try c.decodeIfPresent(String.self, forKey: .fullReply)
+        hasFullReply = try c.decodeIfPresent(Bool.self, forKey: .hasFullReply)
+        tools = try c.decodeIfPresent([AgentTurnTool].self, forKey: .tools) ?? []
+        diffDelta = try c.decodeIfPresent(TurnDiffDelta.self, forKey: .diffDelta)
+    }
+}
+
+/// Reply of `agent.turns` (`agent.turns`, clothod 0.1.35).
+public struct AgentTurnsResult: Codable, Equatable, Sendable {
+    public var pane: PaneID
+    public var turns: [AgentTurn]
+    public var max: Int
+    public var active: AgentTurn?
+
+    public init(pane: PaneID, turns: [AgentTurn], max: Int = 50, active: AgentTurn? = nil) {
+        self.pane = pane
+        self.turns = turns
+        self.max = max
+        self.active = active
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pane = try c.decode(PaneID.self, forKey: .pane)
+        turns = try c.decodeIfPresent([AgentTurn].self, forKey: .turns) ?? []
+        max = try c.decodeIfPresent(Int.self, forKey: .max) ?? 50
+        active = try c.decodeIfPresent(AgentTurn.self, forKey: .active)
+    }
+}
+
+/// One completed shell command recorded via OSC 133 (`pane.commands`, clothod 0.1.35).
+public struct CommandMark: Codable, Equatable, Sendable, Identifiable {
+    public var id: UInt64 { index }
+    public var index: UInt64
+    public var command: String?
+    public var startedAt: Double
+    public var endedAt: Double?
+    public var exitCode: Int?
+    public var rowStart: UInt64
+    public var rowEnd: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case index, command
+        case startedAt = "started_at"
+        case endedAt = "ended_at"
+        case exitCode = "exit_code"
+        case rowStart = "row_start"
+        case rowEnd = "row_end"
+    }
+
+    public var duration: TimeInterval? {
+        guard let endedAt, endedAt >= startedAt else { return nil }
+        return endedAt - startedAt
+    }
+    public var succeeded: Bool? { exitCode.map { $0 == 0 } }
+
+    public init(index: UInt64, command: String? = nil, startedAt: Double, endedAt: Double? = nil,
+                exitCode: Int? = nil, rowStart: UInt64 = 0, rowEnd: UInt64 = 0) {
+        self.index = index
+        self.command = command
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.exitCode = exitCode
+        self.rowStart = rowStart
+        self.rowEnd = rowEnd
+    }
+}
+
+/// Reply of `pane.commands` (`pane.commands`, clothod 0.1.35).
+public struct PaneCommandsResult: Codable, Equatable, Sendable {
+    public var pane: PaneID
+    public var commands: [CommandMark]
+    public var max: Int
+
+    public init(pane: PaneID, commands: [CommandMark], max: Int = 500) {
+        self.pane = pane
+        self.commands = commands
+        self.max = max
+    }
+}
+
+/// Plain-text output of one OSC 133 command (`pane.command_output`, clothod 0.1.35).
+public struct CommandOutput: Codable, Equatable, Sendable {
+    public var pane: PaneID
+    public var index: UInt64
+    public var command: String?
+    public var exitCode: Int?
+    public var output: String
+    public var truncated: Bool
+    public var evicted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case pane, index, command
+        case exitCode = "exit_code"
+        case output, truncated, evicted
+    }
+
+    public init(pane: PaneID, index: UInt64, command: String? = nil, exitCode: Int? = nil,
+                output: String, truncated: Bool = false, evicted: Bool = false) {
+        self.pane = pane
+        self.index = index
+        self.command = command
+        self.exitCode = exitCode
+        self.output = output
+        self.truncated = truncated
+        self.evicted = evicted
+    }
+}
+
+/// One commit entry from `git.commits` (`git.v2`, clothod 0.1.35).
+public struct GitCommit: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { sha }
+    public var sha: String
+    public var shortSha: String
+    public var subject: String
+    public var author: String
+    public var authoredAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case sha
+        case shortSha = "short_sha"
+        case subject, author
+        case authoredAt = "authored_at"
+    }
+
+    public var authoredDate: Date { Date(timeIntervalSince1970: TimeInterval(authoredAt)) }
+
+    public init(sha: String, shortSha: String, subject: String, author: String, authoredAt: Int64) {
+        self.sha = sha
+        self.shortSha = shortSha
+        self.subject = subject
+        self.author = author
+        self.authoredAt = authoredAt
+    }
+}
+
+/// Reply of `git.commits` (`git.v2`, clothod 0.1.35).
+public struct GitCommitsResult: Codable, Equatable, Sendable {
+    public var root: String?
+    public var branch: String?
+    public var head: String?
+    public var base: String?
+    public var mergeBase: String?
+    public var branchOnly: Bool
+    public var commits: [GitCommit]
+    public var truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case root, branch, head, base
+        case mergeBase = "merge_base"
+        case branchOnly = "branch_only"
+        case commits, truncated
+    }
+
+    public init(root: String? = nil, branch: String? = nil, head: String? = nil, base: String? = nil,
+                mergeBase: String? = nil, branchOnly: Bool = false, commits: [GitCommit] = [],
+                truncated: Bool = false) {
+        self.root = root
+        self.branch = branch
+        self.head = head
+        self.base = base
+        self.mergeBase = mergeBase
+        self.branchOnly = branchOnly
+        self.commits = commits
+        self.truncated = truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        root = try c.decodeIfPresent(String.self, forKey: .root)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        head = try c.decodeIfPresent(String.self, forKey: .head)
+        base = try c.decodeIfPresent(String.self, forKey: .base)
+        mergeBase = try c.decodeIfPresent(String.self, forKey: .mergeBase)
+        branchOnly = try c.decodeIfPresent(Bool.self, forKey: .branchOnly) ?? false
+        commits = try c.decodeIfPresent([GitCommit].self, forKey: .commits) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+/// One git worktree entry from `worktree.list` (`git.v2`, clothod 0.1.35).
+public struct WorktreeInfo: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { path }
+    public var path: String
+    public var head: String?
+    public var branch: String?
+    public var detached: Bool
+    public var bare: Bool
+    public var locked: Bool
+    public var prunable: Bool
+    public var isMain: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case path, head, branch, detached, bare, locked, prunable
+        case isMain = "is_main"
+    }
+
+    public init(path: String, head: String? = nil, branch: String? = nil, detached: Bool = false,
+                bare: Bool = false, locked: Bool = false, prunable: Bool = false, isMain: Bool = false) {
+        self.path = path
+        self.head = head
+        self.branch = branch
+        self.detached = detached
+        self.bare = bare
+        self.locked = locked
+        self.prunable = prunable
+        self.isMain = isMain
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        head = try c.decodeIfPresent(String.self, forKey: .head)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        detached = try c.decodeIfPresent(Bool.self, forKey: .detached) ?? false
+        bare = try c.decodeIfPresent(Bool.self, forKey: .bare) ?? false
+        locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
+        prunable = try c.decodeIfPresent(Bool.self, forKey: .prunable) ?? false
+        isMain = try c.decodeIfPresent(Bool.self, forKey: .isMain) ?? false
+    }
+}
+
+/// Result of `worktree.remove` (`git.v2`, clothod 0.1.35).
+public struct WorktreeRemoveResult: Codable, Equatable, Sendable {
+    public var removed: Bool
+    public var path: String
+    public var branch: String?
+
+    public init(removed: Bool = true, path: String, branch: String? = nil) {
+        self.removed = removed
+        self.path = path
+        self.branch = branch
     }
 }

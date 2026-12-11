@@ -36,10 +36,12 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     /// The fake's settings, in memory (`getSettings`, `setSettings`, `setRewriteHealth`).
     private var settings = DaemonSettings(scrollbackLines: 2000,
                                           limits: .init(scrollbackLines: .init(min: 0, max: 50000, default: 2000),
-                                                        minTurnSecs: .init(min: 0, max: 3600, default: 30)),
+                                                        minTurnSecs: .init(min: 0, max: 3600, default: 30),
+                                                        stallTimeoutSecs: .init(min: 0, max: 86400, default: 600)),
                                           notificationRewrite: true,
                                           minTurnSecs: 30,
-                                          notifyMode: .smart)
+                                          notifyMode: .smart,
+                                          stallTimeoutSecs: 600)
     /// How many times `clientActive` was called (tests count how often a client sends it).
     public var clientActiveCalls: Int { locked { activeCalls } }
     private var activeCalls = 0
@@ -65,6 +67,12 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
 
     private var cannedPushLog = PushDecisionLog(entries: [], max: 200)
     private var cannedHooks: [AgentHookStatus] = []
+    private var cannedTurns: [PaneID: AgentTurnsResult] = [:]
+    private var cannedCommands: [PaneID: [CommandMark]] = [:]
+    private var cannedCommandOutputs: [PaneID: [UInt64: CommandOutput]] = [:]
+    private var cannedCommits: [PaneID: GitCommitsResult] = [:]
+    private var cannedWorktrees: [PaneID: [WorktreeInfo]] = [:]
+    private var cannedSearchAll: SearchAllResult = SearchAllResult(matches: [], truncated: false)
     private var nextAttentionID: UInt64 = 1
 
     /// `extraFeatures`: more names for hello's `features` ("settings", "summary", "alerts", "peek"), for
@@ -452,6 +460,130 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
         locked { _ = continuation.yield(.agentResolved(pane, attentionId: attentionId)) }
     }
 
+    // MARK: Phase 2 Canned RPCs (`agent.turns`, `pane.commands`, `git.v2`, `search.all`)
+
+    public func setAgentTurns(_ pane: PaneID, turns: [AgentTurn], active: AgentTurn? = nil, max: Int = 50) {
+        locked { cannedTurns[pane] = AgentTurnsResult(pane: pane, turns: turns, max: max, active: active) }
+    }
+
+    public func emitAgentTurn(_ pane: PaneID, _ turn: AgentTurn) {
+        locked {
+            var current = cannedTurns[pane] ?? AgentTurnsResult(pane: pane, turns: [], max: 50, active: nil)
+            if let idx = current.turns.firstIndex(where: { $0.turnId == turn.turnId }) {
+                current.turns[idx] = turn
+            } else {
+                current.turns.append(turn)
+            }
+            cannedTurns[pane] = current
+            var lightweight = turn
+            if lightweight.fullReply != nil {
+                lightweight.fullReply = nil
+                lightweight.hasFullReply = true
+            }
+            _ = continuation.yield(.agentTurn(pane, lightweight))
+        }
+    }
+
+    public func agentTurns(_ pane: PaneID, limit: Int? = nil, sinceTurn: UInt64? = nil) async throws -> AgentTurnsResult {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            let stored = cannedTurns[pane] ?? AgentTurnsResult(pane: pane, turns: [], max: 50, active: nil)
+            var filtered = stored.turns
+            if let sinceTurn { filtered = filtered.filter { $0.turnId > sinceTurn } }
+            if let limit, limit > 0, filtered.count > limit { filtered = Array(filtered.suffix(limit)) }
+            return AgentTurnsResult(pane: pane, turns: filtered, max: stored.max, active: stored.active)
+        }
+    }
+
+    public func setPaneCommands(_ pane: PaneID, _ marks: [CommandMark], outputs: [UInt64: CommandOutput] = [:]) {
+        locked {
+            cannedCommands[pane] = marks
+            cannedCommandOutputs[pane] = outputs
+        }
+    }
+
+    public func paneCommands(_ pane: PaneID, limit: Int? = nil) async throws -> PaneCommandsResult {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            let all = cannedCommands[pane] ?? []
+            let sliced = limit.map { Array(all.suffix(max(1, $0))) } ?? all
+            return PaneCommandsResult(pane: pane, commands: sliced, max: 500)
+        }
+    }
+
+    public func paneCommandOutput(_ pane: PaneID, index: UInt64? = nil) async throws -> CommandOutput {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            let marks = cannedCommands[pane] ?? []
+            let targetIndex = index ?? marks.last?.index
+            guard let targetIndex else { throw BackendError(code: "not_found", message: "no command mark found") }
+            if let output = cannedCommandOutputs[pane]?[targetIndex] { return output }
+            if let mark = marks.first(where: { $0.index == targetIndex }) {
+                return CommandOutput(pane: pane, index: mark.index, command: mark.command, exitCode: mark.exitCode, output: "")
+            }
+            throw BackendError(code: "not_found", message: "no command mark found")
+        }
+    }
+
+    public func setGitCommits(_ pane: PaneID, _ result: GitCommitsResult) {
+        locked { cannedCommits[pane] = result }
+    }
+
+    public func gitCommits(_ pane: PaneID, limit: Int? = nil) async throws -> GitCommitsResult {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            var res = cannedCommits[pane] ?? GitCommitsResult()
+            if let limit, limit > 0, res.commits.count > limit {
+                res.commits = Array(res.commits.prefix(limit))
+                res.truncated = true
+            }
+            return res
+        }
+    }
+
+    public func setWorktrees(_ pane: PaneID, _ worktrees: [WorktreeInfo]) {
+        locked { cannedWorktrees[pane] = worktrees }
+    }
+
+    public func worktreeList(_ pane: PaneID) async throws -> [WorktreeInfo] {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            return cannedWorktrees[pane] ?? []
+        }
+    }
+
+    public func worktreeRemove(_ pane: PaneID, path: String, force: Bool = false) async throws -> WorktreeRemoveResult {
+        try locked {
+            guard state.pane(pane) != nil else { throw BackendError(code: "not_found", message: "no pane \(pane)") }
+            var list = cannedWorktrees[pane] ?? []
+            guard let idx = list.firstIndex(where: { $0.path == path }) else {
+                throw BackendError(code: "not_a_worktree", message: "not a worktree")
+            }
+            if list[idx].isMain { throw BackendError(code: "main_worktree", message: "cannot remove main worktree") }
+            if list[idx].locked && !force { throw BackendError(code: "worktree_locked", message: "worktree is locked") }
+            let removed = list.remove(at: idx)
+            cannedWorktrees[pane] = list
+            return WorktreeRemoveResult(removed: true, path: removed.path, branch: removed.branch)
+        }
+    }
+
+    public func setSearchAllResult(_ result: SearchAllResult) {
+        locked { cannedSearchAll = result }
+    }
+
+    public func searchAllPanes(query: String, regex: Bool = false, caseSensitive: Bool = false,
+                               limit: Int? = nil) async throws -> SearchAllResult {
+        locked {
+            if !cannedSearchAll.matches.isEmpty || cannedSearchAll.truncated {
+                if let limit, limit > 0, cannedSearchAll.matches.count > limit {
+                    return SearchAllResult(matches: Array(cannedSearchAll.matches.prefix(limit)), truncated: true)
+                }
+                return cannedSearchAll
+            }
+            return SearchAllResult(matches: [], truncated: false)
+        }
+    }
+
     // MARK: Peek (canned: tests and demos set the lines with `setPeek`)
 
     public enum PeekCall: Equatable, Sendable {
@@ -490,7 +622,9 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             guard extraFeatures.contains("peek") else {
                 throw BackendError(code: "unknown_method", message: "this fake wasn't made with the peek feature")
             }
-            peekSubscription = (panes.map(Set.init), min(max(lines, 1), 8))
+            let maxLines = (extraFeatures.contains("agent.turns") || extraFeatures.contains("search.all"))
+                ? PeekLines.maxLines : PeekLines.maxLegacyLines
+            peekSubscription = (panes.map(Set.init), min(max(lines, 1), maxLines))
             peekSent.removeAll()
             let wanted = (panes ?? state.panes.map(\.id)).filter { id in state.panes.contains { $0.id == id } }
             var seen = Set<PaneID>()
@@ -565,6 +699,13 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
                     throw BackendError(code: "bad_request", message: "min_turn_secs must be \(range.min)..\(range.max)")
                 }
                 settings.minTurnSecs = minTurnSecs
+            }
+            if let stallTimeoutSecs = change.stallTimeoutSecs {
+                let range = settings.limits.stallTimeoutSecs ?? .init(min: 0, max: 86400, default: 600)
+                guard (range.min...range.max).contains(stallTimeoutSecs) else {
+                    throw BackendError(code: "bad_request", message: "stall_timeout_secs must be \(range.min)..\(range.max)")
+                }
+                settings.stallTimeoutSecs = stallTimeoutSecs
             }
             var result = settings
             result.appliedPanes = []

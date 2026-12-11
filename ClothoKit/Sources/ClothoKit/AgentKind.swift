@@ -31,6 +31,8 @@ public struct AgentKind: Equatable, Sendable {
     public static let nameLimit = 32
     /// The kinds `clothod hooks` can install for (clothod 0.1.33), in the order the apps list them.
     public static let hookable = ["claude", "codex", "gemini", "copilot"]
+    /// All 8 built-in coding agent kinds, in display order.
+    public static let allCodingAgents = ["claude", "codex", "opencode", "gemini", "copilot", "aider", "amp", "cursor"]
 
     public static func of(_ kind: String) -> AgentKind {
         switch kind.lowercased() {
