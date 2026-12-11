@@ -27,9 +27,10 @@ clothod ──HTTPS──▶ relay ──HTTP/2──▶ APNs ──▶ iPhone �
    trusts.
 3. When a pane's agent `attention` goes from false to true (the same rule clients notify on; see
    protocol.md, Agents), clothod builds a small JSON record, encrypts it to each registered phone's
-   key, and sends `POST /v1/push {handle, ciphertext, collapse_id, silent?}` to the relay. A finished
-   turn raises `attention` only after the settle window, and a push can be held while the user is at
-   the Mac (Rate limits, below).
+   key, and sends `POST /v1/push {handle, ciphertext, collapse_id, tier?, silent?}` to the relay. A finished
+   turn raises `attention` only after the settle window, trivial turns stay passive, and a push can be held
+   while the user is at the Mac (Rate limits, below). When attention clears, clothod can also send an
+   encrypted background clear (`POST /v1/clear`) so stale banners disappear from the phone.
 4. The relay unseals the handle to the APNs token, signs an APNs JWT with the .p8, and posts the
    notification. The relay is stateless: it has no database of devices.
 5. On the phone, the notification service extension decrypts the payload and replaces the
@@ -52,7 +53,7 @@ TestFlight build.
 
 | request | params | reply |
 |---|---|---|
-| `push.register` | `device` (stable id chosen by the phone), `handle`, `key` (base64 X25519 public key), `label` (the app's id for this machine, echoed back in payloads), `relay` (URL), `env` (`sandbox` or `production`) | `{}`; replaces any earlier registration for the same `device` |
+| `push.register` | `device` (stable id chosen by the phone), `handle`, `key` (base64 X25519 public key), `label` (the app's id for this machine, echoed back in payloads), `relay` (URL), `env` (`sandbox` or `production`), optional `clear_enabled?` (bool) and `done_push?` (`"auto"` \| `"always"` \| `"never"`) | `{}`; replaces any earlier registration for the same `device` |
 | `push.unregister` | `device` | `{}` |
 | `push.list` | none | `{"devices": [{device, label, relay, env, created, last_error}]}`, never the handle or key |
 | `push.test` | `device` | `{}` once the relay accepted it; for a "Send test alert" button |
@@ -105,6 +106,21 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     the label before attention rises, so a record from 0.1.31 on has it. The phone words the alert by
     it, "Needs you" or "Done", and plays no sound for a done with `nu` false. A record without `nu`
     (older clothod) reads as before.
+  - Encrypted v2 alert fields (feature `alerts.v2`, backwards-compatible with v1 readers, every key
+    optional and sealed inside the same 1024/2048-byte padded HPKE record):
+    - `tr`: compact alert tier (`"a"` for `action`, `"r"` for `review`).
+    - `src`: agent source (`"hook"`, `"detected"`, or `"osc"`), so the phone no longer guesses plain-text
+      rendering from `k`.
+    - `replyable`: bool saying whether a reply can be delivered to this agent, replacing the `k`-based
+      coding-agent fallback for Reply actions.
+    - `gc`: compact git change delta for the pane (for example `"+128 -32 · 6f"`, at most 32 characters),
+      shown in the alert subtitle.
+    - `choices`: array of option labels from an `AskUserQuestion` wait.
+    - `ny`: array of up to 16 pane IDs (`[u64]`) currently needing Tier-1 (`action`) attention on this
+      machine. The notification service extension uses `ny` to reconcile stale delivered alerts, prune
+      `AgentsSummary`, and compute `content.badge` locally without exposing counts to the relay or APNs.
+    - `batch`: array of up to 4 summaries (`[{p, tb, k, sm}]`) when clothod coalesces two or more
+      Tier-2 `review` turns in the same Workspace within 5 s into one digest alert.
 
   `msg` is now the result: the last reply on done, the error on error, the question or permission on waiting.
 - How the phone shows it, the same for a push (the extension) and for the app's own foreground
@@ -166,37 +182,52 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
 - APNs payload the relay builds:
   ```json
   {"aps": {"alert": {"title": "Clotho", "body": "An agent needs you"},
-           "mutable-content": 1, "sound": "default", "thread-id": "<collapse id>"},
-   "e": "<ciphertext>"}
+           "mutable-content": 1, "interruption-level": "time-sensitive",
+           "sound": "default", "thread-id": "<collapse id>"},
+   "e": "<ciphertext>",
+   "cid": "<collapse id>"}
   ```
   If the extension fails or runs out of time, iOS shows the generic text, which reveals nothing.
-- `silent` (since clothod 0.1.31): `/v1/push`'s body is `{handle, ciphertext, collapse_id}`, plus
-  `"silent": true` for a plain finished turn, and only then: state done with `nu` false. clothod never
-  sends it as false. It is outside the ciphertext, because the relay sets the sound and can't read the
-  record. For `"silent": true` the relay builds the payload without `sound` and with
-  `"interruption-level": "passive"`:
-  ```json
-  {"aps": {"alert": {"title": "Clotho", "body": "An agent needs you"},
-           "mutable-content": 1, "interruption-level": "passive", "thread-id": "<collapse id>"},
-   "e": "<ciphertext>"}
-  ```
-  The alert still shows on the lock screen and in Notification Center, and the extension still runs
-  and rewrites it. It makes no sound, doesn't light the screen and never breaks through a Focus.
-  clothod asks only for `silent`; the passive level is the relay's part. A missing `silent`,
-  `"silent": null` or `"silent": false` gets the payload above, with the sound. Any other `silent` that
-  isn't a boolean (a string, a number) is answered 400 (`bad_request`). A relay deployed before this ignores the unknown field and plays the
-  sound as before, and the phone still drops it from `nu`.
+  Top-level `cid` carries `collapse_id` independently of `aps["thread-id"]` so the extension can
+  verify HPKE AAD without coupling it to thread grouping, while keeping `aps["thread-id"]` for
+  backwards compatibility with older extensions.
+- `tier` and legacy `silent`: `/v1/push`'s body is `{handle, ciphertext, collapse_id, tier?, silent?}`.
+  `tier` is optional (or `null`) and accepts `"action"`, `"review"`, or `"passive"`; any other value
+  is answered 400 (`bad_request`). `silent` is optional (boolean or `null`; any other value is answered
+  400). Both sit outside the ciphertext only so the relay can set APNs priority, interruption level,
+  and sound without reading the record. The relay maps them as follows (`apns-push-type` is always
+  `"alert"` and `aps["mutable-content"]` is always `1` so the extension always runs):
+
+  | `tier` | `silent` | `apns-priority` | `aps["interruption-level"]` | `aps.sound` |
+  |---|---|---|---|---|
+  | `"action"` | any | `"10"` | `"time-sensitive"` | `"default"` |
+  | `"review"` | `true` | `"5"` | `"passive"` | *(omitted)* |
+  | `"review"` | absent / `false` / `null` | `"10"` | `"active"` | `"default"` |
+  | `"passive"` | any | `"5"` | `"passive"` | *(omitted)* |
+  | absent / `null` (legacy) | `true` | `"5"` | `"passive"` | *(omitted)* |
+  | absent / `null` (legacy) | absent / `false` / `null` | `"10"` | `"active"` | `"default"` |
+
+  For `tier: "review"`, clothod sends `"silent": true` for ordinary finished turns (never `false` or
+  `null`) so an older relay that ignores `tier` still delivers a passive silent alert, and omits
+  `silent` when the user opted into active notification (`watch_once` or `notify_done`). Passive alerts
+  still show on the lock screen and in Notification Center and still run the extension, but make no
+  sound, don't light the screen, and don't break through a Focus. Time-sensitive alerts (`tier: "action"`)
+  can break through a Focus when allowed by the user.
 - `collapse_id` = the first 32 hex digits of SHA-256(`label` + "/" + `pane`). It is stable per pane, so a
   second alert for the same pane replaces the first. The app gives its own foreground notifications
   the same identifier, so a push and a local banner never stack.
 - The private key lives in a Keychain access group shared by the app and the extension,
   `AfterFirstUnlockThisDeviceOnly` (alerts must decrypt while the phone is locked), never synced.
 
-What each party can still see: Apple sees the token, timing and ciphertext size (which padding makes the same for almost every alert). The relay and
-its host additionally see the sending machine's IP address. Neither sees machine names, pane
-titles, agent messages or anything from a terminal. `silent` adds one bit: the relay sees the flag,
-and Apple sees a passive alert without a sound, so both learn that this alert is a plain finished turn and
-not a question, a permission ask or an error. `nu` itself is inside the ciphertext.
+**Strict privacy preservation.** What each party can still see: Apple sees the token, timing, and
+ciphertext size (1024/2048-byte padding is preserved for all v2 alerts and 1024-byte padding for
+clears, keeping nearly every record identical in length). The relay and its host additionally see the
+sending machine's IP address. Neither sees machine names, pane IDs, pane titles, workspace names, badge
+counts, agent messages, or anything from a terminal. The relay never accepts, logs, or forwards
+cleartext badge counts, pane IDs, or summaries (`docs/security.md`). Only the coarse `tier` urgency
+class (replacing the single `silent` bit outside HPKE) is visible so the relay can choose
+`time-sensitive`, `active`, or `passive` delivery; all v2 alert fields (`tr`, `src`, `replyable`, `gc`,
+`choices`, `ny`, `batch`, `nu`) remain inside the HPKE ciphertext.
 
 ## Auth between clothod and the relay
 
@@ -304,15 +335,58 @@ clothod: 2026-11-23T18:09:02.377Z push held pane=4 agent=claude state=waiting la
   letters, digits, `-` and `_`.
 - Sends and holds are logged only when a phone is registered; without one there is nothing to decide.
 
-In the relay, per handle: a token bucket of 120 an hour (Cloudflare's rate-limiting binding in the
-Worker option; in memory otherwise), answering 429. APNs errors map through: 410 for
-`Unregistered` or `BadDeviceToken`, 429 for `TooManyRequests`, 502 for the rest. The relay keeps
-one APNs JWT and refreshes it every 40 minutes; APNs rejects tokens older than an hour and
-throttles refreshes more often than every 20 minutes.
+In the relay, per handle: `/v1/push` has a Cloudflare burst limit (`RATE_LIMITER`, 10 a minute;
+clothod enforces the 60/hour device cap), `/v1/activity` updates have `ACTIVITY_LIMITER` (10 a minute),
+and `/v1/clear` has its own distinct per-handle limit (below), answering 429. APNs errors map through:
+410 for `Unregistered`, `BadDeviceToken`, or `DeviceTokenNotForTopic` (plus `ExpiredToken` on
+`/v1/activity`), 429 for `TooManyRequests`, 502 for the rest. The relay keeps one APNs JWT and refreshes
+it every 40 minutes; APNs rejects tokens older than an hour and throttles refreshes more often than
+every 20 minutes.
 
-Clearing: APNs can't delete a delivered notification. When the app opens, it removes delivered
-alerts whose pane no longer has attention. Doing it in the background would take silent pushes,
-which iOS throttles heavily; that is left for later.
+### Clearing: two-path resilient auto-clear (`/v1/clear` + NSE `ny` piggyback)
+
+APNs has no delete API for already-delivered alerts, and iOS can throttle or defer silent background
+pushes under Low Power Mode or heavy wake budgets. Clotho therefore combines two privacy-preserving
+paths (plus full reconciliation whenever the app opens):
+
+1. **Encrypted background clear (`POST /v1/clear`):**
+   - When attention clears on a pane (`agent.ack`, `agent.decide`, agent resuming, or pane closing),
+     clothod debounces clears for 4 s and sends `POST /v1/clear {handle, ciphertext, collapse_id}` to
+     registered phones with `clear_enabled: true`.
+   - `collapse_id` is the first 32 lowercase hex digits of `SHA-256(label + "/clear")` (validated with
+     the same `^[0-9a-f]{32}$` check as `/v1/push`) and serves as the HPKE AAD (`info = "clotho push v1"`).
+   - Plaintext, padded to 1024 bytes before HPKE sealing:
+     `{"v": 2, "op": "clear", "m": <label>, "cleared": [<pane>, ...], "ny": [<pane>, ...], "pad": "<spaces>"}`.
+     A 1024-byte padded HPKE record encodes to 1,432 base64 characters; `/v1/clear` caps `ciphertext` at
+     1,600 base64 characters (rejecting oversized payloads with 400).
+   - **APNs headers and body:**
+     - Headers: `apns-push-type: "background"`, `apns-priority: "5"`,
+       `apns-collapse-id: "clear-" + collapse_id`, `apns-topic: <bundle id>`.
+     - Body:
+       ```json
+       {"aps": {"content-available": 1}, "e": "<ciphertext>", "cid": "<collapse id>"}
+       ```
+   - **Why `apns-collapse-id` does not collide with alert pushes:** APNs coalesces queued pushes that
+     share an `apns-collapse-id`. Alert pushes (`/v1/push`) always use a 32-character hex
+     `apns-collapse-id`. Prefixing background clears with `"clear-"` (38 ASCII bytes, well inside
+     APNs's 64-byte cap) ensures queued clear pushes coalesce cleanly while the phone is offline (only
+     the latest `cleared`/`ny` snapshot wakes the app) while **never** colliding with or overwriting a
+     queued or visible alert banner. The JSON body's top-level `cid` carries the raw unprefixed
+     `collapse_id` so the app verifies the exact HPKE AAD.
+   - **Rate limiting:** Enforced per handle and completely separate from `/v1/push` alerts: 15 requests
+     per hour per handle (sliding window in the relay and in clothod) plus a 5/minute Cloudflare burst
+     binding (`CLEAR_LIMITER`), returning 429 (`rate_limited`) on excess. Malformed bodies (400) and
+     bad handles (403) do not consume quota.
+   - On arrival (`UIBackgroundModes: ["remote-notification"]`), the app decrypts `e` with `cid`, calls
+     `removeDeliveredNotifications` for the cleared panes, prunes Keychain `AgentsSummary`, reloads
+     `NeedsYouWidget`, and updates the app badge count locally.
+
+2. **Piggyback reconciliation in `ClothoNotify` (`ny`):**
+   - Every v2 alert includes encrypted `ny: [u64]` (up to 16 active Tier-1 pane IDs on that machine).
+   - Even if iOS deferred or dropped a `/v1/clear` background push, the very next alert that runs the
+     notification service extension decrypts once (using `cid`, falling back to `aps["thread-id"]` for
+     older relays), removes delivered alerts for that machine not in `ny`, updates `AgentsSummary`, and
+     sets `content.badge` accurately. Opening the app reconciles every connected machine as before.
 
 ## Live Activities
 
@@ -344,12 +418,13 @@ the right.
 ### The relay
 
 `POST /v1/activity {handle, token, env?, event: "update"|"end", content: {state, kind, since, started,
-tool?, detail?, msg?}, timestamp, stale?, dismiss?}`, authorised by the same push handle as alerts:
+tool?, detail?, msg?, src?, replyable?}, timestamp, stale?, dismiss?}`, authorised by the same push handle as alerts:
 - `token`: the activity's push token, 64–200 hex characters. `env` defaults to the handle's.
-- `content` must have `state`, `kind`, `since` and `started`, and may have `tool`, `detail` and `msg`;
-  any other key is a 400. `state` and `kind` match `^[a-z][a-z0-9_-]{0,31}$`; the times are positive
-  integers (unix seconds). `tool` matches `^[A-Za-z0-9_.:-]{1,64}$`. `detail` and `msg` are non-empty
-  strings of one line (no control characters, U+2028 or U+2029) of at most 200 and 300 Unicode scalars.
+- `content` must have `state`, `kind`, `since` and `started`, and may have `tool`, `detail`, `msg`,
+  `src` and `replyable`; any other key is a 400. `state` and `kind` match `^[a-z][a-z0-9_-]{0,31}$`;
+  the times are positive integers (unix seconds). `tool` matches `^[A-Za-z0-9_.:-]{1,64}$`. `detail`
+  and `msg` are non-empty strings of one line (no control characters, U+2028 or U+2029) of at most 200
+  and 300 Unicode scalars. `src` is `"hook"`, `"detected"`, or `"osc"`; `replyable` is a boolean.
   The content's JSON is at most 3072 bytes (a backstop; the caps keep it near 2 KB at most). Anything
   else is a 400. The content goes to APNs unchanged.
 - It goes to APNs with `apns-push-type: liveactivity`, topic `nyc.amin.clotho.push-type.liveactivity`,
@@ -369,7 +444,7 @@ tool?, detail?, msg?}, timestamp, stale?, dismiss?}`, authorised by the same pus
 
 ### clothod: what it sends
 
-`POST {relay}/v1/activity` with `{handle, token, env, event, content: {state, kind, since, started, tool?, detail?, msg?}, timestamp, stale | dismiss}`:
+`POST {relay}/v1/activity` with `{handle, token, env, event, content: {state, kind, since, started, tool?, detail?, msg?, src?, replyable?}, timestamp, stale | dismiss}`:
 - `state`: `running` (also while the agent is starting), `waiting`, `done` or `error`. `kind`: the agent
   kind, made to fit `^[a-z][a-z0-9_-]{0,31}$`: ASCII letters lowercased, any other character but a
   digit, "_" or "-" replaced by "-", cut at 32, and "other" if it then doesn't start with a letter
@@ -385,6 +460,8 @@ tool?, detail?, msg?}, timestamp, stale?, dismiss?}`, authorised by the same pus
 - `msg` (at most 300): `done`, the last message; `error`, the error; `waiting`, the text the alert shows.
   Never while running. Since 0.1.29 it is the agent's summary (the rewrite, else the cleaned message);
   a rewrite that lands late updates the activity. The app shows it as plain text either way.
+- `src` (`"hook"`, `"detected"`, or `"osc"`) and `replyable` (bool): optional metadata so iOS knows the
+  agent's source and reply capability without inferring from `kind`.
 - Each is left out when it doesn't apply, never `""` or null. The caps count UTF-8 bytes of the
   JSON-escaped string, which is never less than the relay's count; a cut string ends with "…", counted
   inside the cap. Control characters, U+2028 and U+2029 become spaces, runs of spaces fold to one, and
@@ -409,8 +486,8 @@ because the relay as first deployed rejects any key beyond the four.
 
 ## Hosting the relay
 
-The relay is about 150 lines: two endpoints, AES-GCM, an ES256 JWT, one HTTP/2 POST. APNs itself
-is free.
+The relay is a small stateless Worker (`/v1/health`, `/v1/register`, `/v1/push`, `/v1/clear`,
+`/v1/activity`): AES-GCM sealed handles, an ES256 JWT, and HTTP/2 POSTs to APNs. APNs itself is free.
 
 | | Cloudflare Worker | On the dev box, over the tailnet | Small VPS |
 |---|---|---|---|

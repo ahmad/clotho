@@ -19,7 +19,7 @@ const env = { HANDLE_KEYS: JSON.stringify({ 1: randomBytes(32).toString("base64"
 const dir = mkdtempSync(join(tmpdir(), "clotho-relay-"));
 
 async function simctlDeliver(_env, { payload, collapseID }) {
-  const file = join(dir, `${collapseID}-${Date.now()}.json`);
+  const file = join(dir, `${collapseID ?? "push"}-${Date.now()}.json`);
   writeFileSync(file, JSON.stringify({ ...payload, "Simulator Target Bundle": topic }));
   return new Promise((resolve) => {
     execFile("xcrun", ["simctl", "push", device, topic, file], (err, _out, stderr) => {
