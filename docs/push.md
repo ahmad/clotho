@@ -115,7 +115,13 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
       coding-agent fallback for Reply actions.
     - `gc`: compact git change delta for the pane (for example `"+128 -32 · 6f"`, at most 32 characters),
       shown in the alert subtitle.
-    - `choices`: array of option labels from an `AskUserQuestion` wait.
+    - `choices`: array of option labels from an `AskUserQuestion` wait (kept populated alongside
+      `qs` for backwards compatibility).
+    - `rk` (feature `agent.questions`): compact permission request kind (`"q"` for `AskUserQuestion`,
+      `"p"` for `ExitPlanMode` / `EnterPlanMode`, `"t"` for tool permission).
+    - `qs` (feature `agent.questions`): compact structured questions array from `AskUserQuestion`:
+      `[{q, h?, ms?, o: [{l, d?}]}]` (up to 4 questions, up to 6 options each; `ms` is omitted when
+      `false`; `h` and `d` are omitted when absent).
     - `ny`: array of up to 16 pane IDs (`[u64]`) currently needing Tier-1 (`action`) attention on this
       machine. The notification service extension uses `ny` to reconcile stale delivered alerts, prune
       `AgentsSummary`, and compute `content.badge` locally without exposing counts to the relay or APNs.
@@ -167,11 +173,15 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
   - An older record without these keys reads as before: "Claude finished on devbox", body `msg`,
     threaded by machine, with the sound. Each missing part simply drops out.
 - Sizes: every text is first held to its own cap, in bytes and cut on a character boundary: `msg` 400,
-  `q` 240, `cmd` 240, `sm` 320, `w`, `tb`, `pj` and `tool` 96 each. (At the source they are shorter still: a
-  reply is at most 300 characters, a prompt 120, a tool input 160.) If the padded record would still pass
-  2048 bytes (long names, text that JSON escapes heavily), clothod halves texts in this order until it
-  fits: `msg`, `q`, `cmd`, `sm`, `pj`, `tb`, `w`, and the label `m` last. A text is shortened only when every
-  text before it in that order is already empty.
+  `q` 240, `cmd` 240, `sm` 320, `w`, `tb`, `pj` and `tool` 96 each (and for `qs`: `q` 360, `h` 64,
+  `l` 140, `d` 160). (At the source they are shorter still: a reply is at most 300 characters, a
+  prompt 120, a tool input 160.) If the padded record would still pass 2048 bytes (long names,
+  multi-question payloads, or text that JSON escapes heavily), clothod degrades optional fields in
+  this order until it fits: first trims/pops `batch`, then drops `qs` option descriptions (`d`),
+  then drops `qs` headers (`h`), then omits `qs` completely (never sending a partial question subset
+  or truncated question key; `rk`, `rq`, `cmd`, and `choices` stay intact), then pops `choices`,
+  and finally halves texts in order: `msg`, `q`, `cmd`, `sm`, `gc`, `pj`, `tb`, `w`, and the label
+  `m` last. A text is shortened only when every text before it in that order is already empty.
 - Padding: clothod adds `"pad":"<spaces>"` as the last key, so every plaintext is a multiple of 1024
   bytes: 1024 for nearly every record, 2048 only for unusually long or escape-heavy texts, and never
   more.
@@ -227,7 +237,7 @@ counts, agent messages, or anything from a terminal. The relay never accepts, lo
 cleartext badge counts, pane IDs, or summaries (`docs/security.md`). Only the coarse `tier` urgency
 class (replacing the single `silent` bit outside HPKE) is visible so the relay can choose
 `time-sensitive`, `active`, or `passive` delivery; all v2 alert fields (`tr`, `src`, `replyable`, `gc`,
-`choices`, `ny`, `batch`, `nu`) remain inside the HPKE ciphertext.
+`choices`, `rk`, `qs`, `ny`, `batch`, `nu`) remain inside the HPKE ciphertext.
 
 ## Auth between clothod and the relay
 

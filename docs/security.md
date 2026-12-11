@@ -587,6 +587,40 @@ regular files only, non-blocking (a FIFO can't hang it), at most 1 MiB each.
   (`diffable: false`), and makes diff text valid UTF-8, but diff lines keep their content,
   escape sequences included.
 
+## Paste and interactive question hardening (Phase 4)
+
+- **Bracketed paste breakout prevention (`pane.paste`, `pane.keys`):** When pasting with bracketed
+  paste enabled (`?2004`), clothod strips embedded `\x1b[201~`, `\x1b[200~`, and 8-bit C1 CSI
+  equivalents (`\u{009b}201~`, `\u{009b}200~`) in a fixed-point loop before wrapping in
+  `\x1b[200~...\x1b[201~`. Fixed-point stripping prevents nested payloads such as
+  `\x1b[20\x1b[201~1~` from reassembling an end marker after a single pass. `pane.paste` caps UTF-8
+  text at `2 MiB` and queues at most `16` multi-chunk pastes per pane, streaming in paced 4 KiB
+  chunks with holder queue backpressure so a large paste cannot exhaust memory, block the client
+  event loop, or starve interactive keystrokes (`Ctrl-C` and other panes stay responsive).
+- **Hardened paste-to-file (`pane.paste_file`):**
+  - **Filename & extension allowlist:** `name` must be `1..=128` bytes, contain zero `/`, `\`,
+    `..`, control characters, or Unicode line separators, not start with `.` or `-`, have a
+    non-empty stem, and end with an allowlisted extension (`.png`, `.jpg`, `.jpeg`, `.webp`,
+    `.gif`, `.txt`, `.md`, `.json`, `.log`, case-insensitive).
+  - **Size caps:** Base64 input is rejected *before* decoding if it could exceed `4 MiB`, and
+    decoded bytes are capped at `4 MiB` (`4,194,304` bytes).
+  - **Directory & file permissions, symlink refusal, atomic exposure:** `$HOME` must be absolute
+    and free of control characters. `~/.cache/clotho` and `~/.cache/clotho/paste` are created/held
+    at `0700` and refused if either is a symlink. Files are written to a unique `.tmp-*` file with
+    `O_CREAT | O_EXCL | O_NOFOLLOW` and `0600` permissions, then atomically exposed via
+    `hard_link` (allocating a unique `<stem>-<hex8>.<ext>` name on collision so existing files are
+    never overwritten and destination symlinks are never followed).
+  - **Shell-safe path pasting & safe pruning:** When `paste_path` is true, control characters are
+    stripped and shell metacharacters are backslash-escaped before pasting (wrapped in bracketed
+    paste when `?2004` is active). Background pruning deletes only regular files (`symlink_metadata`
+    `is_file()`) older than 7 days, never following symlinks or deleting subdirectories.
+- **Structured `agent.decide` `answers` & push privacy:** `answers` is capped at `8` entries with
+  non-empty keys `<= 300` chars (control characters stripped) and string-only values `<= 512` chars
+  (control characters other than `\n`/`\t` stripped). Answer text is never written to `clothod.log`
+  or `push.log`. Structured push fields `rk` and `qs` are sealed strictly inside the 1024/2048-byte
+  HPKE ciphertext block (degrading descriptions, then headers, then omitting `qs` before ever
+  exceeding 2048 bytes).
+
 ## For client authors
 
 - Treat everything from a pane as untrusted: OUTPUT bytes, titles, cwd, clipboard copies, agent

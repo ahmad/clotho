@@ -23,8 +23,20 @@ const ALL_AS_ESCAPES: u8 = 8;
 /// application asked for bracketed paste.
 pub fn encode_text(modes: InputModes, text: &str, paste: bool) -> Vec<u8> {
     if paste && modes.bracketed_paste {
-        // A stray end marker inside the text would end the paste early.
-        let clean = text.replace("\x1b[201~", "");
+        // Strip embedded start/end markers to a fixed point so nested payloads like
+        // `\x1b[20\x1b[201~1~` cannot reassemble a breakout sequence.
+        let mut clean = text.to_string();
+        loop {
+            let next = clean
+                .replace("\x1b[201~", "")
+                .replace("\x1b[200~", "")
+                .replace("\u{009b}201~", "")
+                .replace("\u{009b}200~", "");
+            if next.len() == clean.len() {
+                break;
+            }
+            clean = next;
+        }
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
         text.as_bytes().to_vec()
@@ -204,6 +216,8 @@ mod tests {
         let m = InputModes { bracketed_paste: true, ..Default::default() };
         assert_eq!(encode_text(m, "a\nb", true), b"\x1b[200~a\nb\x1b[201~");
         assert_eq!(encode_text(m, "x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~");
+        assert_eq!(encode_text(m, "x\x1b[200~y\x1b[20\x1b[201~1~z", true), b"\x1b[200~xyz\x1b[201~");
+        assert_eq!(encode_text(m, "x\u{009b}201~y\u{009b}200~z", true), b"\x1b[200~xyz\x1b[201~");
         assert_eq!(encode_text(InputModes::default(), "a\nb", true), b"a\nb");
         assert_eq!(encode_text(m, "abc", false), b"abc");
     }

@@ -10389,3 +10389,407 @@ async fn phase3_daemon_health_rpc_and_privacy() {
         assert!(!fh_str.contains(forbidden), "daemon.health leaked `{forbidden}` on failing rewrite: {fh_str}");
     }
 }
+
+/// Phase 4 (`agent.questions`): full structured `AskUserQuestion` schema, `req_kind`
+/// (`question` / `plan` / `permission`), `agent.decide` with `answers` producing Claude Code's
+/// exact `updatedInput: { questions, answers }` hook JSON, suppression of redundant
+/// `"Claude needs your permission"` boilerplate while a request is active, and encrypted HPKE
+/// push `rk` + `qs` within 1024/2048B padding bounds.
+#[tokio::test]
+async fn ask_user_question_and_plan_mode_structured_answers_and_push() {
+    let relay = FakeRelay::start();
+    let env = push_env();
+    let c = env.client().await;
+    let feats = c.hello["features"].as_array().unwrap();
+    assert!(feats.contains(&json!("agent.questions")), "missing agent.questions: {feats:?}");
+    assert!(feats.contains(&json!("pane.paste")), "missing pane.paste: {feats:?}");
+    register(&c, "phone", &relay.url).await;
+
+    let dir = env.dir.path().join("p4-ask");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+
+    let orig_questions = json!([
+        {
+            "question": "Which database should we use?",
+            "header": "Database",
+            "multiSelect": false,
+            "options": [
+                {"label": "PostgreSQL", "description": "Relational DB with JSONB"},
+                {"label": "SQLite", "description": "Embedded file database"}
+            ]
+        },
+        {
+            "question": "Which modules should we enable?",
+            "header": "Modules",
+            "multiSelect": true,
+            "options": [
+                {"label": "Auth", "description": "OAuth2 login"},
+                {"label": "Metrics", "description": "Prometheus counters"}
+            ]
+        }
+    ]);
+    let ask_payload = json!({
+        "session_id": "s-p4",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": orig_questions}
+    })
+    .to_string();
+    let notif_boilerplate = json!({
+        "session_id": "s-p4",
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "message": "Claude needs your permission to use AskUserQuestion"
+    })
+    .to_string();
+    let plan_payload = json!({
+        "session_id": "s-p4",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {"plan": "# Migrate auth to JWT\n1. Add signer\n2. Roll keys"}
+    })
+    .to_string();
+    let plan_boilerplate = json!({
+        "session_id": "s-p4",
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "message": "Claude needs your permission to use ExitPlanMode"
+    })
+    .to_string();
+
+    let ask_cmd = hook_line(&dir, "ask", "--claude-permission", &ask_payload, Some("ask.out"));
+    let notif_cmd = hook_line(&dir, "notif", "--claude-hook", &notif_boilerplate, None);
+    let plan_cmd = hook_line(&dir, "plan", "--claude-permission", &plan_payload, Some("plan.out"));
+    let plan_notif_cmd = hook_line(&dir, "plan_notif", "--claude-hook", &plan_boilerplate, None);
+    let run_cmd = hook_line(
+        &dir,
+        "run",
+        "--claude-hook",
+        &json!({"session_id": "s-p4", "hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_input": {"questions": orig_questions}}).to_string(),
+        None,
+    );
+
+    let script = dir.join("agent.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "({ask_cmd}; echo done > '{d}/ask.end') & sleep 0.25; {notif_cmd}; read step; {run_cmd}; sleep 1.1; ({plan_cmd}; echo done > '{d}/plan.end') & sleep 0.25; {plan_notif_cmd}; wait; sleep 60\n"
+        ),
+    )
+    .unwrap();
+    let p = new_pane(&c, sh()).await;
+    c.input(p, format!("sh '{}'\r", script.display()).as_bytes());
+
+    wait_agent(&c, p, "AskUserQuestion request", |a| {
+        a["requests"].as_array().is_some_and(|r| r.len() == 1 && r[0]["req_kind"] == "question")
+    })
+    .await;
+    // Wait briefly for the concurrent boilerplate Notification to finish running.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ag = pane_agent(&c, p).await;
+    assert!(ag["message"].is_null(), "boilerplate Notification must be suppressed while request active: {ag}");
+    assert!(ag["summary"].is_null(), "summary must not echo boilerplate: {ag}");
+    let req = &ag["requests"][0];
+    let req_id = req["id"].as_str().unwrap().to_string();
+    assert_eq!(req["tool"], "AskUserQuestion");
+    assert_eq!(req["req_kind"], "question");
+    assert_eq!(req["choices"], json!(["PostgreSQL", "SQLite"]));
+    assert_eq!(ag["choices"], json!(["PostgreSQL", "SQLite"]));
+    let req_qs = req["questions"].as_array().unwrap();
+    assert_eq!(req_qs.len(), 2);
+    assert_eq!(req_qs[0]["question"], "Which database should we use?");
+    assert_eq!(req_qs[0]["header"], "Database");
+    assert_eq!(req_qs[0]["multi_select"], false);
+    assert_eq!(req_qs[0]["options"][0], json!({"label": "PostgreSQL", "description": "Relational DB with JSONB"}));
+    assert_eq!(req_qs[1]["multi_select"], true);
+    assert_eq!(req_qs[1]["options"].as_array().unwrap().len(), 2);
+
+    // Encrypted HPKE push carries `rk: "q"`, compact `qs`, compat `choices`, zero boilerplate,
+    // and strict 1024/2048B padding.
+    let (_, push1) = relay.next();
+    let plain1 = clothod::push::open(PUSH_SK, push1["ciphertext"].as_str().unwrap(), push1["collapse_id"].as_str().unwrap().as_bytes()).unwrap();
+    assert!(plain1.len() <= clothod::push::MAX_RECORD && plain1.len() % clothod::push::PAD_TO == 0, "{}", plain1.len());
+    let r1: Value = serde_json::from_slice(&plain1).unwrap();
+    assert_eq!(r1["rq"], req_id);
+    assert_eq!(r1["rk"], "q");
+    assert!(r1["msg"].is_null(), "push msg must not carry boilerplate: {r1}");
+    assert!(r1.get("sm").is_none(), "push sm must not carry boilerplate: {r1}");
+    assert_eq!(r1["choices"], json!(["PostgreSQL", "SQLite"]));
+    assert_eq!(r1["qs"].as_array().unwrap().len(), 2);
+    assert_eq!(r1["qs"][0]["q"], "Which database should we use?");
+    assert_eq!(r1["qs"][0]["h"], "Database");
+    assert!(r1["qs"][0].get("ms").is_none());
+    assert_eq!(r1["qs"][1]["ms"], true);
+
+    // Invalid answers are rejected with bad_request without consuming the request.
+    let e = c
+        .request("agent.decide", json!({"pane": p, "request": req_id, "decision": "allow", "answers": {"q": 42}}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("bad_request"), "{e}");
+    let e = c
+        .request("agent.decide", json!({"pane": p, "request": req_id, "decision": "allow", "answers": {"q": "a".repeat(513)}}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("bad_request"), "{e}");
+
+    // Valid allow + answers resolves the hook and emits Claude Code's exact updatedInput JSON.
+    let answers = json!({
+        "Which database should we use?": "PostgreSQL",
+        "Which modules should we enable?": "Auth, Metrics"
+    });
+    c.request("agent.decide", json!({"pane": p, "request": req_id, "decision": "allow", "answers": answers}))
+        .await
+        .unwrap();
+    let out = wait_file(&dir.join("ask.out")).await;
+    let hook_out: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        hook_out,
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {
+                    "behavior": "allow",
+                    "updatedInput": {
+                        "questions": orig_questions,
+                        "answers": answers
+                    }
+                }
+            }
+        })
+    );
+    wait_file(&dir.join("ask.end")).await;
+
+    // Step 2: ExitPlanMode -> req_kind == "plan", push rk == "p", boilerplate suppressed, plain allow output.
+    c.input(p, b"next\r");
+    wait_agent(&c, p, "ExitPlanMode request", |a| {
+        a["requests"].as_array().is_some_and(|r| r.len() == 1 && r[0]["req_kind"] == "plan")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ag2 = pane_agent(&c, p).await;
+    let plan_id = ag2["requests"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(ag2["requests"][0]["tool"], "ExitPlanMode");
+    assert_eq!(ag2["requests"][0]["req_kind"], "plan");
+    assert_eq!(ag2["requests"][0]["summary"], "Migrate auth to JWT");
+    assert!(ag2["message"].is_null() && ag2["summary"].is_null(), "plan boilerplate suppressed: {ag2}");
+
+    let (_, push2) = relay.next();
+    let r2 = opened(&push2);
+    assert_eq!(r2["rq"], plan_id);
+    assert_eq!(r2["rk"], "p");
+    assert!(r2.get("qs").is_none());
+    assert!(r2["msg"].is_null());
+
+    c.request("agent.decide", json!({"pane": p, "request": plan_id, "decision": "allow"})).await.unwrap();
+    let plan_out: Value = serde_json::from_str(wait_file(&dir.join("plan.out")).await.trim()).unwrap();
+    assert_eq!(
+        plan_out,
+        json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})
+    );
+    wait_file(&dir.join("plan.end")).await;
+}
+
+/// Phase 4 (`pane.paste`): bracketed-paste breakout stripping (including nested escape
+/// reconstruction), newline normalization, large multi-chunk async streaming without blocking
+/// the client event loop or starving interactive requests, and size validation.
+#[tokio::test]
+async fn pane_paste_chunked_non_blocking_and_breakout_safe() {
+    let env = Env::new();
+    let c = env.client().await;
+    let rec = env.dir.path().join("paste.rec");
+    let mut params = sh();
+    params["command"] = json!([
+        "/bin/sh",
+        "-c",
+        format!(r#"stty raw -echo; printf '\033[?2004hREADY\r\n'; exec cat > '{}'"#, rec.display())
+    ]);
+    let p = new_pane(&c, params).await;
+    wait_for_text(&c, p, T, |l| l.iter().any(|line| line.contains("READY"))).await.unwrap();
+
+    // Wait for VT to register bracketed_paste mode.
+    let deadline = Instant::now() + T;
+    loop {
+        let t = c.request("pane.text", json!({"pane": p})).await.unwrap();
+        if t["modes"]["bracketed_paste"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "bracketed_paste mode never observed: {t}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Breakout stripping + CRLF/LF -> CR normalization (auto-detected bracketed: true).
+    let hostile = "hello\r\n\x1b[201~evil\x1b[200~\n\x1b[20\x1b[201~1~world";
+    let expected1 = b"\x1b[200~hello\revil\rworld\x1b[201~";
+    let r1 = c.request("pane.paste", json!({"pane": p, "text": hostile})).await.unwrap();
+    assert_eq!(r1, json!({"bytes": expected1.len(), "bracketed": true}));
+    let deadline = Instant::now() + T;
+    loop {
+        let got = std::fs::read(&rec).unwrap_or_default();
+        if got.len() >= expected1.len() {
+            assert_eq!(&got[..expected1.len()], expected1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "short paste never arrived: {} bytes", got.len());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Large multi-chunk paste (128 KiB = 32 x 4 KiB chunks): RPC returns immediately without
+    //    blocking `ping`, and all bytes arrive intact in exact order.
+    let chunk_text = "0123456789abcdef".repeat(8 * 1024); // 131,072 bytes
+    assert_eq!(chunk_text.len(), 128 * 1024);
+    let expected2_len = chunk_text.len() + 12; // ESC[200~ ... ESC[201~
+    let t0 = Instant::now();
+    let r2 = c.request("pane.paste", json!({"pane": p, "text": chunk_text})).await.unwrap();
+    assert_eq!(r2, json!({"bytes": expected2_len, "bracketed": true}));
+    // Client loop remains immediately responsive while chunks stream asynchronously.
+    c.request("ping", json!({})).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2), "pane.paste + ping blocked: {:?}", t0.elapsed());
+
+    let want_total = expected1.len() + expected2_len;
+    let deadline = Instant::now() + T;
+    loop {
+        let got = std::fs::read(&rec).unwrap_or_default();
+        if got.len() >= want_total {
+            assert_eq!(got.len(), want_total);
+            let second = &got[expected1.len()..];
+            assert!(second.starts_with(b"\x1b[200~"));
+            assert!(second.ends_with(b"\x1b[201~"));
+            assert_eq!(&second[6..second.len() - 6], chunk_text.as_bytes());
+            break;
+        }
+        assert!(Instant::now() < deadline, "large paste incomplete: {}/{want_total}", got.len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3. Explicit bracketed: false override + validation errors.
+    let r3 = c.request("pane.paste", json!({"pane": p, "text": "a\nb", "bracketed": false})).await.unwrap();
+    assert_eq!(r3, json!({"bytes": 3, "bracketed": false}));
+    let deadline = Instant::now() + T;
+    loop {
+        let got = std::fs::read(&rec).unwrap_or_default();
+        if got.len() >= want_total + 3 {
+            assert_eq!(&got[want_total..], b"a\rb");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let over = "x".repeat(clothod::paste::PASTE_TEXT_MAX + 1);
+    let e = c.request("pane.paste", json!({"pane": p, "text": over})).await.unwrap_err();
+    assert!(e.to_string().contains("bad_request"), "{e}");
+    let e = c.request("pane.paste", json!({"pane": 999_999, "text": "hi"})).await.unwrap_err();
+    assert!(e.to_string().contains("not_found"), "{e}");
+}
+
+/// Phase 4 (`pane.paste_file`): one-shot hardened upload into `~/.cache/clotho/paste/` with
+/// `0700`/`0600` permissions, non-clobbering duplicate names, auto-pasted bracketed shell-safe
+/// path, `paste_path: false`, and strict rejection of traversal/control/bad-ext/oversized inputs.
+#[tokio::test]
+async fn pane_paste_file_hardened_one_shot_upload_and_pty_paste() {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = Env::empty();
+    let fake_home = env.dir.path().join("user home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    env.start_with(&test_bin(), &[("HOME", fake_home.to_str().unwrap())]);
+    let c = env.client().await;
+
+    let rec = env.dir.path().join("paste-file.rec");
+    let mut params = sh();
+    params["command"] = json!([
+        "/bin/sh",
+        "-c",
+        format!(r#"stty raw -echo; printf '\033[?2004hREADY\r\n'; exec cat > '{}'"#, rec.display())
+    ]);
+    let p = new_pane(&c, params).await;
+    wait_for_text(&c, p, T, |l| l.iter().any(|line| line.contains("READY"))).await.unwrap();
+    let deadline = Instant::now() + T;
+    loop {
+        if c.request("pane.text", json!({"pane": p})).await.unwrap()["modes"]["bracketed_paste"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Happy path: uploads PNG into `<HOME>/.cache/clotho/paste/`, mode 0600 (dir 0700),
+    //    and auto-pastes shell-escaped path wrapped in bracketed paste into PTY in 1 RPC.
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload-1234";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let r = c
+        .request("pane.paste_file", json!({"pane": p, "name": "shot.png", "data_base64": b64}))
+        .await
+        .unwrap();
+    let saved_path = PathBuf::from(r["path"].as_str().unwrap());
+    assert_eq!(r["bytes"], png_bytes.len());
+    let paste_dir = fake_home.join(".cache").join("clotho").join("paste");
+    assert_eq!(saved_path, paste_dir.join("shot.png"));
+    assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
+    assert_eq!(std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&paste_dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // Space in `user home` must be backslash-escaped and wrapped in ESC[200~ ... ESC[201~.
+    let expected_pasted = format!("\x1b[200~{}\x1b[201~", clothod::paste::shell_escape_path(saved_path.to_str().unwrap()));
+    assert!(expected_pasted.contains(r"user\ home"), "{expected_pasted}");
+    let deadline = Instant::now() + T;
+    loop {
+        let got = std::fs::read(&rec).unwrap_or_default();
+        if got.len() >= expected_pasted.len() {
+            assert_eq!(got, expected_pasted.as_bytes());
+            break;
+        }
+        assert!(Instant::now() < deadline, "pasted path never arrived: {:?}", String::from_utf8_lossy(&got));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Duplicate name with `paste_path: false` does NOT overwrite `shot.png` and does NOT write to PTY.
+    let png2 = b"\x89PNG\r\n\x1a\nsecond-image";
+    let r2 = c
+        .request(
+            "pane.paste_file",
+            json!({
+                "pane": p,
+                "name": "shot.png",
+                "data_base64": base64::engine::general_purpose::STANDARD.encode(png2),
+                "paste_path": false
+            }),
+        )
+        .await
+        .unwrap();
+    let saved_path2 = PathBuf::from(r2["path"].as_str().unwrap());
+    assert_ne!(saved_path2, saved_path);
+    assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes, "original file must not be clobbered");
+    assert_eq!(std::fs::read(&saved_path2).unwrap(), png2);
+    assert_eq!(std::fs::metadata(&saved_path2).unwrap().permissions().mode() & 0o777, 0o600);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(std::fs::read(&rec).unwrap(), expected_pasted.as_bytes(), "paste_path: false must not write to PTY");
+
+    // 3. Hardening rejections: traversal, bad ext, control chars, bad base64, > 4 MiB cap, unknown pane.
+    for bad_name in ["../escape.png", "sub/file.png", "a..b.png", "bad\n.png", ".hidden.png", "-opt.png", "payload.sh", "run.exe"] {
+        let e = c
+            .request("pane.paste_file", json!({"pane": p, "name": bad_name, "data_base64": b64}))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("bad_request"), "{bad_name:?}: {e}");
+    }
+    let e = c
+        .request("pane.paste_file", json!({"pane": p, "name": "ok.txt", "data_base64": "%%%bad%%%"}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("bad_request"), "{e}");
+    let too_big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; clothod::paste::PASTE_FILE_MAX + 1]);
+    let e = c
+        .request("pane.paste_file", json!({"pane": p, "name": "big.png", "data_base64": too_big}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("bad_request"), "{e}");
+    let e = c
+        .request("pane.paste_file", json!({"pane": 999_999, "name": "ok.png", "data_base64": b64}))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not_found"), "{e}");
+}

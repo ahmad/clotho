@@ -24,6 +24,10 @@ pub const MAX_BATCH: usize = 4;
 const MAX_GC: usize = 32;
 const MAX_BATCH_TB: usize = 48;
 const MAX_BATCH_SM: usize = 120;
+const MAX_QS_Q: usize = 360;
+const MAX_QS_H: usize = 64;
+const MAX_QS_L: usize = 140;
+const MAX_QS_D: usize = 160;
 
 /// Timings, shortened by `CLOTHOD_TEST_PUSH_FAST` so tests don't wait minutes.
 struct Timing {
@@ -97,6 +101,55 @@ pub struct BatchItem {
     pub sm: Option<String>,
 }
 
+/// Compact structured option inside an encrypted push's `qs` array (feature `agent.questions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushQuestionOption {
+    pub l: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+}
+
+/// Compact structured question inside an encrypted push's `qs` array (feature `agent.questions`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushQuestion {
+    pub q: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ms: bool,
+    pub o: Vec<PushQuestionOption>,
+}
+
+impl PushQuestion {
+    pub fn from_agent_questions(questions: &[crate::agents::AgentQuestion]) -> Vec<PushQuestion> {
+        questions
+            .iter()
+            .take(crate::agents::MAX_QUESTIONS)
+            .filter_map(|q| {
+                let text = cut_to(&q.question, MAX_QS_Q);
+                if text.is_empty() {
+                    return None;
+                }
+                let h = q.header.as_deref().map(|h| cut_to(h, MAX_QS_H)).filter(|h| !h.is_empty());
+                let o: Vec<PushQuestionOption> = q
+                    .options
+                    .iter()
+                    .take(crate::agents::MAX_QUESTION_OPTIONS)
+                    .filter_map(|opt| {
+                        let l = cut_to(&opt.label, MAX_QS_L);
+                        if l.is_empty() {
+                            return None;
+                        }
+                        let d = opt.description.as_deref().map(|d| cut_to(d, MAX_QS_D)).filter(|d| !d.is_empty());
+                        Some(PushQuestionOption { l, d })
+                    })
+                    .collect();
+                Some(PushQuestion { q: text, h, ms: q.multi_select, o })
+            })
+            .collect()
+    }
+}
+
 pub struct Error {
     pub code: &'static str,
     pub message: String,
@@ -148,6 +201,10 @@ pub struct Alert {
     pub git_changes: Option<String>,
     /// Structured choices from `AskUserQuestion` (omitted when empty).
     pub choices: Vec<String>,
+    /// Compact permission request kind (`"q"` | `"p"` | `"t"`, feature `agent.questions`).
+    pub req_kind: Option<String>,
+    /// Compact structured questions from `AskUserQuestion` (omitted when empty, feature `agent.questions`).
+    pub questions: Vec<PushQuestion>,
     /// Current Tier-1 (`action`) pane IDs on this machine (<= 16), for NSE reconciliation.
     pub ny: Option<Vec<u64>>,
     /// Coalesced Tier-2 `review` turns in the same workspace (<= 4).
@@ -516,12 +573,13 @@ pub fn open(private_b64: &str, ciphertext_b64: &str, aad: &[u8]) -> Option<Vec<u
 
 /// The record a phone decrypts: `{"v":1, "m", "p", "k", "s", "msg", "t"}`, plus what of
 /// `w`, `wid`, `tb`, `pj`, `q`, `tool`, `cmd`, `sm`, `d`, `rq`, `nu`, and v2 fields (`tr`, `src`,
-/// `replyable`, `gc`, `choices`, `ny`, `batch`) the alert has (docs/push.md).
+/// `replyable`, `gc`, `choices`, `rk`, `qs`, `ny`, `batch`) the alert has (docs/push.md).
 ///
 /// Each text is first held to its own cap (bytes, on a char boundary). If the record would still
-/// pass MAX_RECORD padded (long names, escape-heavy text), optional batch/choices and then texts
-/// are trimmed in order until it fits: `batch`, `choices`, `msg`, `q`, `cmd`, `sm`, `gc`, `pj`,
-/// `tb`, `w`, and last the label `m`.
+/// pass MAX_RECORD padded (long names, escape-heavy text), optional batch, `qs` (dropping
+/// descriptions, then headers, then omitting `qs` so no partial question set is sent), choices,
+/// and then texts are trimmed in order until it fits: `batch`, `qs`, `choices`, `msg`, `q`,
+/// `cmd`, `sm`, `gc`, `pj`, `tb`, `w`, and last the label `m`.
 fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
     let cut = cut_to;
     let capped = |t: &Option<String>, max: usize| t.as_deref().map(|t| cut(t, max));
@@ -537,6 +595,32 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         ("w", capped(&a.workspace, MAX_NAME)),
     ];
     let mut choices: Vec<String> = a.choices.iter().take(crate::agents::MAX_CHOICES).map(|c| cut(c, 120)).filter(|c| !c.is_empty()).collect();
+    let mut qs: Vec<PushQuestion> = a
+        .questions
+        .iter()
+        .take(crate::agents::MAX_QUESTIONS)
+        .filter_map(|q| {
+            let text = cut(&q.q, MAX_QS_Q);
+            if text.is_empty() {
+                return None;
+            }
+            let h = q.h.as_deref().map(|h| cut(h, MAX_QS_H)).filter(|h| !h.is_empty());
+            let o: Vec<PushQuestionOption> = q
+                .o
+                .iter()
+                .take(crate::agents::MAX_QUESTION_OPTIONS)
+                .filter_map(|opt| {
+                    let l = cut(&opt.l, MAX_QS_L);
+                    if l.is_empty() {
+                        return None;
+                    }
+                    let d = opt.d.as_deref().map(|d| cut(d, MAX_QS_D)).filter(|d| !d.is_empty());
+                    Some(PushQuestionOption { l, d })
+                })
+                .collect();
+            Some(PushQuestion { q: text, h, ms: q.ms, o })
+        })
+        .collect();
     let mut batch: Vec<BatchItem> = a
         .batch
         .iter()
@@ -550,7 +634,7 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         .collect();
     let ny: Option<Vec<u64>> = a.ny.as_ref().map(|v| v.iter().copied().take(MAX_NY).collect());
     let mut label = label.to_string();
-    let record = |label: &str, texts: &[(&str, Option<String>)], choices: &[String], batch: &[BatchItem]| {
+    let record = |label: &str, texts: &[(&str, Option<String>)], choices: &[String], qs: &[PushQuestion], batch: &[BatchItem]| {
         let mut v = json!({"v": 1, "m": label, "p": pane, "k": a.kind, "s": a.state, "msg": texts[0].1, "t": a.since});
         for (k, t) in &texts[1..] {
             if let Some(t) = t {
@@ -584,6 +668,12 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         if !choices.is_empty() {
             v["choices"] = json!(choices);
         }
+        if let Some(rk) = a.req_kind.as_deref().filter(|s| matches!(*s, "q" | "p" | "t")) {
+            v["rk"] = json!(rk);
+        }
+        if !qs.is_empty() {
+            v["qs"] = json!(qs);
+        }
         if let Some(ny) = &ny {
             v["ny"] = json!(ny);
         }
@@ -595,7 +685,7 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
     let pad_key = r#","pad":"""#.len();
     // At most MAX_RECORD padded (the relay refuses bigger ciphertexts).
     loop {
-        let len = serde_json::to_vec(&record(&label, &texts, &choices, &batch)).unwrap().len() + pad_key;
+        let len = serde_json::to_vec(&record(&label, &texts, &choices, &qs, &batch)).unwrap().len() + pad_key;
         if len <= MAX_RECORD {
             break;
         }
@@ -603,6 +693,18 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
             item.sm = item.sm.as_deref().map(|s| cut(s, s.len() / 2)).filter(|s| !s.is_empty());
         } else if !batch.is_empty() {
             batch.pop();
+        } else if qs.iter().any(|q| q.o.iter().any(|o| o.d.is_some())) {
+            for q in &mut qs {
+                for o in &mut q.o {
+                    o.d = None;
+                }
+            }
+        } else if qs.iter().any(|q| q.h.is_some()) {
+            for q in &mut qs {
+                q.h = None;
+            }
+        } else if !qs.is_empty() {
+            qs.clear();
         } else if !choices.is_empty() {
             choices.pop();
         } else if let Some((_, t)) = texts.iter_mut().find(|(_, t)| t.as_ref().is_some_and(|t| !t.is_empty())) {
@@ -611,7 +713,7 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
             label = cut(&label, label.len() / 2);
         }
     }
-    let mut v = record(&label, &texts, &choices, &batch);
+    let mut v = record(&label, &texts, &choices, &qs, &batch);
     // Padded to a multiple of PAD_TO bytes with a `pad` of spaces, so the ciphertext's length
     // (which the relay and APNs see) doesn't tell how long the texts are.
     let len = serde_json::to_vec(&v).unwrap().len() + pad_key;
@@ -2692,5 +2794,119 @@ mod tests {
             assert!(!push.is_pending_unsent(11), "downgraded drop must clear pending state");
             assert_eq!(changed(), 1, "downgraded drop notifies persist");
         });
+    }
+
+    #[test]
+    fn push_payload_rk_and_qs_respect_hpke_padding_and_graceful_degradation() {
+        // 1. Typical AskUserQuestion alert fits cleanly inside 1024B HPKE block with rk + qs + choices.
+        let qs = vec![
+            PushQuestion {
+                q: "Which database should we use?".into(),
+                h: Some("Database".into()),
+                ms: false,
+                o: vec![
+                    PushQuestionOption { l: "PostgreSQL".into(), d: Some("Relational DB".into()) },
+                    PushQuestionOption { l: "SQLite".into(), d: None },
+                ],
+            },
+            PushQuestion {
+                q: "Select features".into(),
+                h: Some("Features".into()),
+                ms: true,
+                o: vec![
+                    PushQuestionOption { l: "Auth".into(), d: Some("OAuth2".into()) },
+                    PushQuestionOption { l: "Metrics".into(), d: None },
+                ],
+            },
+        ];
+        let a = Alert {
+            state: "waiting".into(),
+            message: None,
+            tool: Some("AskUserQuestion".into()),
+            tool_input: Some("Which database should we use?".into()),
+            request: Some("abc123".into()),
+            tier: Some(AlertTier::Action),
+            req_kind: Some("q".into()),
+            choices: vec!["PostgreSQL".into(), "SQLite".into()],
+            questions: qs,
+            duration: None,
+            ..full()
+        };
+        let rec = plaintext(LABEL, 7, &a);
+        assert_eq!(rec.len(), PAD_TO, "normal question push fits 1024B block");
+        let ct = seal(PK, &rec, b"cid").unwrap();
+        assert!(ct.len() <= 3000);
+        let v: Value = serde_json::from_slice(&rec).unwrap();
+        assert_eq!(v["rk"], "q");
+        assert_eq!(v["choices"], json!(["PostgreSQL", "SQLite"]));
+        assert_eq!(v["qs"].as_array().unwrap().len(), 2);
+        assert!(v["qs"][0].get("ms").is_none(), "ms: false omitted to save bytes");
+        assert_eq!(v["qs"][1]["ms"], true);
+        assert_eq!(v["qs"][0]["h"], "Database");
+        assert_eq!(v["qs"][0]["o"][0]["d"], "Relational DB");
+        assert!(v["qs"][0]["o"][1].get("d").is_none());
+
+        // 2. Plan mode emits rk = "p" and omits qs.
+        let plan = Alert {
+            state: "waiting".into(),
+            message: None,
+            tool: Some("ExitPlanMode".into()),
+            tool_input: Some("Refactor auth".into()),
+            request: Some("plan123".into()),
+            req_kind: Some("p".into()),
+            duration: None,
+            ..full()
+        };
+        let pv: Value = serde_json::from_slice(&plaintext(LABEL, 7, &plan)).unwrap();
+        assert_eq!(pv["rk"], "p");
+        assert!(pv.get("qs").is_none());
+
+        // 3. Large multi-question payload with long descriptions degrades by dropping `d` first
+        //    while keeping all questions & labels intact within 2048B.
+        let big_desc_qs: Vec<PushQuestion> = (0..4)
+            .map(|i| PushQuestion {
+                q: format!("Question {i}: pick an option"),
+                h: Some(format!("Step {i}")),
+                ms: i % 2 == 1,
+                o: (0..4)
+                    .map(|j| PushQuestionOption {
+                        l: format!("Choice {i}-{j}"),
+                        d: Some("x".repeat(140)),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let big_desc = Alert { questions: big_desc_qs, ..a.clone() };
+        let rec_desc = plaintext(LABEL, 7, &big_desc);
+        assert!(rec_desc.len() <= MAX_RECORD && rec_desc.len() % PAD_TO == 0, "{}", rec_desc.len());
+        assert!(seal(PK, &rec_desc, b"cid").unwrap().len() <= 3000);
+        let vd: Value = serde_json::from_slice(&rec_desc).unwrap();
+        assert_eq!(vd["rk"], "q");
+        assert_eq!(vd["qs"].as_array().unwrap().len(), 4, "all 4 questions kept after dropping descriptions");
+        assert!(vd["qs"].as_array().unwrap().iter().all(|q| q["o"].as_array().unwrap().iter().all(|o| o.get("d").is_none())));
+
+        // 4. Extreme 4-question escape-heavy payload omits `qs` cleanly before exceeding 2048B
+        //    (never truncating individual question keys or sending a partial subset).
+        let huge_qs: Vec<PushQuestion> = (0..4)
+            .map(|i| PushQuestion {
+                q: format!("Q{i}-{}", "\"".repeat(280)),
+                h: Some("H".repeat(48)),
+                ms: true,
+                o: (0..6)
+                    .map(|j| PushQuestionOption {
+                        l: format!("L{j}-{}", "\"".repeat(90)),
+                        d: Some("\"".repeat(140)),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let extreme = Alert { questions: huge_qs, ..a };
+        let rec_ext = plaintext(LABEL, 7, &extreme);
+        assert!(rec_ext.len() <= MAX_RECORD && rec_ext.len() % PAD_TO == 0, "{}", rec_ext.len());
+        assert!(seal(PK, &rec_ext, b"cid").unwrap().len() <= 3000);
+        let ve: Value = serde_json::from_slice(&rec_ext).unwrap();
+        assert_eq!(ve["rk"], "q");
+        assert!(ve.get("qs").is_none(), "oversized qs omitted cleanly rather than partial");
+        assert_eq!(ve["choices"], json!(["PostgreSQL", "SQLite"]));
     }
 }

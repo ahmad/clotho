@@ -354,6 +354,8 @@ struct Agent {
     attention_id: Option<u64>,
     /// Structured options from `AskUserQuestion` (feature `agent.rich`).
     choices: Vec<String>,
+    /// Structured questions from `AskUserQuestion` (feature `agent.questions`).
+    questions: Vec<crate::agents::AgentQuestion>,
     /// Snapshot of `git.changes.token` taken when the current turn started, for diff-delta gating.
     turn_git_token: Option<String>,
     /// True when `watch_once` or `notify_done` elevated a `review` turn to active delivery.
@@ -375,16 +377,21 @@ struct Request {
     id: String,
     tool: String,
     summary: Option<String>,
+    /// Classification: `"question"`, `"plan"`, or `"permission"` (feature `agent.questions`).
+    req_kind: &'static str,
     /// Hash of the tool call (name and input): a PostToolUse for the same call retires it.
     key: String,
     /// Structured choices (e.g. `AskUserQuestion` option labels).
     choices: Vec<String>,
+    /// Structured questions for `AskUserQuestion` (feature `agent.questions`).
+    questions: Vec<crate::agents::AgentQuestion>,
 }
 
 /// The waiting hook's side of a request: where its answer goes.
 struct Pending {
     tx: tokio::sync::oneshot::Sender<Value>,
     client: u64,
+    tool: String,
 }
 
 impl Agent {
@@ -520,6 +527,7 @@ impl Agent {
             tier: AlertTier::Passive,
             attention_id: None,
             choices: Vec::new(),
+            questions: Vec::new(),
             turn_git_token: None,
             active_review: false,
             consecutive_tool_failures: 0,
@@ -586,6 +594,7 @@ impl Agent {
             message_from_output: flag("message_from_output"),
             attention_id: v.get("attention_id").and_then(Value::as_u64),
             choices: parse_choices(v),
+            questions: crate::agents::parse_questions(v),
             active_review: flag("active_review"),
             rewrite: text("rewrite").filter(|s| !s.is_empty()),
             rewrite_tried: text("rewrite").is_some_and(|s| !s.is_empty()),
@@ -661,9 +670,17 @@ impl Agent {
             .requests
             .iter()
             .map(|r| {
-                let mut o = json!({"id": r.id, "tool": r.tool, "summary": r.summary});
+                let mut o = json!({
+                    "id": r.id,
+                    "tool": r.tool,
+                    "summary": r.summary,
+                    "req_kind": r.req_kind,
+                });
                 if !r.choices.is_empty() {
                     o["choices"] = json!(r.choices);
+                }
+                if !r.questions.is_empty() {
+                    o["questions"] = json!(r.questions);
                 }
                 o
             })
@@ -693,6 +710,9 @@ impl Agent {
         if !self.choices.is_empty() {
             v["choices"] = json!(self.choices);
         }
+        if !self.questions.is_empty() {
+            v["questions"] = json!(self.questions);
+        }
         if self.stalled {
             v["stalled"] = json!(true);
         }
@@ -702,25 +722,38 @@ impl Agent {
     /// The notification text: the rewrite, else the message cleaned of Markdown.
     /// Untrusted output (`osc` or `message_from_output`) is never parsed as markup
     /// (docs/security.md): `summary` is the text itself (trimmed if non-empty).
+    /// When a structured `PermissionRequest` is active (`!self.requests.is_empty()`), redundant
+    /// `"Claude needs your permission..."` boilerplate is not echoed as `summary`.
     fn summary(&self) -> Option<String> {
         if self.untrusted_text() {
             return self.message.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
         }
-        self.rewrite.clone().or_else(|| self.message.as_deref().map(crate::summary::plain).filter(|t| !t.is_empty()))
+        self.rewrite.clone().or_else(|| {
+            self.message
+                .as_deref()
+                .filter(|m| self.requests.is_empty() || !is_permission_boilerplate(m))
+                .map(crate::summary::plain)
+                .filter(|t| !t.is_empty())
+        })
     }
 
     /// What the rewrite is made from.
     fn summary_input(&self) -> crate::summary::Input {
         let waiting = self.state == "waiting";
         let req = self.requests.first().filter(|_| waiting);
+        let message = self
+            .message
+            .as_deref()
+            .filter(|m| req.is_none() || !is_permission_boilerplate(m))
+            .map(String::from);
         crate::summary::Input {
             kind: self.kind.clone(),
             state: self.state.clone(),
-            message: self.message.clone(),
+            message,
             prompt: self.prompt.clone(),
             tool: req.map(|r| r.tool.clone()).or(self.tool.clone()).filter(|_| waiting),
             tool_input: req.map(|r| r.summary.clone()).unwrap_or(self.tool_input.clone()).filter(|_| waiting),
-            permission: req.is_some(),
+            permission: req.is_some_and(|r| r.req_kind != "question"),
             tail: self.tail.clone(),
         }
     }
@@ -833,6 +866,9 @@ struct Pane {
     commands: VecDeque<CommandMark>,
     next_command_index: u64,
     active_command: Option<ActiveCommand>,
+    /// Per-pane asynchronous FIFO paste queue (`pane.paste` / `pane.paste_file`).
+    paste_tx: Option<mpsc::Sender<Vec<u8>>>,
+    paste_pending: usize,
 }
 
 /// One completed shell command captured from OSC 133 (`A/B/C/D;exit`).
@@ -1036,6 +1072,48 @@ fn parse_choices(p: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Boilerplate permission/input prompts emitted by Claude Code's `Notification` hook that
+/// duplicate an active structured `PermissionRequest` (`!a.requests.is_empty()`).
+fn is_permission_boilerplate(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    lower.starts_with("claude needs your permission")
+        || lower == "claude needs your input"
+        || lower == "claude is waiting for your input"
+}
+
+const MAX_ANSWERS: usize = 8;
+const ANSWER_VALUE_MAX: usize = 512;
+
+/// Validate optional `answers: { "<question>": "<answer>" }` on `agent.decide`.
+fn parse_answers(p: &Value) -> std::result::Result<Option<serde_json::Map<String, Value>>, RpcError> {
+    let Some(raw) = p.get("answers").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let map = raw.as_object().ok_or_else(|| err("bad_request", "answers must be an object of string values"))?;
+    if map.len() > MAX_ANSWERS {
+        return Err(err("bad_request", format!("answers must have at most {MAX_ANSWERS} entries")));
+    }
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        let Some(val_str) = v.as_str() else {
+            return Err(err("bad_request", "answers values must be strings"));
+        };
+        if k.chars().count() > crate::agents::QUESTION_MAX {
+            return Err(err("bad_request", format!("answers key exceeds {} characters", crate::agents::QUESTION_MAX)));
+        }
+        let key = clotho_vt::printable(k, crate::agents::QUESTION_MAX);
+        if key.trim().is_empty() {
+            return Err(err("bad_request", "answers keys must be non-empty"));
+        }
+        if val_str.chars().count() > ANSWER_VALUE_MAX {
+            return Err(err("bad_request", format!("answers value exceeds {ANSWER_VALUE_MAX} characters")));
+        }
+        let clean_val: String = val_str.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect();
+        out.insert(key, Value::String(clean_val));
+    }
+    Ok(Some(out))
+}
+
 /// Longest `tail` kept from an `agent.report` (chars, its end).
 const AGENT_TAIL_MAX: usize = 600;
 
@@ -1113,6 +1191,7 @@ impl Pane {
                 a.tool = Some(head.tool.clone());
                 a.tool_input = head.summary.clone();
                 a.choices = head.choices.clone();
+                a.questions = head.questions.clone();
             }
         }
         a.requests.len() != before
@@ -1174,6 +1253,8 @@ impl Pane {
             commands: VecDeque::new(),
             next_command_index: 1,
             active_command: None,
+            paste_tx: None,
+            paste_pending: 0,
         }
     }
 
@@ -2613,6 +2694,25 @@ impl Daemon {
             .map(|r| r.choices.clone())
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| a.choices.clone());
+        let req_kind = head_req.map(|r| {
+            match r.req_kind {
+                "question" => "q",
+                "plan" => "p",
+                _ => "t",
+            }
+            .to_string()
+        });
+        let questions = if a.state == "waiting" {
+            let src = head_req.map(|r| r.questions.as_slice()).filter(|q| !q.is_empty()).unwrap_or(a.questions.as_slice());
+            crate::push::PushQuestion::from_agent_questions(src)
+        } else {
+            Vec::new()
+        };
+        let message = a
+            .message
+            .as_deref()
+            .filter(|m| head_req.is_none() || !is_permission_boilerplate(m))
+            .map(String::from);
         // Policy hints if a pending rewrite downgrades `done` from `needs_user=true` -> `false`.
         let (drop_if_not_needed, quiet_if_not_needed, active_if_not_needed) =
             if a.state == "done" && a.needs_user_fixed.is_none() && a.rewrite_pending {
@@ -2632,7 +2732,7 @@ impl Daemon {
         crate::push::Alert {
             kind: a.kind.clone(),
             state: a.state.clone(),
-            message: a.message.clone(),
+            message,
             since: a.since,
             prompt: a.prompt.clone(),
             tool: head_req.map(|r| r.tool.clone()).or(a.tool.clone()).filter(|_| a.state == "waiting"),
@@ -2651,6 +2751,8 @@ impl Daemon {
             replyable: Some(a.replyable()),
             git_changes: self.compact_git_summary(p),
             choices,
+            req_kind,
+            questions,
             ny: None,
             batch: Vec::new(),
             drop_if_not_needed,
@@ -3333,6 +3435,69 @@ impl Daemon {
         if seen {
             self.persist();
         }
+    }
+
+    /// Queue pasted bytes for `pane` (feature `pane.paste`): records user presence like `input()`,
+    /// sends small idle pastes (`<= 4 KiB`) immediately in one frame, and streams larger or
+    /// back-to-back pastes asynchronously in paced 4 KiB chunks in strict per-pane FIFO order
+    /// without blocking the client loop or starving interactive keystrokes.
+    fn enqueue_paste(&self, client: &Client, pane: u64, payload: Vec<u8>) -> std::result::Result<(), RpcError> {
+        let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if client.mac.load(Ordering::Relaxed) {
+            *self.desktop_seen.lock().unwrap() = Some((Instant::now(), client.id));
+        }
+        self.push.seen(pane);
+        let seen = {
+            let mut p = pp.lock().unwrap();
+            p.last_input_at = Some(Instant::now());
+            p.last_input_client = Some(client.id);
+            self.use_colors_of(&mut p, client.id);
+            let seen = p.restored.is_some();
+            if seen {
+                p.restored = None;
+                self.pane_event(&p);
+            }
+            if p.paste_pending == 0 && payload.len() <= crate::paste::PASTE_CHUNK_SIZE {
+                let _ = self.holder.send(Frame::Input { pane, data: payload }.encode());
+            } else {
+                let mut payload = Some(payload);
+                for _ in 0..2 {
+                    if p.paste_tx.as_ref().is_none_or(mpsc::Sender::is_closed) {
+                        let (tx, rx) = mpsc::channel(crate::paste::PASTE_QUEUE_CAP);
+                        p.paste_tx = Some(tx);
+                        let daemon = self.me.get().cloned().unwrap_or_default();
+                        let holder = self.holder.clone();
+                        let pane_arc = pp.clone();
+                        tokio::spawn(run_paste_worker(daemon, holder, pane, pane_arc, rx));
+                    }
+                    let tx = p.paste_tx.as_ref().unwrap();
+                    match tx.try_send(payload.take().unwrap()) {
+                        Ok(()) => {
+                            p.paste_pending += 1;
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            return Err(err("busy", "paste queue full for pane"));
+                        }
+                        Err(mpsc::error::TrySendError::Closed(returned)) => {
+                            payload = Some(returned);
+                            p.paste_tx = None;
+                        }
+                    }
+                }
+                if payload.is_some() {
+                    return Err(err("internal", "paste worker unavailable"));
+                }
+            }
+            seen
+        };
+        if seen {
+            self.persist();
+        }
+        Ok(())
     }
 
     /// Mac presence relative to pane `p`:
@@ -4316,12 +4481,32 @@ impl Daemon {
         let tool = p.get("tool").and_then(Value::as_str).map(|t| clotho_vt::printable(t, AGENT_TOOL_NAME_MAX)).filter(|t| !t.is_empty()).ok_or_else(|| err("bad_request", "missing tool"))?;
         let key = p.get("key").and_then(Value::as_str).map(|k| clotho_vt::printable(k, 64)).filter(|k| !k.is_empty()).ok_or_else(|| err("bad_request", "missing key"))?;
         let summary = p.get("tool_input").and_then(Value::as_str).map(|t| clotho_vt::printable(t, AGENT_TOOL_MAX)).filter(|t| !t.is_empty());
-        let choices = parse_choices(p);
+        let req_kind = crate::agents::parse_req_kind(p, &tool);
+        let questions = crate::agents::parse_questions(p);
+        let mut choices = parse_choices(p);
+        if choices.is_empty() {
+            if let Some(first) = questions.first() {
+                choices = first
+                    .options
+                    .iter()
+                    .map(|o| clotho_vt::printable(&o.label, crate::agents::CHOICE_MAX))
+                    .filter(|s| !s.is_empty())
+                    .take(crate::agents::MAX_CHOICES)
+                    .collect();
+            }
+        }
         let id = request_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut params = p.clone();
         params["state"] = json!("waiting");
-        let (r, _) = self.agent_report_with_turn(&params, Some((Request { id, tool, summary, key, choices }, Pending { tx, client })))?;
+        let tool_for_pending = tool.clone();
+        let (r, _) = self.agent_report_with_turn(
+            &params,
+            Some((
+                Request { id, tool, summary, req_kind, key, choices, questions },
+                Pending { tx, client, tool: tool_for_pending },
+            )),
+        )?;
         if r.get("ignored").is_some() {
             return Err(err("ignored", "nested agent"));
         }
@@ -4336,6 +4521,7 @@ impl Daemon {
         let id = p.get("request").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing request"))?;
         let decision = p.get("decision").and_then(Value::as_str).filter(|d| matches!(*d, "allow" | "deny")).ok_or_else(|| err("bad_request", "decision must be allow or deny"))?;
         let message = p.get("message").and_then(Value::as_str).map(|m| clotho_vt::printable(m, 300)).filter(|m| !m.is_empty());
+        let answers = parse_answers(p)?;
         let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
         let mut pp = pp.lock().unwrap();
         let stale = || err("stale", "that request was already answered or is gone");
@@ -4351,12 +4537,13 @@ impl Daemon {
                 self.broadcast("agent.resolved", json!({"pane": pane, "attention_id": old_aid}));
             }
             if was_head && !a.requests.is_empty() && a.attention && !a.muted {
-                // Next FIFO request becomes head: update active tool/choices, stamp a fresh
+                // Next FIFO request becomes head: update active tool/choices/questions, stamp a fresh
                 // `attention_id`, start a rewrite for it, and re-trigger remote push/attention.
                 let next = a.requests[0].clone();
                 a.tool = Some(next.tool);
                 a.tool_input = next.summary;
                 a.choices = next.choices;
+                a.questions = next.questions;
                 a.tier = AlertTier::Action;
                 a.attention_id = Some(self.next_attention_id.fetch_add(1, Ordering::SeqCst));
                 a.rewrite = None;
@@ -4401,7 +4588,13 @@ impl Daemon {
                 }
             }
         }
-        pend.tx.send(json!({"decision": decision, "message": message})).map_err(|_| stale())?;
+        let mut reply = json!({"decision": decision, "message": message});
+        if decision == "allow" && pend.tool == "AskUserQuestion" {
+            if let Some(ans) = answers.filter(|a| !a.is_empty()) {
+                reply["answers"] = Value::Object(ans);
+            }
+        }
+        pend.tx.send(reply).map_err(|_| stale())?;
         Ok(json!({}))
     }
 
@@ -4424,6 +4617,7 @@ impl Daemon {
                         a.tool = Some(head.tool.clone());
                         a.tool_input = head.summary.clone();
                         a.choices = head.choices.clone();
+                        a.questions = head.questions.clone();
                     }
                 }
                 self.set_agent(&mut p, Some(a));
@@ -4526,16 +4720,22 @@ impl Daemon {
         let raw_tool_input = text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty());
         // A tool report brings both (the input may be absent); otherwise the turn's last stays.
         // An empty tool clears it (a wait that isn't about a tool).
-        let (mut tool, mut tool_input, mut choices) = match text("tool", AGENT_TOOL_NAME_MAX) {
-            Some(t) if t.is_empty() => (None, None, Vec::new()),
-            Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p)),
-            None if new_turn => (None, None, Vec::new()),
+        let (mut tool, mut tool_input, mut choices, mut questions) = match text("tool", AGENT_TOOL_NAME_MAX) {
+            Some(t) if t.is_empty() => (None, None, Vec::new(), Vec::new()),
+            Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p), crate::agents::parse_questions(p)),
+            None if new_turn => (None, None, Vec::new(), Vec::new()),
             None => (
                 prev.as_ref().and_then(|a| a.tool.clone()),
                 prev.as_ref().and_then(|a| a.tool_input.clone()),
                 if state == "waiting" {
                     let parsed = parse_choices(p);
                     if !parsed.is_empty() { parsed } else { prev.as_ref().map(|a| a.choices.clone()).unwrap_or_default() }
+                } else {
+                    Vec::new()
+                },
+                if state == "waiting" {
+                    let parsed = crate::agents::parse_questions(p);
+                    if !parsed.is_empty() { parsed } else { prev.as_ref().map(|a| a.questions.clone()).unwrap_or_default() }
                 } else {
                     Vec::new()
                 },
@@ -4555,13 +4755,14 @@ impl Daemon {
             }
             None => pp.agent.as_ref().map(|a| a.requests.clone()).unwrap_or_default(),
         };
-        // Strict FIFO: while waiting with queued permission requests, `tool`/`tool_input`/`choices`
+        // Strict FIFO: while waiting with queued permission requests, `tool`/`tool_input`/`choices`/`questions`
         // reflect the oldest queued request (`requests.first()`).
         if state == "waiting" {
             if let Some(head) = requests.first() {
                 tool = Some(head.tool.clone());
                 tool_input = head.summary.clone();
                 choices = head.choices.clone();
+                questions = head.questions.clone();
             }
         }
         // What `set_agent` keeps only while the state stays: a second `done` keeps its timer.
@@ -4583,7 +4784,15 @@ impl Daemon {
             };
             Some(clotho_vt::printable(&m, 300))
         } else {
-            p.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| m.chars().take(500).collect())
+            let raw = p.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).map(|m| m.chars().take(500).collect::<String>());
+            if state == "waiting" && !requests.is_empty() && raw.as_deref().is_some_and(is_permission_boilerplate) {
+                // Suppress redundant "Claude needs your permission..." Notification boilerplate
+                // when a structured PermissionRequest is already active so it is never concatenated
+                // onto the tool/question prompt in notifications.
+                None
+            } else {
+                raw
+            }
         };
         // A reply's end belongs to its message: a second report with another message and no
         // `tail` has none.
@@ -4664,6 +4873,7 @@ impl Daemon {
             pane_bound,
             needs_user_fixed,
             choices,
+            questions,
             turn_git_token,
             consecutive_tool_failures,
             stalled: false,
@@ -5475,7 +5685,7 @@ impl Daemon {
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health", "agent.questions", "pane.paste"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -5916,6 +6126,52 @@ impl Daemon {
                     self.input(client, pane, bytes);
                 }
                 Ok(json!({}))
+            }
+            "pane.paste" => {
+                let pane = param_u64(p, "pane")?;
+                let text = p.get("text").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing text"))?;
+                if text.len() > crate::paste::PASTE_TEXT_MAX {
+                    return Err(err("bad_request", format!("text exceeds {} bytes", crate::paste::PASTE_TEXT_MAX)));
+                }
+                let bracketed_opt = match p.get("bracketed") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| err("bad_request", "bracketed must be a boolean"))?),
+                };
+                let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+                let bracketed = bracketed_opt.unwrap_or_else(|| pp.lock().unwrap().vt.input_modes().bracketed_paste);
+                let payload = crate::paste::encode_paste(text, bracketed);
+                let bytes = payload.len();
+                self.enqueue_paste(client, pane, payload)?;
+                Ok(json!({"bytes": bytes, "bracketed": bracketed}))
+            }
+            "pane.paste_file" => {
+                let pane = param_u64(p, "pane")?;
+                let name = p.get("name").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing name"))?;
+                let data_base64 = p.get("data_base64").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing data_base64"))?;
+                let paste_path = match p.get("paste_path") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_bool().ok_or_else(|| err("bad_request", "paste_path must be a boolean"))?,
+                };
+                let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+                crate::paste::validate_paste_name(name).map_err(|m| err("bad_request", m))?;
+                let decoded = crate::paste::decode_paste_base64(data_base64).map_err(|m| err("bad_request", m))?;
+                let bytes = decoded.len();
+                let dir = crate::paste::paste_dir().map_err(|(c, m)| err(c, m))?;
+                let name_owned = name.to_string();
+                let dir_for_write = dir.clone();
+                let path = tokio::task::spawn_blocking(move || crate::paste::write_paste_file_in(&dir_for_write, &name_owned, &decoded))
+                    .await
+                    .map_err(|e| err("internal", e.to_string()))?
+                    .map_err(|(c, m)| err(c, m))?;
+                crate::paste::maybe_prune_background(dir);
+                let path_str = path.to_string_lossy().into_owned();
+                if paste_path {
+                    let bracketed = pp.lock().unwrap().vt.input_modes().bracketed_paste;
+                    let escaped = crate::paste::shell_escape_path(&path_str);
+                    let payload = crate::paste::encode_paste(&escaped, bracketed);
+                    self.enqueue_paste(client, pane, payload)?;
+                }
+                Ok(json!({"path": path_str, "bytes": bytes}))
             }
             "agent.history" => {
                 let pane = param_u64(p, "pane")?;
@@ -6669,6 +6925,45 @@ async fn ticker(d: Arc<Daemon>) {
     }
 }
 
+/// Streams multi-chunk `pane.paste` payloads to the holder in paced 4 KiB chunks in strict
+/// per-pane FIFO order, yielding and respecting holder queue backpressure so interactive
+/// keystrokes and the client event loop are never blocked.
+async fn run_paste_worker(
+    daemon: std::sync::Weak<Daemon>,
+    holder: HolderTx,
+    pane_id: u64,
+    pane_arc: Arc<Mutex<Pane>>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    while let Some(payload) = rx.recv().await {
+        let mut first = true;
+        for chunk in payload.chunks(crate::paste::PASTE_CHUNK_SIZE) {
+            let alive = daemon
+                .upgrade()
+                .and_then(|d| d.pane(pane_id))
+                .is_some_and(|p| p.lock().unwrap().exited.is_none());
+            if !alive {
+                break;
+            }
+            if !first {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(crate::paste::PASTE_CHUNK_PACE).await;
+                let mut spins = 0;
+                while holder.queued.load(Ordering::Relaxed) >= crate::paste::PASTE_HOLDER_HIGH_WATER && spins < 50 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    spins += 1;
+                }
+            }
+            first = false;
+            if holder.send(Frame::Input { pane: pane_id, data: chunk.to_vec() }.encode()).is_err() {
+                break;
+            }
+        }
+        let mut p = pane_arc.lock().unwrap();
+        p.paste_pending = p.paste_pending.saturating_sub(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6718,8 +7013,8 @@ mod tests {
     fn fifo_requests_head_drives_summary_input_and_live() {
         let mut a = Agent::blank("claude", "waiting", "hook");
         a.requests = vec![
-            Request { id: "req1".into(), tool: "Bash".into(), summary: Some("echo first".into()), key: "k1".into(), choices: vec![] },
-            Request { id: "req2".into(), tool: "Edit".into(), summary: Some("src/main.rs".into()), key: "k2".into(), choices: vec![] },
+            Request { id: "req1".into(), tool: "Bash".into(), summary: Some("echo first".into()), req_kind: "permission", key: "k1".into(), choices: vec![], questions: vec![] },
+            Request { id: "req2".into(), tool: "Edit".into(), summary: Some("src/main.rs".into()), req_kind: "permission", key: "k2".into(), choices: vec![], questions: vec![] },
         ];
         let inp = a.summary_input();
         assert_eq!(inp.tool.as_deref(), Some("Bash"));
@@ -6729,5 +7024,52 @@ mod tests {
         assert_eq!(live.detail.as_deref(), Some("echo first"));
         assert_eq!(live.src.as_deref(), Some("hook"));
         assert_eq!(live.replyable, Some(true));
+    }
+
+    #[test]
+    fn permission_boilerplate_suppressed_when_request_active() {
+        let mut a = Agent::blank("claude", "waiting", "hook");
+        a.message = Some("Claude needs your permission to use AskUserQuestion".into());
+        a.requests = vec![Request {
+            id: "q1".into(),
+            tool: "AskUserQuestion".into(),
+            summary: Some("Which database?".into()),
+            req_kind: "question",
+            key: "k1".into(),
+            choices: vec!["Postgres".into()],
+            questions: vec![],
+        }];
+        assert_eq!(a.summary(), None, "boilerplate must not become summary when request is active");
+        let inp = a.summary_input();
+        assert_eq!(inp.message, None, "boilerplate must not be fed to summarizer");
+        assert!(!inp.permission, "AskUserQuestion is a question, not a tool permission");
+
+        // A real Haiku rewrite still shows in summary().
+        a.rewrite = Some("Pick PostgreSQL or SQLite for storage.".into());
+        assert_eq!(a.summary().as_deref(), Some("Pick PostgreSQL or SQLite for storage."));
+
+        // Without active requests, message still falls back normally (backwards compat).
+        a.rewrite = None;
+        a.requests.clear();
+        assert_eq!(a.summary().as_deref(), Some("Claude needs your permission to use AskUserQuestion"));
+    }
+
+    #[test]
+    fn parse_answers_validation() {
+        assert_eq!(parse_answers(&json!({})).unwrap(), None);
+        assert_eq!(parse_answers(&json!({"answers": null})).unwrap(), None);
+        let ok = parse_answers(&json!({"answers": {"Which DB?": "Postgres\t(primary)\nOK\x1b[31m"}})).unwrap().unwrap();
+        assert_eq!(ok["Which DB?"], "Postgres\t(primary)\nOK[31m");
+
+        // Rejects non-object, non-string values, empty keys, > 8 entries, > 512 chars.
+        assert!(parse_answers(&json!({"answers": ["a"]})).is_err());
+        assert!(parse_answers(&json!({"answers": {"q": 123}})).is_err());
+        assert!(parse_answers(&json!({"answers": {"   ": "yes"}})).is_err());
+        assert!(parse_answers(&json!({"answers": {"q": "x".repeat(513)}})).is_err());
+        let mut too_many = serde_json::Map::new();
+        for i in 0..9 {
+            too_many.insert(format!("Q{i}"), json!("A"));
+        }
+        assert!(parse_answers(&json!({"answers": too_many})).is_err());
     }
 }

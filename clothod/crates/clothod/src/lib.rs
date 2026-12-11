@@ -19,6 +19,7 @@ pub mod layout;
 pub mod log;
 pub mod model;
 pub mod owner;
+pub mod paste;
 pub mod turns;
 pub mod worktree;
 

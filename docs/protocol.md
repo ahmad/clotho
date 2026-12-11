@@ -107,7 +107,8 @@ The first request on a connection must be `hello`. Any other request gets `hands
                   "agent.osc", "pane.progress", "agent.kinds", "git.changes.token",
                   "presence", "alerts.v2", "agent.rich", "hooks",
                   "agent.turns", "pane.commands", "git.v2", "search.all",
-                  "snapshot.zstd", "sync.delta", "daemon.health"],
+                  "snapshot.zstd", "sync.delta", "daemon.health",
+                  "agent.questions", "pane.paste"],
      "daemon": "clothod", "version": "0.1.0",
      "instance": "7f3a9c2e5b104d8a",
      "pid": 4242,
@@ -183,6 +184,12 @@ The first request on a connection must be `hello`. Any other request gets `hands
   (opt-in lightweight `focus.changed` and `layout.delta` events via client `hello.features`, plus
   decoupled per-client focus via `client.presence` / `focus {client_only: true}`), and
   `daemon.health` (privacy-safe `daemon.health` telemetry RPC).
+  Since Phase 4: `agent.questions` (structured `AskUserQuestion` `questions`, `req_kind`
+  classification `"question" | "plan" | "permission"` on `PermissionRequest`, `agent.decide`
+  `answers` -> Claude Code `updatedInput: {questions, answers}` hook output, redundant
+  permission boilerplate suppression when a structured `PermissionRequest` is active, and
+  encrypted push payload `rk`/`qs`), and `pane.paste` (async chunked `pane.paste` with
+  fixed-point bracketed-paste breakout stripping and one-shot hardened `pane.paste_file`).
   Clients opt into wire-format extensions by passing an optional `"features": [...]` string array
   in their `hello` request params (currently `"snapshot.zstd"` and `"sync.delta"`); older clients
   that omit `hello.features` always receive uncompressed `SNAPSHOT` frames and full `state`
@@ -882,6 +889,8 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `pane.resize` | `pane`, `cols`, `rows` | `{}`: sets the size now, whatever the viewports say |
 | `pane.input` | `pane`, `data` (UTF-8 string) | `{}`: same as an INPUT frame, for clients without binary framing |
 | `pane.keys` | `pane`, `text?`, `keys?` (list of key names) | `{}`: input encoded for the pane's current modes (see below). Counts as input like an INPUT frame |
+| `pane.paste` | `pane`, `text` (UTF-8, `<= 2 MiB`), `bracketed?` (bool; defaults to pane's `?2004` mode) | `{"bytes", "bracketed"}`: normalizes `\r\n`/`\n` to `\r`, strips embedded bracketed-paste breakout markers (`ESC[201~`, `ESC[200~`, C1 CSI) to a fixed point when bracketed, and streams asynchronously in paced 4 KiB chunks in per-pane FIFO order without blocking the client loop or starving interactive keystrokes (feature `pane.paste`) |
+| `pane.paste_file` | `pane`, `name` (`<= 128` B, strict allowlisted extension, no `/`, `\`, `..`, leading `.`/`-`, or control chars), `data_base64` (`<= 4 MiB` decoded), `paste_path?` (bool, default true) | `{"path", "bytes"}`: atomically writes a `0600` file into `~/.cache/clotho/paste/` (`0700`, refusing symlinks, non-clobbering), prunes files `> 7` days old in the background, and when `paste_path` is true writes the shell-escaped path (bracketed if `?2004` is active) to the pane PTY in one round-trip (feature `pane.paste`) |
 | `pane.dismiss_restored` | `pane` | `{}`: clears the pane's `restored` for every client (a `pane` event). Idempotent; `not_found` for an unknown pane. See [Restore after restart](#restore-after-restart) |
 | `pane.search` | `pane`, `query`; optional `regex`, `case_sensitive` (both default false), `limit` (1–1000, default 100), `before` (`{line, col}`) | matches in the scrollback and screen, newest first; see [Searching scrollback](#searching-scrollback) |
 | `pane.search_all` | `query`; optional `regex`, `case_sensitive` (both default false), `limit` (1–1000, default 100) | `{"matches": [{"pane", "start", "end", "text", "line_text"}], "truncated": bool}`: machine-wide search across all panes within a 200 ms wall-clock budget (feature `search.all`) |
@@ -928,9 +937,9 @@ encodings, but it tracks flags an application sets anyway, so `pane.keys` stays 
 INPUT frames for a pane that doesn't exist are dropped silently. There is no reply for an INPUT
 frame.
 
-| `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
-| `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `choices?` (`[string]`, at most 6, 80 chars each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars), `answers?` (object `{"<question>": "<answer>"}`, `<= 8` entries, string values only, `<= 300` char keys, `<= 512` char values; passed back to `AskUserQuestion` hooks on `"allow"` as `updatedInput`) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
+| `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `req_kind?` (`"question" \| "plan" \| "permission"`), `choices?` (`[string]`, at most 6, 80 chars each), `questions?` (`[{question, header?, multi_select, options: [{label, description?}]}]`, at most 4 questions, 6 options each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?, "answers"?}`, or `{"retired": true}` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
@@ -1258,8 +1267,9 @@ otherwise:
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
 | `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command; for `Edit` `<path> +N -M` when both `old_string` and `new_string` are given; for `Write` `<path> (N lines)`; for `MultiEdit` `<path> (N edits)`; for `AskUserQuestion` the question text; for `ExitPlanMode` the plan summary/title; the file of Read, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. While `waiting` with queued `requests`, reflects the oldest queued request (`requests[0]`, FIFO). Cleared by a new turn and by a wait that isn't a permission prompt |
-| `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Feature flag: `agent.rich` |
-| `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "choices"?}]` (`"Bash"`, `"npm test"` or `null`). A client can answer one with `agent.decide` (Allow/Deny from the phone or the app). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. See [Permission requests](#permission-requests). Feature flag: `agent.decide` |
+| `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Kept populated alongside `questions` for backwards compatibility. Feature flag: `agent.rich` |
+| `questions` | optional array of up to 4 structured questions extracted from `AskUserQuestion` (omitted when empty): `[{"question": string (<=300 chars), "header"?: string (<=48 chars), "multi_select": bool, "options": [{"label": string (<=120 chars), "description"?: string (<=200 chars)}] (<=6)}]`. Also carried on the corresponding entry in `requests` and compactly in encrypted push records (`qs`). Feature flag: `agent.questions` |
+| `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "req_kind", "choices"?, "questions"?}]` (`"Bash"`, `"npm test"` or `null`). `req_kind` is `"question"` (`AskUserQuestion`), `"plan"` (`ExitPlanMode` / `EnterPlanMode`), or `"permission"` (all other tools). A client can answer one with `agent.decide` (Allow/Deny, or `answers` for `AskUserQuestion`). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. While `requests` is non-empty, redundant `"Claude needs your permission..."` boilerplate from `Notification` hooks is suppressed from `message`, `summary`, and push alerts. See [Permission requests](#permission-requests). Feature flags: `agent.decide`, `agent.questions` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
 | `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
@@ -2138,21 +2148,34 @@ Claude Code asks before it runs a tool, in a dialog in the terminal. With the ho
 its PermissionRequest hook (`clothod report --claude-permission`) also tells the daemon, so a
 client can answer from anywhere:
 
-1. The hook sends `agent.permission` with the tool, its key input, optional `choices` (for
-   `AskUserQuestion`), and `key` (a hash of the tool call: name and input). The agent becomes
-   `waiting` and the request is appended to `requests` (strictly FIFO, oldest first) with a fresh
-   `id`. While `waiting` with queued requests, `tool`, `tool_input`, `choices`, Live Activity
-   detail, and the push record (`rq`, `tool`, `cmd`, `choices`) all represent the oldest queued
-   request (`requests[0]`). Attention and pushes follow the usual rules (a permission wait is
-   Tier-1 `action`, never `quiet`). A second request while the agent already waits stays queued
-   behind the head in `requests`.
-2. A client calls `agent.decide` with that id. The daemon drops any held remote push for the pane,
-   emits `agent.resolved` for the answered head request's `attention_id`, passes the decision to
-   the waiting hook (`allow`, or `deny` with the message), and removes the request from `requests`.
+1. The hook sends `agent.permission` with the tool, its key input, `req_kind` (`"question"` for
+   `AskUserQuestion`, `"plan"` for `ExitPlanMode`/`EnterPlanMode`, `"permission"` otherwise),
+   optional `choices` and structured `questions` (for `AskUserQuestion`), and `key` (a hash of the
+   tool call: name and input). When `tool_name == "AskUserQuestion"`, the hook also preserves the
+   exact original `tool_input.questions` JSON array locally so it can return Claude Code's
+   `updatedInput` intact. The agent becomes `waiting` and the request is appended to `requests`
+   (strictly FIFO, oldest first) with a fresh `id`. While `waiting` with queued requests, `tool`,
+   `tool_input`, `choices`, `questions`, Live Activity detail, and the push record (`rq`, `rk`,
+   `tool`, `cmd`, `choices`, `qs`) all represent the oldest queued request (`requests[0]`).
+   Redundant `"Claude needs your permission..."` / `"Claude needs your input"` boilerplate emitted
+   by a concurrent `Notification` hook is suppressed while `requests` is non-empty so notifications
+   never concatenate redundant boilerplate onto the tool or question ask. Attention and pushes
+   follow the usual rules (a permission wait is Tier-1 `action`, never `quiet`). A second request
+   while the agent already waits stays queued behind the head in `requests`.
+2. A client calls `agent.decide` with that id (and optional `answers: {"<question>": "<answer>"}`
+   when allowing an `AskUserQuestion`; bounded to `<= 8` entries, string values only, `<= 300` char
+   keys, `<= 512` char values). The daemon drops any held remote push for the pane, emits
+   `agent.resolved` for the answered head request's `attention_id`, passes the decision to the
+   waiting hook (`allow`, `allow` + `answers` for `AskUserQuestion`, or `deny` with `message`), and
+   removes the request from `requests`. When `try_permission` receives `decision: "allow"` with a
+   non-empty `answers` object for `AskUserQuestion`, it prints Claude Code's `updatedInput` hook
+   JSON:
+   `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedInput":{"questions":<original_questions>,"answers":<answers>}}}}`
+   (otherwise keeping `{"behavior": b}` unchanged for backwards compatibility).
    - If the head request was answered and **another queued request remains** in `requests`, the
-     next FIFO request is promoted to head (`tool`, `tool_input`, `choices`), stamped with a fresh
-     `attention_id`, broadcast as `pane` + `agent` events, and pushed immediately via a fresh push
-     trigger (respecting presence holds).
+     next FIFO request is promoted to head (`tool`, `tool_input`, `choices`, `questions`), stamped
+     with a fresh `attention_id`, broadcast as `pane` + `agent` events, and pushed immediately via
+     a fresh push trigger (respecting presence holds).
    - If `requests` is now empty, `agent.attention` stays up until the agent resumes `running` or
      the user calls `agent.ack` (hard guardrail), and `/v1/clear` is scheduled for registered
      `clear_enabled` devices.
@@ -2797,3 +2820,34 @@ All additions are additive under protocol v1 and gated by `hello.features`:
   `{version, build_id, uptime_secs, panes, clients, serve_rss_bytes, holder_rss_bytes, push_devices, rewrite_health: {state, at}}`
   (omitting raw rewrite `reason` by design) with zero filesystem paths, hostnames, CLI stderr, or
   device secrets.
+
+### What changes for clients in Phase 4 (`agent.questions`, `pane.paste`)
+
+All additions are additive under protocol v1 and gated by `hello.features`:
+
+- **`agent.questions`:**
+  - `PermissionRequest` entries in `agent.requests[*]` include `req_kind` (`"question"` for
+    `AskUserQuestion`, `"plan"` for `ExitPlanMode` / `EnterPlanMode`, `"permission"` for all other
+    tools) and optional `questions` (`[{question (<=300), header? (<=48), multi_select, options:
+    [{label (<=120), description? (<=200)}] (<=6)}]`, up to 4 questions), while keeping flat
+    `choices` populated for backwards compatibility.
+  - `agent.decide` accepts optional `answers: {"<question>": "<answer>"}` (`<= 8` entries, string
+    values only, `<= 300` char keys, `<= 512` char values). When allowing an `AskUserQuestion` with
+    non-empty `answers`, `clothod report --claude-permission` emits Claude Code's exact
+    `updatedInput: {questions, answers}` JSON preserving the original `questions` array intact.
+  - Redundant `"Claude needs your permission..."` / `"Claude needs your input"` boilerplate from
+    `Notification` hooks is suppressed from `message`, `summary`, and push alerts whenever a
+    structured `PermissionRequest` is active (`!requests.is_empty()`).
+  - Encrypted push payloads add optional `rk` (`"q" | "p" | "t"`) and compact `qs`
+    (`[{q, h?, ms?, o: [{l, d?}]}]`) strictly inside the 1024/2048-byte HPKE block (docs/push.md).
+- **`pane.paste`:**
+  - `pane.paste {pane, text, bracketed?}` accepts UTF-8 text up to `2 MiB`, resolves bracketed
+    paste from `bracketed` or the pane's `?2004` mode, normalizes `\r\n`/`\n` to `\r`, strips
+    embedded bracketed-paste breakout markers (`ESC[201~`, `ESC[200~`, C1 CSI) to a fixed point,
+    and streams asynchronously in paced 4 KiB chunks in per-pane FIFO order (returning
+    `{bytes, bracketed}` immediately without blocking the client loop or starving keystrokes).
+  - `pane.paste_file {pane, name, data_base64, paste_path?}` uploads up to `4 MiB` (decoded) in a
+    single RPC directly into `~/.cache/clotho/paste/` (`0700` dir, `0600` atomic non-clobbering
+    file, strict allowlisted extensions `.png/.jpg/.jpeg/.webp/.gif/.txt/.md/.json/.log`, symlink
+    refusal, background 7-day pruning) and optionally pastes the shell-escaped path (bracketed if
+    `?2004` is active) into the pane PTY, returning `{path, bytes}`.

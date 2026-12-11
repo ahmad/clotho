@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clotho_proto::{platform, Frame};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::layout::safe_session;
@@ -164,6 +165,7 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
     // Turn context: what the user asked, the tool in use (agent.report's prompt/tool/tool_input).
     let mut extra: Vec<(&str, String)> = Vec::new();
     let mut choices: Vec<String> = Vec::new();
+    let mut questions: Vec<AgentQuestion> = Vec::new();
     match hook {
         Some(HookInput::Claude) => {
             let Some(v) = stdin_json() else { return Ok(()) };
@@ -179,6 +181,7 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
             if v["hook_event_name"] == "PreToolUse" {
                 if let Some(name) = v["tool_name"].as_str() {
                     choices = tool_choices(name, &v["tool_input"]);
+                    questions = tool_questions(name, &v["tool_input"]);
                 }
             }
             extra = e;
@@ -227,6 +230,9 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
     if !choices.is_empty() {
         params["choices"] = json!(choices);
     }
+    if !questions.is_empty() {
+        params["questions"] = json!(questions);
+    }
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
     for sock in sockets() {
@@ -250,7 +256,8 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
 
 /// `clothod report --claude-permission`, Claude Code's PermissionRequest hook: ask the pane's
 /// daemon, which shows the request to the apps, and wait for a decision. Print Claude's
-/// answer for allow or deny; print nothing (Claude's own dialog, on screen all along, decides)
+/// answer for allow or deny (including `updatedInput` with structured `answers` for
+/// `AskUserQuestion`); print nothing (Claude's own dialog, on screen all along, decides)
 /// when the request is retired, the user answered in the terminal, or there's no daemon.
 fn try_permission() -> Result<()> {
     let Some(pane) = std::env::var("CLOTHO_PANE").ok().and_then(|p| p.parse::<u64>().ok()) else { return Ok(()) };
@@ -258,13 +265,28 @@ fn try_permission() -> Result<()> {
     std::io::stdin().take(1 << 20).read_to_string(&mut input)?;
     let v: Value = serde_json::from_str(&input)?;
     let Some(tool) = v["tool_name"].as_str() else { return Ok(()) };
-    let mut params = json!({"pane": pane, "pid": std::process::id(), "kind": "claude", "tool": tool.chars().take(64).collect::<String>(), "key": tool_key(tool, &v["tool_input"])});
+    let req_kind = req_kind_for_tool(tool);
+    let original_questions = (tool == "AskUserQuestion")
+        .then(|| v.get("tool_input").and_then(|ti| ti.get("questions")).filter(|q| q.is_array()).cloned())
+        .flatten();
+    let mut params = json!({
+        "pane": pane,
+        "pid": std::process::id(),
+        "kind": "claude",
+        "tool": tool.chars().take(64).collect::<String>(),
+        "req_kind": req_kind,
+        "key": tool_key(tool, &v["tool_input"]),
+    });
     if let Some(i) = tool_input(tool, &v["tool_input"]) {
         params["tool_input"] = json!(i);
     }
     let choices = tool_choices(tool, &v["tool_input"]);
     if !choices.is_empty() {
         params["choices"] = json!(choices);
+    }
+    let questions = tool_questions(tool, &v["tool_input"]);
+    if !questions.is_empty() {
+        params["questions"] = json!(questions);
     }
     if let Some(s) = v["session_id"].as_str().filter(|s| safe_session(s)) {
         params["session"] = json!(s);
@@ -273,17 +295,48 @@ fn try_permission() -> Result<()> {
         // No time limit: the answer comes when someone decides. Claude ends the hook at its
         // timeout, and the daemon notices the connection go.
         let Ok(Ok(r)) = send_report(&sock, "agent.permission", &params, None) else { continue };
-        let behavior = r["decision"].as_str().filter(|d| matches!(*d, "allow" | "deny"));
-        if let Some(b) = behavior {
-            let mut decision = json!({"behavior": b});
-            if let Some(m) = r["message"].as_str().filter(|_| b == "deny") {
-                decision["message"] = json!(m);
-            }
-            println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}));
+        if let Some(out) = permission_hook_output(tool, original_questions.as_ref(), &r) {
+            println!("{out}");
         }
         return Ok(());
     }
     Ok(())
+}
+
+/// Format Claude Code's `PermissionRequest` hook output JSON from the daemon's `agent.permission`
+/// reply. When `behavior == "allow"` for `AskUserQuestion` with non-empty `answers`, emits
+/// `updatedInput: { questions, answers }` preserving the original `questions` array intact.
+fn permission_hook_output(tool: &str, original_questions: Option<&Value>, r: &Value) -> Option<Value> {
+    let behavior = r["decision"].as_str().filter(|d| matches!(*d, "allow" | "deny"))?;
+    let mut decision = json!({"behavior": behavior});
+    if let Some(m) = r["message"].as_str().filter(|_| behavior == "deny") {
+        decision["message"] = json!(m);
+    }
+    if behavior == "allow" && tool == "AskUserQuestion" {
+        if let Some(ans) = r.get("answers").and_then(Value::as_object).filter(|a| !a.is_empty()) {
+            let mut mapped = Map::with_capacity(ans.len());
+            let orig_pairs: Vec<(String, String)> = original_questions
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|q| q.get("question").and_then(Value::as_str))
+                        .map(|raw| (clotho_vt::printable(&one_line(raw, QUESTION_MAX), QUESTION_MAX), raw.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (k, v) in ans {
+                let target_key = orig_pairs
+                    .iter()
+                    .find(|(sanitized, _)| sanitized == k)
+                    .map(|(_, raw)| raw.clone())
+                    .unwrap_or_else(|| k.clone());
+                mapped.insert(target_key, v.clone());
+            }
+            let qs = original_questions.cloned().unwrap_or_else(|| json!([]));
+            decision["updatedInput"] = json!({"questions": qs, "answers": Value::Object(mapped)});
+        }
+    }
+    Some(json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 }
 
 /// Identifies one tool call: its name and input. PermissionRequest and PostToolUse carry the
@@ -357,6 +410,117 @@ const TAIL_MAX: usize = 600;
 /// Most choices extracted from `AskUserQuestion`, and longest choice label (chars).
 pub const MAX_CHOICES: usize = 6;
 pub const CHOICE_MAX: usize = 80;
+/// Structured `AskUserQuestion` bounds (feature `agent.questions`).
+pub const MAX_QUESTIONS: usize = 4;
+pub const QUESTION_MAX: usize = 300;
+pub const QUESTION_HEADER_MAX: usize = 48;
+pub const MAX_QUESTION_OPTIONS: usize = 6;
+pub const OPTION_LABEL_MAX: usize = 120;
+pub const OPTION_DESC_MAX: usize = 200;
+
+/// One structured option on an `AskUserQuestion` prompt (`agent.questions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One structured question in an `AskUserQuestion` prompt (`agent.questions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQuestion {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+    pub options: Vec<QuestionOption>,
+}
+
+/// Classify a permission request's tool into `"question"`, `"plan"`, or `"permission"`.
+pub fn req_kind_for_tool(tool: &str) -> &'static str {
+    match tool {
+        "AskUserQuestion" => "question",
+        "ExitPlanMode" | "EnterPlanMode" => "plan",
+        _ => "permission",
+    }
+}
+
+/// Parse an explicit `req_kind` field, falling back to [`req_kind_for_tool`].
+pub fn parse_req_kind(v: &Value, tool: &str) -> &'static str {
+    match v.get("req_kind").and_then(Value::as_str) {
+        Some("question") => "question",
+        Some("plan") => "plan",
+        Some("permission") => "permission",
+        _ => req_kind_for_tool(tool),
+    }
+}
+
+fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
+    let raw_q = q.get("question").and_then(Value::as_str)?;
+    let question = clotho_vt::printable(&one_line(raw_q, QUESTION_MAX), QUESTION_MAX);
+    if question.is_empty() {
+        return None;
+    }
+    let header = q
+        .get("header")
+        .and_then(Value::as_str)
+        .map(|h| clotho_vt::printable(&one_line(h, QUESTION_HEADER_MAX), QUESTION_HEADER_MAX))
+        .filter(|h| !h.is_empty());
+    let multi_select = q
+        .get("multiSelect")
+        .or_else(|| q.get("multi_select"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let options = q
+        .get("options")
+        .and_then(Value::as_array)
+        .or_else(|| q.get("choices").and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let raw_label = opt
+                        .as_str()
+                        .or_else(|| opt.get("label").and_then(Value::as_str))
+                        .or_else(|| opt.get("title").and_then(Value::as_str))
+                        .or_else(|| opt.get("value").and_then(Value::as_str))?;
+                    let label = clotho_vt::printable(&one_line(raw_label, OPTION_LABEL_MAX), OPTION_LABEL_MAX);
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let description = opt
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|d| clotho_vt::printable(&one_line(d, OPTION_DESC_MAX), OPTION_DESC_MAX))
+                        .filter(|d| !d.is_empty());
+                    Some(QuestionOption { label, description })
+                })
+                .take(MAX_QUESTION_OPTIONS)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(AgentQuestion { question, header, multi_select, options })
+}
+
+/// Sanitize a `questions` array from `agent.permission` / `agent.report` RPC params.
+pub fn parse_questions(v: &Value) -> Vec<AgentQuestion> {
+    v.get("questions")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_question_item).take(MAX_QUESTIONS).collect())
+        .unwrap_or_default()
+}
+
+/// Structured questions extracted from `AskUserQuestion`'s `tool_input`, sanitized and bounded.
+pub fn tool_questions(name: &str, input: &Value) -> Vec<AgentQuestion> {
+    if name != "AskUserQuestion" {
+        return Vec::new();
+    }
+    let parsed = parse_questions(input);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    parse_question_item(input).into_iter().collect()
+}
 
 /// `text` on one line: whitespace runs (newlines too) become one space; at most `max` chars.
 fn one_line(text: &str, max: usize) -> String {
@@ -1951,5 +2115,138 @@ mod tests {
             let entry = r["agents"].as_array().unwrap().iter().find(|e| e["agent"] == a).unwrap();
             assert_eq!(entry["installed"], false, "{a}: {entry}");
         }
+    }
+
+    #[test]
+    fn ask_user_question_structured_extraction_and_req_kind_and_updated_input() {
+        // req_kind classification
+        assert_eq!(req_kind_for_tool("AskUserQuestion"), "question");
+        assert_eq!(req_kind_for_tool("ExitPlanMode"), "plan");
+        assert_eq!(req_kind_for_tool("EnterPlanMode"), "plan");
+        assert_eq!(req_kind_for_tool("Bash"), "permission");
+        assert_eq!(req_kind_for_tool("Edit"), "permission");
+        assert_eq!(parse_req_kind(&json!({"req_kind": "plan"}), "Other"), "plan");
+        assert_eq!(parse_req_kind(&json!({"req_kind": "bogus"}), "AskUserQuestion"), "question");
+        assert_eq!(parse_req_kind(&json!({}), "ExitPlanMode"), "plan");
+
+        // Multi-question extraction with multiSelect, header, labels + descriptions, and caps.
+        let raw_input = json!({
+            "questions": [
+                {
+                    "question": "Which database\nshould we use?",
+                    "header": "Database",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "PostgreSQL", "description": "Relational DB with JSONB"},
+                        {"label": "SQLite", "description": "Embedded file database"}
+                    ]
+                },
+                {
+                    "question": "Which modules should we enable?",
+                    "header": "Features",
+                    "multiSelect": true,
+                    "options": [
+                        {"label": "Auth", "description": "OAuth2 & sessions"},
+                        {"label": "Metrics", "description": "Prometheus export"},
+                        {"label": "Tracing"}
+                    ]
+                },
+                {"question": "Q3", "options": [{"label": "A"}]},
+                {"question": "Q4", "options": [{"label": "B"}]},
+                {"question": "Q5-over-cap", "options": [{"label": "C"}]}
+            ]
+        });
+        let qs = tool_questions("AskUserQuestion", &raw_input);
+        assert_eq!(qs.len(), MAX_QUESTIONS);
+        assert_eq!(qs[0].question, "Which database should we use?");
+        assert_eq!(qs[0].header.as_deref(), Some("Database"));
+        assert!(!qs[0].multi_select);
+        assert_eq!(qs[0].options.len(), 2);
+        assert_eq!(qs[0].options[0].label, "PostgreSQL");
+        assert_eq!(qs[0].options[0].description.as_deref(), Some("Relational DB with JSONB"));
+        assert_eq!(qs[1].header.as_deref(), Some("Features"));
+        assert!(qs[1].multi_select);
+        assert_eq!(qs[1].options.len(), 3);
+        assert_eq!(qs[1].options[2].description, None);
+
+        // Flat choices remain populated from first question's labels for backwards compat.
+        assert_eq!(tool_choices("AskUserQuestion", &raw_input), vec!["PostgreSQL", "SQLite"]);
+        assert!(tool_questions("Bash", &raw_input).is_empty());
+
+        // Caps on options (<= 6), header (<= 48), question (<= 300), label (<= 120), desc (<= 200).
+        let huge = json!({
+            "questions": [{
+                "question": "q".repeat(400),
+                "header": "h".repeat(80),
+                "multi_select": true,
+                "options": (0..10).map(|i| json!({
+                    "label": format!("{i}-{}", "l".repeat(150)),
+                    "description": format!("{i}-{}", "d".repeat(250))
+                })).collect::<Vec<_>>()
+            }]
+        });
+        let capped = tool_questions("AskUserQuestion", &huge);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].question.chars().count(), QUESTION_MAX);
+        assert_eq!(capped[0].header.as_ref().unwrap().chars().count(), QUESTION_HEADER_MAX);
+        assert!(capped[0].multi_select);
+        assert_eq!(capped[0].options.len(), MAX_QUESTION_OPTIONS);
+        assert_eq!(capped[0].options[0].label.chars().count(), OPTION_LABEL_MAX);
+        assert_eq!(capped[0].options[0].description.as_ref().unwrap().chars().count(), OPTION_DESC_MAX);
+
+        // permission_hook_output: allow + answers emits exact updatedInput preserving original questions,
+        // and remaps sanitized question key back to exact original key (including original newline).
+        let orig_qs = &raw_input["questions"];
+        let out = permission_hook_output(
+            "AskUserQuestion",
+            Some(orig_qs),
+            &json!({
+                "decision": "allow",
+                "answers": {
+                    "Which database should we use?": "PostgreSQL",
+                    "Which modules should we enable?": "Auth, Metrics"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "allow",
+                        "updatedInput": {
+                            "questions": orig_qs,
+                            "answers": {
+                                "Which database\nshould we use?": "PostgreSQL",
+                                "Which modules should we enable?": "Auth, Metrics"
+                            }
+                        }
+                    }
+                }
+            })
+        );
+
+        // Without answers (or empty answers), output stays backwards-compatible `{"behavior": "allow"}`.
+        let compat = permission_hook_output("AskUserQuestion", Some(orig_qs), &json!({"decision": "allow"})).unwrap();
+        assert_eq!(
+            compat,
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})
+        );
+        let compat_empty = permission_hook_output("AskUserQuestion", Some(orig_qs), &json!({"decision": "allow", "answers": {}})).unwrap();
+        assert_eq!(compat_empty, compat);
+
+        // Non-AskUserQuestion tools never emit updatedInput.
+        let bash_out = permission_hook_output("Bash", None, &json!({"decision": "allow", "answers": {"q": "a"}})).unwrap();
+        assert_eq!(bash_out, compat);
+
+        // Deny and retired stay unchanged.
+        let deny_out = permission_hook_output("AskUserQuestion", Some(orig_qs), &json!({"decision": "deny", "message": "Later"})).unwrap();
+        assert_eq!(
+            deny_out,
+            json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", "message": "Later"}}})
+        );
+        assert!(permission_hook_output("AskUserQuestion", Some(orig_qs), &json!({"retired": true})).is_none());
     }
 }
