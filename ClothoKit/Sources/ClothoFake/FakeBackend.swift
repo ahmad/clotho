@@ -35,11 +35,37 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     private let extraFeatures: [String]
     /// The fake's settings, in memory (`getSettings`, `setSettings`, `setRewriteHealth`).
     private var settings = DaemonSettings(scrollbackLines: 2000,
-                                          limits: .init(scrollbackLines: .init(min: 0, max: 50000, default: 2000)),
-                                          notificationRewrite: true)
+                                          limits: .init(scrollbackLines: .init(min: 0, max: 50000, default: 2000),
+                                                        minTurnSecs: .init(min: 0, max: 3600, default: 30)),
+                                          notificationRewrite: true,
+                                          minTurnSecs: 30,
+                                          notifyMode: .smart)
     /// How many times `clientActive` was called (tests count how often a client sends it).
     public var clientActiveCalls: Int { locked { activeCalls } }
     private var activeCalls = 0
+
+    /// Recorded `sendPresence` calls, in order (tests).
+    public struct PresenceCall: Equatable, Sendable {
+        public var state: PresenceState
+        public var focusedPanes: [PaneID]
+        public var deviceID: String?
+
+        public init(state: PresenceState, focusedPanes: [PaneID], deviceID: String?) {
+            self.state = state
+            self.focusedPanes = focusedPanes
+            self.deviceID = deviceID
+        }
+    }
+    public var presenceCalls: [PresenceCall] { locked { recordedPresence } }
+    private var recordedPresence: [PresenceCall] = []
+
+    /// Recorded `setNotifyPolicy` results, in order (tests).
+    public var notifyPolicyCalls: [NotifyPolicyResult] { locked { recordedPolicies } }
+    private var recordedPolicies: [NotifyPolicyResult] = []
+
+    private var cannedPushLog = PushDecisionLog(entries: [], max: 200)
+    private var cannedHooks: [AgentHookStatus] = []
+    private var nextAttentionID: UInt64 = 1
 
     /// `extraFeatures`: more names for hello's `features` ("settings", "summary", "alerts", "peek"), for
     /// building and testing what a client gates on them. Without any, hello has the fake's usual ones
@@ -316,6 +342,116 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
         locked { activeCalls += 1 }
     }
 
+    /// Recorded; tests inspect `presenceCalls`.
+    public func sendPresence(state: PresenceState, focusedPanes: [PaneID] = [], deviceID: String? = nil) async throws {
+        locked { recordedPresence.append(PresenceCall(state: state, focusedPanes: focusedPanes, deviceID: deviceID)) }
+    }
+
+    @discardableResult
+    public func setNotifyPolicy(scope: NotifyScope, id: UInt64? = nil, mode: NotifyMode?? = nil, watchOnce: Bool? = nil,
+                                snoozeUntil: Double?? = nil) async throws -> NotifyPolicyResult {
+        try locked {
+            switch scope {
+            case .machine:
+                if let mode { settings.notifyMode = mode ?? .smart }
+                if let watchOnce { settings.watchOnce = watchOnce }
+                if let snoozeUntil { settings.snoozeUntil = snoozeUntil }
+                let result = NotifyPolicyResult(scope: .machine, id: nil, notifyMode: settings.notifyMode,
+                                                watchOnce: settings.watchOnce == true, snoozeUntil: settings.snoozeUntil)
+                recordedPolicies.append(result)
+                continuation.yield(.settings(settings))
+                return result
+            case .workspace:
+                guard let id else { throw BackendError(code: "bad_request", message: "workspace policy needs id") }
+                let w = try workspaceIndex(id)
+                if let mode { state.workspaces[w].notifyMode = mode }
+                if let watchOnce { state.workspaces[w].watchOnce = watchOnce }
+                if let snoozeUntil { state.workspaces[w].snoozeUntil = snoozeUntil }
+                let ws = state.workspaces[w]
+                let result = NotifyPolicyResult(scope: .workspace, id: id, notifyMode: ws.notifyMode,
+                                                watchOnce: ws.isWatchOnce, snoozeUntil: ws.snoozeUntil)
+                recordedPolicies.append(result)
+                publishState()
+                return result
+            case .pane:
+                guard let id else { throw BackendError(code: "bad_request", message: "pane policy needs id") }
+                guard let p = state.panes.firstIndex(where: { $0.id == id }) else { throw notFound("pane \(id)") }
+                if let mode { state.panes[p].notifyMode = mode }
+                if let watchOnce { state.panes[p].watchOnce = watchOnce }
+                if let snoozeUntil { state.panes[p].snoozeUntil = snoozeUntil }
+                let pane = state.panes[p]
+                let result = NotifyPolicyResult(scope: .pane, id: id, notifyMode: pane.notifyMode,
+                                                watchOnce: pane.isWatchOnce, snoozeUntil: pane.snoozeUntil)
+                recordedPolicies.append(result)
+                publishPane(at: p)
+                return result
+            }
+        }
+    }
+
+    public func setPushLog(_ entries: [PushDecisionEntry], max: Int = 200) {
+        locked { cannedPushLog = PushDecisionLog(entries: entries, max: max) }
+    }
+
+    public func pushLog(limit: Int? = nil) async throws -> PushDecisionLog {
+        locked {
+            guard let limit, limit >= 0 else { return cannedPushLog }
+            return PushDecisionLog(entries: Array(cannedPushLog.entries.suffix(limit)), max: cannedPushLog.max)
+        }
+    }
+
+    public func setHooks(_ statuses: [AgentHookStatus]) {
+        locked { cannedHooks = statuses }
+    }
+
+    public func hooksStatus() async throws -> [AgentHookStatus] {
+        locked { cannedHooks }
+    }
+
+    public func hooksInstall(agents: [String]? = nil) async throws -> HooksMutationResult {
+        locked {
+            let targets = Set(agents ?? cannedHooks.map(\.agent))
+            var results: [HookInstallResult] = []
+            for idx in cannedHooks.indices where targets.contains(cannedHooks[idx].agent) {
+                let changed = !cannedHooks[idx].installed || !cannedHooks[idx].upToDate
+                cannedHooks[idx].status = .installed
+                cannedHooks[idx].installed = true
+                cannedHooks[idx].upToDate = true
+                cannedHooks[idx].exists = true
+                cannedHooks[idx].error = nil
+                results.append(HookInstallResult(agent: cannedHooks[idx].agent, file: cannedHooks[idx].file,
+                                                 changed: changed, status: .installed, message: changed ? "installed" : "up to date"))
+            }
+            let mutation = HooksMutationResult(results: results, agents: cannedHooks)
+            continuation.yield(.hooks(mutation))
+            return mutation
+        }
+    }
+
+    public func hooksUninstall(agents: [String]? = nil) async throws -> HooksMutationResult {
+        locked {
+            let targets = Set(agents ?? cannedHooks.map(\.agent))
+            var results: [HookInstallResult] = []
+            for idx in cannedHooks.indices where targets.contains(cannedHooks[idx].agent) {
+                let changed = cannedHooks[idx].installed
+                cannedHooks[idx].status = .notInstalled
+                cannedHooks[idx].installed = false
+                cannedHooks[idx].upToDate = false
+                cannedHooks[idx].error = nil
+                results.append(HookInstallResult(agent: cannedHooks[idx].agent, file: cannedHooks[idx].file,
+                                                 changed: changed, status: .notInstalled, message: changed ? "removed" : "not installed"))
+            }
+            let mutation = HooksMutationResult(results: results, agents: cannedHooks)
+            continuation.yield(.hooks(mutation))
+            return mutation
+        }
+    }
+
+    /// Emits `agent.resolved` directly for tests verifying cross-device notification auto-clear.
+    public func emitAgentResolved(_ pane: PaneID, attentionId: UInt64? = nil) {
+        locked { _ = continuation.yield(.agentResolved(pane, attentionId: attentionId)) }
+    }
+
     // MARK: Peek (canned: tests and demos set the lines with `setPeek`)
 
     public enum PeekCall: Equatable, Sendable {
@@ -423,6 +559,13 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
                     settings.notificationRewriteHealth = .init(state: rewrite ? .unknown : .off)
                 }
             }
+            if let minTurnSecs = change.minTurnSecs {
+                let range = settings.limits.minTurnSecs ?? .init(min: 0, max: 3600, default: 30)
+                guard (range.min...range.max).contains(minTurnSecs) else {
+                    throw BackendError(code: "bad_request", message: "min_turn_secs must be \(range.min)..\(range.max)")
+                }
+                settings.minTurnSecs = minTurnSecs
+            }
             var result = settings
             result.appliedPanes = []
             continuation.yield(.settings(settings))
@@ -483,14 +626,19 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             guard let p = state.panes.firstIndex(where: { $0.id == pane }), state.panes[p].agent != nil else { return }
             let outcome = outcomes[pane] ?? .stays
             if outcome == .removes {
+                let resolvedId = state.panes[p].agent?.attentionId
+                let hadAttention = state.panes[p].agent?.needsAttention == true
                 state.panes[p].agent = nil
                 continuation.yield(.agent(pane, nil))
+                if hadAttention { continuation.yield(.agentResolved(pane, attentionId: resolvedId)) }
                 publishPane(at: p)
                 return
             }
             guard state.panes[p].agent?.attention == true else { return }
+            let resolvedId = state.panes[p].agent?.attentionId
             state.panes[p].agent?.attention = false
             if outcome == .stays { continuation.yield(.agent(pane, state.panes[p].agent)) }
+            continuation.yield(.agentResolved(pane, attentionId: resolvedId))
             publishPane(at: p)
         }
     }
@@ -517,8 +665,13 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             state.panes[p].agent?.requests?.remove(at: index)
             decisions.append((pane, request, decision, message))
             if state.panes[p].agent?.requests?.isEmpty == true, decision == .allow {
+                let resolvedId = state.panes[p].agent?.attentionId
                 state.panes[p].agent?.state = .running
                 state.panes[p].agent?.attention = false
+                continuation.yield(.agent(pane, state.panes[p].agent))
+                continuation.yield(.agentResolved(pane, attentionId: resolvedId))
+                publishPane(at: p)
+                return
             }
             continuation.yield(.agent(pane, state.panes[p].agent))
             publishPane(at: p)
@@ -583,8 +736,11 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
                 throw BackendError(code: "not_found", message: "no agent in pane \(pane)")
             }
             state.panes[p].agent?.muted = muted ? true : nil
+            let hadAttention = state.panes[p].agent?.attention == true
+            let resolvedId = state.panes[p].agent?.attentionId
             if muted { state.panes[p].agent?.attention = false }
             continuation.yield(.agent(pane, state.panes[p].agent))
+            if muted && hadAttention { continuation.yield(.agentResolved(pane, attentionId: resolvedId)) }
             publishPane(at: p)
         }
     }
@@ -605,9 +761,18 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             } else if let state = agent?.state, [.waiting, .done, .error].contains(state), agent?.attention == nil, agent?.isSettling != true {
                 agent?.attention = true
             }
+            let wasAttention = state.panes[p].agent?.needsAttention == true
+            let prevId = state.panes[p].agent?.attentionId
+            if agent?.needsAttention == true && !wasAttention && agent?.attentionId == nil {
+                agent?.attentionId = nextAttentionID
+                nextAttentionID += 1
+            }
             if agent?.since == nil { agent?.since = Date().timeIntervalSince1970 }
             state.panes[p].agent = agent
             continuation.yield(.agent(pane, agent))
+            if wasAttention && agent?.needsAttention != true {
+                continuation.yield(.agentResolved(pane, attentionId: prevId))
+            }
             publishPane(at: p)
         }
     }

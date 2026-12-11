@@ -55,6 +55,12 @@ public final class ModelStore: ObservableObject {
     public var onService: ((DaemonService) -> Void)?
     /// An agent changed state: the pane, its previous info and its new one.
     public var onAgentChange: ((PaneID, AgentInfo?, AgentInfo?) -> Void)?
+    /// An agent's attention was resolved/cleared (`agent.resolved`, clothod 0.1.34). Clients clear
+    /// any delivered notification for `(machine, pane)` immediately.
+    public var onAgentResolved: ((PaneID, UInt64?) -> Void)?
+    /// Hook installation status as last fetched or announced (`loadHooks()`, `hooks` events).
+    @Published public private(set) var hooks: [AgentHookStatus]?
+    public var onHooks: ((HooksMutationResult) -> Void)?
     /// The last lines of a pane's screen arrived (`SessionEvent.peek`, after `backend.peekSubscribe`).
     /// Peeks aren't model: `state` doesn't change and `onChange` isn't called.
     public var onPeek: ((PaneID, [String]) -> Void)?
@@ -134,6 +140,47 @@ public final class ModelStore: ObservableObject {
     public func setStartsAtLogin(_ on: Bool) async throws -> DaemonService {
         let result = try await (on ? backend.installService() : backend.uninstallService())
         service = result
+        return result
+    }
+
+    /// Reports structured user presence (`client.presence`, clothod 0.1.34).
+    public func sendPresence(state: PresenceState, focusedPanes: [PaneID] = [], deviceID: String? = nil) async throws {
+        try await backend.sendPresence(state: state, focusedPanes: focusedPanes, deviceID: deviceID)
+    }
+
+    /// Updates notification policy (`notify.set`, clothod 0.1.34) for machine, workspace, or pane.
+    @discardableResult
+    public func setNotifyPolicy(scope: NotifyScope, id: UInt64? = nil, mode: NotifyMode?? = nil,
+                                watchOnce: Bool? = nil, snoozeUntil: Double?? = nil) async throws -> NotifyPolicyResult {
+        try await backend.setNotifyPolicy(scope: scope, id: id, mode: mode, watchOnce: watchOnce, snoozeUntil: snoozeUntil)
+    }
+
+    /// Fetches the privacy-safe push/alert decision log (`push.log`, clothod 0.1.34).
+    public func pushLog(limit: Int? = nil) async throws -> PushDecisionLog {
+        try await backend.pushLog(limit: limit)
+    }
+
+    /// Fetches hook statuses into `hooks`.
+    @discardableResult
+    public func loadHooks() async throws -> [AgentHookStatus] {
+        let loaded = try await backend.hooksStatus()
+        hooks = loaded
+        return loaded
+    }
+
+    /// Installs hooks for the given agents (nil = all supported) and updates `hooks`.
+    @discardableResult
+    public func installHooks(agents: [String]? = nil) async throws -> HooksMutationResult {
+        let result = try await backend.hooksInstall(agents: agents)
+        hooks = result.agents
+        return result
+    }
+
+    /// Uninstalls hooks for the given agents (nil = all supported) and updates `hooks`.
+    @discardableResult
+    public func uninstallHooks(agents: [String]? = nil) async throws -> HooksMutationResult {
+        let result = try await backend.hooksUninstall(agents: agents)
+        hooks = result.agents
         return result
     }
 
@@ -369,6 +416,12 @@ public final class ModelStore: ObservableObject {
             state.panes[index].agent = agent
             onAgentChange?(pane, before, agent)
             onChange?()
+        case .agentResolved(let pane, let attentionId):
+            guard phase == .live else { return }
+            onAgentResolved?(pane, attentionId)
+        case .hooks(let mutation):
+            hooks = mutation.agents
+            onHooks?(mutation)
         case .peek(let pane, let lines):
             onPeek?(pane, lines)
         }

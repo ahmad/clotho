@@ -536,6 +536,44 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         _ = try await request("client.active", nil)
     }
 
+    public func sendPresence(state: PresenceState, focusedPanes: [PaneID] = [], deviceID: String? = nil) async throws {
+        guard locked({ lastHello?.features.contains(.presence) == true }) else { return }
+        var params: [String: Any] = ["state": state.rawValue, "focused_panes": focusedPanes]
+        if let deviceID, !deviceID.isEmpty { params["device_id"] = deviceID }
+        _ = try await request("client.presence", params)
+    }
+
+    @discardableResult
+    public func setNotifyPolicy(scope: NotifyScope, id: UInt64? = nil, mode: NotifyMode?? = nil, watchOnce: Bool? = nil,
+                                snoozeUntil: Double?? = nil) async throws -> NotifyPolicyResult {
+        var params: [String: Any] = ["scope": scope.rawValue]
+        if let id { params["id"] = id }
+        if let mode { params["mode"] = mode?.rawValue ?? NSNull() }
+        if let watchOnce { params["watch_once"] = watchOnce }
+        if let snoozeUntil { params["snooze_until"] = snoozeUntil ?? NSNull() }
+        return try Self.decode(NotifyPolicyResult.self, from: try await request("notify.set", params))
+    }
+
+    public func pushLog(limit: Int? = nil) async throws -> PushDecisionLog {
+        let params: [String: Any]? = limit.map { ["limit": $0] }
+        return try Self.decode(PushDecisionLog.self, from: try await request("push.log", params))
+    }
+
+    public func hooksStatus() async throws -> [AgentHookStatus] {
+        let result = try await request("hooks.status", nil) as? [String: Any]
+        return try Self.decode([AgentHookStatus].self, from: result?["agents"] ?? [Any]())
+    }
+
+    public func hooksInstall(agents: [String]? = nil) async throws -> HooksMutationResult {
+        let params: [String: Any]? = agents.map { ["agents": $0] }
+        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.install", params))
+    }
+
+    public func hooksUninstall(agents: [String]? = nil) async throws -> HooksMutationResult {
+        let params: [String: Any]? = agents.map { ["agents": $0] }
+        return try Self.decode(HooksMutationResult.self, from: try await request("hooks.uninstall", params))
+    }
+
     public func setViewport(_ pane: PaneID, _ size: Size) async throws {
         locked { subscriptions[pane]?.viewport = size }
         _ = try await request("pane.viewport", ["pane": pane, "cols": size.cols, "rows": size.rows])
@@ -548,8 +586,11 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     }
 
     public func pushRegister(_ r: PushRegistration) async throws {
-        _ = try await request("push.register", ["device": r.device, "handle": r.handle, "key": r.key,
-                                                "label": r.label, "relay": r.relay, "env": r.env])
+        var params: [String: Any] = ["device": r.device, "handle": r.handle, "key": r.key,
+                                     "label": r.label, "relay": r.relay, "env": r.env]
+        if let clearEnabled = r.clearEnabled { params["clear_enabled"] = clearEnabled }
+        if let donePush = r.donePush { params["done_push"] = donePush.rawValue }
+        _ = try await request("push.register", params)
     }
 
     public func pushUnregister(device: String) async throws {
@@ -814,6 +855,11 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
             // {"pane", "agent": {...} | null}; the shape is a draft until protocol.md has it.
             let info = (data["agent"] as? [String: Any]).flatMap { try? Self.decode(AgentInfo.self, from: $0) }
             event = pane.map { .agent($0, info) }
+        case "agent.resolved":
+            let attentionId = (data["attention_id"] as? NSNumber)?.uint64Value
+            event = pane.map { .agentResolved($0, attentionId: attentionId) }
+        case "hooks":
+            event = (try? Self.decode(HooksMutationResult.self, from: data)).map { .hooks($0) }
         default:
             // Unknown events are ignored.
             event = nil

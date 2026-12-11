@@ -87,6 +87,263 @@ public struct PaneExit: Codable, Equatable, Sendable {
     }
 }
 
+/// Urgency tier of an agent's current state (`alerts.v2`, clothod 0.1.34).
+public enum AlertTier: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Needs user action: permission request, question, failed turn, or terminal bell.
+    case action
+    /// Finished turn worth reviewing (`done` with `needs_user == false`).
+    case review
+    /// Background / no alert needed (working, muted, settling, resolved, or suppressed).
+    case passive
+}
+
+/// Per-machine, per-workspace, or per-pane notification mode (`notify.set`, clothod 0.1.34).
+public enum NotifyMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Default smart policy: action alerts always notify; done turns notify when long enough or watched.
+    case smart
+    /// Notify only on Tier-1 `action` items (permissions, questions, errors).
+    case actionOnly = "action_only"
+    /// Notify on both `action` items and `review` (done) turns.
+    case notifyDone = "notify_done"
+    /// Silence all notifications and pushes in this scope.
+    case muted
+
+    public var title: String {
+        switch self {
+        case .smart: return "Smart (Default)"
+        case .actionOnly: return "Action Only"
+        case .notifyDone: return "Notify on Done"
+        case .muted: return "Muted"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .smart: return "Smart"
+        case .actionOnly: return "Action Only"
+        case .notifyDone: return "Notify on Done"
+        case .muted: return "Muted"
+        }
+    }
+}
+
+/// User presence state reported by clients (`client.presence`, clothod 0.1.34).
+public enum PresenceState: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Clotho is frontmost and the user is active (looking at `focused_panes`).
+    case focused
+    /// The machine is unlocked and the user is active in another app.
+    case present
+    /// The screen is locked, asleep, or idle beyond threshold.
+    case away
+}
+
+/// Scope for `notify.set` (`alerts.v2`, clothod 0.1.34).
+public enum NotifyScope: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case machine, workspace, pane
+}
+
+/// Per-device phone preference for Tier-2 `review` (done) pushes (`push.register`, clothod 0.1.34).
+public enum DonePushPreference: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Follow machine/workspace/pane policy and `min_turn_secs`.
+    case auto
+    /// Always push finished turns (unless muted/snoozed).
+    case always
+    /// Never push plain finished turns to this device; push Tier-1 `action` only.
+    case never
+}
+
+/// Reply of `notify.set` (`alerts.v2`, clothod 0.1.34).
+public struct NotifyPolicyResult: Codable, Equatable, Sendable {
+    public var scope: NotifyScope
+    public var id: UInt64?
+    public var notifyMode: NotifyMode?
+    public var watchOnce: Bool
+    public var snoozeUntil: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case scope, id
+        case notifyMode = "notify_mode"
+        case watchOnce = "watch_once"
+        case snoozeUntil = "snooze_until"
+    }
+
+    public init(scope: NotifyScope, id: UInt64? = nil, notifyMode: NotifyMode? = nil, watchOnce: Bool = false,
+                snoozeUntil: Double? = nil) {
+        self.scope = scope
+        self.id = id
+        self.notifyMode = notifyMode
+        self.watchOnce = watchOnce
+        self.snoozeUntil = snoozeUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scope = try c.decode(NotifyScope.self, forKey: .scope)
+        id = try c.decodeIfPresent(UInt64.self, forKey: .id)
+        notifyMode = try? c.decodeIfPresent(NotifyMode.self, forKey: .notifyMode)
+        watchOnce = try c.decodeIfPresent(Bool.self, forKey: .watchOnce) ?? false
+        snoozeUntil = try c.decodeIfPresent(Double.self, forKey: .snoozeUntil)
+    }
+}
+
+/// One privacy-safe push/alert decision entry from `push.log` (`alerts.v2`, clothod 0.1.34).
+public struct PushDecisionEntry: Codable, Equatable, Sendable {
+    /// Unix timestamp in seconds.
+    public var at: Double
+    /// e.g. "sent", "suppressed", "deferred", "batched", "clear_sent".
+    public var decision: String
+    public var pane: PaneID
+    public var agent: String
+    public var state: String
+    public var tier: String
+    /// Short human-readable target label (workspace/tab), never private payloads.
+    public var label: String
+    public var silent: Bool?
+    public var devices: Int?
+    public var reason: String?
+
+    public var date: Date { Date(timeIntervalSince1970: at) }
+    public var parsedTier: AlertTier? { AlertTier(rawValue: tier) }
+
+    public init(at: Double, decision: String, pane: PaneID, agent: String, state: String, tier: String,
+                label: String, silent: Bool? = nil, devices: Int? = nil, reason: String? = nil) {
+        self.at = at
+        self.decision = decision
+        self.pane = pane
+        self.agent = agent
+        self.state = state
+        self.tier = tier
+        self.label = label
+        self.silent = silent
+        self.devices = devices
+        self.reason = reason
+    }
+}
+
+/// Reply of `push.log` (`alerts.v2`, clothod 0.1.34).
+public struct PushDecisionLog: Codable, Equatable, Sendable {
+    public var entries: [PushDecisionEntry]
+    public var max: Int
+
+    public init(entries: [PushDecisionEntry], max: Int = 200) {
+        self.entries = entries
+        self.max = max
+    }
+}
+
+/// One agent's hook installation status (`hooks.status`, `hooks.install`, `hooks.uninstall`, clothod 0.1.34).
+public struct AgentHookStatus: Codable, Equatable, Sendable, Identifiable {
+    public enum Status: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+        case installed
+        case outdated
+        case notInstalled = "not_installed"
+        case conflict
+        case invalid
+        case unknown
+
+        public init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Status(rawValue: raw) ?? .unknown
+        }
+    }
+
+    public var id: String { agent }
+    public var agent: String
+    public var status: Status
+    public var chained: Bool
+    public var installed: Bool
+    public var upToDate: Bool
+    public var file: String
+    public var exists: Bool
+    public var dirExists: Bool
+    public var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case agent, status, chained, installed
+        case upToDate = "up_to_date"
+        case file, exists
+        case dirExists = "dir_exists"
+        case error
+    }
+
+    public init(agent: String, status: Status, chained: Bool = false, installed: Bool, upToDate: Bool,
+                file: String, exists: Bool = false, dirExists: Bool = false, error: String? = nil) {
+        self.agent = agent
+        self.status = status
+        self.chained = chained
+        self.installed = installed
+        self.upToDate = upToDate
+        self.file = file
+        self.exists = exists
+        self.dirExists = dirExists
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(String.self, forKey: .agent)
+        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .unknown
+        chained = try c.decodeIfPresent(Bool.self, forKey: .chained) ?? false
+        installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        upToDate = try c.decodeIfPresent(Bool.self, forKey: .upToDate) ?? false
+        file = try c.decodeIfPresent(String.self, forKey: .file) ?? ""
+        exists = try c.decodeIfPresent(Bool.self, forKey: .exists) ?? false
+        dirExists = try c.decodeIfPresent(Bool.self, forKey: .dirExists) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+/// One agent's outcome in `hooks.install` / `hooks.uninstall` (`hooks`, clothod 0.1.34).
+public struct HookInstallResult: Codable, Equatable, Sendable {
+    public var agent: String
+    public var file: String
+    public var changed: Bool
+    public var status: AgentHookStatus.Status
+    public var backup: String?
+    public var message: String
+
+    public init(agent: String, file: String, changed: Bool, status: AgentHookStatus.Status,
+                backup: String? = nil, message: String) {
+        self.agent = agent
+        self.file = file
+        self.changed = changed
+        self.status = status
+        self.backup = backup
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey { case agent, file, changed, status, backup, message }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(String.self, forKey: .agent)
+        file = try c.decodeIfPresent(String.self, forKey: .file) ?? ""
+        changed = try c.decodeIfPresent(Bool.self, forKey: .changed) ?? false
+        status = try c.decodeIfPresent(AgentHookStatus.Status.self, forKey: .status) ?? .unknown
+        backup = try c.decodeIfPresent(String.self, forKey: .backup)
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+}
+
+/// Reply of `hooks.install` / `hooks.uninstall` and body of the `hooks` event (`hooks`, clothod 0.1.34).
+public struct HooksMutationResult: Codable, Equatable, Sendable {
+    public var results: [HookInstallResult]
+    public var agents: [AgentHookStatus]
+
+    public init(results: [HookInstallResult] = [], agents: [AgentHookStatus]) {
+        self.results = results
+        self.agents = agents
+    }
+
+    enum CodingKeys: String, CodingKey { case results, agents }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        results = try c.decodeIfPresent([HookInstallResult].self, forKey: .results) ?? []
+        agents = try c.decodeIfPresent([AgentHookStatus].self, forKey: .agents) ?? []
+    }
+}
+
 /// A coding agent (Claude Code, Codex, …) running in a pane, as clothod reports it in the pane's `agent`
 /// field. Draft shape from clothod-80; unknown fields and states are tolerated.
 public struct AgentInfo: Codable, Equatable, Sendable {
@@ -150,6 +407,13 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     /// risen for this turn yet. Shown as done, with no badge or notification. Absent (older daemons)
     /// means false. See `isSettling`.
     public var settling: Bool?
+    /// Server-computed urgency tier (`alerts.v2`, clothod 0.1.34): `.action`, `.review`, or `.passive`.
+    /// Nil on older daemons or unknown wire values; see `effectiveTier`.
+    public var tier: AlertTier?
+    /// Monotonic id for the current attention rise (`alerts.v2`, clothod 0.1.34), echoed in `agent.resolved`.
+    public var attentionId: UInt64?
+    /// Structured answer options from `AskUserQuestion` or similar rich prompts (`agent.rich`, clothod 0.1.34).
+    public var choices: [String]?
 
     /// Whether a better summary is still coming.
     public var isSummaryPending: Bool { summaryPending == true }
@@ -162,13 +426,17 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         case quietRise = "quiet"
         case toolInput = "tool_input"
         case turnStarted = "turn_started"
+        case tier
+        case attentionId = "attention_id"
+        case choices
     }
 
     public init(kind: String, state: State, source: String? = nil, message: String? = nil, since: Double? = nil,
                 attention: Bool? = nil, session: String? = nil, muted: Bool? = nil, quietRise: Bool? = nil,
                 prompt: String? = nil, tool: String? = nil, toolInput: String? = nil, turnStarted: Double? = nil,
                 requests: [PermissionRequest]? = nil, summary: String? = nil, summaryPending: Bool? = nil,
-                needsUser: Bool? = nil, settling: Bool? = nil) {
+                needsUser: Bool? = nil, settling: Bool? = nil, tier: AlertTier? = nil,
+                attentionId: UInt64? = nil, choices: [String]? = nil) {
         self.kind = kind
         self.state = state
         self.source = source
@@ -187,10 +455,53 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         self.summaryPending = summaryPending
         self.needsUser = needsUser
         self.settling = settling
+        self.tier = tier
+        self.attentionId = attentionId
+        self.choices = choices
+    }
+
+    /// Tolerates unknown future `tier` strings without failing to decode the pane/state event.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        state = try c.decode(State.self, forKey: .state)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+        since = try c.decodeIfPresent(Double.self, forKey: .since)
+        attention = try c.decodeIfPresent(Bool.self, forKey: .attention)
+        session = try c.decodeIfPresent(String.self, forKey: .session)
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted)
+        quietRise = try c.decodeIfPresent(Bool.self, forKey: .quietRise)
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt)
+        tool = try c.decodeIfPresent(String.self, forKey: .tool)
+        toolInput = try c.decodeIfPresent(String.self, forKey: .toolInput)
+        turnStarted = try c.decodeIfPresent(Double.self, forKey: .turnStarted)
+        requests = try c.decodeIfPresent([PermissionRequest].self, forKey: .requests)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        summaryPending = try c.decodeIfPresent(Bool.self, forKey: .summaryPending)
+        needsUser = try c.decodeIfPresent(Bool.self, forKey: .needsUser)
+        settling = try c.decodeIfPresent(Bool.self, forKey: .settling)
+        tier = try? c.decodeIfPresent(AlertTier.self, forKey: .tier)
+        attentionId = try c.decodeIfPresent(UInt64.self, forKey: .attentionId)
+        choices = try c.decodeIfPresent([String].self, forKey: .choices)
     }
 
     /// The permission requests waiting for an answer; empty when none.
     public var pendingRequests: [PermissionRequest] { requests ?? [] }
+
+    /// Choices offered on this agent (or its first pending request); empty when none.
+    public var pendingChoices: [String] {
+        if let choices, !choices.isEmpty { return choices }
+        if let reqChoices = pendingRequests.first?.choices, !reqChoices.isEmpty { return reqChoices }
+        return []
+    }
+
+    /// Server tier when reported, otherwise derived from `needsAttention`, `state`, and `needsUser`.
+    public var effectiveTier: AlertTier {
+        if let tier { return tier }
+        guard needsAttention else { return .passive }
+        return state == .done && needsUser != true ? .review : .action
+    }
 
     /// How long the turn took, once it ended (done or error): `since` minus `turnStarted`.
     public var turnDuration: TimeInterval? {
@@ -232,11 +543,14 @@ public struct PermissionRequest: Codable, Equatable, Sendable, Identifiable {
     public var tool: String
     /// Its key input ("npm test", a file path), or nil.
     public var summary: String?
+    /// Structured options for interactive tools such as `AskUserQuestion` (`agent.rich`, clothod 0.1.34).
+    public var choices: [String]?
 
-    public init(id: String, tool: String, summary: String? = nil) {
+    public init(id: String, tool: String, summary: String? = nil, choices: [String]? = nil) {
         self.id = id
         self.tool = tool
         self.summary = summary
+        self.choices = choices
     }
 
     /// "Allow Bash: npm test?"
@@ -276,10 +590,23 @@ public struct Pane: Codable, Equatable, Sendable, Identifiable {
     /// says nothing. Also nil for a shape this client can't read. It is the pane's, with or without an
     /// agent, and only for drawing.
     public var progress: PaneProgress?
+    /// Per-pane notification mode override (`alerts.v2`, clothod 0.1.34); nil inherits workspace/machine.
+    public var notifyMode: NotifyMode?
+    /// One-shot "Watch until done" flag (`alerts.v2`, clothod 0.1.34); cleared after the next done alert.
+    public var watchOnce: Bool?
+    /// Unix timestamp until which notifications for this pane are snoozed (`alerts.v2`, clothod 0.1.34).
+    public var snoozeUntil: Double?
+
+    public var isWatchOnce: Bool { watchOnce == true }
+
+    public func isSnoozed(at now: Date = Date()) -> Bool {
+        snoozeUntil.map { $0 > now.timeIntervalSince1970 } ?? false
+    }
 
     public init(id: PaneID, cols: Int, rows: Int, pid: Int32? = nil, command: [String]? = nil, title: String? = nil,
                 cwd: String? = nil, seq: UInt64 = 0, exited: PaneExit? = nil, agent: AgentInfo? = nil, restored: PaneRestore? = nil,
-                git: PaneGit? = nil, progress: PaneProgress? = nil) {
+                git: PaneGit? = nil, progress: PaneProgress? = nil, notifyMode: NotifyMode? = nil,
+                watchOnce: Bool? = nil, snoozeUntil: Double? = nil) {
         self.id = id
         self.cols = cols
         self.rows = rows
@@ -293,14 +620,20 @@ public struct Pane: Codable, Equatable, Sendable, Identifiable {
         self.restored = restored
         self.git = git
         self.progress = progress
+        self.notifyMode = notifyMode
+        self.watchOnce = watchOnce
+        self.snoozeUntil = snoozeUntil
     }
 
     enum CodingKeys: String, CodingKey {
         case id, cols, rows, pid, command, title, cwd, seq, exited, agent, restored, git, progress
+        case notifyMode = "notify_mode"
+        case watchOnce = "watch_once"
+        case snoozeUntil = "snooze_until"
     }
 
-    /// As the synthesized one, except `progress`: a shape this client can't read becomes nil, and never
-    /// fails the pane or the `state` it arrives in (a decode error drops the whole event).
+    /// As the synthesized one, except `progress` and `notifyMode`: a shape this client can't read becomes
+    /// nil, and never fails the pane or the `state` it arrives in (a decode error drops the whole event).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(PaneID.self, forKey: .id)
@@ -316,6 +649,9 @@ public struct Pane: Codable, Equatable, Sendable, Identifiable {
         restored = try c.decodeIfPresent(PaneRestore.self, forKey: .restored)
         git = try c.decodeIfPresent(PaneGit.self, forKey: .git)
         progress = try? c.decodeIfPresent(PaneProgress.self, forKey: .progress)
+        notifyMode = try? c.decodeIfPresent(NotifyMode.self, forKey: .notifyMode)
+        watchOnce = try c.decodeIfPresent(Bool.self, forKey: .watchOnce)
+        snoozeUntil = try c.decodeIfPresent(Double.self, forKey: .snoozeUntil)
     }
 }
 
@@ -625,14 +961,46 @@ public struct Workspace: Codable, Equatable, Sendable, Identifiable {
     public var tabs: [Tab]
     /// The last-focused tab, which focusing the workspace returns to.
     public var activeTab: TabID?
+    /// Per-workspace notification mode override (`alerts.v2`, clothod 0.1.34); nil inherits machine default.
+    public var notifyMode: NotifyMode?
+    /// One-shot "Watch until done" flag (`alerts.v2`, clothod 0.1.34).
+    public var watchOnce: Bool?
+    /// Unix timestamp until which notifications for this workspace are snoozed (`alerts.v2`, clothod 0.1.34).
+    public var snoozeUntil: Double?
 
-    enum CodingKeys: String, CodingKey { case id, name, tabs, activeTab = "active_tab" }
+    public var isWatchOnce: Bool { watchOnce == true }
 
-    public init(id: WorkspaceID, name: String, tabs: [Tab], activeTab: TabID? = nil) {
+    public func isSnoozed(at now: Date = Date()) -> Bool {
+        snoozeUntil.map { $0 > now.timeIntervalSince1970 } ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, tabs, activeTab = "active_tab"
+        case notifyMode = "notify_mode"
+        case watchOnce = "watch_once"
+        case snoozeUntil = "snooze_until"
+    }
+
+    public init(id: WorkspaceID, name: String, tabs: [Tab], activeTab: TabID? = nil,
+                notifyMode: NotifyMode? = nil, watchOnce: Bool? = nil, snoozeUntil: Double? = nil) {
         self.id = id
         self.name = name
         self.tabs = tabs
         self.activeTab = activeTab
+        self.notifyMode = notifyMode
+        self.watchOnce = watchOnce
+        self.snoozeUntil = snoozeUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(WorkspaceID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        tabs = try c.decode([Tab].self, forKey: .tabs)
+        activeTab = try c.decodeIfPresent(TabID.self, forKey: .activeTab)
+        notifyMode = try? c.decodeIfPresent(NotifyMode.self, forKey: .notifyMode)
+        watchOnce = try c.decodeIfPresent(Bool.self, forKey: .watchOnce)
+        snoozeUntil = try c.decodeIfPresent(Double.self, forKey: .snoozeUntil)
     }
 }
 

@@ -524,6 +524,20 @@ public enum ChangeCountText {
         return [lines(added: total.added, removed: total.removed), files(total.files)].compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// Compact summary for notifications and tight headers: "+128 −32 · 6f", or "6f" when lines weren't
+    /// counted; nil when nothing changed (or nothing is known).
+    public static func compact(_ changes: PaneGit.Changes?) -> String? {
+        guard let total = changes?.total, total.files > 0 else { return nil }
+        return [lines(added: total.added, removed: total.removed), "\(total.files)f"].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Tightest diff delta for inline pane headers: "+128 −32" when line counts exist, else "6f"; nil
+    /// when nothing changed (or nothing is known).
+    public static func compactDelta(_ changes: PaneGit.Changes?) -> String? {
+        guard let total = changes?.total, total.files > 0 else { return nil }
+        return lines(added: total.added, removed: total.removed) ?? "\(total.files)f"
+    }
+
     /// The same, said: "128 lines added, 32 removed, in 6 files", or "6 files changed" when the lines
     /// weren't counted. Nil when nothing changed (or nothing is known).
     public static func spoken(_ changes: PaneGit.Changes?) -> String? {

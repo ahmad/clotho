@@ -129,6 +129,16 @@ public struct Hello: Codable, Equatable, Sendable {
         /// `changes.token` in a pane's `git` and `token` in the `git.changes` reply: it moves whenever
         /// the list or a diff would differ, so a client reloads on a difference and doesn't poll (0.1.33).
         case gitChangesToken = "git.changes.token"
+        /// Structured client presence (`client.presence` with `focused`/`present`/`away`, 0.1.34).
+        case presence
+        /// Tiered alerts, `notify.set` policies, `agent.resolved`, `push.log`, `min_turn_secs`,
+        /// `clear_enabled`, and `done_push` (0.1.34).
+        case alertsV2 = "alerts.v2"
+        /// Rich agent metadata such as `choices` on `AgentInfo` and `PermissionRequest` (0.1.34).
+        case agentRich = "agent.rich"
+        /// Daemon-managed hook inspection & installation (`hooks.status`, `hooks.install`, `hooks.uninstall`,
+        /// and `hooks` events, 0.1.34).
+        case hooks
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -324,6 +334,13 @@ public enum SessionEvent: Sendable {
     /// An agent in a pane changed state (nil: it went away). The pane in `state` carries it too.
     case agent(PaneID, AgentInfo?)
 
+    /// A pane's attention was cleared/resolved (`agent.resolved`, clothod 0.1.34): clears stale
+    /// delivered notifications across devices even if resolved from another client or in-terminal.
+    case agentResolved(PaneID, attentionId: UInt64?)
+
+    /// Hook installation status changed on this machine (`hooks` event, clothod 0.1.34).
+    case hooks(HooksMutationResult)
+
     /// The last lines of a pane's screen (`peek`), oldest first: from a `peekSubscribe` reply, then
     /// whenever they change. Not part of the model: no `rev`, nothing stored.
     case peek(PaneID, lines: [String])
@@ -451,6 +468,25 @@ public protocol SessionBackend: AnyObject, Sendable {
     /// their phone. A Mac app sends it about once a minute while the user is really at it. Does nothing
     /// when hello's `features` lacks `.alerts`.
     func clientActive() async throws
+    /// Reports structured client presence (`client.presence`, clothod 0.1.34) when hello's `features`
+    /// contains `.presence`. `focusedPanes` lists panes currently visible/focused in this client; `deviceID`
+    /// identifies the client instance. Does nothing when the daemon lacks `.presence`.
+    func sendPresence(state: PresenceState, focusedPanes: [PaneID], deviceID: String?) async throws
+
+    /// Updates notification policy (`notify.set`, clothod 0.1.34) for a machine, workspace, or pane.
+    /// For double-optional `mode` and `snoozeUntil`: `nil` leaves the field unchanged; `.some(nil)`
+    /// explicitly clears it (`null` on the wire) to inherit or unsnooze.
+    @discardableResult
+    func setNotifyPolicy(scope: NotifyScope, id: UInt64?, mode: NotifyMode??, watchOnce: Bool?,
+                         snoozeUntil: Double??) async throws -> NotifyPolicyResult
+
+    /// Fetches the daemon's privacy-safe push/alert decision log (`push.log`, clothod 0.1.34).
+    func pushLog(limit: Int?) async throws -> PushDecisionLog
+
+    /// Inspects, installs, or uninstalls agent hooks on this machine (`hooks.*`, clothod 0.1.34).
+    func hooksStatus() async throws -> [AgentHookStatus]
+    func hooksInstall(agents: [String]?) async throws -> HooksMutationResult
+    func hooksUninstall(agents: [String]?) async throws -> HooksMutationResult
 
     /// Keys, paste, mouse and focus reports. Never the local emulator's automatic replies.
     func sendInput(_ pane: PaneID, _ bytes: Data)
@@ -575,6 +611,30 @@ public extension SessionBackend {
     /// Backends with no phone to push to: nothing to say.
     func clientActive() async throws {}
 
+    func sendPresence(state: PresenceState, focusedPanes: [PaneID], deviceID: String?) async throws {}
+
+    @discardableResult
+    func setNotifyPolicy(scope: NotifyScope, id: UInt64?, mode: NotifyMode??, watchOnce: Bool?,
+                         snoozeUntil: Double??) async throws -> NotifyPolicyResult {
+        throw BackendError(code: "unknown_method", message: "this backend has no notification policies")
+    }
+
+    func pushLog(limit: Int?) async throws -> PushDecisionLog {
+        throw BackendError(code: "unknown_method", message: "this backend has no push decision log")
+    }
+
+    func hooksStatus() async throws -> [AgentHookStatus] {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't manage agent hooks")
+    }
+
+    func hooksInstall(agents: [String]?) async throws -> HooksMutationResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't manage agent hooks")
+    }
+
+    func hooksUninstall(agents: [String]?) async throws -> HooksMutationResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't manage agent hooks")
+    }
+
     func muteAgent(_ pane: PaneID, muted: Bool) async throws {
         throw BackendError(code: "unknown_method", message: "this backend can't mute agents")
     }
@@ -675,14 +735,39 @@ public struct PushRegistration: Codable, Equatable, Sendable {
     public var relay: String
     /// "sandbox" or "production".
     public var env: String
+    /// Whether this device accepts silent `/v1/clear` pushes (`alerts.v2`, clothod 0.1.34).
+    public var clearEnabled: Bool?
+    /// Per-device preference for Tier-2 `review` (done) pushes (`alerts.v2`, clothod 0.1.34).
+    public var donePush: DonePushPreference?
 
-    public init(device: String, handle: String, key: String, label: String, relay: String, env: String) {
+    enum CodingKeys: String, CodingKey {
+        case device, handle, key, label, relay, env
+        case clearEnabled = "clear_enabled"
+        case donePush = "done_push"
+    }
+
+    public init(device: String, handle: String, key: String, label: String, relay: String, env: String,
+                clearEnabled: Bool? = nil, donePush: DonePushPreference? = nil) {
         self.device = device
         self.handle = handle
         self.key = key
         self.label = label
         self.relay = relay
         self.env = env
+        self.clearEnabled = clearEnabled
+        self.donePush = donePush
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        device = try c.decode(String.self, forKey: .device)
+        handle = try c.decode(String.self, forKey: .handle)
+        key = try c.decode(String.self, forKey: .key)
+        label = try c.decode(String.self, forKey: .label)
+        relay = try c.decode(String.self, forKey: .relay)
+        env = try c.decode(String.self, forKey: .env)
+        clearEnabled = try c.decodeIfPresent(Bool.self, forKey: .clearEnabled)
+        donePush = try? c.decodeIfPresent(DonePushPreference.self, forKey: .donePush)
     }
 }
 
@@ -694,16 +779,38 @@ public struct PushDevice: Codable, Equatable, Sendable {
     public var env: String
     public var created: Double?
     public var lastError: String?
+    public var clearEnabled: Bool?
+    public var donePush: DonePushPreference?
 
-    enum CodingKeys: String, CodingKey { case device, label, relay, env, created, lastError = "last_error" }
+    enum CodingKeys: String, CodingKey {
+        case device, label, relay, env, created
+        case lastError = "last_error"
+        case clearEnabled = "clear_enabled"
+        case donePush = "done_push"
+    }
 
-    public init(device: String, label: String, relay: String, env: String, created: Double? = nil, lastError: String? = nil) {
+    public init(device: String, label: String, relay: String, env: String, created: Double? = nil,
+                lastError: String? = nil, clearEnabled: Bool? = nil, donePush: DonePushPreference? = nil) {
         self.device = device
         self.label = label
         self.relay = relay
         self.env = env
         self.created = created
         self.lastError = lastError
+        self.clearEnabled = clearEnabled
+        self.donePush = donePush
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        device = try c.decode(String.self, forKey: .device)
+        label = try c.decode(String.self, forKey: .label)
+        relay = try c.decode(String.self, forKey: .relay)
+        env = try c.decode(String.self, forKey: .env)
+        created = try c.decodeIfPresent(Double.self, forKey: .created)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        clearEnabled = try c.decodeIfPresent(Bool.self, forKey: .clearEnabled)
+        donePush = try? c.decodeIfPresent(DonePushPreference.self, forKey: .donePush)
     }
 }
 
@@ -742,15 +849,28 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
     public var config: String?
     /// After a set: the panes whose scrollback changed.
     public var appliedPanes: [PaneID]?
+    /// Minimum turn duration (seconds) before a Tier-2 `review` (done) alert fires in `.smart` mode (`alerts.v2`, 0.1.34).
+    public var minTurnSecs: Int?
+    /// Machine-wide default notification mode (`alerts.v2`, 0.1.34).
+    public var notifyMode: NotifyMode?
+    /// Machine-wide one-shot watch flag (`alerts.v2`, 0.1.34).
+    public var watchOnce: Bool?
+    /// Machine-wide snooze deadline in unix seconds (`alerts.v2`, 0.1.34).
+    public var snoozeUntil: Double?
 
     public struct Limits: Codable, Equatable, Sendable {
         public var scrollbackLines: Range
+        public var minTurnSecs: Range?
 
-        public init(scrollbackLines: Range) {
+        public init(scrollbackLines: Range, minTurnSecs: Range? = nil) {
             self.scrollbackLines = scrollbackLines
+            self.minTurnSecs = minTurnSecs
         }
 
-        enum CodingKeys: String, CodingKey { case scrollbackLines = "scrollback_lines" }
+        enum CodingKeys: String, CodingKey {
+            case scrollbackLines = "scrollback_lines"
+            case minTurnSecs = "min_turn_secs"
+        }
     }
 
     public struct Range: Codable, Equatable, Sendable {
@@ -805,33 +925,59 @@ public struct DaemonSettings: Codable, Equatable, Sendable {
     public struct Change: Equatable, Sendable {
         public var scrollbackLines: Int?
         public var notificationRewrite: Bool?
-        public init(scrollbackLines: Int? = nil, notificationRewrite: Bool? = nil) {
+        public var minTurnSecs: Int?
+        public init(scrollbackLines: Int? = nil, notificationRewrite: Bool? = nil, minTurnSecs: Int? = nil) {
             self.scrollbackLines = scrollbackLines
             self.notificationRewrite = notificationRewrite
+            self.minTurnSecs = minTurnSecs
         }
 
         var params: [String: Any] {
             var params: [String: Any] = [:]
             if let scrollbackLines { params["scrollback_lines"] = scrollbackLines }
             if let notificationRewrite { params["notification_rewrite"] = notificationRewrite }
+            if let minTurnSecs { params["min_turn_secs"] = minTurnSecs }
             return params
         }
     }
 
     public init(scrollbackLines: Int, limits: Limits, notificationRewrite: Bool? = nil, config: String? = nil, appliedPanes: [PaneID]? = nil,
-                notificationRewriteHealth: RewriteHealth? = nil) {
+                notificationRewriteHealth: RewriteHealth? = nil, minTurnSecs: Int? = nil, notifyMode: NotifyMode? = nil,
+                watchOnce: Bool? = nil, snoozeUntil: Double? = nil) {
         self.scrollbackLines = scrollbackLines
         self.limits = limits
         self.notificationRewrite = notificationRewrite
         self.config = config
         self.appliedPanes = appliedPanes
         self.notificationRewriteHealth = notificationRewriteHealth
+        self.minTurnSecs = minTurnSecs
+        self.notifyMode = notifyMode
+        self.watchOnce = watchOnce
+        self.snoozeUntil = snoozeUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scrollbackLines = try c.decode(Int.self, forKey: .scrollbackLines)
+        limits = try c.decode(Limits.self, forKey: .limits)
+        notificationRewrite = try c.decodeIfPresent(Bool.self, forKey: .notificationRewrite)
+        notificationRewriteHealth = try c.decodeIfPresent(RewriteHealth.self, forKey: .notificationRewriteHealth)
+        config = try c.decodeIfPresent(String.self, forKey: .config)
+        appliedPanes = try c.decodeIfPresent([PaneID].self, forKey: .appliedPanes)
+        minTurnSecs = try c.decodeIfPresent(Int.self, forKey: .minTurnSecs)
+        notifyMode = try? c.decodeIfPresent(NotifyMode.self, forKey: .notifyMode)
+        watchOnce = try c.decodeIfPresent(Bool.self, forKey: .watchOnce)
+        snoozeUntil = try c.decodeIfPresent(Double.self, forKey: .snoozeUntil)
     }
 
     enum CodingKeys: String, CodingKey {
         case scrollbackLines = "scrollback_lines", limits, config, appliedPanes = "applied_panes"
         case notificationRewrite = "notification_rewrite"
         case notificationRewriteHealth = "notification_rewrite_health"
+        case minTurnSecs = "min_turn_secs"
+        case notifyMode = "notify_mode"
+        case watchOnce = "watch_once"
+        case snoozeUntil = "snooze_until"
     }
 }
 

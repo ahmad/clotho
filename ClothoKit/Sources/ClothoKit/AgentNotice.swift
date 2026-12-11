@@ -38,17 +38,23 @@ public struct AgentNotice: Equatable, Sendable {
     /// through Markdown, the result is preferred to the summary, and nothing reads as a permission ask.
     public init(kind: String, state: String, machine: String, workspace: String?, project: String?, duration: TimeInterval?,
                 result: String?, tool: String?, toolInput: String?, fallback: String? = nil, summary: String? = nil,
-                needsUser: Bool? = nil, tab: String? = nil, plainText: Bool = false) {
+                needsUser: Bool? = nil, tab: String? = nil, plainText: Bool = false,
+                gitChanges: String? = nil, includeAgentInSubtitle: Bool = false) {
         let rawState = state
         let state = AgentInfo.State(rawValue: state) ?? .unknown
-        let what = "\(AgentInfo.shortName(ofKind: kind)) \(state.alertVerb(needsUser: needsUser))"
+        let shortName = AgentInfo.shortName(ofKind: kind)
+        let what = "\(shortName) \(state.alertVerb(needsUser: needsUser))"
         let machine = machine.nonEmpty
+        let agentPart = includeAgentInSubtitle ? shortName.nonEmpty : nil
+        let gitPart = gitChanges?.nonEmpty
         if let workspace = workspace?.nonEmpty {
             title = "\(workspace) · \(what)"
-            subtitle = [machine, project?.nonEmpty, duration.flatMap(Self.duration)].compactMap { $0 }.joined(separator: " · ")
+            subtitle = [agentPart, machine, project?.nonEmpty, duration.flatMap(Self.duration), gitPart]
+                .compactMap { $0 }.joined(separator: " · ")
         } else {
             title = machine.map { "\(what) on \($0)" } ?? what
-            subtitle = [project?.nonEmpty, duration.flatMap(Self.duration)].compactMap { $0 }.joined(separator: " · ")
+            subtitle = [agentPart, project?.nonEmpty, duration.flatMap(Self.duration), gitPart]
+                .compactMap { $0 }.joined(separator: " · ")
         }
         if let tab, let placed = Self.placeTitle(state: rawState, needsUser: needsUser, workspace: workspace, tab: tab) {
             title = placed
@@ -73,12 +79,14 @@ public struct AgentNotice: Equatable, Sendable {
     /// From a pane's agent. `cwd` is the pane's; its last part names the project. With no result the body
     /// is the turn's prompt. A pending permission request (the oldest) names the tool it asks about.
     /// `tab` is the tab's display name (see the other init).
-    public init(info: AgentInfo, machine: String, workspace: String? = nil, cwd: String? = nil, tab: String? = nil) {
+    public init(info: AgentInfo, machine: String, workspace: String? = nil, cwd: String? = nil, tab: String? = nil,
+                gitChanges: PaneGit.Changes? = nil, includeAgentInSubtitle: Bool = false) {
         self.init(kind: info.kind, state: info.state.rawValue, machine: machine, workspace: workspace,
                   project: cwd.flatMap(Self.project), duration: info.turnDuration, result: info.message,
                   tool: info.pendingRequests.first?.tool ?? info.tool,
                   toolInput: info.pendingRequests.first.map(\.summary) ?? info.toolInput, fallback: info.prompt,
-                  summary: info.summary, needsUser: info.needsUser, tab: tab, plainText: info.isOscSourced)
+                  summary: info.summary, needsUser: info.needsUser, tab: tab, plainText: info.isOscSourced,
+                  gitChanges: ChangeCountText.compact(gitChanges), includeAgentInSubtitle: includeAgentInSubtitle)
     }
 
     /// A title that leads with what the notification asks and says where: "Needs you · Platform › cargo
