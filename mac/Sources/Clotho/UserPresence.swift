@@ -81,6 +81,8 @@ final class UserPresence {
     var send: (MachineKey) -> Void
     /// Sends structured `client.presence` to a machine with `.presence`.
     var sendPresence: (MachineKey, PresenceState, [PaneID]) -> Void
+    /// Optional hook invoked when `stop()` runs (e.g. to cancel in-flight presence sends).
+    var onStop: (() -> Void)?
 
     private var lastSent: [MachineKey: Date] = [:]
     private var lastPresenceSent: [MachineKey: (state: PresenceState, panes: [PaneID], at: Date)] = [:]
@@ -207,6 +209,7 @@ final class UserPresence {
         let wnc = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { wnc.removeObserver($0) }
         workspaceObservers.removeAll()
+        onStop?()
     }
 
     /// Seconds since the user last pressed a key, clicked, scrolled or moved the mouse, in any app. The
@@ -241,10 +244,49 @@ struct PresenceSyncState: Equatable {
     var connected: Set<MachineKey>
 }
 
+/// Serializes `client.presence` RPCs per machine with latest-wins coalescing so rapid pane/tab/
+/// machine switches never deliver an older presence state after a newer one.
+@MainActor
+final class PresenceSender {
+    private struct Payload {
+        var state: PresenceState
+        var panes: [PaneID]
+        var perform: @MainActor (PresenceState, [PaneID]) async -> Void
+    }
+    private var pending: [MachineKey: Payload] = [:]
+    private var inFlight: [MachineKey: (id: UInt64, task: Task<Void, Never>)] = [:]
+    private var nextID: UInt64 = 0
+
+    func send(to key: MachineKey, state: PresenceState, panes: [PaneID],
+              perform: @escaping @MainActor (PresenceState, [PaneID]) async -> Void) {
+        pending[key] = Payload(state: state, panes: panes, perform: perform)
+        guard inFlight[key] == nil else { return }
+        nextID &+= 1
+        let runID = nextID
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.inFlight[key]?.id == runID { self?.inFlight[key] = nil }
+            }
+            while let self, !Task.isCancelled, self.inFlight[key]?.id == runID,
+                  let next = self.pending.removeValue(forKey: key) {
+                await next.perform(next.state, next.panes)
+            }
+        }
+        inFlight[key] = (runID, task)
+    }
+
+    func cancelAll() {
+        pending.removeAll()
+        for entry in inFlight.values { entry.task.cancel() }
+        inFlight.removeAll()
+    }
+}
+
 extension AppDelegate {
     /// Starts telling the daemons the user's presence state (called from `installPaneFocusReporting`).
     func installUserPresence() {
         UserPresence.shared?.stop()
+        presenceSender.cancelAll()
         lastPresenceSync = nil
         let deviceID = UserPresence.deviceID
         let presence = UserPresence(
@@ -268,17 +310,19 @@ extension AppDelegate {
                 }
             },
             sendPresence: { [weak self] key, state, panes in
-                guard let store = self?.connections[key]?.store else { return }
-                let logging = UserDefaults.standard.bool(forKey: "LogModel")
-                if logging { log("client.presence \(state.rawValue) panes=\(panes) to \(key)") }
-                Task { @MainActor in
+                guard let self else { return }
+                presenceSender.send(to: key, state: state, panes: panes) { [weak self] nextState, nextPanes in
+                    guard let store = self?.connections[key]?.store else { return }
+                    let logging = UserDefaults.standard.bool(forKey: "LogModel")
+                    if logging { log("client.presence \(nextState.rawValue) panes=\(nextPanes) to \(key)") }
                     do {
-                        try await store.sendPresence(state: state, focusedPanes: panes, deviceID: deviceID)
+                        try await store.sendPresence(state: nextState, focusedPanes: nextPanes, deviceID: deviceID)
                     } catch {
                         if logging { log("client.presence to \(key) failed: \(error)") }
                     }
                 }
             })
+        presence.onStop = { [weak self] in self?.presenceSender.cancelAll() }
         UserPresence.shared = presence
         presence.start()
         syncUserPresenceIfNeeded()

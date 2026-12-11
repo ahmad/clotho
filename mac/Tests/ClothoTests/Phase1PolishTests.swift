@@ -226,6 +226,31 @@ final class Phase1PolishTests: XCTestCase {
         }
     }
 
+    func testPresenceSenderSerializesAndCoalescesPerMachine() async throws {
+        let sender = PresenceSender()
+        var delivered: [(PresenceState, [PaneID])] = []
+        var releaseFirst: CheckedContinuation<Void, Never>?
+
+        // First send suspends while newer rapid updates arrive; intermediate stale states coalesce
+        // and the final state always lands strictly AFTER the first send completes.
+        sender.send(to: "local", state: .away, panes: []) { state, panes in
+            await withCheckedContinuation { cont in releaseFirst = cont }
+            delivered.append((state, panes))
+        }
+        try await ChangesFixture.wait("first presence send in flight") { releaseFirst != nil }
+
+        sender.send(to: "local", state: .focused, panes: [1]) { delivered.append(($0, $1)) }
+        sender.send(to: "local", state: .focused, panes: [2]) { delivered.append(($0, $1)) }
+        sender.send(to: "local", state: .focused, panes: [3]) { delivered.append(($0, $1)) }
+
+        releaseFirst?.resume()
+        try await ChangesFixture.wait("final presence delivered in order") { delivered.count == 2 }
+        XCTAssertEqual(delivered[0].0, .away)
+        XCTAssertEqual(delivered[0].1, [])
+        XCTAssertEqual(delivered[1].0, .focused)
+        XCTAssertEqual(delivered[1].1, [3], "latest state wins and never gets overwritten by an earlier send")
+    }
+
     func testPushLogFormattingMatchesClothodV2Schema() async throws {
         saved = ChangesFixture.prepare(features: "alerts.v2")
         let app = ChangesFixture.launch()

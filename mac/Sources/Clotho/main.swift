@@ -462,6 +462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var zenRestore: (sidebarHidden: Bool, inspectorShown: Bool, tabKey: TabKey?, previousMaximized: PaneID?)?
     /// Last focus/connection snapshot sent through `UserPresence` (`UserPresence.swift`).
     var lastPresenceSync: PresenceSyncState?
+    /// Per-machine serialized latest-wins pump for `client.presence` RPCs (`UserPresence.swift`).
+    let presenceSender = PresenceSender()
     /// Delivered-notification removal hook (overridden in tests).
     var removeDeliveredNotifications: ([String]) -> Void = { ids in
         guard !ids.isEmpty, Bundle.main.bundleURL.pathExtension == "app" else { return }
