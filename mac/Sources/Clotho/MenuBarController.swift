@@ -52,7 +52,20 @@ final class GlobalHotKey {
         Self.activeCallback = onTrigger
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let handler: EventHandlerUPP = { _, _, _ in
+        let handler: EventHandlerUPP = { _, event, _ in
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                event,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            guard status == noErr, hotKeyID.signature == GlobalHotKey.signature, hotKeyID.id == 1 else {
+                return OSStatus(eventNotHandledErr)
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { GlobalHotKey.activeCallback?() }
             }

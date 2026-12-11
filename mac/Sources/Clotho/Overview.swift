@@ -32,7 +32,7 @@ extension AppDelegate {
         }
         view.onQuickLookChange = { [weak self] key in
             guard let self else { return }
-            refreshOverviewQuickLook(for: key)
+            refreshOverviewQuickLook(for: key, fetchFiles: true)
             syncOverviewPeeks()
         }
         view.quickLookDrawer.onOpenPane = { [weak self] key in self?.overviewOpen(key) }
@@ -42,8 +42,8 @@ extension AppDelegate {
         view.quickLookDrawer.onReply = { [weak self] key, text in
             self?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
         }
-        view.quickLookDrawer.onOpenChangedFile = { [weak self] key, file in
-            self?.overviewOpenChangedFile(key: key, file: file)
+        view.quickLookDrawer.onOpenChangedFile = { [weak self] key, file, group in
+            self?.overviewOpenChangedFile(key: key, file: file, group: group)
         }
         view.onFilterChange = { [weak self] in self?.syncOverviewPeeks() }
         view.onTick = { [weak self] in
@@ -108,6 +108,8 @@ extension AppDelegate {
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && NSClassFromString("XCTestCase") == nil
         endOverviewPeeks()
         overviewQuickLookFiles.removeAll()
+        overviewQuickLookGitSnapshot.removeAll()
+        overviewQuickLookInFlight.removeAll()
         overview.didHide()
         if animate {
             overviewClosing = true
@@ -148,16 +150,22 @@ extension AppDelegate {
         overview.update(lanes: OverviewModel.lanes(agents, source: source))
         overview.setProgress(agentProgress(agents))
         if let qlKey = overview.quickLookKey {
-            refreshOverviewQuickLook(for: qlKey)
+            refreshOverviewQuickLook(for: qlKey, fetchFiles: false)
         }
         syncOverviewPeeks()
     }
 
-    /// Populates the Spacebar Quick Look drawer for `key` (and fetches its changed files when `.gitChanges` is available).
-    func refreshOverviewQuickLook(for key: PaneKey?) {
+    /// Populates the Spacebar Quick Look drawer for `key`.
+    /// Fetches `git.changes` only when opening/switching (`fetchFiles: true`) or when `pane.git` changes,
+    /// guarding against duplicate in-flight requests and never re-fetching recursively from completion.
+    func refreshOverviewQuickLook(for key: PaneKey?, fetchFiles: Bool = false) {
         guard let key, let card = overview.shownCards.first(where: { $0.key == key }) else { return }
         let store = connections[key.machine]?.store
         let pane = store?.state.pane(key.pane)
+        if pane?.git == nil {
+            overviewQuickLookFiles[key] = nil
+            overviewQuickLookGitSnapshot[key] = nil
+        }
         let detail = OverviewQuickLookDetail(
             card: card,
             agent: pane?.agent,
@@ -168,24 +176,37 @@ extension AppDelegate {
         )
         overview.quickLookDrawer.update(detail)
 
-        if store?.features.contains(.gitChanges) == true, pane?.git != nil, let backend = store?.backend {
-            Task { @MainActor [weak self] in
-                guard let self, let result = try? await backend.gitChanges(key.pane, limit: nil) else { return }
-                let files = result.uncommitted.files + (result.branchChanges?.files ?? [])
-                var seen = Set<String>()
-                let unique = files.filter { seen.insert($0.path).inserted }
-                overviewQuickLookFiles[key] = unique
-                if isOverviewShown, overview.quickLookKey == key {
-                    refreshOverviewQuickLook(for: key)
-                }
+        guard let git = pane?.git,
+              store?.features.contains(.gitChanges) == true,
+              let backend = store?.backend else { return }
+        let needsFetch = (fetchFiles && overviewQuickLookFiles[key] == nil)
+            || (overviewQuickLookGitSnapshot[key] != git)
+        guard needsFetch, !overviewQuickLookInFlight.contains(key) else { return }
+
+        overviewQuickLookInFlight.insert(key)
+        overviewQuickLookGitSnapshot[key] = git
+        Task { @MainActor [weak self] in
+            defer { self?.overviewQuickLookInFlight.remove(key) }
+            guard let self, let result = try? await backend.gitChanges(key.pane, limit: nil) else { return }
+            var entries: [OverviewQuickLookFile] = []
+            var seen = Set<String>()
+            for file in result.uncommitted.files where seen.insert(file.path).inserted {
+                entries.append(OverviewQuickLookFile(file: file, group: .uncommitted))
+            }
+            for file in result.branchChanges?.files ?? [] where seen.insert(file.path).inserted {
+                entries.append(OverviewQuickLookFile(file: file, group: .branch))
+            }
+            overviewQuickLookFiles[key] = entries
+            if isOverviewShown, overview.quickLookKey == key {
+                refreshOverviewQuickLook(for: key, fetchFiles: false)
             }
         }
     }
 
-    func overviewOpenChangedFile(key: PaneKey, file: GitChangedFile) {
+    func overviewOpenChangedFile(key: PaneKey, file: GitChangedFile, group: GitChangeGroup) {
         overviewOpen(key)
         showInspector(.changes, takeKeyboard: false)
-        changesModel.select(file, group: .uncommitted)
+        changesModel.select(file, group: group)
         openChangesDiff()
     }
 
@@ -346,7 +367,7 @@ extension AppDelegate {
         overviewPeekLines[key] = lines
         overview.setPeek(key, lines: PeekLines.pick(lines))
         if overview.quickLookKey == key {
-            refreshOverviewQuickLook(for: key)
+            refreshOverviewQuickLook(for: key, fetchFiles: false)
         }
     }
 }

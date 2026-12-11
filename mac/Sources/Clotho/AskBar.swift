@@ -166,13 +166,15 @@ final class AskBar: NSView, NSTextFieldDelegate {
             armSettle(for: request.id)
         }
         self.request = request
-        label.stringValue = request.askText
-        label.toolTip = request.askText
-        label.setAccessibilityLabel(request.askText)
+        let safeAsk = DiffText.display(request.askText)
+        let safeTool = DiffText.display(request.tool)
+        label.stringValue = safeAsk
+        label.toolTip = safeAsk
+        label.setAccessibilityLabel(safeAsk)
         more.stringValue = count > 0 ? "+\(count) more" : ""
-        allow.setAccessibilityLabel(request.askText)
-        deny.setAccessibilityLabel("Deny \(request.tool)")
-        denyWithReason.setAccessibilityLabel("Deny \(request.tool) with reason")
+        allow.setAccessibilityLabel(safeAsk)
+        deny.setAccessibilityLabel("Deny \(safeTool)")
+        denyWithReason.setAccessibilityLabel("Deny \(safeTool) with reason")
 
         let effectiveChoices = !(request.choices ?? []).isEmpty ? (request.choices ?? []) : choices
         updateChoices(effectiveChoices)
@@ -185,13 +187,14 @@ final class AskBar: NSView, NSTextFieldDelegate {
         choiceButtons.forEach { $0.removeFromSuperview() }
         choiceButtons.removeAll()
         for (index, title) in choices.prefix(6).enumerated() {
-            let btn = NSButton(title: title, target: self, action: #selector(choiceTapped(_:)))
+            let safeTitle = DiffText.display(title)
+            let btn = NSButton(title: safeTitle, target: self, action: #selector(choiceTapped(_:)))
             btn.tag = index
             btn.bezelStyle = .rounded
             btn.controlSize = .small
             btn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             btn.refusesFirstResponder = true
-            btn.toolTip = "Send “\(title)”"
+            btn.toolTip = "Send “\(safeTitle)”"
             addSubview(btn)
             choiceButtons.append(btn)
         }
@@ -251,14 +254,16 @@ final class AskBar: NSView, NSTextFieldDelegate {
         }
         let vc = NSViewController()
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 210))
-        let header = NSTextField(labelWithString: "Permission Request · \(request.tool)")
+        let safeTool = DiffText.display(request.tool)
+        let safeBody = DiffText.display(request.summary ?? request.askText)
+        let header = NSTextField(labelWithString: "Permission Request · \(safeTool)")
         header.font = .systemFont(ofSize: 12, weight: .semibold)
 
         let textView = NSTextView()
         textView.isEditable = false
         textView.isSelectable = true
         textView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        textView.string = request.summary ?? request.askText
+        textView.string = safeBody
         textView.drawsBackground = false
         textView.textContainerInset = NSSize(width: 6, height: 6)
 
@@ -270,7 +275,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
         let copyBtn = NSButton(title: "Copy", target: nil, action: nil)
         copyBtn.bezelStyle = .rounded
         copyBtn.controlSize = .small
-        copyBtn.onClick { [text = request.summary ?? request.askText] in
+        copyBtn.onClick { [text = safeBody] in
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
@@ -320,7 +325,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
         pop.behavior = .transient
         pop.contentSize = root.frame.size
         detailPopover = pop
-        if window != nil {
+        if let window, window.isVisible {
             pop.show(relativeTo: label.bounds, of: label, preferredEdge: .minY)
         }
     }
@@ -573,11 +578,13 @@ final class QuickReplyBar: NSView, NSTextFieldDelegate {
         choiceButtons.forEach { $0.removeFromSuperview() }
         choiceButtons.removeAll()
         for (idx, title) in choices.prefix(6).enumerated() {
-            let btn = NSButton(title: title, target: self, action: #selector(choiceTapped(_:)))
+            let safeTitle = DiffText.display(title)
+            let btn = NSButton(title: safeTitle, target: self, action: #selector(choiceTapped(_:)))
             btn.tag = idx
             btn.bezelStyle = .rounded
             btn.controlSize = .small
             btn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            btn.toolTip = "Send “\(safeTitle)”"
             addSubview(btn)
             choiceButtons.append(btn)
         }

@@ -684,6 +684,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     func closeQuickLook() {
         guard quickLookKey != nil || !quickLookDrawer.isHidden else { return }
         quickLookKey = nil
+        quickLookDrawer.reset()
         quickLookDrawer.isHidden = true
         needsLayout = true
         onQuickLookChange?(nil)
@@ -710,6 +711,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         selected = selectedIndex.map { keys[$0] }
         if let ql = quickLookKey, !keys.contains(ql) {
             quickLookKey = nil
+            quickLookDrawer.reset()
             quickLookDrawer.isHidden = true
             onQuickLookChange?(nil)
         }
@@ -1024,6 +1026,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         clock?.invalidate()
         clock = nil
         quickLookKey = nil
+        quickLookDrawer.reset()
         quickLookDrawer.isHidden = true
         showNote(nil)
     }

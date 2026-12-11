@@ -427,4 +427,274 @@ final class Phase2MacTests: XCTestCase {
         XCTAssertEqual(saved?.2, true)
         XCTAssertEqual(saved?.3, false)
     }
+
+    // MARK: 7. Critic Blocker Regression Tests
+
+    func testOverviewQuickLookDoesNotLoopGitChangesAndPreservesGroup() async throws {
+        let savedDefaults = ChangesFixture.prepare(features: "git.changes,agent.decide,pane.keys,peek,agent.turns")
+        defer { ChangesFixture.restore(savedDefaults) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        let key = PaneKey(machine: AppDelegate.localKey, pane: pane)
+
+        let uncommittedFile = GitChangedFile(path: "src/app.swift", status: .modified, added: 5, removed: 1)
+        let branchOnlyFile = GitChangedFile(path: "src/branch_only.swift", status: .added, added: 20, removed: 0)
+        let changes = GitChanges(
+            root: "/tmp/repo",
+            branch: "feature/review",
+            uncommitted: GitChanges.Group(files: [uncommittedFile]),
+            branchChanges: GitChanges.BranchGroup(base: "main", commits: 1, files: [branchOnlyFile])
+        )
+        fake.setChanges(pane, .success(changes))
+        fake.setGit(pane, PaneGit(repo: "repo", root: "/tmp/repo", branch: "feature/review", changes: changes.summary))
+        fake.setAgent(pane, AgentInfo(kind: "claude", state: .waiting, source: "hook", message: "Check diff", attention: true, needsUser: true))
+        try await ChangesFixture.wait("git populated") { app.store.state.pane(pane)?.git != nil }
+
+        let beforeCalls = fake.gitChangesCalls.count
+        app.showOverview()
+        app.overview.select(key)
+        app.overview.openQuickLook(for: key)
+        try await ChangesFixture.wait("quick look files loaded") { (app.overviewQuickLookFiles[key]?.count ?? 0) == 2 }
+        // Give any accidental recursive loop a moment to fire; count must stay bounded to 1 fetch.
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let afterOpenCalls = fake.gitChangesCalls.count - beforeCalls
+        XCTAssertEqual(afterOpenCalls, 1, "Quick Look must fetch git.changes once, not loop recursively")
+
+        // Peek updates & regular refreshes without git change must NOT re-fetch git.changes.
+        app.overviewPeek(machine: AppDelegate.localKey, pane: pane, lines: ["line 1", "line 2"])
+        app.refreshOverviewQuickLook(for: key, fetchFiles: false)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(fake.gitChangesCalls.count - beforeCalls, 1, "Peek/refresh without git change must not re-fetch")
+
+        // Branch-only file must preserve `.branch` group instead of hardcoding `.uncommitted`.
+        let entries = try XCTUnwrap(app.overviewQuickLookFiles[key])
+        XCTAssertEqual(entries.first(where: { $0.file.path == "src/app.swift" })?.group, .uncommitted)
+        XCTAssertEqual(entries.first(where: { $0.file.path == "src/branch_only.swift" })?.group, .branch)
+
+        var opened: (GitChangedFile, GitChangeGroup)?
+        app.overview.quickLookDrawer.onOpenChangedFile = { _, f, g in opened = (f, g) }
+        let branchBtn = try XCTUnwrap(
+            app.overview.quickLookDrawer.filesStack.arrangedSubviews
+                .compactMap { $0 as? NSButton }
+                .first { $0.title.contains("branch_only.swift") }
+        )
+        branchBtn.performClick(nil)
+        XCTAssertEqual(opened?.0.path, "src/branch_only.swift")
+        XCTAssertEqual(opened?.1, .branch)
+    }
+
+    func testQuickLookAndTriagePopoverRetryRecoveryAndReopenSettleGuard() async throws {
+        let prevQLRetry = OverviewQuickLookDrawer.retryDelay
+        let prevPopRetry = TriagePopoverController.retryDelay
+        OverviewQuickLookDrawer.retryDelay = 0.08
+        TriagePopoverController.retryDelay = 0.08
+        defer {
+            OverviewQuickLookDrawer.retryDelay = prevQLRetry
+            TriagePopoverController.retryDelay = prevPopRetry
+        }
+
+        let overview = OverviewView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        let req = PermissionRequest(id: "req-retry", tool: "Bash", summary: "rm -rf build/")
+        let info = AgentInfo(kind: "claude", state: .waiting, source: "hook", message: "Allow Bash", attention: true,
+                             requests: [req], needsUser: true)
+        let entry = AgentEntry(machine: "local", machineName: "Mac", pane: 1,
+                               workspace: Workspace(id: 1, name: "clotho", tabs: [], activeTab: nil),
+                               tab: nil, paneTitle: "shell", tabTitle: "shell", info: info, canReply: true, canMute: true)
+        overview.update(lanes: OverviewModel.lanes([entry]))
+        let card = try XCTUnwrap(overview.shownCards.first)
+        let detail = OverviewQuickLookDetail(card: card, agent: info, canDecide: true, canReply: true, peekLines: [], changedFiles: [])
+
+        // 1. Quick Look: decision enters .sending, blocks duplicates, then recovers after retryDelay.
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        overview.select(card.key)
+        overview.openQuickLook(for: card.key)
+        overview.quickLookDrawer.update(detail, now: t0)
+        XCTAssertTrue(overview.quickLookDrawer.submitDecision(.allow, message: nil, now: t0.addingTimeInterval(0.6)))
+        XCTAssertFalse(overview.quickLookDrawer.submitDecision(.allow, message: nil, now: t0.addingTimeInterval(0.7)),
+                       "duplicate blocked while .sending")
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertTrue(overview.quickLookDrawer.submitDecision(.allow, message: nil, now: Date()),
+                      "retryTimer recovers .sending so failed/dropped RPC can be retried")
+
+        // 2. Closing & reopening Quick Look on the same card MUST re-arm the 0.5s settle guard.
+        overview.closeQuickLook()
+        XCTAssertNil(overview.quickLookDrawer.currentDetail)
+        overview.openQuickLook(for: card.key)
+        let t1 = Date(timeIntervalSince1970: 1_700_001_000)
+        overview.quickLookDrawer.update(detail, now: t1)
+        XCTAssertFalse(overview.quickLookDrawer.submitDecision(.allow, message: nil, now: t1.addingTimeInterval(0.1)),
+                       "reopen must enforce 0.5s settle guard")
+        XCTAssertTrue(overview.quickLookDrawer.submitDecision(.allow, message: nil, now: t1.addingTimeInterval(0.6)))
+
+        // 3. TriagePopover: retryTimer recovers stuck .sending guard after retryDelay while request stays pending.
+        let savedDefaults = ChangesFixture.prepare(features: "agent.decide,pane.keys")
+        defer { ChangesFixture.restore(savedDefaults) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        fake.setAgent(pane, info)
+        try await ChangesFixture.wait("request synced") { app.store.state.pane(pane)?.agent?.pendingRequests.first?.id == req.id }
+
+        let liveEntry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        let popover = TriagePopoverController(app: app)
+        _ = popover.view
+        let cardKey = "\(liveEntry.machine)|\(liveEntry.pane)"
+        popover.onDecide = { _, _, _, _, _ in } // Simulate dropped/unanswered RPC
+        popover.armGuard(cardKey: cardKey, requestID: req.id, now: t0)
+        XCTAssertTrue(popover.performDecision(cardKey: cardKey, entry: liveEntry, request: req, decision: .allow, message: nil,
+                                              now: t0.addingTimeInterval(0.6)))
+        XCTAssertFalse(popover.performDecision(cardKey: cardKey, entry: liveEntry, request: req, decision: .allow, message: nil,
+                                               now: t0.addingTimeInterval(0.7)))
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertTrue(popover.performDecision(cardKey: cardKey, entry: liveEntry, request: req, decision: .allow, message: nil,
+                                              now: Date()),
+                      "TriagePopover retryTimer recovers .sending for retry")
+    }
+
+    func testTriagePopoverDefersReloadWhileEditingTextField() async throws {
+        let savedDefaults = ChangesFixture.prepare(features: "pane.keys,agent.decide")
+        defer { ChangesFixture.restore(savedDefaults) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        fake.setAgent(pane, AgentInfo(kind: "claude", state: .waiting, source: "hook", message: "Need input", attention: true, needsUser: true))
+        try await ChangesFixture.wait("agent synced") { app.store.state.pane(pane)?.agent?.state == .waiting }
+
+        let popover = TriagePopoverController(app: app)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+        win.contentView = popover.view
+        popover.reload()
+
+        func findEditableField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable, !field.isHidden { return field }
+            for sub in view.subviews {
+                if let found = findEditableField(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let field = try XCTUnwrap(findEditableField(in: popover.view), "quick reply field rendered")
+        XCTAssertTrue(win.makeFirstResponder(field))
+        field.stringValue = "in-progress typing"
+        XCTAssertTrue(popover.isEditingTextField)
+
+        // Background reload must defer instead of wiping the active text field.
+        popover.reload()
+        XCTAssertTrue(popover.pendingReload)
+        XCTAssertNotNil(field.superview, "field must remain attached during background sync")
+        XCTAssertEqual(field.stringValue, "in-progress typing")
+    }
+
+    func testTurnReviewDrawerPersistsWhenInspectorClosedAndPreservesPinnedTurn() async throws {
+        let savedDefaults = ChangesFixture.prepare(features: "agent.turns,pane.keys")
+        defer { ChangesFixture.restore(savedDefaults) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+
+        let turn1 = AgentTurn(turnId: 1, prompt: "First prompt", startedAt: 1000, endedAt: 1005, state: "done",
+                              summary: "First summary", fullReply: "Full first reply")
+        let turn2 = AgentTurn(turnId: 2, prompt: "Second prompt", startedAt: 2000, endedAt: 2008, state: "done",
+                              summary: "Second summary", fullReply: "Full second reply")
+        fake.setAgentTurns(pane, turns: [turn1, turn2], active: nil)
+        XCTAssertFalse(app.isFileSidebarShown, "right inspector starts closed")
+
+        app.openTurnReviewDrawer(turn: nil)
+        try await ChangesFixture.wait("latest turn loaded") { app.turnReviewDrawer?.currentCard?.turn.turnId == 2 }
+        XCTAssertEqual(app.turnReviewDrawer?.currentCard?.turn.fullReply, "Full second reply")
+
+        // A subsequent sync() with the right inspector closed must NOT wipe the drawer blank.
+        app.refreshTurnReviewDrawerIfShown()
+        XCTAssertEqual(app.turnReviewDrawer?.currentCard?.turn.turnId, 2, "must not wipe loaded turn when inspector is closed")
+
+        // Opening a historical turn pins it so refreshTurnReviewDrawerIfShown() never overwrites it with latestTurn.
+        app.openTurnReviewDrawer(turn: turn1)
+        try await ChangesFixture.wait("historical turn loaded") { app.turnReviewDrawer?.currentCard?.turn.turnId == 1 }
+        app.refreshTurnReviewDrawerIfShown()
+        XCTAssertEqual(app.turnReviewDrawer?.currentCard?.turn.turnId, 1, "pinned historical turn must not be overwritten")
+        app.closeTurnReviewDrawer()
+    }
+
+    func testAskBarAndTriagePopoverSanitizeUntrustedPermissionText() async throws {
+        let prevSettle = AskBar.settleDelay
+        defer { AskBar.settleDelay = prevSettle }
+
+        let maliciousTool = "Bash\u{202E}evil"
+        let maliciousSummary = "echo \u{1B}[31mhello\u{202E}world"
+        let maliciousChoice = "Option\u{202E}A\u{1B}[0m"
+        let req = PermissionRequest(id: "req-bidi", tool: maliciousTool, summary: maliciousSummary, choices: [maliciousChoice])
+
+        func collectStrings(in v: NSView) -> [String] {
+            var out: [String] = []
+            if let tf = v as? NSTextField { out.append(tf.stringValue) }
+            if let tv = v as? NSTextView { out.append(tv.string) }
+            if let btn = v as? NSButton { out.append(btn.title) }
+            for sub in v.subviews { out.append(contentsOf: collectStrings(in: sub)) }
+            return out
+        }
+
+        // 1. AskBar label, choice title, and inspect popover body must neutralize bidi/ANSI controls.
+        let bar = AskBar(req)
+        bar.show(req, more: 0, choices: [maliciousChoice])
+        XCTAssertFalse(bar.label.stringValue.contains("\u{202E}"), "AskBar label must neutralize bidi override")
+        XCTAssertFalse(bar.label.stringValue.contains("\u{1B}"), "AskBar label must neutralize ESC")
+        let choiceBtn = try XCTUnwrap(bar.choiceButtons.first)
+        XCTAssertFalse(choiceBtn.title.contains("\u{202E}"))
+        XCTAssertFalse(choiceBtn.title.contains("\u{1B}"))
+
+        var sentChoice: String?
+        bar.onChoose = { sentChoice = $0 }
+        AskBar.settleDelay = 0
+        bar.show(PermissionRequest(id: "req-bidi-2", tool: maliciousTool, summary: maliciousSummary, choices: [maliciousChoice]),
+                 more: 0, choices: [maliciousChoice])
+        bar.choiceButtons.first?.performClick(nil)
+        XCTAssertEqual(sentChoice, maliciousChoice, "choice tap still delivers raw choice text to agent")
+
+        bar.toggleInspectPopover()
+        let popContent = try XCTUnwrap(bar.detailPopover?.contentViewController?.view)
+        let rendered = collectStrings(in: popContent).joined(separator: "\n")
+        XCTAssertTrue(rendered.contains("evil"))
+        XCTAssertFalse(rendered.contains("\u{202E}"), "Inspect popover must neutralize bidi override")
+        XCTAssertFalse(rendered.contains("\u{1B}"), "Inspect popover must neutralize ESC")
+        bar.detailPopover?.performClose(nil)
+
+        // 2. QuickReplyBar sanitizes displayed choice titles while delivering raw text.
+        var quickSent: String?
+        let quick = QuickReplyBar(placeholder: "Reply to Claude…", choices: [maliciousChoice])
+        quick.onSend = { quickSent = $0 }
+        XCTAssertFalse(quick.choiceButtons.first?.title.contains("\u{202E}") == true)
+        quick.choiceButtons.first?.performClick(nil)
+        XCTAssertEqual(quickSent, maliciousChoice)
+
+        // 3. TriagePopover sanitizes permission questions, headlines, and choice titles.
+        let savedDefaults = ChangesFixture.prepare(features: "pane.keys,agent.decide")
+        defer { ChangesFixture.restore(savedDefaults) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        fake.setAgent(pane, AgentInfo(kind: "claude", state: .waiting, source: "hook", message: maliciousSummary,
+                                      attention: true, requests: [req], needsUser: true, choices: [maliciousChoice]))
+        try await ChangesFixture.wait("malicious agent synced") { app.store.state.pane(pane)?.agent?.pendingRequests.first?.id == req.id }
+
+        let popover = TriagePopoverController(app: app)
+        _ = popover.view
+        popover.reload(force: true)
+        let popoverText = collectStrings(in: popover.view).joined(separator: "\n")
+        XCTAssertTrue(popoverText.contains("evil"))
+        XCTAssertFalse(popoverText.contains("\u{202E}"), "TriagePopover must neutralize bidi override")
+        XCTAssertFalse(popoverText.contains("\u{1B}"), "TriagePopover must neutralize ESC")
+    }
 }

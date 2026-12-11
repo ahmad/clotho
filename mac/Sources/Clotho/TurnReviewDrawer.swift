@@ -386,33 +386,47 @@ extension AppDelegate {
         }
         drawer.isHidden = false
         let pane = store.focusedPane
+        let paneKey = pane.map { PaneKey(machine: focusedMachine, pane: $0.id) }
         let agentName = pane?.agent?.kindName ?? ""
         let osc = pane?.agent?.isOscSourced == true
         let changedPaths = currentChangedFilePaths()
+        let initialCard: BriefingTurnCard?
         if let turn {
-            drawer.show(card: BriefingTurnCard(turn: turn, plainTextOnly: osc), agentTitle: agentName, changedPaths: changedPaths)
-        } else if let latest = fileSidebar?.activityView.briefingStore.latestTurn,
-                  fileSidebar?.activityView.target?.key == pane.map({ PaneKey(machine: focusedMachine, pane: $0.id) }) {
-            drawer.show(card: BriefingTurnCard(turn: latest, plainTextOnly: osc), agentTitle: agentName, changedPaths: changedPaths)
+            initialCard = BriefingTurnCard(turn: turn, plainTextOnly: osc)
+            turnReviewState = paneKey.map { ($0, turn.turnId, initialCard) }
+        } else if let paneKey,
+                  let latest = fileSidebar?.activityView.briefingStore.latestTurn,
+                  fileSidebar?.activityView.target?.key == paneKey {
+            initialCard = BriefingTurnCard(turn: latest, plainTextOnly: osc)
+            turnReviewState = (paneKey, nil, initialCard)
         } else {
-            drawer.show(card: nil, agentTitle: agentName, changedPaths: changedPaths)
+            initialCard = nil
+            turnReviewState = paneKey.map { ($0, nil, nil) }
         }
+        drawer.show(card: initialCard, agentTitle: agentName, changedPaths: changedPaths)
         // Fetch full turns (including `full_reply`) in the background when supported.
-        if let paneID = pane?.id, store.features.contains(.agentTurns) {
-            let machine = focusedMachine
+        if let paneKey, store.features.contains(.agentTurns) {
+            let requestedPinnedID = turn?.turnId
             let backend = store.backend
             Task { @MainActor [weak self] in
-                guard let result = try? await backend.agentTurns(paneID, limit: 10, sinceTurn: nil),
-                      let self, isTurnReviewDrawerShown, focusedMachine == machine, focusedPaneID == paneID else { return }
-                let chosen = turn.flatMap { t in result.turns.first { $0.turnId == t.turnId } } ?? result.active ?? result.turns.last
-                let card = chosen.map { BriefingTurnCard(turn: $0, isActive: result.active?.turnId == $0.turnId, plainTextOnly: osc) }
-                turnReviewDrawer?.show(card: card, agentTitle: agentName, changedPaths: currentChangedFilePaths())
+                guard let result = try? await backend.agentTurns(paneKey.pane, limit: 10, sinceTurn: nil),
+                      let self, isTurnReviewDrawerShown,
+                      turnReviewState?.paneKey == paneKey,
+                      turnReviewState?.pinnedTurnID == requestedPinnedID else { return }
+                let chosen = requestedPinnedID.flatMap { pid in result.turns.first { $0.turnId == pid } }
+                    ?? (requestedPinnedID == nil ? (result.active ?? result.turns.last) : nil)
+                let resolvedCard = chosen.map {
+                    BriefingTurnCard(turn: $0, isActive: result.active?.turnId == $0.turnId, plainTextOnly: osc)
+                } ?? turnReviewState?.card
+                turnReviewState?.card = resolvedCard
+                turnReviewDrawer?.show(card: resolvedCard, agentTitle: agentName, changedPaths: currentChangedFilePaths())
             }
         }
         window.makeFirstResponder(drawer)
     }
 
     func closeTurnReviewDrawer() {
+        turnReviewState = nil
         guard let drawer = turnReviewDrawer, !drawer.isHidden else { return }
         drawer.isHidden = true
         returnKeyboardToPanes()
@@ -421,15 +435,51 @@ extension AppDelegate {
     func refreshTurnReviewDrawerIfShown() {
         guard isTurnReviewDrawerShown else { return }
         let pane = store.focusedPane
+        let currentKey = pane.map { PaneKey(machine: focusedMachine, pane: $0.id) }
+        if currentKey != turnReviewState?.paneKey {
+            openTurnReviewDrawer(turn: nil)
+            return
+        }
         let agentName = pane?.agent?.kindName ?? ""
         let osc = pane?.agent?.isOscSourced == true
-        let latest = fileSidebar?.activityView.target?.key == pane.map({ PaneKey(machine: focusedMachine, pane: $0.id) })
-            ? fileSidebar?.activityView.briefingStore.latestTurn : nil
+        // Update from the Activity briefing store only when it matches the current pane, never
+        // wiping an already-fetched turn to nil (e.g. when the right inspector is closed) and
+        // never overwriting a pinned historical turn with a different turn.
+        if let currentKey,
+           fileSidebar?.activityView.target?.key == currentKey,
+           let briefing = fileSidebar?.activityView.briefingStore {
+            let cards = briefing.cards(plainTextOnly: osc)
+            let existingCard = turnReviewState?.card
+            if let pinnedID = turnReviewState?.pinnedTurnID {
+                if let matching = cards.first(where: { $0.turn.turnId == pinnedID }) {
+                    turnReviewState?.card = Self.mergedTurnCard(existing: existingCard, incoming: matching, plainTextOnly: osc)
+                }
+            } else if let latestTurn = briefing.latestTurn {
+                let candidate = cards.first(where: { $0.turn.turnId == latestTurn.turnId })
+                    ?? BriefingTurnCard(turn: latestTurn, isActive: briefing.activeTurn?.turnId == latestTurn.turnId, plainTextOnly: osc)
+                turnReviewState?.card = Self.mergedTurnCard(existing: existingCard, incoming: candidate, plainTextOnly: osc)
+            }
+        }
         turnReviewDrawer?.show(
-            card: latest.map { BriefingTurnCard(turn: $0, plainTextOnly: osc) },
+            card: turnReviewState?.card,
             agentTitle: agentName,
             changedPaths: currentChangedFilePaths()
         )
+    }
+
+    /// Merges an incoming live/summary turn card with an existing fetched card so a lightweight
+    /// summary never strips an already-loaded `fullReply` or `tools` list for the same turn.
+    private static func mergedTurnCard(existing: BriefingTurnCard?, incoming: BriefingTurnCard, plainTextOnly: Bool) -> BriefingTurnCard {
+        guard let existing, existing.turn.turnId == incoming.turn.turnId else { return incoming }
+        var turn = incoming.turn
+        if (turn.fullReply == nil || turn.fullReply?.isEmpty == true), let existingFull = existing.turn.fullReply {
+            turn.fullReply = existingFull
+        }
+        if turn.tools.isEmpty && !existing.turn.tools.isEmpty {
+            turn.tools = existing.turn.tools
+        }
+        if turn.prompt == nil { turn.prompt = existing.turn.prompt }
+        return BriefingTurnCard(turn: turn, isActive: incoming.isActive, plainTextOnly: plainTextOnly)
     }
 
     private func currentChangedFilePaths() -> [String] {

@@ -9,6 +9,12 @@ import ClothoKit
 // - 12-line live terminal peek (`PeekLines.detailRequested`) through `DiffText.display`
 // - Clickable changed files list (`git.changes`) jumping straight to `ChangesDiffView`
 
+/// A changed file paired with its `GitChangeGroup` so clicking opens the right diff group.
+struct OverviewQuickLookFile: Equatable {
+    var file: GitChangedFile
+    var group: GitChangeGroup
+}
+
 /// Live details supplied by `AppDelegate` for the currently Quick-Looked card.
 struct OverviewQuickLookDetail {
     var card: OverviewCard
@@ -16,7 +22,7 @@ struct OverviewQuickLookDetail {
     var canDecide: Bool
     var canReply: Bool
     var peekLines: [String]
-    var changedFiles: [GitChangedFile]
+    var changedFiles: [OverviewQuickLookFile]
 }
 
 @MainActor
@@ -39,9 +45,13 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     let filesHeading = NSTextField(labelWithString: "CHANGED FILES")
     let filesStack = NSStackView()
 
+    /// How long Allow / Deny stays locked before recovering if an RPC fails or drops.
+    static var retryDelay: TimeInterval = DecisionGuard.defaultRetryDelay
     /// Shared 0.5s settle guard protecting Allow / Deny against accidental taps/keypresses.
     private(set) var decisionGuard = DecisionGuard()
     private var settleTimer: Timer?
+    private var retryTimer: Timer?
+    private var activeObserver: NSObjectProtocol?
     private(set) var currentDetail: OverviewQuickLookDetail?
     private(set) var showingReasonInput = false
 
@@ -49,7 +59,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     var onOpenPane: ((PaneKey) -> Void)?
     var onDecide: ((PaneKey, String, PermissionDecision, String?) -> Void)?
     var onReply: ((PaneKey, String) -> Void)?
-    var onOpenChangedFile: ((PaneKey, GitChangedFile) -> Void)?
+    var onOpenChangedFile: ((PaneKey, GitChangedFile, GitChangeGroup) -> Void)?
 
     static var drawerWidth: CGFloat { s(420) }
 
@@ -233,6 +243,39 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         ])
 
         applyColors()
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isHidden,
+                      let req = self.currentDetail?.agent?.pendingRequests.first else { return }
+                let now = Date()
+                self.decisionGuard.becameActive(now: now)
+                self.scheduleSettleRefresh(now: now)
+                self.refreshDecisionButtons(requestID: req.id, now: now)
+            }
+        }
+    }
+
+    deinit {
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        settleTimer?.invalidate()
+        retryTimer?.invalidate()
+    }
+
+    /// Resets transient Quick Look state on close/hide so reopening re-arms the 0.5s settle guard.
+    func reset() {
+        settleTimer?.invalidate()
+        settleTimer = nil
+        retryTimer?.invalidate()
+        retryTimer = nil
+        currentDetail = nil
+        decisionGuard.reset()
+        showingReasonInput = false
+        reasonField.stringValue = ""
+        reasonField.isHidden = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -273,6 +316,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             let fullBody = DiffText.display(request.summary ?? request.askText)
             askDetailView.string = fullBody
             if request.id != prevRequestID {
+                retryTimer?.invalidate()
+                retryTimer = nil
                 showingReasonInput = false
                 reasonField.stringValue = ""
                 reasonField.isHidden = true
@@ -302,6 +347,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             askContainer.isHidden = true
             settleTimer?.invalidate()
             settleTimer = nil
+            retryTimer?.invalidate()
+            retryTimer = nil
+            decisionGuard.reset()
             showingReasonInput = false
             reasonField.isHidden = true
         }
@@ -319,15 +367,15 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         let files = detail.changedFiles
         filesHeading.isHidden = files.isEmpty
         filesStack.isHidden = files.isEmpty
-        for file in files.prefix(8) {
-            let safePath = DiffText.display(file.path)
-            let btn = ClosureButton(title: "\(file.status.letter)  \(safePath)") { [weak self] in
+        for entry in files.prefix(8) {
+            let safePath = DiffText.display(entry.file.path)
+            let btn = ClosureButton(title: "\(entry.file.status.letter)  \(safePath)") { [weak self] in
                 guard let self, let key = currentDetail?.card.key else { return }
-                onOpenChangedFile?(key, file)
+                onOpenChangedFile?(key, entry.file, entry.group)
             }
             btn.bezelStyle = .inline
             btn.isBordered = false
-            btn.attributedTitle = NSAttributedString(string: "\(file.status.letter)  \(safePath)", attributes: [
+            btn.attributedTitle = NSAttributedString(string: "\(entry.file.status.letter)  \(safePath)", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: s(11), weight: .regular),
                 .foregroundColor: Theme.accent,
             ])
@@ -374,7 +422,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// Runs `DecisionGuard.beginDecision` before sending Allow / Deny.
+    /// Runs `DecisionGuard.beginDecision` before sending Allow / Deny, and arms a `retryDelay`
+    /// recovery timer so failed/dropped RPCs unlock the buttons instead of wedging in `.sending`.
     @discardableResult
     func submitDecision(_ decision: PermissionDecision, message: String?, now: Date = Date()) -> Bool {
         guard let detail = currentDetail,
@@ -383,7 +432,20 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             return false
         }
         refreshDecisionButtons(requestID: request.id, now: now)
-        onDecide?(detail.card.key, request.id, decision, message)
+        let requestID = request.id
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: Self.retryDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.retryTimer = nil
+                guard self.currentDetail?.agent?.pendingRequests.first?.id == requestID,
+                      case .sending(let sendingID, _) = self.decisionGuard.phase, sendingID == requestID else { return }
+                self.decisionGuard.reset()
+                self.decisionGuard.show(requestID: requestID, now: Date(), settleDelay: 0)
+                self.refreshDecisionButtons(requestID: requestID)
+            }
+        }
+        onDecide?(detail.card.key, requestID, decision, message)
         return true
     }
 

@@ -520,7 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Set during the 160ms fade-out animation so `isOverviewShown` flips to false synchronously.
     var overviewClosing = false
     /// Cached changed files per pane for the Overview Spacebar Quick Look drawer.
-    var overviewQuickLookFiles: [PaneKey: [GitChangedFile]] = [:]
+    var overviewQuickLookFiles: [PaneKey: [OverviewQuickLookFile]] = [:]
+    var overviewQuickLookGitSnapshot: [PaneKey: PaneGit] = [:]
+    var overviewQuickLookInFlight: Set<PaneKey> = []
     /// What each machine's peek subscription names while the Overview shows: the panes, the daemon
     /// instance, and the requested line count (`PeekLines.requested` vs `PeekLines.detailRequested`).
     var overviewPeeks: [MachineKey: (panes: [PaneID], instance: String?, lines: Int)] = [:]
@@ -555,6 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pushLogWindow: PushLogWindowController?
     var menuBarController: MenuBarController?
     var turnReviewDrawer: TurnReviewDrawerView?
+    var turnReviewState: (paneKey: PaneKey, pinnedTurnID: UInt64?, card: BriefingTurnCard?)?
     var onboarding: OnboardingController?
     /// Saved layout state while Zen / Focus Mode (`⇧⌘Z`) is active.
     var zenRestore: (sidebarHidden: Bool, inspectorShown: Bool, tabKey: TabKey?, previousMaximized: PaneID?)?

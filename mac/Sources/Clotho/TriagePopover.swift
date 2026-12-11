@@ -5,7 +5,10 @@ import ClothoKit
 // Allow / Deny / Deny with Reason / Quick Reply) and review or resolve `Done` turns from any Space.
 
 @MainActor
-final class TriagePopoverController: NSViewController {
+final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
+    /// How long Allow / Deny stays locked before recovering if an RPC fails or drops.
+    static var retryDelay: TimeInterval = DecisionGuard.defaultRetryDelay
+
     weak var app: AppDelegate?
 
     private let headerTitle = NSTextField(labelWithString: "Clotho")
@@ -20,12 +23,24 @@ final class TriagePopoverController: NSViewController {
     /// Per-card `DecisionGuard` enforcing the 0.5 s settle window on every popover triage card.
     private(set) var guards: [String: DecisionGuard] = [:]
     private var settleTimer: Timer?
+    private var retryTimers: [String: Timer] = [:]
+    private var activeObserver: NSObjectProtocol?
+    /// Set when `reload()` is deferred because the user is actively typing in a Deny Reason or Quick Reply field.
+    private(set) var pendingReload = false
+    /// Submit actions registered for active text fields so pressing Return submits cleanly.
+    private var fieldSubmitHandlers: [ObjectIdentifier: () -> Void] = [:]
     private(set) var renderedNeedsYouCount = 0
     private(set) var renderedDoneCount = 0
 
     init(app: AppDelegate) {
         self.app = app
         super.init(nibName: nil, bundle: nil)
+    }
+
+    deinit {
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        settleTimer?.invalidate()
+        retryTimers.values.forEach { $0.invalidate() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -113,6 +128,23 @@ final class TriagePopoverController: NSViewController {
         for key in guards.keys {
             guards[key]?.becameActive(now: now)
         }
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.view.window != nil else { return }
+                    let now = Date()
+                    for key in self.guards.keys {
+                        self.guards[key]?.becameActive(now: now)
+                    }
+                    self.reload()
+                    self.scheduleSettleRefresh()
+                }
+            }
+        }
         reload()
         scheduleSettleRefresh()
     }
@@ -121,6 +153,43 @@ final class TriagePopoverController: NSViewController {
         super.viewDidDisappear()
         settleTimer?.invalidate()
         settleTimer = nil
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+            self.activeObserver = nil
+        }
+    }
+
+    /// True while the user is actively typing in any `NSTextField` inside the popover (Deny Reason or Quick Reply).
+    var isEditingTextField: Bool {
+        guard let responder = view.window?.firstResponder as? NSTextView,
+              let delegate = responder.delegate as? NSView else { return false }
+        return delegate.isDescendant(of: stack)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard pendingReload else { return }
+        pendingReload = false
+        DispatchQueue.main.async { [weak self] in
+            self?.reload()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if selector == #selector(NSResponder.insertNewline(_:)) {
+            if let handler = fieldSubmitHandlers[ObjectIdentifier(control)] {
+                handler()
+                return true
+            }
+        }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            view.window?.makeFirstResponder(nil)
+            if pendingReload {
+                pendingReload = false
+                reload(force: true)
+            }
+            return true
+        }
+        return false
     }
 
     func rebuildPauseMenu() {
@@ -144,7 +213,7 @@ final class TriagePopoverController: NSViewController {
         menu.addItem(m60)
     }
 
-    func reload() {
+    func reload(force: Bool = false) {
         guard isViewLoaded else { return }
         rebuildPauseMenu()
         let entries = app?.agentEntries(monitoredOnly: false) ?? []
@@ -171,10 +240,26 @@ final class TriagePopoverController: NSViewController {
             let cardKey = "\(entry.machine)|\(entry.pane)"
             activeKeys.insert(cardKey)
             var guardState = guards[cardKey] ?? DecisionGuard()
-            guardState.show(requestID: entry.info.pendingRequests.first?.id, now: now)
+            let prevRequestID = guardState.requestID
+            let nextRequestID = entry.info.pendingRequests.first?.id
+            if prevRequestID != nextRequestID {
+                retryTimers.removeValue(forKey: cardKey)?.invalidate()
+            }
+            guardState.show(requestID: nextRequestID, now: now)
             guards[cardKey] = guardState
         }
+        for staleKey in guards.keys where !activeKeys.contains(staleKey) {
+            retryTimers.removeValue(forKey: staleKey)?.invalidate()
+        }
         guards = guards.filter { activeKeys.contains($0.key) }
+
+        // Defer destructive stack rebuild while the user is actively typing in a card's text field.
+        if !force && isEditingTextField {
+            pendingReload = true
+            return
+        }
+        pendingReload = false
+        fieldSubmitHandlers.removeAll()
 
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
@@ -243,9 +328,10 @@ final class TriagePopoverController: NSViewController {
         let expanded = expandedKeys.contains(cardKey)
         let card = makeCardContainer(borderColor: entry.info.state == .error ? Theme.danger : Theme.caution)
 
-        let placeText = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
+        let placeText = DiffText.display(entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place)
+        let machineText = DiffText.display(entry.machineName)
         let age = entry.info.since.map { RelativeTime.compact(since: $0) } ?? ""
-        let headerBtn = NSButton(title: "\(placeText) · \(entry.machineName)\(age.isEmpty ? "" : " · \(age)")", target: nil, action: nil)
+        let headerBtn = NSButton(title: "\(placeText) · \(machineText)\(age.isEmpty ? "" : " · \(age)")", target: nil, action: nil)
         headerBtn.isBordered = false
         headerBtn.font = .systemFont(ofSize: 12, weight: .semibold)
         headerBtn.contentTintColor = .labelColor
@@ -262,12 +348,13 @@ final class TriagePopoverController: NSViewController {
         bodyStack.translatesAutoresizingMaskIntoConstraints = false
         bodyStack.addArrangedSubview(headerBtn)
 
-        let fullText: String
+        let rawFullText: String
         if let req = entry.info.pendingRequests.first {
-            fullText = req.question
+            rawFullText = req.question
         } else {
-            fullText = entry.info.headline ?? entry.info.message ?? entry.info.state.label
+            rawFullText = entry.info.headline ?? entry.info.message ?? entry.info.state.label
         }
+        let fullText = DiffText.display(rawFullText)
 
         let headline = NSTextField(wrappingLabelWithString: fullText)
         headline.font = entry.info.pendingRequests.isEmpty
@@ -317,20 +404,28 @@ final class TriagePopoverController: NSViewController {
             reasonField.placeholderString = "Deny reason…"
             reasonField.controlSize = .small
             reasonField.font = .systemFont(ofSize: 11)
+            reasonField.delegate = self
             reasonField.isHidden = true
+
+            let submitReason: () -> Void = { [weak self, weak reasonField] in
+                guard let self, let field = reasonField else { return }
+                let msg = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.view.window?.makeFirstResponder(nil)
+                _ = self.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: msg.isEmpty ? nil : msg)
+            }
+            fieldSubmitHandlers[ObjectIdentifier(reasonField)] = submitReason
 
             let reasonBtn = NSButton(title: "Reason…", target: nil, action: nil)
             reasonBtn.bezelStyle = .rounded
             reasonBtn.controlSize = .small
             reasonBtn.isEnabled = canAct
-            reasonBtn.onClick { [weak self, weak reasonField] in
+            reasonBtn.onClick { [weak reasonField] in
                 guard let field = reasonField else { return }
                 if field.isHidden {
                     field.isHidden = false
                     field.window?.makeFirstResponder(field)
                 } else {
-                    let msg = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: msg.isEmpty ? nil : msg)
+                    submitReason()
                 }
             }
 
@@ -347,7 +442,7 @@ final class TriagePopoverController: NSViewController {
                 choicesRow.orientation = .horizontal
                 choicesRow.spacing = 4
                 for choice in entry.info.pendingChoices.prefix(4) {
-                    let chip = NSButton(title: choice, target: nil, action: nil)
+                    let chip = NSButton(title: DiffText.display(choice), target: nil, action: nil)
                     chip.bezelStyle = .rounded
                     chip.controlSize = .small
                     chip.onClick { [weak self] in
@@ -362,15 +457,26 @@ final class TriagePopoverController: NSViewController {
             replyField.placeholderString = "Quick reply to \(entry.info.shortKindName)…"
             replyField.controlSize = .small
             replyField.font = .systemFont(ofSize: 11)
+            replyField.delegate = self
+
+            let submitReply: () -> Void = { [weak self, weak replyField] in
+                guard let self, let field = replyField else { return }
+                let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                field.stringValue = ""
+                self.view.window?.makeFirstResponder(nil)
+                self.app?.reply(machine: entry.machine, pane: entry.pane, text: text, keys: ["enter"])
+                if self.pendingReload {
+                    self.pendingReload = false
+                    self.reload(force: true)
+                }
+            }
+            fieldSubmitHandlers[ObjectIdentifier(replyField)] = submitReply
 
             let sendBtn = NSButton(title: "Reply", target: nil, action: nil)
             sendBtn.bezelStyle = .rounded
             sendBtn.controlSize = .small
-            sendBtn.onClick { [weak self, weak replyField] in
-                guard let text = replyField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
-                self?.app?.reply(machine: entry.machine, pane: entry.pane, text: text, keys: ["enter"])
-                replyField?.stringValue = ""
-            }
+            sendBtn.onClick { submitReply() }
             actionRow.addArrangedSubview(replyField)
             actionRow.addArrangedSubview(sendBtn)
             bodyStack.addArrangedSubview(actionRow)
@@ -396,10 +502,10 @@ final class TriagePopoverController: NSViewController {
 
     private func makeDoneCard(_ entry: AgentEntry) -> NSView {
         let card = makeCardContainer(borderColor: Theme.success)
-        let placeText = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
+        let placeText = DiffText.display(entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place)
         let paneGit = app?.connections[entry.machine].flatMap { app?.git(entry.pane, in: $0.store) }
         let delta = ChangeCountText.compact(paneGit?.changes)
-        let meta = [entry.machineName, entry.info.shortKindName, delta].compactMap { $0 }.joined(separator: " · ")
+        let meta = DiffText.display([entry.machineName, entry.info.shortKindName, delta].compactMap { $0 }.joined(separator: " · "))
 
         let titleLabel = NSTextField(labelWithString: placeText)
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -417,7 +523,7 @@ final class TriagePopoverController: NSViewController {
         bodyStack.translatesAutoresizingMaskIntoConstraints = false
 
         if let summary = entry.info.headline, !summary.isEmpty {
-            let summaryLabel = NSTextField(wrappingLabelWithString: summary)
+            let summaryLabel = NSTextField(wrappingLabelWithString: DiffText.display(summary))
             summaryLabel.font = .systemFont(ofSize: 11.5)
             summaryLabel.textColor = .secondaryLabelColor
             summaryLabel.maximumNumberOfLines = 2
@@ -466,12 +572,26 @@ final class TriagePopoverController: NSViewController {
         var guardState = guards[cardKey] ?? DecisionGuard()
         guard guardState.beginDecision(requestID: request.id, decision: decision, now: now) else { return false }
         guards[cardKey] = guardState
-        if let onDecide {
-            onDecide(entry.machine, entry.pane, request.id, decision, message)
-        } else {
-            app?.decide(machine: entry.machine, pane: entry.pane, request: request.id, decision, message: message)
+        let requestID = request.id
+        retryTimers[cardKey]?.invalidate()
+        retryTimers[cardKey] = Timer.scheduledTimer(withTimeInterval: Self.retryDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.retryTimers.removeValue(forKey: cardKey)
+                guard var g = self.guards[cardKey],
+                      case .sending(let sendingID, _) = g.phase, sendingID == requestID else { return }
+                g.reset()
+                g.show(requestID: requestID, now: Date(), settleDelay: 0)
+                self.guards[cardKey] = g
+                self.reload()
+            }
         }
-        reload()
+        if let onDecide {
+            onDecide(entry.machine, entry.pane, requestID, decision, message)
+        } else {
+            app?.decide(machine: entry.machine, pane: entry.pane, request: requestID, decision, message: message)
+        }
+        reload(force: true)
         return true
     }
 
