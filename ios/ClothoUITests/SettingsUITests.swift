@@ -64,7 +64,8 @@ final class SettingsUITests: XCTestCase {
         let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard").descendants(matching: .any)
             .matching(NSPredicate(format: "identifier == 'NotificationShortLookView' AND label CONTAINS 'health-test'")).firstMatch
         if banner.waitForExistence(timeout: 25) {
-            XCTAssertTrue(banner.label.contains("Needs you · Workspace "), banner.label)
+            XCTAssertTrue(banner.label.contains("Workspace "), banner.label)
+            XCTAssertFalse(banner.label.contains("Needs you · "), banner.label)
         }
 
         let name = "Local Mac (dev)"

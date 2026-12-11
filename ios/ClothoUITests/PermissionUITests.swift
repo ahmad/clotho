@@ -32,7 +32,7 @@ final class PermissionUITests: XCTestCase {
             attach(app, "no card")
             throw XCTSkip("this clothod has no permission requests (agent.decide)")
         }
-        let asking = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Allow Bash: echo phone-allowed?'")).firstMatch
+        let asking = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Run: echo phone-allowed'")).firstMatch
         XCTAssertTrue(asking.exists, "the row doesn't name the request")
         XCTAssertTrue(asking.label.contains("Needs you"), asking.label)
         XCTAssertTrue(app.buttons["denyRequest"].exists)

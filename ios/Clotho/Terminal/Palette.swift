@@ -8,6 +8,26 @@ typealias TerminalPalette = ClothoPalette
 
 extension Notification.Name {
     static let terminalThemeChanged = Notification.Name("clotho.terminalThemeChanged")
+    static let terminalMetalPreferenceChanged = Notification.Name("clotho.terminalMetalPreferenceChanged")
+}
+
+/// Terminal rendering preferences stored in `UserDefaults` (app target only, never compiled into extensions).
+enum TerminalPreferences {
+    static let useMetalKey = "TerminalUseMetal"
+
+    /// Whether SwiftTerm's Metal GPU renderer is enabled (default `true`, with automatic CoreGraphics fallback
+    /// when Metal is unavailable).
+    static var useMetal: Bool {
+        get { UserDefaults.standard.object(forKey: useMetalKey) as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: useMetalKey)
+            notifyMetalChanged()
+        }
+    }
+
+    static func notifyMetalChanged() {
+        NotificationCenter.default.post(name: .terminalMetalPreferenceChanged, object: nil)
+    }
 }
 
 /// Curated terminal color theme choice (`ClothoKit.ClothoTheme`), defaulting to `.followAppearance` so Light/Dark

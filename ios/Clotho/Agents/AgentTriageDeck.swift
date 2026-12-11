@@ -156,6 +156,28 @@ private struct TriageDeckCardView: View {
         connection.canDecide && row.wantsAttention ? row.info.pendingRequests.first : nil
     }
 
+    private var activeQuestions: [AskQuestion] {
+        guard let request = activeRequest, request.reqKind == .question else { return [] }
+        return !request.questions.isEmpty ? request.questions : row.info.pendingQuestions
+    }
+
+    private var isStructuredQuestion: Bool {
+        activeRequest?.reqKind == .question && !activeQuestions.isEmpty
+    }
+
+    private var scopeKey: String {
+        "\(row.machineID.uuidString)/\(row.pane)"
+    }
+
+    private var requestSectionTitle: String {
+        guard let req = activeRequest else { return row.info.state.label }
+        switch req.reqKind {
+        case .question: return "Question"
+        case .plan: return "Plan Review"
+        case .permission: return "Permission Request"
+        }
+    }
+
     private var sanitizedAsk: String {
         if let req = activeRequest {
             return DiffText.display(req.question)
@@ -203,37 +225,55 @@ private struct TriageDeckCardView: View {
 
                     Divider()
 
-                    // Exact sanitized ask
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(activeRequest != nil ? "Permission Request" : row.info.state.label)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(row.info.state == .error ? .red : .orange)
-                        Text(sanitizedAsk)
-                            .font(activeRequest != nil ? .body.monospaced() : .body)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .accessibilityIdentifier("triageDeckAsk")
-                    }
-
-                    // Contextual AskUserQuestion choices when present
-                    if !row.info.pendingChoices.isEmpty && connection.canReply {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Quick Choices")
+                    // Exact sanitized ask (or structured multiple-choice Question UI)
+                    if let req = activeRequest, isStructuredQuestion {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(requestSectionTitle)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(Array(row.info.pendingChoices.prefix(6).enumerated()), id: \.offset) { _, choice in
-                                        Button(DiffText.display(choice)) {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            connection.reply(to: row.pane, text: choice, keys: ["enter"])
+                                .foregroundStyle(.orange)
+                            StructuredQuestionView(
+                                requestKey: "\(scopeKey)/\(req.id)",
+                                requestID: req.id,
+                                questions: activeQuestions,
+                                guardModel: guardModel,
+                                compact: false,
+                                onSubmit: { answers in
+                                    answer(req, .allow, answers: answers)
+                                }
+                            )
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(requestSectionTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(row.info.state == .error ? .red : .orange)
+                            Text(sanitizedAsk)
+                                .font(activeRequest?.reqKind == .permission ? .body.monospaced() : .body)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("triageDeckAsk")
+                        }
+
+                        // Legacy flat AskUserQuestion choices fallback (older daemons without structured questions)
+                        if !row.info.pendingChoices.isEmpty && connection.canReply {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Quick Choices")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(Array(row.info.pendingChoices.prefix(6).enumerated()), id: \.offset) { _, choice in
+                                            Button(DiffText.display(choice)) {
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                connection.reply(to: row.pane, text: choice, keys: ["enter"])
+                                            }
+                                            .font(.subheadline.weight(.medium))
+                                            .padding(.horizontal, 14)
+                                            .frame(minHeight: 44)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
                                         }
-                                        .font(.subheadline.weight(.medium))
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 44)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(Color.accentColor)
                                     }
                                 }
                             }
@@ -298,13 +338,13 @@ private struct TriageDeckCardView: View {
         }
         .onAppear {
             peeks.retain(pane: row.pane)
-            guardModel.sync(requestID: activeRequest?.id)
+            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
         }
         .onDisappear {
             peeks.release(pane: row.pane)
         }
-        .onChange(of: activeRequest?.id) { _, id in
-            guardModel.sync(requestID: id)
+        .onChange(of: "\(scopeKey)|\(activeRequest?.id ?? "")") { _, _ in
+            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             guardModel.becameActive()
@@ -338,38 +378,52 @@ private struct TriageDeckCardView: View {
                 .foregroundStyle(answered == .allow ? .green : .red)
                 .frame(maxWidth: .infinity, minHeight: 48)
             } else if let request = activeRequest {
-                let enabled = guardModel.canDecide(requestID: request.id)
-                HStack(spacing: 10) {
-                    Button(role: .destructive) { answer(request, .deny) } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
-                    .accessibilityIdentifier("triageDeckDeny")
+                if isStructuredQuestion {
+                    // Question options & Submit live inside the card; dock keeps Snooze & Skip cleanly.
+                    EmptyView()
+                } else if request.reqKind == .plan {
+                    PlanDecisionView(
+                        requestKey: "\(scopeKey)/\(request.id)",
+                        requestID: request.id,
+                        guardModel: guardModel,
+                        compact: false,
+                        onApprove: { answer(request, .allow) },
+                        onRequestChanges: { reason in answer(request, .deny, reason: reason) }
+                    )
+                } else {
+                    let enabled = guardModel.canDecide(requestID: request.id)
+                    HStack(spacing: 10) {
+                        Button(role: .destructive) { answer(request, .deny) } label: {
+                            Label("Deny", systemImage: "xmark")
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                        .accessibilityIdentifier("triageDeckDeny")
 
-                    Button {
-                        denyReasonText = ""
-                        denyingWithReason = request
-                    } label: {
-                        Image(systemName: "text.bubble")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.red)
-                            .frame(minWidth: 50, minHeight: 50)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Deny with Reason…")
-                    .accessibilityIdentifier("triageDeckDenyReason")
+                        Button {
+                            denyReasonText = ""
+                            denyingWithReason = request
+                        } label: {
+                            Image(systemName: "text.bubble")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.red)
+                                .frame(minWidth: 50, minHeight: 50)
+                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Deny with Reason…")
+                        .accessibilityIdentifier("triageDeckDenyReason")
 
-                    Button { answer(request, .allow) } label: {
-                        Label("Allow", systemImage: "checkmark")
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                        Button { answer(request, .allow) } label: {
+                            Label("Allow", systemImage: "checkmark")
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                        .accessibilityIdentifier("triageDeckAllow")
                     }
-                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
-                    .accessibilityIdentifier("triageDeckAllow")
+                    .disabled(!enabled)
+                    .opacity(guardModel.isSettling ? 0.65 : 1)
                 }
-                .disabled(!enabled)
-                .opacity(guardModel.isSettling ? 0.65 : 1)
             } else {
                 HStack(spacing: 10) {
                     if row.acceptsReply && connection.canReply {
@@ -412,12 +466,14 @@ private struct TriageDeckCardView: View {
         .overlay(alignment: .top) { Divider() }
     }
 
-    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil) {
+    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil,
+                        answers: [String: String]? = nil) {
         guard guardModel.begin(requestID: request.id, decision: decision) else { return }
         note = nil
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task {
-            switch await connection.decide(row.pane, request: request.id, decision: decision, message: reason) {
+            switch await connection.decide(row.pane, request: request.id, decision: decision,
+                                           message: reason, answers: answers) {
             case .done:
                 guardModel.finish(requestID: request.id, error: nil)
             case .alreadyAnswered:

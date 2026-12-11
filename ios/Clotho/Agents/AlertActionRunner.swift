@@ -58,6 +58,17 @@ enum AlertActionRunner {
                 // The machine may have applied it before the connection dropped: say so, and check there.
                 report(machine.displayName, "Clotho couldn't confirm the answer (\(message)). Open Clotho to check.")
             }
+        case .answerQuestion(let answers):
+            guard let request = action.request, !answers.isEmpty else { return }
+            guard connection.canDecide else {
+                return report(machine.displayName, "Its clothod can't take answers from the phone yet. Open Clotho to answer.")
+            }
+            switch await connection.decide(action.pane, request: request, decision: .allow, message: nil, answers: answers) {
+            case .done, .alreadyAnswered:
+                succeeded = true
+            case .failed(let message):
+                report(machine.displayName, "Clotho couldn't confirm the answer (\(message)). Open Clotho to check.")
+            }
         case .reply(let text):
             let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !message.isEmpty else { return }

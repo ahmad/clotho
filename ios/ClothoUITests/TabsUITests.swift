@@ -35,7 +35,7 @@ final class TabsUITests: XCTestCase {
         // a full suite run may leave older fake agents above it in oldest-first Needs you order, so reveal it.
         app.showTab("Agents")
         XCTAssertTrue(app.buttons.matching(identifier: "needsYouAgent").firstMatch.waitForExistence(timeout: 15), "no agents")
-        let asking = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Allow Bash: npm test -- --watch=false?'")).firstMatch
+        let asking = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Run: npm test -- --watch=false'")).firstMatch
         reveal(asking, in: app)
         XCTAssertTrue(asking.waitForExistence(timeout: 5), "no permission row")
         XCTAssertTrue(asking.label.contains("Local Mac (dev)"), asking.label)

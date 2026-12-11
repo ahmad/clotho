@@ -36,6 +36,12 @@ struct PaneScreen: View {
     /// Worktree creation and management sheets.
     @State private var showingNewWorktree = false
     @State private var showingWorktreesManager = false
+    /// 1-Tap Select / Copy Text Sheet payload.
+    @State private var copySheetTarget: CopySheetTarget?
+    /// Non-blocking inline prompt for pastes >10 KiB (`fileOnly == true` when >2 MiB inline cap).
+    @State private var largePastePrompt: LargePastePrompt?
+    /// Subtle HUD toast pill over the pane for fast paste / copy / command jump feedback.
+    @State private var hudToast: String?
     /// Tracks whether the currently shown pane is in Read/Glance Mode.
     @State private var isGlancing: Bool
 
@@ -135,6 +141,10 @@ struct PaneScreen: View {
                     .accessibilityIdentifier("ipadChangesDrawer")
                 }
             }
+            // Non-blocking large paste choice bar (>10 KiB: Paste inline | Paste as File; >2 MiB: Paste as File only).
+            if let prompt = largePastePrompt, let pane {
+                largePasteBar(prompt: prompt, pane: pane)
+            }
             // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode.
             if displayMode == .terminal, let pane, let agent = pane.agent, agent.needsAttention, !store.isSaved {
                 InPaneAgentBar(
@@ -163,16 +173,32 @@ struct PaneScreen: View {
         .toolbarRole(.editor)
         .toolbarTitleMenu { tabMenu }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if sizeClass == .regular, pane?.git != nil, store.features.contains(.gitChanges), !store.isSaved {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { showingChangesDrawer.toggle() }
-                    } label: {
-                        Label("Changes", systemImage: showingChangesDrawer ? "sidebar.trailing" : "doc.text.magnifyingglass")
+            ToolbarItem(placement: .topBarTrailing) {
+                // Single ToolbarItem prevents `.toolbarRole(.editor)` from collapsing both Copy Text and
+                // Pane actions into an overflow "More" button when a pane's title/cwd is long.
+                HStack(spacing: 12) {
+                    if sizeClass == .regular, pane?.git != nil, store.features.contains(.gitChanges), !store.isSaved {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { showingChangesDrawer.toggle() }
+                        } label: {
+                            Image(systemName: showingChangesDrawer ? "sidebar.trailing" : "doc.text.magnifyingglass")
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Changes")
+                        .accessibilityIdentifier("toggleChangesDrawer")
                     }
-                    .accessibilityIdentifier("toggleChangesDrawer")
+                    if pane != nil {
+                        Button { openCopyTextSheet() } label: {
+                            Image(systemName: "doc.on.doc")
+                                .frame(minWidth: 28, minHeight: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Copy Text")
+                        .accessibilityIdentifier("copyTextButton")
+                    }
+                    actionsMenu.disabled(store.isSaved)
                 }
-                actionsMenu.disabled(store.isSaved)
             }
         }
         .background { ShortcutButtons(screen: self) }
@@ -240,6 +266,24 @@ struct PaneScreen: View {
         }
         .sheet(item: $replyingRow) { row in
             QuickReplySheet(row: row, connection: connection)
+        }
+        .sheet(item: $copySheetTarget) { target in
+            CopyTextSheet(connection: connection, paneID: target.pane, initialScreenText: target.screenText)
+        }
+        .overlay(alignment: .top) {
+            if let hudToast {
+                Text(hudToast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.accentColor.opacity(0.95), in: Capsule())
+                    .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("paneToast")
+            }
         }
         .onChange(of: tab == nil) { _, gone in
             guard gone else { return }
@@ -343,7 +387,13 @@ struct PaneScreen: View {
                                 if changedPane == currentPane { isScrolledBack = scrolledBack }
                             }
                         },
-                        onPastePhoto: { pickingPhoto = true }
+                        onPastePhoto: { pickingPhoto = true },
+                        onCopyText: { openCopyTextSheet() },
+                        onCommandJump: { jumpCommand($0) },
+                        onLargePastePrompt: { text, fileOnly in
+                            largePastePrompt = LargePastePrompt(text: text, fileOnly: fileOnly)
+                        },
+                        onToast: { showToast($0) }
                     )
                     .background(PaneNotesView(notes: notes))
                     .opacity(store.isSaved ? 0.5 : 1)
@@ -373,7 +423,13 @@ struct PaneScreen: View {
                         onScrolledBackChange: { scrolledBack in
                             DispatchQueue.main.async { isScrolledBack = scrolledBack }
                         },
-                        onPastePhoto: { pickingPhoto = true }
+                        onPastePhoto: { pickingPhoto = true },
+                        onCopyText: { openCopyTextSheet() },
+                        onCommandJump: { jumpCommand($0) },
+                        onLargePastePrompt: { text, fileOnly in
+                            largePastePrompt = LargePastePrompt(text: text, fileOnly: fileOnly)
+                        },
+                        onToast: { showToast($0) }
                     )
                     .id(pane.id)
                     .background(PaneNotesView(notes: notes))
@@ -600,6 +656,7 @@ struct PaneScreen: View {
                 PanePolicyMenu(connection: connection, pane: pane.id, notifyMode: pane.notifyMode,
                                watchOnce: pane.isWatchOnce, snoozeUntil: pane.snoozeUntil)
             }
+            Button { openCopyTextSheet() } label: { Label("Copy Text…", systemImage: "doc.on.doc") }
             Button { startFinding() } label: { Label("Find…", systemImage: "magnifyingglass") }
             if let pane, pane.agent != nil || store.hello?.features.contains(.agentHistory) == true {
                 Button { showingHistory = pane.id } label: { Label("Agent History", systemImage: "clock.arrow.circlepath") }
@@ -706,15 +763,112 @@ struct PaneScreen: View {
         }
     }
 
+    private func openCopyTextSheet() {
+        guard let pane else { return }
+        let host = connection.terminal(for: pane)
+        let screen = host.readAllBufferText()
+        copySheetTarget = CopySheetTarget(pane: pane.id, screenText: screen)
+    }
+
+    private func jumpCommand(_ direction: CommandJump.Direction) {
+        guard let pane else { return }
+        guard store.features.contains(.paneCommands) else {
+            showToast("Command jump needs newer clothod")
+            return
+        }
+        let host = connection.terminal(for: pane)
+        let targetPaneID = pane.id
+        Task { @MainActor in
+            guard let geom = host.terminal.bufferGeometry else { return }
+            guard let result = try? await store.paneCommands(targetPaneID, limit: 200),
+                  !result.commands.isEmpty else {
+                showToast("No command marks recorded")
+                return
+            }
+            if let row = CommandJump.targetRow(
+                commands: result.commands,
+                currentTop: geom.top,
+                totalLines: geom.lineCount,
+                direction: direction
+            ) {
+                host.terminal.scrollTo(row: row)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                showToast(direction == .previous ? "At oldest command" : "At newest command")
+            }
+        }
+    }
+
+    private func largePasteBar(prompt: LargePastePrompt, pane: Pane) -> some View {
+        let host = connection.terminal(for: pane)
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Large paste (\(TextPasteRouter.formattedSize(prompt.byteCount)))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if prompt.fileOnly {
+                    Text("Exceeds 2 MiB inline limit")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            if !prompt.fileOnly {
+                Button("Paste inline") {
+                    largePastePrompt = nil
+                    connection.pasteTextDirect(prompt.text, into: host)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("largePasteInline")
+            }
+            Button("Paste as File") {
+                largePastePrompt = nil
+                connection.pasteTextAsFile(prompt.text, into: host)
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .accessibilityIdentifier("largePasteAsFile")
+
+            Button {
+                largePastePrompt = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 28, minHeight: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cancel paste")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("largePasteBanner")
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.15)) { hudToast = message }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if hudToast == message { hudToast = nil }
+            }
+        }
+    }
+
     private func pastePhoto(_ item: PhotosPickerItem) {
         guard let pane else { return }
         let host = connection.terminal(for: pane)
         Task {
-            guard let data = try? await item.loadTransferable(type: Data.self), let png = ImagePaste.png(data) else {
+            guard let data = try? await item.loadTransferable(type: Data.self), !data.isEmpty else {
                 TransferCenter.shared.fail("Paste photo", on: connection, "The photo couldn't be read.")
                 return
             }
-            connection.pasteImage(png, into: host)
+            connection.pasteImage(data, into: host)
         }
     }
 
@@ -752,8 +906,9 @@ struct PaneScreen: View {
     }
 }
 
-/// Slim pinned In-Pane Agent Action Bar shown at the bottom of `PaneScreen` whenever the open pane's agent
-/// needs attention. Protected by `ClothoKit.DecisionGuard` (0.5s settle guard).
+/// Slim pinned In-Pane Agent Action Bar shown at the bottom of `PaneScreen` (and `PaneBriefingView`) whenever
+/// the open pane's agent needs attention. Supports structured `AskUserQuestion` pickers, `ExitPlanMode` plan
+/// approval + inline feedback, and standard Allow/Deny permission prompts, all protected by `DecisionGuard` (0.5s).
 struct InPaneAgentBar: View {
     let pane: Pane
     let agent: AgentInfo
@@ -764,9 +919,23 @@ struct InPaneAgentBar: View {
     @State private var denyingWithReason: PermissionRequest?
     @State private var denyReasonText = ""
     @State private var note: String?
+    @State private var expandedQuestionTarget: DeepLinkTarget?
 
     private var activeRequest: PermissionRequest? {
         connection.canDecide ? agent.pendingRequests.first : nil
+    }
+
+    private var activeQuestions: [AskQuestion] {
+        guard let request = activeRequest, request.reqKind == .question else { return [] }
+        return !request.questions.isEmpty ? request.questions : agent.pendingQuestions
+    }
+
+    private var isStructuredQuestion: Bool {
+        activeRequest?.reqKind == .question && !activeQuestions.isEmpty
+    }
+
+    private var scopeKey: String {
+        "\(connection.id.uuidString)/\(pane.id)"
     }
 
     private var headline: String {
@@ -780,24 +949,26 @@ struct InPaneAgentBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: agent.state == .error ? "exclamationmark.triangle.fill" : "hand.raised.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(agent.state == .error ? .red : .orange)
-                Text(headline)
-                    .font(activeRequest != nil ? .caption.monospaced() : .caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if agent.pendingRequests.count > 1 {
-                    Text("+\(agent.pendingRequests.count - 1)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+            if !isStructuredQuestion {
+                HStack(spacing: 6) {
+                    Image(systemName: agent.state == .error ? "exclamationmark.triangle.fill" : "hand.raised.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(agent.state == .error ? .red : .orange)
+                    Text(headline)
+                        .font(activeRequest?.reqKind == .permission ? .caption.monospaced() : .caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if agent.pendingRequests.count > 1 {
+                        Text("+\(agent.pendingRequests.count - 1)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
-            if !agent.pendingChoices.isEmpty && connection.canReply {
+            if !isStructuredQuestion && !agent.pendingChoices.isEmpty && connection.canReply {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(agent.pendingChoices.prefix(6).enumerated()), id: \.offset) { _, choice in
@@ -820,38 +991,82 @@ struct InPaneAgentBar: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(answered == .allow ? .green : .red)
             } else if let request = activeRequest {
-                let enabled = guardModel.canDecide(requestID: request.id)
-                HStack(spacing: 8) {
-                    Button { answer(request, .allow) } label: {
-                        Label("Allow", systemImage: "checkmark")
-                            .frame(maxWidth: .infinity, minHeight: 40)
+                if isStructuredQuestion {
+                    ScrollView {
+                        StructuredQuestionView(
+                            requestKey: "\(scopeKey)/\(request.id)",
+                            requestID: request.id,
+                            questions: activeQuestions,
+                            guardModel: guardModel,
+                            compact: true,
+                            onSubmit: { answers in
+                                answer(request, .allow, answers: answers)
+                            },
+                            onExpand: {
+                                let preview = AlertPreview(
+                                    title: headline,
+                                    subtitle: connection.machine.displayName,
+                                    body: request.question,
+                                    kind: agent.kind,
+                                    state: agent.state.rawValue,
+                                    machineName: connection.machine.displayName,
+                                    requestID: request.id,
+                                    reqKind: .question,
+                                    questions: activeQuestions
+                                )
+                                expandedQuestionTarget = DeepLinkTarget(
+                                    machineID: connection.id,
+                                    machineName: connection.machine.displayName,
+                                    pane: pane.id,
+                                    preview: preview
+                                )
+                            }
+                        )
                     }
-                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
-                    .accessibilityIdentifier("paneBarAllow")
+                    .frame(maxHeight: 260)
+                } else if request.reqKind == .plan {
+                    PlanDecisionView(
+                        requestKey: "\(scopeKey)/\(request.id)",
+                        requestID: request.id,
+                        guardModel: guardModel,
+                        compact: true,
+                        onApprove: { answer(request, .allow) },
+                        onRequestChanges: { reason in answer(request, .deny, reason: reason) }
+                    )
+                } else {
+                    let enabled = guardModel.canDecide(requestID: request.id)
+                    HStack(spacing: 8) {
+                        Button { answer(request, .allow) } label: {
+                            Label("Allow", systemImage: "checkmark")
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                        .accessibilityIdentifier("paneBarAllow")
 
-                    Button(role: .destructive) { answer(request, .deny) } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                    }
-                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
-                    .accessibilityIdentifier("paneBarDeny")
+                        Button(role: .destructive) { answer(request, .deny) } label: {
+                            Label("Deny", systemImage: "xmark")
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                        .accessibilityIdentifier("paneBarDeny")
 
-                    Button {
-                        denyReasonText = ""
-                        denyingWithReason = request
-                    } label: {
-                        Image(systemName: "text.bubble")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.red)
-                            .frame(minWidth: 44, minHeight: 40)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        Button {
+                            denyReasonText = ""
+                            denyingWithReason = request
+                        } label: {
+                            Image(systemName: "text.bubble")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.red)
+                                .frame(minWidth: 44, minHeight: 40)
+                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Deny with Reason…")
+                        .accessibilityIdentifier("paneBarDenyReason")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Deny with Reason…")
-                    .accessibilityIdentifier("paneBarDenyReason")
+                    .disabled(!enabled)
+                    .opacity(guardModel.isSettling ? 0.65 : 1)
                 }
-                .disabled(!enabled)
-                .opacity(guardModel.isSettling ? 0.65 : 1)
             } else {
                 HStack(spacing: 8) {
                     if acceptsReply {
@@ -882,10 +1097,17 @@ struct InPaneAgentBar: View {
         .overlay(alignment: .top) { Divider() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("paneAgentBar")
-        .onAppear { guardModel.sync(requestID: activeRequest?.id) }
-        .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .onAppear { guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey) }
+        .onChange(of: "\(scopeKey)|\(activeRequest?.id ?? "")") { _, _ in
+            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             guardModel.becameActive()
+        }
+        .sheet(item: $expandedQuestionTarget) { target in
+            QuestionAnswerSheet(target: target, connection: connection, onOpenPane: { _ in
+                expandedQuestionTarget = nil
+            })
         }
         .alert("Deny with Reason", isPresented: Binding(
             get: { denyingWithReason != nil },
@@ -905,12 +1127,14 @@ struct InPaneAgentBar: View {
         }
     }
 
-    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil) {
+    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil,
+                        answers: [String: String]? = nil) {
         guard guardModel.begin(requestID: request.id, decision: decision) else { return }
         note = nil
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task {
-            switch await connection.decide(pane.id, request: request.id, decision: decision, message: reason) {
+            switch await connection.decide(pane.id, request: request.id, decision: decision,
+                                           message: reason, answers: answers) {
             case .done:
                 guardModel.finish(requestID: request.id, error: nil)
             case .alreadyAnswered:
@@ -968,6 +1192,10 @@ struct TerminalContainer: UIViewRepresentable {
     var onGlanceModeChange: (Bool) -> Void = { _ in }
     var onScrolledBackChange: (Bool) -> Void = { _ in }
     var onPastePhoto: () -> Void = {}
+    var onCopyText: () -> Void = {}
+    var onCommandJump: (CommandJump.Direction) -> Void = { _ in }
+    var onLargePastePrompt: (String, Bool) -> Void = { _, _ in }
+    var onToast: (String) -> Void = { _ in }
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -992,6 +1220,10 @@ struct TerminalContainer: UIViewRepresentable {
         host.onGlanceModeChange = onGlanceModeChange
         host.onScrolledBackChange = onScrolledBackChange
         host.onPastePhoto = onPastePhoto
+        host.onCopyText = onCopyText
+        host.onCommandJump = onCommandJump
+        host.onLargePastePrompt = onLargePastePrompt
+        host.onToast = onToast
     }
 
     private func install(in container: UIView) {
@@ -1010,6 +1242,18 @@ struct TerminalContainer: UIViewRepresentable {
             }
         }
     }
+}
+
+private struct CopySheetTarget: Identifiable {
+    let id = UUID()
+    var pane: PaneID
+    var screenText: String
+}
+
+private struct LargePastePrompt: Equatable {
+    var text: String
+    var fileOnly: Bool
+    var byteCount: Int { text.utf8.count }
 }
 
 private struct HistoryTarget: Identifiable {

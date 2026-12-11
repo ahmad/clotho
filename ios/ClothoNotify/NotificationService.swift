@@ -13,14 +13,13 @@ final class NotificationService: UNNotificationServiceExtension {
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         let center = UNUserNotificationCenter.current()
-        // Register the full action set here too in case an alert arrives right after an update before the app launches.
-        center.setNotificationCategories(AlertActions.categories)
 
         lock.lock()
         self.contentHandler = contentHandler
         self.fallbackContent = request.content
         lock.unlock()
 
+        // Single-decrypt invariant: open HPKE strictly once and reuse the decoded PushAlertPayload.
         let key = PushKey.privateKey(create: false)
         guard let decrypted = PushAlert.decryptWithPayload(request.content, key: key) else {
             finish(with: request.content)
@@ -67,28 +66,38 @@ final class NotificationService: UNNotificationServiceExtension {
         // Badge shows total Tier-1 (`needsYou`) count across machines (never plain Done).
         content.badge = NSNumber(value: updatedSummary.totalBadgeCount)
 
-        // Piggyback reconciliation: remove stale delivered notifications for this machine not in `ny`.
-        guard let ny = payload.needsYouPanes else {
-            finish(with: content)
-            return
-        }
-        let keep = Set(ny)
+        // Store decrypted content as fallback in case the extension nears its time limit during async work.
         lock.lock()
         self.fallbackContent = content
         lock.unlock()
-        center.getDeliveredNotifications { [weak self] delivered in
-            let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
-            let stale = DeliveredAlertMatcher.staleIdentifiers(
-                delivered: items,
-                machine: target.machine,
-                keepPanes: keep,
-                exceptPane: payload.pane,
-                tier1Only: true
-            )
-            if !stale.isEmpty {
-                center.removeDeliveredNotifications(withIdentifiers: stale)
+
+        let dynamicCategory = AlertActions.dynamicQuestionCategory(for: payload)
+
+        // Register static + bounded dynamic pool categories without wiping active pool slots (zero UserDefaults).
+        center.getNotificationCategories { [weak self] existing in
+            let merged = AlertActions.mergedCategories(existing: existing, adding: dynamicCategory)
+            center.setNotificationCategories(merged)
+
+            // Piggyback reconciliation: remove stale delivered notifications for this machine not in `ny`.
+            guard let ny = payload.needsYouPanes else {
+                self?.finish(with: content)
+                return
             }
-            self?.finish(with: content)
+            let keep = Set(ny)
+            center.getDeliveredNotifications { [weak self] delivered in
+                let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+                let stale = DeliveredAlertMatcher.staleIdentifiers(
+                    delivered: items,
+                    machine: target.machine,
+                    keepPanes: keep,
+                    exceptPane: payload.pane,
+                    tier1Only: true
+                )
+                if !stale.isEmpty {
+                    center.removeDeliveredNotifications(withIdentifiers: stale)
+                }
+                self?.finish(with: content)
+            }
         }
     }
 

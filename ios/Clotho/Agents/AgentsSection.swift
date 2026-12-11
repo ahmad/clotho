@@ -9,6 +9,7 @@ import UIKit
 final class DecisionGuardModel: ObservableObject {
     @Published private(set) var state = DecisionGuard()
     @Published private(set) var now = Date()
+    private var lastScopeKey: String?
     private var timerTask: Task<Void, Never>?
 
     var isSettling: Bool { state.isSettling(at: now) }
@@ -17,12 +18,17 @@ final class DecisionGuardModel: ObservableObject {
         state.canDecide(requestID: requestID, at: now)
     }
 
-    func sync(requestID: String?, settleDelay: TimeInterval = DecisionGuard.defaultSettleDelay) {
+    func sync(requestID: String?, scopeKey: String? = nil, settleDelay: TimeInterval = DecisionGuard.defaultSettleDelay) {
         let currentNow = Date()
+        let scopeChanged = scopeKey != nil && scopeKey != lastScopeKey
+        if let scopeKey { lastScopeKey = scopeKey }
+        if scopeChanged {
+            state.reset()
+        }
         let prev = state.requestID
         state.show(requestID: requestID, now: currentNow, settleDelay: settleDelay)
         now = currentNow
-        if prev != requestID, state.isSettling(at: currentNow) {
+        if (prev != requestID || scopeChanged), state.isSettling(at: currentNow) {
             scheduleRefresh(after: state.remainingSettle(at: currentNow) + 0.03)
         }
     }
@@ -502,8 +508,8 @@ struct AgentRowView: View {
                 }
             }
             if let summary = row.summary {
-                Text(summary)
-                    .font(isPermission ? .callout.monospaced() : .callout)
+                Text(DiffText.display(summary))
+                    .font(isPermission && row.info.pendingRequests.first?.reqKind == .permission ? .callout.monospaced() : .callout)
                     .foregroundStyle(group == .working ? .tertiary : .secondary)
                     .lineLimit(group == .working ? 1 : (expanded ? 6 : 2))
                     .fixedSize(horizontal: false, vertical: true)
@@ -724,6 +730,19 @@ struct PermissionButtons: View {
         row.wantsAttention && connection.canDecide ? row.info.pendingRequests.first : nil
     }
 
+    private var activeQuestions: [AskQuestion] {
+        guard let request = activeRequest, request.reqKind == .question else { return [] }
+        return !request.questions.isEmpty ? request.questions : row.info.pendingQuestions
+    }
+
+    private var scopeKey: String {
+        "\(row.machineID.uuidString)/\(row.pane)"
+    }
+
+    private func requestKey(for request: PermissionRequest) -> String {
+        "\(scopeKey)/\(request.id)"
+    }
+
     var body: some View {
         Group {
             if let answered = connection.answered[row.pane] {
@@ -733,51 +752,75 @@ struct PermissionButtons: View {
                     .frame(minHeight: 44, alignment: .leading)
                     .accessibilityIdentifier("answered")
             } else if let request = activeRequest {
-                let enabled = guardModel.canDecide(requestID: request.id)
-                HStack(spacing: 8) {
-                    Button { answer(request, .allow) } label: {
-                        Label("Allow", systemImage: "checkmark")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
-                    .accessibilityIdentifier("allowRequest")
+                if request.reqKind == .question, !activeQuestions.isEmpty {
+                    StructuredQuestionView(
+                        requestKey: requestKey(for: request),
+                        requestID: request.id,
+                        questions: activeQuestions,
+                        guardModel: guardModel,
+                        compact: true,
+                        onSubmit: { answers in
+                            answer(request, .allow, answers: answers)
+                        }
+                    )
+                } else if request.reqKind == .plan {
+                    PlanDecisionView(
+                        requestKey: requestKey(for: request),
+                        requestID: request.id,
+                        guardModel: guardModel,
+                        compact: false,
+                        onApprove: { answer(request, .allow) },
+                        onRequestChanges: { reason in answer(request, .deny, reason: reason) }
+                    )
+                } else {
+                    let enabled = guardModel.canDecide(requestID: request.id)
+                    HStack(spacing: 8) {
+                        Button { answer(request, .allow) } label: {
+                            Label("Allow", systemImage: "checkmark")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                        .accessibilityIdentifier("allowRequest")
 
-                    Button(role: .destructive) { answer(request, .deny) } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
-                    .accessibilityIdentifier("denyRequest")
+                        Button(role: .destructive) { answer(request, .deny) } label: {
+                            Label("Deny", systemImage: "xmark")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                        .accessibilityIdentifier("denyRequest")
 
-                    Button {
-                        denyReasonText = ""
-                        denyingWithReason = request
-                    } label: {
-                        Image(systemName: "text.bubble")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.red)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Deny with Reason…")
-                    .accessibilityIdentifier("denyWithReason")
+                        Button {
+                            denyReasonText = ""
+                            denyingWithReason = request
+                        } label: {
+                            Image(systemName: "text.bubble")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.red)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Deny with Reason…")
+                        .accessibilityIdentifier("denyWithReason")
 
-                    if row.info.pendingRequests.count > 1 {
-                        Text("+\(row.info.pendingRequests.count - 1)")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            .accessibilityLabel("\(row.info.pendingRequests.count - 1) more waiting after this one")
+                        if row.info.pendingRequests.count > 1 {
+                            Text("+\(row.info.pendingRequests.count - 1)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .accessibilityLabel("\(row.info.pendingRequests.count - 1) more waiting after this one")
+                        }
                     }
+                    .disabled(!enabled)
+                    .opacity(guardModel.isSettling ? 0.65 : 1)
                 }
-                .disabled(!enabled)
-                .opacity(guardModel.isSettling ? 0.65 : 1)
             }
             if let note {
                 Text(note).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("decideNote")
             }
         }
-        .onAppear { guardModel.sync(requestID: activeRequest?.id) }
-        .onChange(of: activeRequest?.id) { _, id in guardModel.sync(requestID: id) }
+        .onAppear { guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey) }
+        .onChange(of: "\(scopeKey)|\(activeRequest?.id ?? "")") { _, _ in
+            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             guardModel.becameActive()
         }
@@ -796,17 +839,19 @@ struct PermissionButtons: View {
             Button("Cancel", role: .cancel) { denyingWithReason = nil }
         } message: {
             if let req = denyingWithReason {
-                Text(req.question)
+                Text(DiffText.display(req.question))
             }
         }
     }
 
-    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil) {
+    private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil,
+                        answers: [String: String]? = nil) {
         guard guardModel.begin(requestID: request.id, decision: decision) else { return }
         note = nil
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task {
-            switch await connection.decide(row.pane, request: request.id, decision: decision, message: reason) {
+            switch await connection.decide(row.pane, request: request.id, decision: decision,
+                                           message: reason, answers: answers) {
             case .done:
                 guardModel.finish(requestID: request.id, error: nil)
             case .alreadyAnswered:

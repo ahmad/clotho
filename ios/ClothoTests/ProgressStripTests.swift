@@ -102,7 +102,7 @@ final class KeyBarLabelTests: XCTestCase {
     func testEveryKeyHasARealLabelAndAnIdentifier() throws {
         let bar = KeyBar(frame: CGRect(x: 0, y: 0, width: 390, height: KeyBar.height))
         XCTAssertEqual(bar.essentialButtons.count, 11)
-        XCTAssertEqual(bar.secondaryButtons.count, 9)
+        XCTAssertEqual(bar.secondaryButtons.count, 12)
         var labels: [String: String] = [:]
         for button in bar.essentialButtons + bar.secondaryButtons {
             let label = try XCTUnwrap(button.accessibilityLabel), identifier = try XCTUnwrap(button.accessibilityIdentifier)
@@ -121,6 +121,9 @@ final class KeyBarLabelTests: XCTestCase {
         XCTAssertEqual(labels["key.paste"], "Paste")
         XCTAssertEqual(labels["key.esc"], "esc")
         XCTAssertEqual(labels["key.more"], "More keys")
+        XCTAssertEqual(labels["key.copyText"], "Copy Text")
+        XCTAssertEqual(labels["key.prevCommand"], "Previous Command")
+        XCTAssertEqual(labels["key.nextCommand"], "Next Command")
         XCTAssertEqual(labels["key.snippets"], "Snippets")
         XCTAssertEqual(labels["key.photoPaste"], "Paste Photo")
     }

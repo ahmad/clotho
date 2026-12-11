@@ -1,7 +1,7 @@
 import ClothoKit
 import Foundation
 import SwiftUI
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// One coding agent on one machine, for the Agents list. Keyed by (machine, pane), since pane ids are
 /// only unique per daemon.
@@ -165,12 +165,15 @@ extension MachineConnection {
         case failed(String)
     }
 
-    /// Answers one permission request, by its id, exactly once. A stale request is not an error to retry:
-    /// someone answered it, or the turn moved on.
-    func decide(_ pane: PaneID, request: String, decision: PermissionDecision, message: String? = nil) async -> DecideResult {
+    /// Answers one permission, question, or plan request, by its id, exactly once. A stale request is not an
+    /// error to retry: someone answered it, or the turn moved on.
+    func decide(_ pane: PaneID, request: String, decision: PermissionDecision, message: String? = nil,
+                answers: [String: String]? = nil) async -> DecideResult {
         do {
+            let reason = decision == .deny ? (message ?? "Denied from the phone") : nil
+            let cleanAnswers = (answers?.isEmpty == false) ? answers : nil
             try await store.backend.decide(pane: pane, request: request, decision: decision,
-                                           message: decision == .deny ? (message ?? "Denied from the phone") : nil)
+                                           message: reason, answers: cleanAnswers)
             answered[pane] = decision
             objectWillChange.send()
             return .done
@@ -317,8 +320,12 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// Becomes the notification delegate and reads the current permission.
     func setUp() {
-        UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().setNotificationCategories(AlertActions.categories)
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        Task { @MainActor in
+            let existing = await center.notificationCategories()
+            center.setNotificationCategories(AlertActions.mergedCategories(existing: existing, adding: nil))
+        }
         refreshAuthorization()
         // UI tests other than the guide's expect the prompt at launch, as before the guide had a step for it.
         let arguments = ProcessInfo.processInfo.arguments
@@ -406,7 +413,25 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         guard authorized, !isShowingPane(machine: machine.id, pane: pane),
               let request = Self.banner(machine: machine, pane: pane, place: place, before: nil, after: agent,
                                         paneModel: paneModel, workspace: workspace, settings: settings) else { return }
-        UNUserNotificationCenter.current().add(request)
+        let center = UNUserNotificationCenter.current()
+        let head = agent.state == .waiting ? agent.pendingRequests.first : nil
+        let questions = agent.pendingQuestions
+        let reqKind: PermissionRequestKind? = head?.reqKind ?? (questions.isEmpty ? nil : .question)
+        let dynamicCategory: UNNotificationCategory?
+        if let head, reqKind == .question {
+            dynamicCategory = AlertActions.dynamicQuestionCategory(requestID: head.id, questions: questions)
+        } else {
+            dynamicCategory = nil
+        }
+        if let dynamicCategory {
+            Task { @MainActor in
+                let existing = await center.notificationCategories()
+                center.setNotificationCategories(AlertActions.mergedCategories(existing: existing, adding: dynamicCategory))
+                try? await center.add(request)
+            }
+        } else {
+            center.add(request)
+        }
     }
 
     /// The local banner for an agent change, if it calls for one: uses `AlertCoordinator` for 3-tier filtering
@@ -453,8 +478,17 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             "previewSubtitle": content.subtitle,
             "previewBody": content.body,
         ]
-        let request = after.state == .waiting ? after.pendingRequests.first?.id : nil
-        if let request { info["request"] = request }
+        let head = after.state == .waiting ? after.pendingRequests.first : nil
+        let request = head?.id
+        let questions = after.pendingQuestions
+        let reqKind: PermissionRequestKind? = head?.reqKind ?? (questions.isEmpty ? nil : .question)
+        if let request {
+            info["request"] = request
+            if let reqKind { info["rk"] = reqKind.pushCode }
+        }
+        if !questions.isEmpty, let encoded = AlertPreview.encodeQuestions(questions) {
+            info["qs"] = encoded
+        }
         if !after.pendingChoices.isEmpty { info["choices"] = after.pendingChoices }
         content.userInfo = info
 
@@ -462,18 +496,24 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             state: after.state.rawValue,
             request: request,
             acceptsReplies: after.acceptsReplies,
-            tier: tier
+            tier: tier,
+            reqKind: reqKind,
+            questions: questions.isEmpty ? nil : questions
         )
         let label = PushLabel.make(machine: machine.id, name: machine.displayName)
         return UNNotificationRequest(identifier: PushLabel.collapseID(label: label, pane: pane), content: content, trigger: nil)
     }
 
-    /// As the push for the same rise reads; includes agent short name in subtitle when using `placeTitle` and
-    /// compact git delta when available.
+    /// As the push for the same rise reads; includes agent short name in subtitle when using `placeTitle`,
+    /// compact git delta, and Phase 4 structured question / plan metadata when available.
     static func notice(machine: Machine, place: Place, agent: AgentInfo) -> AgentNotice {
         let usedPlaceTitle = !place.tab.isEmpty
             && AgentNotice.placeTitle(state: agent.state.rawValue, needsUser: agent.needsUser,
                                       workspace: place.workspace, tab: place.tab) != nil
+        let head = agent.pendingRequests.first
+        let questions = agent.pendingQuestions
+        let choices = agent.pendingChoices
+        let reqKind: PermissionRequestKind? = head?.reqKind ?? (questions.isEmpty ? nil : .question)
         return AgentNotice(
             kind: agent.kind,
             state: agent.state.rawValue,
@@ -482,22 +522,26 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             project: place.cwd.flatMap(AgentNotice.project),
             duration: agent.turnDuration,
             result: agent.message,
-            tool: agent.pendingRequests.first?.tool ?? agent.tool,
-            toolInput: agent.pendingRequests.first.map { $0.summary } ?? agent.toolInput,
+            tool: head?.tool ?? agent.tool,
+            toolInput: head?.summary ?? agent.toolInput,
             fallback: agent.prompt ?? place.tab,
             summary: agent.summary,
             needsUser: agent.needsUser,
             tab: place.tab,
             plainText: agent.isOscSourced,
             gitChanges: ChangeCountText.compact(place.gitChanges),
-            includeAgentInSubtitle: usedPlaceTitle
+            includeAgentInSubtitle: usedPlaceTitle,
+            reqKind: reqKind,
+            questions: questions.isEmpty ? nil : questions,
+            choices: choices.isEmpty ? nil : choices
         )
     }
 
     /// Removes delivered agent notifications (local or pushed) for a machine's panes that no longer want attention.
     func removeDelivered(machine: UUID, except attention: Set<PaneID>) {
         let center = UNUserNotificationCenter.current()
-        center.getDeliveredNotifications { delivered in
+        Task { @MainActor in
+            let delivered = await center.deliveredNotifications()
             let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
             let stale = DeliveredAlertMatcher.staleIdentifiers(delivered: items, machine: machine, keepPanes: attention)
             if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
@@ -555,17 +599,7 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         let request = info["request"] as? String
         let text = (response as? UNTextInputNotificationResponse)?.userText
         let preview = AlertPreview(userInfo: info, fallbackTitle: content.title, fallbackSubtitle: content.subtitle, fallbackBody: content.body)
-        let kind: AlertAction.Kind?
-        switch response.actionIdentifier {
-        case AlertActions.allow: kind = .allow
-        case AlertActions.deny: kind = .deny(reason: nil)
-        case AlertActions.denyWithReason: kind = .deny(reason: text)
-        case AlertActions.reply: kind = .reply(text ?? "")
-        case AlertActions.resolve: kind = .resolve
-        case AlertActions.snooze15m: kind = .snooze(minutes: 15)
-        case AlertActions.mute: kind = .mute
-        default: kind = nil
-        }
+        let kind = Self.actionKind(for: response.actionIdentifier, userText: text, userInfo: info)
         guard let kind else {
             Task { @MainActor in self.onOpen?(machine, pane, preview) }
             return completionHandler()
@@ -580,6 +614,42 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             }
         }
     }
+
+    /// Pure mapper from a notification action identifier + optional user text + `userInfo` into an `AlertAction.Kind`.
+    nonisolated static func actionKind(
+        for actionIdentifier: String,
+        userText: String?,
+        userInfo: [AnyHashable: Any]
+    ) -> AlertAction.Kind? {
+        switch actionIdentifier {
+        case AlertActions.allow, AlertActions.approvePlan:
+            return .allow
+        case AlertActions.deny:
+            return .deny(reason: nil)
+        case AlertActions.denyWithReason, AlertActions.requestChanges:
+            return .deny(reason: userText)
+        case AlertActions.choiceOther:
+            let trimmed = userText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty,
+                  let question = AlertPreview.decodeQuestions(from: userInfo["qs"]).first else { return nil }
+            return .answerQuestion(answers: [question.question: trimmed])
+        case AlertActions.reply:
+            return .reply(userText ?? "")
+        case AlertActions.resolve:
+            return .resolve
+        case AlertActions.snooze15m:
+            return .snooze(minutes: 15)
+        case AlertActions.mute:
+            return .mute
+        default:
+            if let idx = AlertActions.choiceIndex(from: actionIdentifier),
+               let question = AlertPreview.decodeQuestions(from: userInfo["qs"]).first,
+               question.options.indices.contains(idx) {
+                return .answerQuestion(answers: [question.question: question.options[idx].label])
+            }
+            return nil
+        }
+    }
 }
 
 /// A notification action to carry out on a machine.
@@ -587,6 +657,7 @@ struct AlertAction: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case allow
         case deny(reason: String?)
+        case answerQuestion(answers: [String: String])
         case reply(String)
         case resolve
         case snooze(minutes: Int)

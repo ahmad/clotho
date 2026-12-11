@@ -50,6 +50,10 @@ struct SplitPaneContainer: UIViewRepresentable {
     var onGlanceModeChange: (PaneID, Bool) -> Void
     var onScrolledBackChange: (PaneID, Bool) -> Void
     var onPastePhoto: () -> Void
+    var onCopyText: () -> Void = {}
+    var onCommandJump: (CommandJump.Direction) -> Void = { _ in }
+    var onLargePastePrompt: (String, Bool) -> Void = { _, _ in }
+    var onToast: (String) -> Void = { _ in }
 
     func makeUIView(context: Context) -> SplitPaneHostView {
         let view = SplitPaneHostView()
@@ -72,6 +76,10 @@ struct SplitPaneContainer: UIViewRepresentable {
         view.onGlanceModeChange = onGlanceModeChange
         view.onScrolledBackChange = onScrolledBackChange
         view.onPastePhoto = onPastePhoto
+        view.onCopyText = onCopyText
+        view.onCommandJump = onCommandJump
+        view.onLargePastePrompt = onLargePastePrompt
+        view.onToast = onToast
         view.update(layout: layout, focusedPane: focusedPane, hosts: hosts, interactivePanes: interactivePanes)
     }
 }
@@ -99,6 +107,10 @@ final class SplitPaneHostView: UIView {
     var onGlanceModeChange: ((PaneID, Bool) -> Void)?
     var onScrolledBackChange: ((PaneID, Bool) -> Void)?
     var onPastePhoto: (() -> Void)?
+    var onCopyText: (() -> Void)?
+    var onCommandJump: ((CommandJump.Direction) -> Void)?
+    var onLargePastePrompt: ((String, Bool) -> Void)?
+    var onToast: ((String) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -181,6 +193,18 @@ final class SplitPaneHostView: UIView {
         }
         host.onPastePhoto = { [weak self] in
             self?.onPastePhoto?()
+        }
+        host.onCopyText = { [weak self] in
+            self?.onCopyText?()
+        }
+        host.onCommandJump = { [weak self] dir in
+            self?.onCommandJump?(dir)
+        }
+        host.onLargePastePrompt = { [weak self] text, fileOnly in
+            self?.onLargePastePrompt?(text, fileOnly)
+        }
+        host.onToast = { [weak self] msg in
+            self?.onToast?(msg)
         }
         host.onGlanceModeChange = { [weak self] glancing in
             self?.onGlanceModeChange?(paneID, glancing)

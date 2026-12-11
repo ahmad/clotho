@@ -13,6 +13,7 @@ struct SettingsView: View {
     @ObservedObject private var push = PushRegistrar.shared
     @AppStorage(AppearanceChoice.storageKey) private var appearance = AppearanceChoice.system
     @AppStorage(ThemeChoice.storageKey) private var terminalTheme = ThemeChoice.followAppearance
+    @AppStorage(TerminalPreferences.useMetalKey) private var useMetalRenderer = true
     @State private var notifications: UNAuthorizationStatus?
 
     var body: some View {
@@ -27,6 +28,9 @@ struct SettingsView: View {
                     Label("Appearance", systemImage: "circle.lefthalf.filled")
                 }
                 .accessibilityIdentifier("appearancePicker")
+                KeepPreviewsToggle()
+            }
+            Section {
                 Picker(selection: $terminalTheme) {
                     ForEach(ThemeChoice.allCases) { choice in
                         Text(choice.title).tag(choice)
@@ -35,7 +39,14 @@ struct SettingsView: View {
                     Label("Terminal Theme", systemImage: "paintpalette")
                 }
                 .accessibilityIdentifier("themePicker")
-                KeepPreviewsToggle()
+                Toggle(isOn: $useMetalRenderer) {
+                    Label("GPU Acceleration (Metal)", systemImage: "cpu")
+                }
+                .accessibilityIdentifier("metalRendererToggle")
+            } header: {
+                Text("Terminal")
+            } footer: {
+                Text("Uses Metal for smooth 120Hz terminal rendering, falling back to CoreGraphics automatically when unavailable.")
             }
             if !machines.all.isEmpty {
                 Section {
@@ -69,6 +80,7 @@ struct SettingsView: View {
         .navigationTitle("Settings")
         .onChange(of: appearance) { AppearanceChoice.applyToAllWindows() }
         .onChange(of: terminalTheme) { ThemeChoice.notifyChanged() }
+        .onChange(of: useMetalRenderer) { TerminalPreferences.notifyMetalChanged() }
         .task { await readNotifications() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             Task { await readNotifications() }

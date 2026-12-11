@@ -69,17 +69,21 @@ final class AgentInputUITests: XCTestCase {
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 3))
         paste.tap()
-        waitFor(".png", "the uploaded image's path")
+        waitFor(".cache/clotho/paste/", "the uploaded image's path")
         attach(app, "pasted image")
 
         // The path as typed (shell-escaped), on this Mac: the pane's machine.
-        guard let range = received.range(of: #"/\S*\.cache/clotho/paste/\d{8}-\d{6}-[0-9a-f]{6}\.png"#, options: .regularExpression) else {
+        // Phase 4 encodes opaque images as JPEG (0.85) and images with alpha as PNG via pane.paste_file.
+        guard let range = received.range(of: #"/\S*\.cache/clotho/paste/\d{8}-\d{6}-[0-9a-f]{6}\.(jpg|png)"#, options: .regularExpression) else {
             return XCTFail("no paste path in \(received.debugDescription)")
         }
         let path = String(received[range]).replacingOccurrences(of: "\\", with: "")
         defer { try? FileManager.default.removeItem(atPath: path) }
         let saved = try Data(contentsOf: URL(fileURLWithPath: path))
-        XCTAssertEqual(saved, png, "the file on the machine is the clipboard's PNG")
+        let original = try XCTUnwrap(UIImage(data: png))
+        let decoded = try XCTUnwrap(UIImage(data: saved), "the uploaded file is not a valid image")
+        XCTAssertEqual(Int((decoded.size.width * decoded.scale).rounded()), Int((original.size.width * original.scale).rounded()))
+        XCTAssertEqual(Int((decoded.size.height * decoded.scale).rounded()), Int((original.size.height * original.scale).rounded()))
         app.typeText("\u{03}")
         closeTab(app)
     }

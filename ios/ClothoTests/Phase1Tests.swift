@@ -42,7 +42,7 @@ final class Phase1Tests: XCTestCase {
         XCTAssertEqual(result.payload.choices, ["Postgres", "SQLite"])
 
         let out = result.content
-        XCTAssertEqual(out.title, "Needs you · Platform › api-server")
+        XCTAssertEqual(out.title, "Platform › api-server")
         XCTAssertEqual(out.subtitle, "Claude · devbox · clotho · 4m · +128 −32 · 6f")
         XCTAssertEqual(out.body, "Which database should I use?")
         XCTAssertEqual(out.interruptionLevel, .timeSensitive)
@@ -516,17 +516,17 @@ final class Phase1Tests: XCTestCase {
             previousMaxX = rect.maxX
         }
 
-        let ctrl = essentials.first { $0.accessibilityIdentifier == "key.ctrl" }
+        let ctrl = essentials.first { $0.accessibilityIdentifier == "key.ctrl" } as? UIButton
         XCTAssertNotNil(ctrl?.menu, "Ctrl offers quick ^C/^D/^Z/^L menu")
         let paste = essentials.first { $0.accessibilityIdentifier == "key.paste" }
-        XCTAssertNotNil(paste?.menu, "Paste offers Paste Photo… menu")
+        XCTAssertTrue(paste is UIPasteControl, "Paste uses native UIPasteControl for zero-dialog single clipboard read")
 
-        // Layer 2: symbols (| ~ / - \ "), Photo Paste, Snippets, and Back toggle fit within 390pt.
+        // Layer 2: symbols (| ~ / - \ "), Copy Text, Prev/Next Command, Photo Paste, Snippets/History, and Back toggle fit within 390pt.
         bar.toggleLayer()
         bar.setNeedsLayout()
         bar.layoutIfNeeded()
         XCTAssertTrue(bar.isShowingSecondaryLayer)
-        XCTAssertGreaterThanOrEqual(bar.secondaryButtons.count, 9)
+        XCTAssertGreaterThanOrEqual(bar.secondaryButtons.count, 12)
         for button in bar.secondaryButtons {
             let rect = button.convert(button.bounds, to: bar)
             XCTAssertGreaterThan(rect.width, 18, "layer 2 \(button.accessibilityIdentifier ?? "?") width \(rect)")

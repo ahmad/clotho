@@ -52,7 +52,7 @@ final class AlertDetailTests: XCTestCase {
         let permission = try deliver(record(["s": "waiting", "msg": "Claude needs your permission to use Bash",
                                              "w": "Platform", "wid": 3, "tool": "Bash", "cmd": "npm test"])).0
         XCTAssertEqual(permission.title, "Platform · Claude is waiting")
-        XCTAssertEqual(permission.body, "Allow Bash: npm test?")
+        XCTAssertEqual(permission.body, "Run: npm test")
         // tool/cmd are the turn's last tool: a question isn't about it.
         let question = try deliver(record(["s": "waiting", "msg": "Which database should I use?", "w": "Platform",
                                            "tool": "Bash", "cmd": "ls"])).0
@@ -70,16 +70,16 @@ final class AlertDetailTests: XCTestCase {
         XCTAssertEqual(plain.subtitle, "Claude · devbox · api-server · 4m")
         XCTAssertEqual(plain.body, "All 214 tests pass.")
         XCTAssertEqual(plain.threadIdentifier, machine.uuidString + "/3")
-        XCTAssertEqual(try deliver(record(done.merging(["nu": true]) { $1 })).0.title, "Needs you · Platform › cargo test")
+        XCTAssertEqual(try deliver(record(done.merging(["nu": true]) { $1 })).0.title, "Platform › cargo test")
 
         let permission = try deliver(record(["s": "waiting", "msg": "Claude needs your permission to use Bash", "nu": true,
                                              "w": "Platform", "wid": 3, "tb": "cargo test", "tool": "Bash", "cmd": "npm test",
                                              "rq": "9f1c2d3e4a5b6c7d"])).0
-        XCTAssertEqual(permission.title, "Needs you · Platform › cargo test")
-        XCTAssertEqual(permission.body, "Allow Bash: npm test?")
+        XCTAssertEqual(permission.title, "Platform › cargo test")
+        XCTAssertEqual(permission.body, "Run: npm test")
         XCTAssertEqual(permission.categoryIdentifier, AlertActions.permissionCategory)
         // No tab, then no workspace.
-        XCTAssertEqual(try deliver(record(["s": "error", "nu": true, "w": "Platform"])).0.title, "Needs you · Platform")
+        XCTAssertEqual(try deliver(record(["s": "error", "nu": true, "w": "Platform"])).0.title, "Platform")
         XCTAssertEqual(try deliver(record(["s": "waiting", "nu": true, "msg": "Which database?"])).0.title, "Claude needs you on devbox")
     }
 
@@ -141,7 +141,7 @@ final class AlertDetailTests: XCTestCase {
                                            PermissionRequest(id: "b2", tool: "Read", summary: "README.md")])
         let place = AgentNotifier.Place(workspace: "Platform", workspaceID: 3, tab: "cargo test")
         let banner = try XCTUnwrap(AgentNotifier.banner(machine: m, pane: 7, place: place, before: running, after: waiting))
-        XCTAssertEqual(banner.content.body, "Allow Bash: npm test?")
+        XCTAssertEqual(banner.content.body, "Run: npm test")
     }
 }
 
@@ -186,7 +186,7 @@ final class AlertActionTests: XCTestCase {
         let out = try XCTUnwrap(PushAlert.decrypt(content, key: key))
         XCTAssertEqual(out.categoryIdentifier, AlertActions.permissionCategory)
         XCTAssertEqual(out.userInfo["request"] as? String, "9f1c2d3e4a5b6c7d")
-        XCTAssertEqual(out.body, "Allow Bash: npm test?")
+        XCTAssertEqual(out.body, "Run: npm test")
 
         // An older daemon's waiting alert (no rq): a reply, no request.
         let old = PushAlert(m: label, p: 7, k: "claude", s: "waiting", msg: "Which database?")

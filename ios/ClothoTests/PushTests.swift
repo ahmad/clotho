@@ -83,7 +83,7 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(out.categoryIdentifier, AlertActions.permissionCategory)
         XCTAssertEqual(out.userInfo["request"] as? String, "87b99bd3910be450")
         XCTAssertEqual(out.title, "clotho · Claude is waiting")
-        XCTAssertEqual(out.body, "Allow Bash: date > /tmp/clotho-phone-test.txt?")
+        XCTAssertEqual(out.body, "Run: date > /tmp/clotho-phone-test.txt")
     }
 
     /// clothod's NU_TRUE/CT_NU_TRUE and NU_FALSE/CT_NU_FALSE (push.rs): a done record with `nu`, padded to 1024
@@ -116,7 +116,7 @@ final class PushTests: XCTestCase {
             content.threadIdentifier = Self.vectorCollapse
             content.userInfo = ["e": sealed]
             let out = try XCTUnwrap(PushAlert.decrypt(content, key: try vectorPrivateKey()), name)
-            XCTAssertEqual(out.title, nu ? "Needs you · clotho › clothod" : "Done · clotho › clothod", name)
+            XCTAssertEqual(out.title, nu ? "clotho › clothod" : "Done · clotho › clothod", name)
             XCTAssertEqual(out.categoryIdentifier, nu ? AlertActions.questionCategory : AlertActions.reviewCategory, name)
             XCTAssertEqual(out.interruptionLevel, nu ? .timeSensitive : .passive, name)
         }
@@ -153,7 +153,7 @@ final class PushTests: XCTestCase {
                               w: "clotho", tool: "Bash", cmd: "rm -rf build && npm test", rq: "87b99bd3910be450",
                               sm: "Wants to clean the build and run the tests.")
         let out = try delivered(alert)
-        XCTAssertTrue(out.body.hasPrefix("Allow Bash: rm -rf build && npm test?"), out.body)
+        XCTAssertTrue(out.body.hasPrefix("Run: rm -rf build && npm test"), out.body)
         XCTAssertTrue(out.body.contains("Wants to clean the build"), out.body)
         XCTAssertEqual(out.categoryIdentifier, AlertActions.permissionCategory)
 
@@ -161,7 +161,7 @@ final class PushTests: XCTestCase {
         let long = String(repeating: "x", count: 230)
         var big = alert
         big.cmd = long
-        XCTAssertTrue(try delivered(big).body.hasPrefix("Allow Bash: \(long)?"))
+        XCTAssertTrue(try delivered(big).body.hasPrefix("Run: \(long)"))
     }
 
     /// The extension has about 30 seconds and 24 MB: a full record with a Markdown message (the largest it gets)
@@ -225,15 +225,15 @@ final class PushTests: XCTestCase {
             PushAlert(m: Self.vectorLabel, p: 7, k: "claude", s: state, msg: "All tests pass.", w: w, tb: tb, nu: nu)
         }
         for state in ["waiting", "error", "done"] {
-            XCTAssertEqual(try delivered(alert(state, true)).title, "Needs you · W › T", state)
+            XCTAssertEqual(try delivered(alert(state, true)).title, "W › T", state)
         }
         // A waiting or failed agent needs the user whatever the flag says.
-        XCTAssertEqual(try delivered(alert("waiting", false)).title, "Needs you · W › T")
-        XCTAssertEqual(try delivered(alert("error", false)).title, "Needs you · W › T")
+        XCTAssertEqual(try delivered(alert("waiting", false)).title, "W › T")
+        XCTAssertEqual(try delivered(alert("error", false)).title, "W › T")
         XCTAssertEqual(try delivered(alert("done", false)).title, "Done · W › T")
         // No tab.
         XCTAssertEqual(try delivered(alert("done", false, tb: nil)).title, "Done · W")
-        XCTAssertEqual(try delivered(alert("waiting", true, tb: "")).title, "Needs you · W")
+        XCTAssertEqual(try delivered(alert("waiting", true, tb: "")).title, "W")
         // No workspace: AgentNotice's title, with its wording for the flag.
         for (state, nu) in [("waiting", true), ("done", false)] {
             let record = alert(state, nu, w: nil)
@@ -263,12 +263,12 @@ final class PushTests: XCTestCase {
             return (content.title, notice)
         }
         XCTAssertEqual(applied("running", false).title, applied("running", false).notice.title)
-        XCTAssertEqual(applied("running", true).title, "Needs you · W › T")
+        XCTAssertEqual(applied("running", true).title, "W › T")
         XCTAssertEqual(applied("done", nil).title, applied("done", nil).notice.title)
         XCTAssertEqual(applied("done", nil).title, "W · Claude finished")
         XCTAssertEqual(applied("done", false).title, "Done · W › T")
         XCTAssertEqual(applied("done", false, tb: nil).title, "Done · W")
-        XCTAssertEqual(applied("error", false, tb: "").title, "Needs you · W")
+        XCTAssertEqual(applied("error", false, tb: "").title, "W")
         XCTAssertEqual(applied("waiting", true, w: nil).title, applied("waiting", true, w: nil).notice.title)
         XCTAssertEqual(applied("waiting", true, w: "").title, applied("waiting", true, w: "").notice.title)
     }
@@ -277,9 +277,9 @@ final class PushTests: XCTestCase {
     /// for a Tab without a name), so the title always names the Tab. An older daemon's record may have none.
     func testTitleNamesTheTab() throws {
         var alert = PushAlert(m: Self.vectorLabel, p: 7, k: "claude", s: "waiting", msg: "Which database?", w: "W", tb: "T", nu: true)
-        XCTAssertEqual(try delivered(alert).title, "Needs you · W › T")
+        XCTAssertEqual(try delivered(alert).title, "W › T")
         alert.tb = "api-server"
-        XCTAssertEqual(try delivered(alert).title, "Needs you · W › api-server")
+        XCTAssertEqual(try delivered(alert).title, "W › api-server")
         alert.s = "done"; alert.nu = false
         XCTAssertEqual(try delivered(alert).title, "Done · W › api-server")
         alert.tb = nil
@@ -362,8 +362,8 @@ final class PushTests: XCTestCase {
         let alert = PushAlert(m: Self.vectorLabel, p: 7, k: "claude", s: "waiting", msg: "Claude needs your permission to use Bash",
                               w: "Platform", tb: "cargo test", tool: "Bash", cmd: "npm test", rq: "87b99bd3910be450", nu: true)
         let out = try delivered(alert)
-        XCTAssertEqual(out.title, "Needs you · Platform › cargo test")
-        XCTAssertEqual(out.body, "Allow Bash: npm test?")
+        XCTAssertEqual(out.title, "Platform › cargo test")
+        XCTAssertEqual(out.body, "Run: npm test")
         XCTAssertEqual(out.categoryIdentifier, AlertActions.permissionCategory)
         XCTAssertEqual(out.userInfo["request"] as? String, "87b99bd3910be450")
     }

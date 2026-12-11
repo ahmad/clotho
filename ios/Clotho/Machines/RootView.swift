@@ -166,6 +166,7 @@ struct RootView: View {
     @StateObject private var navigator = Navigator()
     @ObservedObject private var intentRouter = ClothoIntentRouter.shared
     @State private var staging: DeepLinkTarget?
+    @State private var questionTarget: DeepLinkTarget?
 
     var body: some View {
         Group {
@@ -198,6 +199,18 @@ struct RootView: View {
                     onOpenMachine: {
                         staging = nil
                         navigator.open(.machine(target.machineID))
+                    }
+                )
+            }
+        }
+        .sheet(item: $questionTarget) { target in
+            if let machine = machines.machine(target.machineID) {
+                QuestionAnswerSheet(
+                    target: target,
+                    connection: connections.connection(for: machine),
+                    onOpenPane: { tab in
+                        questionTarget = nil
+                        navigator.open(.pane(target.machineID, tab, target.pane))
                     }
                 )
             }
@@ -311,21 +324,29 @@ struct RootView: View {
         }
     }
 
-    /// Opens a pane directly if the live model already has it; otherwise opens `DeepLinkStagingSheet`
-    /// immediately with the cached/decrypted alert summary while SSH/Tailnet reconnects (no 5s silent drop).
-    /// Opening never resolves the agent (PLAN.md:227-230).
+    /// Opens an instant `QuestionAnswerSheet` immediately when tapping a question notification (even before
+    /// SSH connects!). Otherwise opens the pane directly if live, or opens `DeepLinkStagingSheet` immediately
+    /// with the cached/decrypted alert summary while SSH/Tailnet reconnects. Opening never resolves the agent.
     private func openPane(machine id: UUID, pane: PaneID, preview: AlertPreview?) {
         guard let machine = machines.machine(id) else { return }
         let connection = connections.connection(for: machine)
+        let resolvedPreview = preview ?? Self.cachedPreview(machine: id, pane: pane, connection: connection)
+        if resolvedPreview?.isStructuredQuestion == true {
+            staging = nil
+            connection.connect()
+            if connection.cantReach { connection.reconnect("question-deep-link") }
+            questionTarget = DeepLinkTarget(machineID: id, machineName: machine.displayName, pane: pane, preview: resolvedPreview)
+            return
+        }
         if connection.store.isConnected, !connection.store.isSaved,
            let tab = connection.store.state.location(of: pane)?.tab {
             staging = nil
+            questionTarget = nil
             navigator.open(.pane(id, tab.id, pane))
             return
         }
         connection.connect()
         if connection.cantReach { connection.reconnect("deep-link") }
-        let resolvedPreview = preview ?? Self.cachedPreview(machine: id, pane: pane, connection: connection)
         staging = DeepLinkTarget(machineID: id, machineName: machine.displayName, pane: pane, preview: resolvedPreview)
     }
 
@@ -335,10 +356,12 @@ struct RootView: View {
             let loc = conn.store.state.location(of: pane)
             let place = [loc?.workspace.name, loc.map { conn.store.displayTitle(of: $0.tab) }].compactMap { $0 }.joined(separator: " › ")
             let title = place.isEmpty ? "\(agent.shortKindName) on \(conn.machine.displayName)" : place
-            let body = agent.pendingRequests.first?.question ?? agent.headline ?? ""
+            let head = agent.pendingRequests.first
+            let body = head?.question ?? agent.headline ?? ""
             return AlertPreview(title: title, subtitle: conn.machine.displayName, body: body,
                                 kind: agent.kind, state: agent.state.rawValue, machineName: conn.machine.displayName,
-                                requestID: agent.pendingRequests.first?.id, choices: agent.pendingChoices)
+                                requestID: head?.id, reqKind: head?.reqKind,
+                                questions: agent.pendingQuestions, choices: agent.pendingChoices)
         }
         if let item = AgentsSummary.load().agents.first(where: { $0.machine == id && $0.pane == pane }) {
             let state = AgentInfo.State(rawValue: item.state) ?? .unknown
@@ -365,6 +388,7 @@ struct DeepLinkStagingSheet: View {
     @State private var queuedAction: String?
     @State private var actionBusy = false
     @State private var actionNote: String?
+    @StateObject private var guardModel = DecisionGuardModel()
 
     init(target: DeepLinkTarget, connection: MachineConnection,
          onOpenPane: @escaping (TabID) -> Void, onOpenMachine: @escaping () -> Void) {
@@ -413,14 +437,14 @@ struct DeepLinkStagingSheet: View {
                 if let preview = target.preview {
                     VStack(alignment: .leading, spacing: 6) {
                         if !preview.title.isEmpty {
-                            Text(preview.title).font(.headline)
+                            Text(DiffText.display(preview.title)).font(.headline)
                         }
                         if !preview.subtitle.isEmpty {
-                            Text(preview.subtitle).font(.footnote).foregroundStyle(.secondary)
+                            Text(DiffText.display(preview.subtitle)).font(.footnote).foregroundStyle(.secondary)
                         }
                         if !preview.body.isEmpty {
-                            Text(preview.body)
-                                .font(preview.requestID != nil ? .callout.monospaced() : .callout)
+                            Text(DiffText.display(preview.body))
+                                .font(preview.requestID != nil && preview.reqKind == .permission ? .callout.monospaced() : .callout)
                                 .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.top, 2)
@@ -486,10 +510,16 @@ struct DeepLinkStagingSheet: View {
                     Button("Close") { dismiss() }
                 }
             }
-            .onAppear { checkHandoff() }
+            .onAppear {
+                guardModel.sync(requestID: target.preview?.requestID, scopeKey: "\(target.machineID.uuidString)/\(target.pane)")
+                checkHandoff()
+            }
             .onChange(of: store.state) { _, _ in checkHandoff() }
             .onChange(of: store.isConnected) { _, _ in checkHandoff() }
             .onChange(of: store.phase) { _, _ in checkHandoff() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                guardModel.becameActive()
+            }
         }
         .presentationDetents([.medium, .large])
     }
@@ -497,28 +527,41 @@ struct DeepLinkStagingSheet: View {
     @ViewBuilder
     private func stagingQuickActions(for preview: AlertPreview) -> some View {
         if let requestID = preview.requestID, !requestID.isEmpty {
-            HStack(spacing: 8) {
-                Button {
-                    runStagingDecision(requestID: requestID, decision: .allow)
-                } label: {
-                    Label(queuedAction == "allow" ? "Allowing…" : "Allow", systemImage: "checkmark")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
-                .disabled(actionBusy || !store.isConnected || store.isSaved)
-                .accessibilityIdentifier("stagingAllow")
+            if preview.reqKind == .plan {
+                PlanDecisionView(
+                    requestKey: "\(target.machineID.uuidString)/\(target.pane)/\(requestID)",
+                    requestID: requestID,
+                    guardModel: guardModel,
+                    compact: false,
+                    allowImmediateSubmit: !actionBusy && store.isConnected && !store.isSaved,
+                    onApprove: { runStagingDecision(requestID: requestID, decision: .allow) },
+                    onRequestChanges: { reason in runStagingDecision(requestID: requestID, decision: .deny, reason: reason) }
+                )
+                .padding(.top, 6)
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        runStagingDecision(requestID: requestID, decision: .allow)
+                    } label: {
+                        Label(queuedAction == "allow" ? "Allowing…" : "Allow", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: .green, text: .white))
+                    .disabled(actionBusy || !store.isConnected || store.isSaved || !guardModel.canDecide(requestID: requestID))
+                    .accessibilityIdentifier("stagingAllow")
 
-                Button(role: .destructive) {
-                    runStagingDecision(requestID: requestID, decision: .deny)
-                } label: {
-                    Label(queuedAction == "deny" ? "Denying…" : "Deny", systemImage: "xmark")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                    Button(role: .destructive) {
+                        runStagingDecision(requestID: requestID, decision: .deny)
+                    } label: {
+                        Label(queuedAction == "deny" ? "Denying…" : "Deny", systemImage: "xmark")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
+                    .disabled(actionBusy || !store.isConnected || store.isSaved || !guardModel.canDecide(requestID: requestID))
+                    .accessibilityIdentifier("stagingDeny")
                 }
-                .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .red))
-                .disabled(actionBusy || !store.isConnected || store.isSaved)
-                .accessibilityIdentifier("stagingDeny")
+                .padding(.top, 6)
             }
-            .padding(.top, 6)
         } else if ["waiting", "done", "error"].contains(preview.state ?? "") {
             Button {
                 actionBusy = true
@@ -537,17 +580,21 @@ struct DeepLinkStagingSheet: View {
         }
     }
 
-    private func runStagingDecision(requestID: String, decision: PermissionDecision) {
+    private func runStagingDecision(requestID: String, decision: PermissionDecision, reason: String? = nil) {
+        guard guardModel.begin(requestID: requestID, decision: decision) else { return }
         actionBusy = true
         queuedAction = decision.rawValue
         actionNote = nil
         Task {
-            switch await connection.decide(target.pane, request: requestID, decision: decision) {
+            switch await connection.decide(target.pane, request: requestID, decision: decision, message: reason) {
             case .done:
+                guardModel.finish(requestID: requestID, error: nil)
                 actionNote = decision == .allow ? "Allowed." : "Denied."
             case .alreadyAnswered:
+                guardModel.finish(requestID: requestID, error: BackendError(code: "stale", message: "Already answered"))
                 actionNote = "Already answered."
             case .failed(let msg):
+                guardModel.finish(requestID: requestID, error: BackendError(code: "failed", message: msg))
                 actionNote = "Couldn't answer: \(msg)"
             }
             actionBusy = false

@@ -30,11 +30,13 @@ final class PaneTerminalView: TerminalView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         dropBuiltInProgressBar()
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: KeyBar.pasteTypeIdentifiers)
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         dropBuiltInProgressBar()
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: KeyBar.pasteTypeIdentifiers)
     }
 
     private func dropBuiltInProgressBar() {
@@ -60,6 +62,14 @@ final class PaneTerminalView: TerminalView {
 
     /// Paste with an image and no text on the clipboard; the host uploads it and pastes its path.
     var onImagePaste: ((Data) -> Void)?
+    /// Smart text paste handler (routes multi-line/>1 KiB via `pane.paste`, prompts >10 KiB, records history).
+    var onTextPaste: ((String) -> Void)?
+    /// Paste delivered via `UIPasteControl` `NSItemProvider`s (single clipboard read, zero permission alert).
+    var onPasteItemProviders: (([NSItemProvider]) -> Void)?
+    /// Called whenever SwiftTerm's native selection activates or deactivates (drives output freeze/flush).
+    var onSelectionActiveChanged: ((Bool) -> Void)?
+    /// Called when the user copies from SwiftTerm's native selection menu.
+    var onUserCopy: (() -> Void)?
 
     var kittyKeyboard: Bool { !keyboardEnhancementFlags.isEmpty }
 
@@ -78,13 +88,42 @@ final class PaneTerminalView: TerminalView {
 
     override func paste(_ sender: Any?) {
         if readOnly { return }
-        let board = UIPasteboard.general
-        if let onImagePaste, ImagePaste.shouldPasteImage(hasText: board.hasStrings, hasImage: board.hasImages) {
-            guard let png = ImagePaste.png(from: board) else { return }
-            onImagePaste(png)
-            return
+        // Single pasteboard read (eliminates triple hasStrings/hasImages/string IPC).
+        guard let payload = ImagePaste.readClipboardOnce() else { return }
+        switch payload {
+        case .text(let text):
+            if let onTextPaste {
+                onTextPaste(text)
+            } else {
+                pasteText(text)
+            }
+        case .imageData(let data):
+            onImagePaste?(data)
         }
-        super.paste(sender)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        if readOnly { return }
+        onPasteItemProviders?(itemProviders)
+    }
+
+    override func copy(_ sender: Any?) {
+        super.copy(sender)
+        onSelectionActiveChanged?(false)
+        onUserCopy?()
+    }
+
+    override func selectAll(_ sender: Any?) {
+        super.selectAll(sender)
+        onSelectionActiveChanged?(hasActiveSelection)
+    }
+
+    nonisolated override func selectionChanged(source: Terminal) {
+        super.selectionChanged(source: source)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.onSelectionActiveChanged?(self.hasActiveSelection)
+        }
     }
 
     func feedFromBackend(_ bytes: Data) {
@@ -120,6 +159,25 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     /// True when the user has scrolled up into scrollback (drives the floating "↓ Bottom" button).
     private(set) var isScrolledBack: Bool = false
 
+    /// Display-paced 120Hz output coalescing interval (~8.33ms); flushes immediately when idle >= 8ms so
+    /// interactive keystrokes incur 0ms added latency.
+    static let outputCoalesceInterval: CFTimeInterval = 1.0 / 120.0
+    /// Cap on output buffered while native SwiftTerm selection is active (512 KiB).
+    static let maxSelectionBufferBytes = 512 * 1024
+
+    /// Whether SwiftTerm's Metal GPU renderer is currently active on this pane.
+    private(set) var isMetalActive = false
+    /// Number of flushed output batches (for unit tests verifying burst coalescing & 0ms idle echo).
+    private(set) var outputFlushCount = 0
+    /// Deterministic test hook overriding `terminal.hasActiveSelection` for selection-freeze unit tests.
+    var selectionFrozenOverride: Bool?
+    /// True while incoming output is being buffered so live output doesn't clear native selection handles.
+    var isOutputFrozenForSelection: Bool { selectionFrozenOverride ?? terminal.hasActiveSelection }
+    /// Current number of bytes buffered while selection is active (for unit tests).
+    var deferredSelectionByteCount: Int { deferredSelectionOutput.count }
+    /// True if output during selection exceeded `maxSelectionBufferBytes` and requires resync on end.
+    private(set) var deferredSelectionOverflowed = false
+
     var onModeChange: ((Subscription.Mode) -> Void)?
     var onCopy: (() -> Void)?
     var onOutput: (() -> Void)?
@@ -129,6 +187,18 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     var onPastePhoto: (() -> Void)? {
         didSet { keyBar.onPastePhoto = onPastePhoto }
     }
+    var onCopyText: (() -> Void)? {
+        didSet { keyBar.onCopyText = onCopyText }
+    }
+    var onCommandJump: ((CommandJump.Direction) -> Void)? {
+        didSet { keyBar.onCommandJump = onCommandJump }
+    }
+    /// Called when smart text paste encounters >10 KiB (`fileOnly == false`) or >2 MiB (`fileOnly == true`).
+    var onLargePastePrompt: ((String, Bool) -> Void)?
+    /// Subtle HUD toast message surfaced in `PaneScreen`.
+    var onToast: ((String) -> Void)?
+    /// Routed smart text paste handler wired by `MachineConnection`.
+    var onSmartTextPaste: ((String) -> Void)?
     var onLeave: ((PaneHostView) -> Void)?
     var onSwipeTab: ((Int) -> Void)?
     var onZoom: ((CGFloat) -> Void)?
@@ -161,6 +231,11 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     private var wantsSubscription = false
     private var pending = Data()
     private var flushScheduled = false
+    private var lastOutputFlushTime: CFTimeInterval = 0
+    private var pendingFlushWork: DispatchWorkItem?
+    private let displayLinkDriver = DisplayLinkDriver()
+    private var deferredSelectionOutput = Data()
+    private var deferredSelectionSnapshot: (seq: UInt64, cols: Int, rows: Int, bytes: Data)?
 
     init(pane: Pane, store: ModelStore) {
         paneID = pane.id
@@ -180,6 +255,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         keyBar.terminal = terminal
         terminal.inputAccessoryView = keyBar
         terminal.resizeFromBackend(cols: pane.cols, rows: pane.rows)
+        applyMetalRenderer()
         addSubview(terminal)
         terminal.addInteraction(UIPointerInteraction(delegate: self))
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: PaneHostView, _: UITraitCollection) in
@@ -188,10 +264,18 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         store.register(self, for: pane.id)
         addGestures()
         terminal.onFocus = { [weak self] in self?.noteFocus() }
+        terminal.onTextPaste = { [weak self] text in self?.handleSmartTextPaste(text) }
+        terminal.onPasteItemProviders = { [weak self] providers in self?.handlePasteItemProviders(providers) }
+        terminal.onSelectionActiveChanged = { [weak self] active in self?.handleSelectionActiveChanged(active) }
+        terminal.onUserCopy = { [weak self] in self?.onCopy?() }
+        keyBar.onPasteItemProviders = { [weak self] providers in self?.handlePasteItemProviders(providers) }
+        keyBar.onPasteText = { [weak self] text in self?.handleSmartTextPaste(text) }
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(themeChanged),
                                                name: .terminalThemeChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(metalPreferenceChanged),
+                                               name: .terminalMetalPreferenceChanged, object: nil)
     }
 
     deinit {
@@ -204,6 +288,99 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
 
     @objc private func themeChanged() {
         applyPalette()
+    }
+
+    @objc private func metalPreferenceChanged() {
+        applyMetalRenderer()
+    }
+
+    /// Enables or disables SwiftTerm's Metal GPU renderer based on `TerminalPreferences.useMetal`,
+    /// falling back safely to CoreGraphics when Metal is unavailable (e.g. headless CI or software GPU).
+    func applyMetalRenderer() {
+        let wantMetal = TerminalPreferences.useMetal
+        do {
+            try terminal.setUseMetal(wantMetal)
+            isMetalActive = wantMetal
+        } catch {
+            isMetalActive = false
+            try? terminal.setUseMetal(false)
+        }
+    }
+
+    private func handleSmartTextPaste(_ text: String) {
+        guard !readOnly, !text.isEmpty else { return }
+        if let onSmartTextPaste {
+            onSmartTextPaste(text)
+        } else {
+            terminal.pasteText(text)
+        }
+    }
+
+    private func handlePasteItemProviders(_ providers: [NSItemProvider]) {
+        guard !readOnly, !providers.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let payload = await ImagePaste.loadFromItemProviders(providers) else { return }
+            switch payload {
+            case .text(let text):
+                self.handleSmartTextPaste(text)
+            case .imageData(let data):
+                self.terminal.onImagePaste?(data)
+            }
+        }
+    }
+
+    /// Reads visible screen + scrollback lines as plain text for `CopyTextSheet`.
+    func readAllBufferText() -> String {
+        if !isOutputFrozenForSelection { flush() }
+        return TerminalBufferExtractor.readAllText(from: terminal.swiftTermTerminal)
+    }
+
+    /// Updates selection-freeze state (used by `PaneTerminalView` callbacks and unit tests) and flushes
+    /// buffered output cleanly the instant selection ends.
+    func handleSelectionActiveChanged(_ active: Bool) {
+        guard !active else { return }
+        flushDeferredSelectionOutput()
+    }
+
+    func setSelectionFrozenForTesting(_ frozen: Bool?) {
+        selectionFrozenOverride = frozen
+        if frozen == false {
+            flushDeferredSelectionOutput()
+        }
+    }
+
+    private func flushDeferredSelectionOutput() {
+        if let snap = deferredSelectionSnapshot {
+            deferredSelectionSnapshot = nil
+            deferredSelectionOutput.removeAll(keepingCapacity: false)
+            deferredSelectionOverflowed = false
+            applySnapshotNow(seq: snap.seq, cols: snap.cols, rows: snap.rows, bytes: snap.bytes)
+            return
+        }
+        if deferredSelectionOverflowed {
+            deferredSelectionOutput.removeAll(keepingCapacity: false)
+            deferredSelectionOverflowed = false
+            haveSeq = nil
+            resyncAfterSelectionOverflow()
+            return
+        }
+        guard !deferredSelectionOutput.isEmpty else { return }
+        let bytes = deferredSelectionOutput
+        deferredSelectionOutput = Data()
+        terminal.feedFromBackend(bytes)
+        haveSeq = (haveSeq ?? 0) + UInt64(bytes.count)
+        lastOutputFlushTime = CFAbsoluteTimeGetCurrent()
+        outputFlushCount += 1
+        onOutput?()
+    }
+
+    private func resyncAfterSelectionOverflow() {
+        guard subscribed else { return }
+        let id = paneID
+        let viewport: Size? = (readOnly || glanceMode) ? nil : fittedSize()
+        Task { [backend] in
+            try? await backend.subscribe(id, haveSeq: nil, scrollback: 1000, viewport: viewport)
+        }
     }
 
     private func applyPalette() {
@@ -377,6 +554,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
 
     func unsubscribe() {
         wantsSubscription = false
+        cancelScheduledFlush()
         guard subscribed else { return }
         subscribed = false
         flush()
@@ -386,6 +564,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     }
 
     func detach() {
+        cancelScheduledFlush()
         unsubscribe()
         store.unregister(self, for: paneID)
         removeFromSuperview()
@@ -402,6 +581,19 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     }
 
     func paneOutput(seq: UInt64, bytes: Data) {
+        if isOutputFrozenForSelection {
+            if haveSeq == nil { haveSeq = seq }
+            if !deferredSelectionOverflowed && deferredSelectionOutput.count + bytes.count <= Self.maxSelectionBufferBytes {
+                deferredSelectionOutput.append(bytes)
+            } else {
+                deferredSelectionOverflowed = true
+                deferredSelectionOutput.removeAll(keepingCapacity: false)
+            }
+            return
+        }
+        if !deferredSelectionOutput.isEmpty || deferredSelectionOverflowed || deferredSelectionSnapshot != nil {
+            flushDeferredSelectionOutput()
+        }
         if let have = haveSeq, seq != have + UInt64(pending.count) {
             log("pane \(paneID): output at \(seq), expected \(have + UInt64(pending.count))")
         }
@@ -409,19 +601,49 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         pending.append(bytes)
         guard !flushScheduled else { return }
         flushScheduled = true
-        DispatchQueue.main.async { [weak self] in self?.flush() }
+        let elapsed = CFAbsoluteTimeGetCurrent() - lastOutputFlushTime
+        if elapsed >= Self.outputCoalesceInterval {
+            // Idle >= ~8ms: flush immediately on the next main turn for 0ms added keystroke echo latency.
+            let work = DispatchWorkItem { [weak self] in self?.flush() }
+            pendingFlushWork = work
+            DispatchQueue.main.async(execute: work)
+        } else if window != nil {
+            // Active burst on screen: pace flush cleanly at up to 120Hz via CADisplayLink.
+            displayLinkDriver.scheduleNextFrame { [weak self] in
+                self?.flush()
+            }
+        } else {
+            // Active burst while offscreen / headless unit tests: pace via ~8ms timer.
+            let delay = max(0.001, Self.outputCoalesceInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in self?.flush() }
+            pendingFlushWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     func paneSnapshot(seq: UInt64, cols: Int, rows: Int, bytes: Data) {
+        cancelScheduledFlush()
         pending.removeAll()
+        if isOutputFrozenForSelection {
+            deferredSelectionOutput.removeAll(keepingCapacity: false)
+            deferredSelectionOverflowed = false
+            deferredSelectionSnapshot = (seq, cols, rows, bytes)
+            return
+        }
+        applySnapshotNow(seq: seq, cols: cols, rows: rows, bytes: bytes)
+    }
+
+    private func applySnapshotNow(seq: UInt64, cols: Int, rows: Int, bytes: Data) {
         applySize(Size(cols: cols, rows: rows))
         terminal.feedFromBackend(bytes)
         haveSeq = seq
+        lastOutputFlushTime = CFAbsoluteTimeGetCurrent()
+        outputFlushCount += 1
         onOutput?()
     }
 
     func paneResized(cols: Int, rows: Int, seq: UInt64) {
-        flush()
+        if !isOutputFrozenForSelection { flush() }
         applySize(Size(cols: cols, rows: rows))
     }
 
@@ -430,22 +652,49 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
     }
 
     func paneResync() {
+        cancelScheduledFlush()
         pending.removeAll()
+        deferredSelectionOutput.removeAll(keepingCapacity: false)
+        deferredSelectionOverflowed = false
+        deferredSelectionSnapshot = nil
     }
 
     func paneReset() {
+        cancelScheduledFlush()
         pending.removeAll()
+        deferredSelectionOutput.removeAll(keepingCapacity: false)
+        deferredSelectionOverflowed = false
+        deferredSelectionSnapshot = nil
         haveSeq = nil
         terminal.feedFromBackend(Data([0x1b, 0x63]))
     }
 
-    private func flush() {
+    private func cancelScheduledFlush() {
         flushScheduled = false
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        displayLinkDriver.cancel()
+    }
+
+    func flush() {
+        cancelScheduledFlush()
         guard !pending.isEmpty else { return }
+        if isOutputFrozenForSelection {
+            if !deferredSelectionOverflowed && deferredSelectionOutput.count + pending.count <= Self.maxSelectionBufferBytes {
+                deferredSelectionOutput.append(pending)
+            } else {
+                deferredSelectionOverflowed = true
+                deferredSelectionOutput.removeAll(keepingCapacity: false)
+            }
+            pending = Data()
+            return
+        }
         let bytes = pending
         pending = Data()
         terminal.feedFromBackend(bytes)
         haveSeq = (haveSeq ?? 0) + UInt64(bytes.count)
+        lastOutputFlushTime = CFAbsoluteTimeGetCurrent()
+        outputFlushCount += 1
         onOutput?()
     }
 
@@ -607,4 +856,36 @@ extension PaneHostView: UIPointerInteractionDelegate {
 extension PaneHostView: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+
+/// Leak-free, single-shot 120Hz `CADisplayLink` helper that runs only during active output bursts
+/// and invalidates itself immediately upon firing, cancelling, or deallocation.
+private final class DisplayLinkDriver: NSObject {
+    private var link: CADisplayLink?
+    private var onFrame: (() -> Void)?
+
+    func scheduleNextFrame(_ handler: @escaping () -> Void) {
+        onFrame = handler
+        guard link == nil else { return }
+        let displayLink = CADisplayLink(target: self, selector: #selector(tick))
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        displayLink.add(to: .main, forMode: .common)
+        link = displayLink
+    }
+
+    func cancel() {
+        link?.invalidate()
+        link = nil
+        onFrame = nil
+    }
+
+    @objc private func tick() {
+        let callback = onFrame
+        cancel()
+        callback?()
+    }
+
+    deinit {
+        link?.invalidate()
+    }
 }

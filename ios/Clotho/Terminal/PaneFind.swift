@@ -182,6 +182,7 @@ struct BufferGeometry: Equatable {
     var lineCount: Int
     var rows: Int
     var cols: Int
+    var top: Int = 0
 
     var base: Int { max(0, lineCount - rows) }
 
@@ -190,6 +191,27 @@ struct BufferGeometry: Equatable {
     func row(forLine line: Int) -> Int? {
         let row = base + line
         return row >= 0 && row < lineCount ? row : nil
+    }
+}
+
+/// Pure, unit-testable OSC 133 command prompt scroll target calculator (`pane.commands`).
+enum CommandJump {
+    enum Direction: Equatable, Sendable {
+        case previous
+        case next
+    }
+
+    static func targetRow(commands: [CommandMark], currentTop: Int, totalLines: Int, direction: Direction) -> Int? {
+        guard !commands.isEmpty, totalLines > 0 else { return nil }
+        let maxReported = commands.map { max($0.rowStart, $0.rowEnd) }.max() ?? 0
+        let offset = Int(maxReported) >= totalLines ? (Int(maxReported) - (totalLines - 1)) : 0
+        let rows = Array(Set(commands.map { min(max(0, Int($0.rowStart) - offset), totalLines - 1) })).sorted()
+        switch direction {
+        case .previous:
+            return rows.last { $0 < currentTop }
+        case .next:
+            return rows.first { $0 > currentTop }
+        }
     }
 }
 
@@ -218,7 +240,7 @@ extension TerminalView {
             if terminal.getScrollInvariantLine(row: mid) != nil { low = mid } else { high = mid }
         }
         let count = terminal.getScrollInvariantLine(row: low) == nil ? 0 : low - first + 1
-        return BufferGeometry(lineCount: count, rows: terminal.rows, cols: terminal.cols)
+        return BufferGeometry(lineCount: count, rows: terminal.rows, cols: terminal.cols, top: terminal.buffer.yDisp)
     }
 }
 

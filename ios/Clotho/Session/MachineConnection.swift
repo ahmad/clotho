@@ -489,9 +489,13 @@ final class MachineConnection: ObservableObject, Identifiable {
     func terminal(for pane: Pane) -> PaneHostView {
         if let host = panes[pane.id] { return host }
         let host = PaneHostView(pane: pane, store: store)
-        host.terminal.onImagePaste = { [weak self, weak host] png in
+        host.terminal.onImagePaste = { [weak self, weak host] rawData in
             guard let self, let host else { return }
-            self.pasteImage(png, into: host)
+            self.pasteImage(rawData, into: host)
+        }
+        host.onSmartTextPaste = { [weak self, weak host] text in
+            guard let self, let host else { return }
+            self.pasteTextSmart(text, into: host)
         }
         host.onLeave = { [weak self] host in self?.saveScreen(of: host) }
         host.readOnly = store.isSaved

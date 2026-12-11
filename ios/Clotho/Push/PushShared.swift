@@ -74,10 +74,13 @@ struct AlertPreview: Equatable, Sendable {
     var state: String?
     var machineName: String?
     var requestID: String?
+    var reqKind: PermissionRequestKind?
+    var questions: [AskQuestion]
     var choices: [String]
 
     init(title: String, subtitle: String = "", body: String = "", kind: String? = nil, state: String? = nil,
-         machineName: String? = nil, requestID: String? = nil, choices: [String] = []) {
+         machineName: String? = nil, requestID: String? = nil, reqKind: PermissionRequestKind? = nil,
+         questions: [AskQuestion] = [], choices: [String] = []) {
         self.title = title
         self.subtitle = subtitle
         self.body = body
@@ -85,6 +88,8 @@ struct AlertPreview: Equatable, Sendable {
         self.state = state
         self.machineName = machineName
         self.requestID = requestID
+        self.reqKind = reqKind
+        self.questions = questions
         self.choices = choices
     }
 
@@ -92,7 +97,8 @@ struct AlertPreview: Equatable, Sendable {
         let title = (userInfo["previewTitle"] as? String) ?? fallbackTitle
         let subtitle = (userInfo["previewSubtitle"] as? String) ?? fallbackSubtitle
         let body = (userInfo["previewBody"] as? String) ?? fallbackBody
-        guard !title.isEmpty || !body.isEmpty else { return nil }
+        let decodedQuestions = Self.decodeQuestions(from: userInfo["qs"])
+        guard !title.isEmpty || !body.isEmpty || !decodedQuestions.isEmpty else { return nil }
         self.title = title
         self.subtitle = subtitle
         self.body = body
@@ -100,7 +106,38 @@ struct AlertPreview: Equatable, Sendable {
         self.state = userInfo["state"] as? String
         self.machineName = userInfo["machineName"] as? String
         self.requestID = userInfo["request"] as? String
+        self.reqKind = PermissionRequestKind.fromPushCode(userInfo["rk"] as? String)
+            ?? (decodedQuestions.isEmpty ? nil : .question)
+        self.questions = decodedQuestions
         self.choices = (userInfo["choices"] as? [String]) ?? []
+    }
+
+    /// True when this preview carries a structured multiple-choice question ready for instant `QuestionAnswerSheet`.
+    var isStructuredQuestion: Bool {
+        guard let requestID, !requestID.isEmpty else { return false }
+        return reqKind == .question && !questions.isEmpty
+    }
+
+    /// Encodes `[AskQuestion]` into a property-list-safe UTF-8 JSON string for `UNNotificationContent.userInfo`.
+    static func encodeQuestions(_ questions: [AskQuestion]) -> String? {
+        guard !questions.isEmpty,
+              let data = try? JSONEncoder().encode(questions),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return json
+    }
+
+    /// Decodes `[AskQuestion]` from `userInfo["qs"]` (accepts UTF-8 JSON `String` or raw `Data`).
+    static func decodeQuestions(from raw: Any?) -> [AskQuestion] {
+        let data: Data?
+        if let str = raw as? String {
+            data = Data(str.utf8)
+        } else if let rawData = raw as? Data {
+            data = rawData
+        } else {
+            data = nil
+        }
+        guard let data, let decoded = try? JSONDecoder().decode([AskQuestion].self, from: data) else { return [] }
+        return decoded
     }
 }
 
@@ -233,25 +270,53 @@ struct PushAlert: Codable, Equatable, Sendable {
     var sm: String?
     /// The agent's `needs_user`.
     var nu: Bool?
-    // v2 (`alerts.v2`, clothod 0.1.34) fields:
+    // v2 (`alerts.v2`, clothod 0.1.34+) fields:
     var tr: String?
     var src: String?
     var replyable: Bool?
     var gc: String?
     var choices: [String]?
+    var rk: String?
+    var qs: [CompactQuestion]?
     var ny: [UInt64]?
     var batch: [PushBatchItem]?
+
+    struct CompactOption: Codable, Equatable, Sendable {
+        var l: String
+        var d: String?
+    }
+
+    struct CompactQuestion: Codable, Equatable, Sendable {
+        var q: String
+        var h: String?
+        var ms: Bool?
+        var o: [CompactOption]?
+    }
 
     init(v: Int = 1, m: String, p: UInt64, k: String, s: String, msg: String? = nil, t: Double? = nil,
          w: String? = nil, wid: UInt64? = nil, tb: String? = nil, pj: String? = nil, q: String? = nil,
          tool: String? = nil, cmd: String? = nil, d: Double? = nil, rq: String? = nil, sm: String? = nil,
          nu: Bool? = nil, tr: String? = nil, src: String? = nil, replyable: Bool? = nil, gc: String? = nil,
-         choices: [String]? = nil, ny: [UInt64]? = nil, batch: [PushBatchItem]? = nil) {
+         choices: [String]? = nil, rk: String? = nil, questions: [AskQuestion]? = nil, ny: [UInt64]? = nil,
+         batch: [PushBatchItem]? = nil) {
         self.v = v; self.m = m; self.p = p; self.k = k; self.s = s; self.msg = msg; self.t = t
         self.w = w; self.wid = wid; self.tb = tb; self.pj = pj; self.q = q; self.tool = tool; self.cmd = cmd
         self.d = d; self.rq = rq; self.sm = sm; self.nu = nu
         self.tr = tr; self.src = src; self.replyable = replyable; self.gc = gc
-        self.choices = choices; self.ny = ny; self.batch = batch
+        self.choices = choices; self.rk = rk
+        if let questions, !questions.isEmpty {
+            self.qs = questions.map { item in
+                CompactQuestion(
+                    q: item.question,
+                    h: item.header,
+                    ms: item.multiSelect ? true : nil,
+                    o: item.options.map { CompactOption(l: $0.label, d: $0.description) }
+                )
+            }
+        } else {
+            self.qs = nil
+        }
+        self.ny = ny; self.batch = batch
     }
 
     init(payload: PushAlertPayload) {
@@ -262,16 +327,29 @@ struct PushAlert: Codable, Equatable, Sendable {
             q: payload.prompt, tool: payload.tool, cmd: payload.toolInput, d: payload.duration,
             rq: payload.requestID, sm: payload.summary, nu: payload.needsUser, tr: payload.tierCode,
             src: payload.source, replyable: payload.replyable, gc: payload.gitChanges,
-            choices: payload.choices, ny: payload.needsYouPanes, batch: payload.batch
+            choices: payload.choices, rk: payload.reqKind?.pushCode, questions: payload.questions,
+            ny: payload.needsYouPanes, batch: payload.batch
         )
     }
 
     var payload: PushAlertPayload {
-        PushAlertPayload(
+        let decodedQuestions: [AskQuestion]? = qs.map { compact in
+            compact.map { item in
+                AskQuestion(
+                    question: item.q,
+                    header: item.h,
+                    multiSelect: item.ms ?? false,
+                    options: (item.o ?? []).map { AskQuestionOption(label: $0.l, description: $0.d) }
+                )
+            }
+        }
+        return PushAlertPayload(
             version: v, machine: m, pane: p, kind: k, state: s, message: msg ?? "", timestamp: t ?? 0,
             workspace: w, workspaceID: wid, tab: tb, project: pj, prompt: q, tool: tool, toolInput: cmd,
             requestID: rq, duration: d, summary: sm, needsUser: nu, tierCode: tr, source: src,
-            replyable: replyable, gitChanges: gc, choices: choices, needsYouPanes: ny, batch: batch
+            replyable: replyable, gitChanges: gc, choices: choices,
+            reqKind: PermissionRequestKind.fromPushCode(rk), questions: decodedQuestions,
+            needsYouPanes: ny, batch: batch
         )
     }
 
@@ -351,7 +429,16 @@ struct PushAlert: Codable, Equatable, Sendable {
         info["previewTitle"] = out.title
         info["previewSubtitle"] = out.subtitle
         info["previewBody"] = out.body
-        if let rq = payload.requestID, !rq.isEmpty, payload.state == "waiting" { info["request"] = rq }
+        if let rq = payload.requestID, !rq.isEmpty, payload.state == "waiting" {
+            info["request"] = rq
+            info["rk"] = payload.effectiveReqKind.pushCode
+        } else if let rk = payload.reqKind {
+            info["rk"] = rk.pushCode
+        }
+        if let questions = payload.questions, !questions.isEmpty,
+           let encoded = AlertPreview.encodeQuestions(questions) {
+            info["qs"] = encoded
+        }
         if let choices = payload.choices, !choices.isEmpty { info["choices"] = choices }
         out.userInfo = info
 
@@ -492,35 +579,166 @@ enum AlertText {
 }
 
 /// What an agent alert lets the user do without opening the app:
-/// - `agent.permission`: Allow (unlocked), Deny, Deny with Reason…, Mute
-/// - `agent.question`: Reply…, Snooze 15m, Mute
-/// - `agent.review`: Resolve, Reply…, Mute
+/// - `agent.permission`: Allow, Deny, Deny with Reason…, Mute (all decisions require device unlock)
+/// - `agent.plan`: Approve Plan, Request Changes…, Mute (all decisions require device unlock)
+/// - `agent.question.choices.<slot>`: dynamic 1..3 single-select option buttons + Other… (all require unlock)
+/// - `agent.question`: Reply…, Snooze 15m, Mute (Reply requires device unlock)
+/// - `agent.review`: Resolve, Reply…, Mute (Reply requires device unlock)
 /// Registered identically by the app and `ClothoNotify`, matching macOS (`AlertNotificationCategory`).
+/// Uses a small bounded rotating pool (`dynamicChoicePoolSize`) so dynamic categories NEVER grow unbounded
+/// and NEVER touch `UserDefaults` (keeping `ClothoNotify` 100% Data Not Collected).
 enum AlertActions {
     static let permissionCategory = AlertNotificationCategory.permission.rawValue
+    static let planCategory = AlertNotificationCategory.plan.rawValue
     static let questionCategory = AlertNotificationCategory.question.rawValue
     static let reviewCategory = AlertNotificationCategory.review.rawValue
     /// Legacy alias kept registered so pre-upgrade delivered notifications still show Reply.
     static let replyCategory = "agent.reply"
+    /// Bounded rotating pool prefix for dynamic Lock Screen multiple-choice notifications.
+    static let dynamicChoiceCategoryPrefix = "agent.question.choices."
+    /// Maximum number of concurrent dynamic choice category slots (`0..<8`).
+    static let dynamicChoicePoolSize = 8
 
     static let allow = "allow"
     static let deny = "deny"
     static let denyWithReason = "denyReason"
+    static let approvePlan = "approvePlan"
+    static let requestChanges = "requestChanges"
+    static let choicePrefix = "choice."
+    static let choiceOther = "choice.other"
     static let reply = "reply"
     static let resolve = "resolve"
     static let snooze15m = "snooze15m"
     static let mute = "mute"
 
+    static func choiceIdentifier(index: Int) -> String {
+        "\(choicePrefix)\(index)"
+    }
+
+    static func choiceIndex(from identifier: String) -> Int? {
+        guard identifier.hasPrefix(choicePrefix) else { return nil }
+        return Int(identifier.dropFirst(choicePrefix.count))
+    }
+
+    /// Deterministic bounded pool slot (`0..<dynamicChoicePoolSize`) for `requestID`, requiring zero
+    /// persistent storage or `UserDefaults`.
+    static func poolSlot(for requestID: String) -> Int {
+        var hash: UInt64 = 14_695_981_039_346_656_037 // FNV-1a 64-bit offset basis
+        for byte in requestID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return Int(hash % UInt64(dynamicChoicePoolSize))
+    }
+
+    static func isValidDynamicPoolIdentifier(_ identifier: String) -> Bool {
+        guard identifier.hasPrefix(dynamicChoiceCategoryPrefix),
+              let slot = Int(identifier.dropFirst(dynamicChoiceCategoryPrefix.count)) else { return false }
+        return (0..<dynamicChoicePoolSize).contains(slot)
+    }
+
+    /// Builds a dynamic Lock Screen category when `reqKind == .question`, `questions.count == 1`,
+    /// `!q.multiSelect`, and `(1...3).contains(q.options.count)`. All choice buttons and `Other…`
+    /// require device unlock (`.authenticationRequired`).
+    static func dynamicQuestionCategory(requestID: String, questions: [AskQuestion]?) -> UNNotificationCategory? {
+        guard !requestID.isEmpty,
+              let questions, questions.count == 1,
+              let question = questions.first,
+              !question.multiSelect,
+              (1...3).contains(question.options.count) else { return nil }
+        var actions: [UNNotificationAction] = []
+        for (idx, option) in question.options.enumerated() {
+            let safe = DiffText.display(option.label).trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped = safe.count > 48 ? String(safe.prefix(47)) + "…" : safe
+            actions.append(UNNotificationAction(
+                identifier: choiceIdentifier(index: idx),
+                title: clipped.isEmpty ? "Option \(idx + 1)" : clipped,
+                options: [.authenticationRequired]
+            ))
+        }
+        actions.append(UNTextInputNotificationAction(
+            identifier: choiceOther,
+            title: "Other…",
+            options: [.authenticationRequired],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Your answer…"
+        ))
+        let slot = poolSlot(for: requestID)
+        return UNNotificationCategory(
+            identifier: "\(dynamicChoiceCategoryPrefix)\(slot)",
+            actions: actions,
+            intentIdentifiers: [],
+            options: []
+        )
+    }
+
+    /// Convenience builder from a decrypted `PushAlertPayload`.
+    static func dynamicQuestionCategory(for payload: PushAlertPayload) -> UNNotificationCategory? {
+        guard payload.state == "waiting",
+              payload.hasPermissionRequest,
+              payload.effectiveReqKind == .question,
+              let requestID = payload.requestID else { return nil }
+        return dynamicQuestionCategory(requestID: requestID, questions: payload.questions)
+    }
+
+    /// Merges static `categories` with existing bounded dynamic pool categories and an optional new dynamic
+    /// category, ensuring previously registered pool slots stay alive while never growing past `dynamicChoicePoolSize`.
+    static func mergedCategories(
+        existing: Set<UNNotificationCategory>,
+        adding dynamic: UNNotificationCategory?
+    ) -> Set<UNNotificationCategory> {
+        var result = categories
+        for category in existing where isValidDynamicPoolIdentifier(category.identifier) {
+            if let dynamic, category.identifier == dynamic.identifier { continue }
+            result.insert(category)
+        }
+        if let dynamic {
+            result.insert(dynamic)
+        }
+        return result
+    }
+
     /// Canonical category for a decrypted `PushAlertPayload`.
     static func category(for payload: PushAlertPayload) -> String {
-        if payload.state == "waiting", payload.hasPermissionRequest { return permissionCategory }
+        if payload.state == "waiting", payload.hasPermissionRequest {
+            switch payload.effectiveReqKind {
+            case .question:
+                if let dyn = dynamicQuestionCategory(for: payload) {
+                    return dyn.identifier
+                }
+                return questionCategory
+            case .plan:
+                return planCategory
+            case .permission:
+                return permissionCategory
+            }
+        }
         guard payload.canReply, payload.state == "waiting" || payload.state == "done" else { return "" }
         return payload.tier == .review ? reviewCategory : questionCategory
     }
 
-    /// Canonical category for state, optional request ID, reply support, and alert tier.
-    static func category(state: String, request: String?, acceptsReplies: Bool, tier: AlertTier? = nil) -> String {
-        if state == "waiting", let request, !request.isEmpty { return permissionCategory }
+    /// Canonical category for state, optional request ID/kind/questions, reply support, and alert tier.
+    static func category(
+        state: String,
+        request: String?,
+        acceptsReplies: Bool,
+        tier: AlertTier? = nil,
+        reqKind: PermissionRequestKind? = nil,
+        questions: [AskQuestion]? = nil
+    ) -> String {
+        if state == "waiting", let request, !request.isEmpty {
+            switch reqKind ?? ((questions?.isEmpty == false) ? .question : .permission) {
+            case .question:
+                if let dyn = dynamicQuestionCategory(requestID: request, questions: questions) {
+                    return dyn.identifier
+                }
+                return questionCategory
+            case .plan:
+                return planCategory
+            case .permission:
+                return permissionCategory
+            }
+        }
         guard acceptsReplies, state == "waiting" || state == "done" else { return "" }
         let resolvedTier = tier ?? (state == "done" ? .review : .action)
         return resolvedTier == .review ? reviewCategory : questionCategory
@@ -528,10 +746,16 @@ enum AlertActions {
 
     static var categories: Set<UNNotificationCategory> {
         let allowAction = UNNotificationAction(identifier: allow, title: "Allow", options: [.authenticationRequired])
-        let denyAction = UNNotificationAction(identifier: deny, title: "Deny", options: [.destructive])
+        let denyAction = UNNotificationAction(identifier: deny, title: "Deny", options: [.destructive, .authenticationRequired])
         let reasonAction = UNTextInputNotificationAction(identifier: denyWithReason, title: "Deny with Reason…",
                                                          options: [.destructive, .authenticationRequired], textInputButtonTitle: "Deny",
                                                          textInputPlaceholder: "Tell the agent why")
+        let approvePlanAction = UNNotificationAction(identifier: approvePlan, title: "Approve Plan",
+                                                     options: [.authenticationRequired])
+        let requestChangesAction = UNTextInputNotificationAction(identifier: requestChanges, title: "Request Changes…",
+                                                                 options: [.destructive, .authenticationRequired],
+                                                                 textInputButtonTitle: "Send",
+                                                                 textInputPlaceholder: "Describe requested changes…")
         let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply…", options: [.authenticationRequired],
                                                         textInputButtonTitle: "Send", textInputPlaceholder: "Message")
         let resolveAction = UNNotificationAction(identifier: resolve, title: "Resolve", options: [])
@@ -539,6 +763,8 @@ enum AlertActions {
         let muteAction = UNNotificationAction(identifier: mute, title: "Mute", options: [.destructive])
         return [
             UNNotificationCategory(identifier: permissionCategory, actions: [allowAction, denyAction, reasonAction, muteAction],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: planCategory, actions: [approvePlanAction, requestChangesAction, muteAction],
                                    intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: questionCategory, actions: [replyAction, snoozeAction, muteAction],
                                    intentIdentifiers: [], options: []),

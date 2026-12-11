@@ -53,12 +53,12 @@ final class AgentBannerTests: XCTestCase {
     /// body stays AgentNotice's.
     func testTitleSaysNeedsYouOrDone() throws {
         let asking = try agent(#"{"kind":"claude","state":"waiting","source":"hook","attention":true,"needs_user":true,"message":"Which database?"}"#)
-        XCTAssertEqual(banner(nil, asking)?.content.title, "Needs you · Platform › cargo test")
+        XCTAssertEqual(banner(nil, asking)?.content.title, "Platform › cargo test")
         XCTAssertEqual(banner(nil, asking)?.content.body, "Which database?")
         let question = try agent(#"{"kind":"claude","state":"done","source":"hook","attention":true,"needs_user":true,"message":"Shall I push?"}"#)
-        XCTAssertEqual(banner(nil, question)?.content.title, "Needs you · Platform › cargo test")
+        XCTAssertEqual(banner(nil, question)?.content.title, "Platform › cargo test")
         let failed = try agent(#"{"kind":"claude","state":"error","source":"hook","attention":true,"needs_user":true}"#)
-        XCTAssertEqual(banner(nil, failed)?.content.title, "Needs you · Platform › cargo test")
+        XCTAssertEqual(banner(nil, failed)?.content.title, "Platform › cargo test")
         let finished = try agent(#"{"kind":"claude","state":"done","source":"hook","attention":true,"needs_user":false,"message":"All tests pass"}"#)
         XCTAssertEqual(banner(nil, finished)?.content.title, "Done · Platform › cargo test")
         XCTAssertEqual(banner(nil, finished)?.content.body, "All tests pass")
