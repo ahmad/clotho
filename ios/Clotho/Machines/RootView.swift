@@ -63,6 +63,8 @@ final class Navigator: ObservableObject {
     var initialPane: PaneID?
     /// The welcome guide, or only its machine setup (the + button).
     @Published var guide: OnboardingView.Mode?
+    /// Optional `PairingInvite` opened via `clotho://pair?...` deep link to pre-fill `OnboardingView`.
+    @Published var pendingInvite: PairingInvite?
     /// The welcome guide on first launch.
     @Published var firstRun = false
     /// Quick open (⌘P, or the search button).
@@ -255,8 +257,9 @@ struct RootView: View {
     }
 
     private func guide(_ mode: OnboardingView.Mode) -> some View {
-        OnboardingView(mode: mode) { opened in
+        OnboardingView(mode: mode, initialInvite: navigator.pendingInvite) { opened in
             navigator.guide = nil
+            navigator.pendingInvite = nil
             navigator.firstRun = false
             AgentNotifier.shared.deferPrompt = false
             if let opened, navigator.regular { navigator.open(.machine(opened)) }
@@ -293,6 +296,9 @@ struct RootView: View {
         case let .resolveAgent(machine, pane):
             let action = AlertAction(machine: machine, pane: pane, request: nil, kind: .resolve)
             Task { await AlertActionRunner.run(action, machines: machines, connections: connections) }
+        case let .pair(invite):
+            navigator.pendingInvite = invite
+            navigator.guide = .addMachine
         }
     }
 

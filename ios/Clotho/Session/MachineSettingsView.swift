@@ -8,6 +8,8 @@ struct MachineSettingsView: View {
     @ObservedObject private var store: ModelStore
     @State private var error: String?
     @State private var serviceError: String?
+    @State private var healthError: String?
+    @State private var loadingHealth = false
     @State private var busy = false
 
     init(connection: MachineConnection) {
@@ -24,6 +26,7 @@ struct MachineSettingsView: View {
                 Section { Text("Connect to \(name) to see its settings.").foregroundStyle(.secondary) }
             } else {
                 notificationPolicySection
+                daemonHealthSection
                 scrollbackSection
                 loginSection
                 hooksSection
@@ -48,6 +51,9 @@ struct MachineSettingsView: View {
         if features.contains(.hooks) {
             _ = try? await store.loadHooks()
         }
+        if features.contains(.daemonHealth) {
+            await refreshHealth()
+        }
         guard features.contains(.service), !connection.machine.isTestInstall else { return }
         do {
             try await store.loadService()
@@ -63,6 +69,61 @@ struct MachineSettingsView: View {
         Task {
             do { try await work() } catch { self.error = error.localizedDescription }
             busy = false
+        }
+    }
+
+    private func refreshHealth() async {
+        guard store.isConnected, features.contains(.daemonHealth), !loadingHealth else { return }
+        loadingHealth = true
+        healthError = nil
+        do {
+            _ = try await store.loadHealth()
+        } catch {
+            healthError = error.localizedDescription
+        }
+        loadingHealth = false
+    }
+
+    // MARK: Daemon Health (`daemon.health`, clothod 0.1.36)
+
+    @ViewBuilder private var daemonHealthSection: some View {
+        if features.contains(.daemonHealth) {
+            Section {
+                if let health = store.health {
+                    LabeledContent("Version", value: DaemonHealthFormatter.versionText(health))
+                    LabeledContent("Uptime", value: DaemonHealthFormatter.uptime(health.uptimeSecs))
+                    LabeledContent("Panes / Clients", value: "\(health.panes) / \(health.clients)")
+                    if let serve = DaemonHealthFormatter.memory(health.serveRssBytes) {
+                        LabeledContent("Server Memory", value: serve)
+                    }
+                    if let holder = DaemonHealthFormatter.memory(health.holderRssBytes) {
+                        LabeledContent("Holder Memory", value: holder)
+                    }
+                    LabeledContent("Push Devices", value: "\(health.pushDevices)")
+                    if let rewrite = health.rewriteHealth {
+                        LabeledContent("Summaries", value: DaemonHealthFormatter.rewriteSummary(rewrite))
+                    }
+                } else if loadingHealth {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Checking daemon health…").font(.callout).foregroundStyle(.secondary)
+                    }
+                } else if let healthError {
+                    Text(healthError).font(.callout).foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await refreshHealth() }
+                } label: {
+                    Label(loadingHealth ? "Refreshing…" : "Refresh Health", systemImage: "arrow.clockwise")
+                }
+                .disabled(loadingHealth)
+                .accessibilityIdentifier("refreshDaemonHealth")
+            } header: {
+                Text("Daemon Health")
+            } footer: {
+                Text("Live process telemetry from clothod on \(name) (privacy-safe: no file paths or error strings).")
+            }
+            .accessibilityIdentifier("daemonHealthSection")
         }
     }
 
@@ -253,6 +314,49 @@ struct MachineSettingsView: View {
                 Text("Update clothod on \(name) to start it at login from here.").foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Privacy-safe formatting helpers for `ClothoKit.DaemonHealth` (`daemon.health`, clothod 0.1.36).
+enum DaemonHealthFormatter {
+    static func versionText(_ health: DaemonHealth) -> String {
+        let base = DiffText.display(health.version)
+        if let build = health.buildId, !build.isEmpty, build != health.version {
+            return DiffText.display(build)
+        }
+        return base.isEmpty ? "unknown" : base
+    }
+
+    static func uptime(_ seconds: UInt64) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        let remMin = minutes % 60
+        if hours < 24 { return remMin > 0 ? "\(hours)h \(remMin)m" : "\(hours)h" }
+        let days = hours / 24
+        let remHours = hours % 24
+        return remHours > 0 ? "\(days)d \(remHours)h" : "\(days)d"
+    }
+
+    static func memory(_ bytes: UInt64?) -> String? {
+        guard let bytes, bytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .memory)
+    }
+
+    static func rewriteSummary(_ health: DaemonHealth.SanitizedRewriteHealth, now: Date = Date()) -> String {
+        let label: String
+        switch health.state {
+        case .ok: label = "OK"
+        case .failing: label = "Failing"
+        case .unknown: label = "Idle"
+        case .off: label = "Off"
+        case .unavailable: label = "Unavailable"
+        }
+        if let at = health.at, at > 0 {
+            return "\(label) · \(RelativeTime.ago(since: at, now: now))"
+        }
+        return label
     }
 }
 

@@ -57,21 +57,32 @@ struct OnboardingView: View {
     enum CheckStage: Int { case hostKey, logIn, install }
 
     let mode: Mode
+    let initialInvite: PairingInvite?
     /// Called when the guide closes, with the machine it set up (if it got that far).
     let finish: (UUID?) -> Void
 
     @EnvironmentObject private var machines: MachineList
     @EnvironmentObject private var connections: Connections
     @State private var step: Step
-    @State private var machine = Machine(name: "", devDirs: HomeView.defaultDevDirs)
-    @State private var port = "22"
+    @State private var machine: Machine
+    @State private var port: String
+    @State private var activeInvite: PairingInvite?
     @State private var saved = false
     @State private var stage = CheckStage.hostKey
 
-    init(mode: Mode, finish: @escaping (UUID?) -> Void) {
+    init(mode: Mode, initialInvite: PairingInvite? = nil, finish: @escaping (UUID?) -> Void) {
         self.mode = mode
+        self.initialInvite = initialInvite
         self.finish = finish
         _step = State(initialValue: .machine)
+        var initialMachine = Machine(name: "", devDirs: HomeView.defaultDevDirs)
+        var initialPort = "22"
+        if let initialInvite {
+            PairingPrefill.apply(initialInvite, to: &initialMachine, port: &initialPort)
+        }
+        _machine = State(initialValue: initialMachine)
+        _port = State(initialValue: initialPort)
+        _activeInvite = State(initialValue: initialInvite)
     }
 
     var body: some View {
@@ -98,6 +109,12 @@ struct OnboardingView: View {
                 }
             }
             .animation(.default, value: step)
+            .onChange(of: initialInvite) { _, invite in
+                guard let invite else { return }
+                PairingPrefill.apply(invite, to: &machine, port: &port)
+                activeInvite = invite
+                step = .machine
+            }
         }
         .interactiveDismissDisabled()
     }
@@ -110,11 +127,16 @@ struct OnboardingView: View {
     @ViewBuilder private var page: some View {
         switch step {
         case .machine:
-            AddMachinePage(machine: $machine, port: $port, firstRun: mode == .firstRun) { advance() }
+            AddMachinePage(machine: $machine, port: $port, activeInvite: $activeInvite, firstRun: mode == .firstRun) { advance() }
         case .check:
             CheckList(stage: stage, machine: machine)
             switch stage {
-            case .hostKey: HostKeyPage(machine: machine, back: { step = .machine }) { stage = .logIn }
+            case .hostKey:
+                HostKeyPage(
+                    machine: machine,
+                    expectedFingerprint: activeInvite?.profile.hostKeyFingerprint,
+                    back: { step = .machine }
+                ) { stage = .logIn }
             case .logIn: LogInPage(machine: machine, back: { step = .machine }) { save(); stage = .install }
             case .install: InstallPage(connection: connections.connection(for: machine)) { step = .done }
             }
@@ -219,11 +241,14 @@ private struct Field: View {
 private struct AddMachinePage: View {
     @Binding var machine: Machine
     @Binding var port: String
+    @Binding var activeInvite: PairingInvite?
     let firstRun: Bool
     let next: () -> Void
     @State private var keys: [SSHKey] = KeyStore.all()
     @State private var choosingKey = false
     @State private var importing = false
+    @State private var scanningQR = false
+    @State private var pastingInvite = false
     @State private var error: String?
 
     private var host: String { machine.host.trimmingCharacters(in: .whitespaces) }
@@ -238,6 +263,27 @@ private struct AddMachinePage: View {
     var body: some View {
         PageHeader(symbol: "server.rack", title: firstRun ? "Welcome to Clotho" : "Add a machine",
                    text: "Clotho runs your terminals and agents on a Mac or Linux machine you can reach with SSH, on your network or over Tailscale. On a Mac, turn on System Settings › General › Sharing › Remote Login.")
+        HStack(spacing: 10) {
+            Button { scanningQR = true } label: {
+                Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                    .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.selection)
+            .accessibilityIdentifier("scanQRCodeButton")
+
+            Button { pastingInvite = true } label: {
+                Label("Paste Link", systemImage: "link")
+                    .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("pastePairingButton")
+        }
+        if let activeInvite {
+            PairingInviteSummaryCard(invite: activeInvite) {
+                self.activeInvite = nil
+            }
+        }
         Field(label: "Host", placeholder: "mac-mini.local, 192.168.1.20 or a Tailscale name", text: $machine.host, keyboard: .URL)
         Field(label: "User", placeholder: "Your user name on that machine", text: $machine.user)
         HStack(spacing: 12) {
@@ -271,6 +317,22 @@ private struct AddMachinePage: View {
                     choosingKey = false
                 }
             }
+            .sheet(isPresented: $scanningQR) {
+                QRScannerSheet { invite in
+                    applyInvite(invite)
+                }
+            }
+            .sheet(isPresented: $pastingInvite) {
+                PastePairingSheet { invite in
+                    applyInvite(invite)
+                }
+            }
+    }
+
+    private func applyInvite(_ invite: PairingInvite) {
+        PairingPrefill.apply(invite, to: &machine, port: &port)
+        activeInvite = invite
+        error = nil
     }
 
     @ViewBuilder private var keyChoices: some View {
@@ -473,6 +535,7 @@ private struct KeyImportSheet: View {
 
 private struct HostKeyPage: View {
     let machine: Machine
+    var expectedFingerprint: String? = nil
     let back: () -> Void
     let next: () -> Void
     @State private var presented: String?
@@ -482,6 +545,31 @@ private struct HostKeyPage: View {
         PageHeader(symbol: "checkmark.shield", title: "Check the machine's identity",
                    text: "The first time Clotho connects, it remembers the machine's host key and refuses to connect if it ever changes, which could mean someone is in between.")
         if let presented {
+            if let expectedFingerprint, !expectedFingerprint.isEmpty {
+                let matched = PairingPrefill.fingerprintMatches(presentedOpenSSH: presented, expected: expectedFingerprint)
+                if matched {
+                    Label("Matches the host key fingerprint from your pairing QR code.", systemImage: "checkmark.shield.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.green)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityIdentifier("hostKeyMatchedQR")
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Host key does NOT match your pairing QR code!", systemImage: "exclamationmark.octagon.fill")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.red)
+                        Text("Expected: \(DiffText.display(expectedFingerprint))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityIdentifier("hostKeyMismatchQR")
+                }
+            }
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Machine", value: "\(machine.host):\(machine.port)")
                 LabeledContent("Key type", value: HostKeys.keyType(presented))

@@ -90,6 +90,7 @@ targets:
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Clotho connects to your machines over SSH on your local network and tailnet."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Clotho uses the camera to scan pairing QR codes from Clotho on your Mac."
         CODE_SIGN_STYLE: Automatic
   ClothoTests:
     type: bundle.unit-test

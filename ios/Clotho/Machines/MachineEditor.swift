@@ -1,3 +1,4 @@
+import ClothoKit
 import SwiftUI
 
 struct MachineEditor: View {
@@ -5,6 +6,9 @@ struct MachineEditor: View {
     @State private var machine: Machine
     @State private var port: String
     @State private var hostKey: String?
+    @State private var scanningQR = false
+    @State private var pastingInvite = false
+    @State private var pairedInvite: PairingInvite?
     let onSave: (Machine) -> Void
 
     init(machine: Machine, onSave: @escaping (Machine) -> Void) {
@@ -17,6 +21,22 @@ struct MachineEditor: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Quick Pair") {
+                    Button { scanningQR = true } label: {
+                        Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
+                    }
+                    .accessibilityIdentifier("editorScanQRButton")
+                    Button { pastingInvite = true } label: {
+                        Label("Paste Pairing Link / JSON", systemImage: "link")
+                    }
+                    .accessibilityIdentifier("editorPastePairingButton")
+                    if let pairedInvite {
+                        PairingInviteSummaryCard(invite: pairedInvite) {
+                            self.pairedInvite = nil
+                        }
+                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                    }
+                }
                 Section("Machine") {
                     TextField("Name (optional)", text: $machine.name)
                     TextField("Host", text: $machine.host)
@@ -103,6 +123,18 @@ struct MachineEditor: View {
                     .disabled(machine.host.trimmingCharacters(in: .whitespaces).isEmpty || machine.user.isEmpty
                               || Machine.problem(host: machine.host.trimmingCharacters(in: .whitespaces),
                                                  user: machine.user.trimmingCharacters(in: .whitespaces)) != nil)
+                }
+            }
+            .sheet(isPresented: $scanningQR) {
+                QRScannerSheet { invite in
+                    PairingPrefill.apply(invite, to: &machine, port: &port)
+                    pairedInvite = invite
+                }
+            }
+            .sheet(isPresented: $pastingInvite) {
+                PastePairingSheet { invite in
+                    PairingPrefill.apply(invite, to: &machine, port: &port)
+                    pairedInvite = invite
                 }
             }
         }

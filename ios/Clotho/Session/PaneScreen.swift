@@ -634,13 +634,27 @@ struct PaneScreen: View {
 
     func select(pane id: PaneID) {
         paneID = id
-        connection.run("Focus") { try await $0.focus(.pane(id)) }
+        let clientOnly = store.features.contains(.syncDelta)
+        connection.run("Focus") { backend in
+            if clientOnly {
+                _ = try await backend.focus(.pane(id), clientOnly: true)
+            } else {
+                try await backend.focus(.pane(id))
+            }
+        }
     }
 
     func select(tab id: TabID) {
         tabID = id
         paneID = nil
-        connection.run("Focus") { try await $0.focus(.tab(id)) }
+        let clientOnly = store.features.contains(.syncDelta)
+        connection.run("Focus") { backend in
+            if clientOnly {
+                _ = try await backend.focus(.tab(id), clientOnly: true)
+            } else {
+                try await backend.focus(.tab(id))
+            }
+        }
         onTabChange?(id)
     }
 

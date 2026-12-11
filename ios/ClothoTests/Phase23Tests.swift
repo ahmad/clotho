@@ -230,5 +230,87 @@ final class Phase23Tests: XCTestCase {
         XCTAssertEqual(ClothoAppAction.parse(url: URL(string: "clotho://pinned")!), .openPinnedAgent)
         XCTAssertNil(ClothoAppAction.parse(url: URL(string: "https://example.com/pane/1/2")!))
         XCTAssertNil(ClothoAppAction.parse(url: URL(string: "clotho://resolve/not-a-uuid/9")!))
+
+        // Phase 3 QR pairing deep link: valid invite parses, secret-carrying invite is rejected.
+        let pairURL = URL(string: "clotho://pair?v=1&host=devbox.local&port=2222&user=dev&label=DevBox")!
+        if case let .pair(invite)? = ClothoAppAction.parse(url: pairURL) {
+            XCTAssertEqual(invite.profile.host, "devbox.local")
+            XCTAssertEqual(invite.profile.port, 2222)
+            XCTAssertEqual(invite.profile.user, "dev")
+            XCTAssertEqual(invite.profile.label, "DevBox")
+        } else {
+            XCTFail("Expected .pair action for valid clotho://pair URL")
+        }
+        let secretPairURL = URL(string: "clotho://pair?v=1&host=devbox.local&user=dev&label=DevBox&password=nope")!
+        XCTAssertNil(ClothoAppAction.parse(url: secretPairURL), "pairing URL with secret field must be rejected")
+    }
+
+    // MARK: - Phase 3 QR Pairing Prefill, Daemon Health, and Camera Privacy
+
+    func testPairingPrefillAppliesProfileAndVerifiesHostKeyFingerprint() throws {
+        // Synthetic Ed25519 public key blob for deterministic SHA-256 fingerprint verification.
+        let keyBlob = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let openSSH = "ssh-ed25519 \(keyBlob) test"
+        let expectedFP = try XCTUnwrap(HostKeys.fingerprint(openSSH))
+
+        let invite = try PairingInvite(profile: MachineProfile(
+            host: "workstation.example.test",
+            port: 2200,
+            user: "alice",
+            label: "Workstation",
+            hostKeyFingerprint: expectedFP
+        ))
+
+        var machine = Machine(name: "", keyID: "existing-key")
+        var port = "22"
+        PairingPrefill.apply(invite, to: &machine, port: &port)
+
+        XCTAssertEqual(machine.host, "workstation.example.test")
+        XCTAssertEqual(machine.port, 2200)
+        XCTAssertEqual(port, "2200")
+        XCTAssertEqual(machine.user, "alice")
+        XCTAssertEqual(machine.name, "Workstation")
+        XCTAssertEqual(machine.keyID, "existing-key", "PairingPrefill must never overwrite or import SSH keys")
+
+        XCTAssertTrue(PairingPrefill.fingerprintMatches(presentedOpenSSH: openSSH, expected: expectedFP))
+        XCTAssertTrue(PairingPrefill.fingerprintMatches(presentedOpenSSH: openSSH, expected: expectedFP + "="))
+        XCTAssertFalse(PairingPrefill.fingerprintMatches(
+            presentedOpenSSH: "ssh-ed25519 \(Data(repeating: 0x99, count: 32).base64EncodedString()) wrong",
+            expected: expectedFP
+        ))
+    }
+
+    func testDaemonHealthFormatting() {
+        let now = Date(timeIntervalSince1970: 1_761_512_345)
+        let health = DaemonHealth(
+            version: "0.1.36",
+            buildId: "0.1.36-abc123",
+            uptimeSecs: 93_780,
+            panes: 12,
+            clients: 2,
+            serveRssBytes: 18_874_368,
+            holderRssBytes: 4_194_304,
+            pushDevices: 1,
+            rewriteHealth: .init(state: .ok, at: now.timeIntervalSince1970 - 120)
+        )
+        XCTAssertEqual(DaemonHealthFormatter.versionText(health), "0.1.36-abc123")
+        XCTAssertEqual(DaemonHealthFormatter.uptime(45), "45s")
+        XCTAssertEqual(DaemonHealthFormatter.uptime(300), "5m")
+        XCTAssertEqual(DaemonHealthFormatter.uptime(7_500), "2h 5m")
+        XCTAssertEqual(DaemonHealthFormatter.uptime(93_780), "1d 2h")
+        XCTAssertNil(DaemonHealthFormatter.memory(nil))
+        XCTAssertNil(DaemonHealthFormatter.memory(0))
+        XCTAssertNotNil(DaemonHealthFormatter.memory(health.serveRssBytes))
+        XCTAssertEqual(DaemonHealthFormatter.rewriteSummary(.init(state: .ok, at: now.timeIntervalSince1970 - 120), now: now), "OK · 2m ago")
+        XCTAssertEqual(DaemonHealthFormatter.rewriteSummary(.init(state: .failing, at: nil), now: now), "Failing")
+        XCTAssertEqual(DaemonHealthFormatter.rewriteSummary(.init(state: .off, at: nil), now: now), "Off")
+        XCTAssertEqual(DaemonHealthFormatter.rewriteSummary(.init(state: .unavailable, at: nil), now: now), "Unavailable")
+        XCTAssertEqual(DaemonHealthFormatter.rewriteSummary(.init(state: .unknown, at: nil), now: now), "Idle")
+    }
+
+    func testCameraUsageDescriptionPresentForQRPairing() {
+        let usage = Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String
+        XCTAssertNotNil(usage, "NSCameraUsageDescription must be declared for QR pairing")
+        XCTAssertFalse(usage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 }

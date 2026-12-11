@@ -360,6 +360,7 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         }
         wantsSubscription = false
         subscribed = true
+        store.beginSubscription(for: paneID, by: self)
         // Read-only (saved model) and Glance Mode both subscribe with `viewport: nil` so desktop PTYs are
         // never shrunk when glancing from iPhone/iPad.
         let id = paneID, have = haveSeq, viewport: Size? = (readOnly || glanceMode) ? nil : fittedSize()
@@ -380,12 +381,13 @@ final class PaneHostView: UIView, PaneDataSink, TerminalViewDelegate {
         subscribed = false
         flush()
         let id = paneID
+        guard store.endSubscription(for: id, by: self) else { return }
         Task { [backend] in try? await backend.unsubscribe(id) }
     }
 
     func detach() {
-        store.unregister(paneID)
-        subscribed = false
+        unsubscribe()
+        store.unregister(self, for: paneID)
         removeFromSuperview()
     }
 

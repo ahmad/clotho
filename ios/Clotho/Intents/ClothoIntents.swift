@@ -1,4 +1,5 @@
 import AppIntents
+import ClothoKit
 import Foundation
 
 /// Action routed from Siri / Action Button `AppIntents` or `clotho://` URLs into `RootView`.
@@ -7,8 +8,9 @@ enum ClothoAppAction: Equatable, Sendable {
     case openPinnedAgent
     case openPane(machine: UUID, pane: UInt64)
     case resolveAgent(machine: UUID, pane: UInt64)
+    case pair(PairingInvite)
 
-    /// Parses `clotho://` deep links (`pane/<machine>/<pane>`, `resolve/<machine>/<pane>`, `agents`, `pinned`).
+    /// Parses `clotho://` deep links (`pane/<machine>/<pane>`, `resolve/<machine>/<pane>`, `pair?...`, `agents`, `pinned`).
     static func parse(url: URL) -> ClothoAppAction? {
         guard url.scheme?.lowercased() == "clotho" else { return nil }
         let parts = url.pathComponents.filter { $0 != "/" }
@@ -19,6 +21,9 @@ enum ClothoAppAction: Equatable, Sendable {
         case "resolve":
             guard parts.count == 2, let machine = UUID(uuidString: parts[0]), let pane = UInt64(parts[1]) else { return nil }
             return .resolveAgent(machine: machine, pane: pane)
+        case "pair":
+            guard let invite = try? PairingInvite(url: url) else { return nil }
+            return .pair(invite)
         case "agents", "home":
             return .checkAgents
         case "pinned":
