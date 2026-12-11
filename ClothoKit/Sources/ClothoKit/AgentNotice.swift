@@ -279,6 +279,19 @@ public struct AgentNotice: Equatable, Sendable {
         return matchesBoilerplateSentence(normalized)
     }
 
+    private static let sentenceTerminators = ".!?…"
+
+    /// True when `index` ends a sentence boundary inside `text`: the character at `index` is a
+    /// sentence terminator (`.`, `!`, `?`, `…`) and is at EOF or immediately followed by whitespace.
+    /// Runs of terminators (e.g. `...` or `?!`) only split after the final terminator when followed
+    /// by whitespace or EOF, keeping filenames (`push.rs`), versions (`0.1.37`), URLs, and ellipses
+    /// (`foo...`) intact.
+    private static func isSentenceBoundary(in text: String, at index: String.Index) -> Bool {
+        guard sentenceTerminators.contains(text[index]) else { return false }
+        let next = text.index(after: index)
+        return next == text.endIndex || text[next].isWhitespace
+    }
+
     /// Removes redundant permission/input boilerplate sentences from `text`, returning `nil` if nothing
     /// meaningful remains. Works cleanly for both 0.1.37 and older daemons.
     public static func stripBoilerplate(_ text: String?) -> String? {
@@ -286,22 +299,27 @@ public struct AgentNotice: Equatable, Sendable {
         let flat = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if isRedundantBoilerplate(flat) { return nil }
 
-        // Split on sentence boundaries and drop any sentence that is pure boilerplate.
+        // Split on sentence boundaries (a `.!?…` run followed by whitespace or EOF) and drop any
+        // sentence that is pure boilerplate.
         var kept: [String] = []
-        var current = ""
-        for ch in flat {
-            current.append(ch)
-            if ".!?…".contains(ch) {
-                let piece = current.trimmingCharacters(in: .whitespaces)
+        var sentenceStart = flat.startIndex
+        var idx = flat.startIndex
+        while idx < flat.endIndex {
+            let next = flat.index(after: idx)
+            if isSentenceBoundary(in: flat, at: idx) {
+                let piece = flat[sentenceStart..<next].trimmingCharacters(in: .whitespaces)
                 if !piece.isEmpty && !isRedundantBoilerplate(piece) {
                     kept.append(piece)
                 }
-                current = ""
+                sentenceStart = next
             }
+            idx = next
         }
-        let tail = current.trimmingCharacters(in: .whitespaces)
-        if !tail.isEmpty && !isRedundantBoilerplate(tail) {
-            kept.append(tail)
+        if sentenceStart < flat.endIndex {
+            let tail = flat[sentenceStart..<flat.endIndex].trimmingCharacters(in: .whitespaces)
+            if !tail.isEmpty && !isRedundantBoilerplate(tail) {
+                kept.append(tail)
+            }
         }
         let joined = kept.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         return joined.isEmpty ? nil : joined
@@ -322,9 +340,13 @@ public struct AgentNotice: Equatable, Sendable {
         ]
         if exact.contains(lower) { return true }
 
-        // Only match prefix forms when this is a single sentence (no internal sentence terminators),
-        // so "Claude needs your permission to use Bash. Run the full suite." keeps the second sentence.
-        let isSingleSentence = !lower.contains(where: { ".!?…".contains($0) })
+        // Only match prefix forms when this is a single sentence (no internal `.!?…` followed by
+        // whitespace), so dotted tool names like `mcp.server.tool` still match boilerplate while
+        // "Claude needs your permission to use Bash. Run the full suite." splits cleanly into two sentences.
+        let isSingleSentence = !lower.indices.contains { index in
+            let next = lower.index(after: index)
+            return next < lower.endIndex && isSentenceBoundary(in: lower, at: index)
+        }
         guard isSingleSentence else { return false }
 
         let prefixes = [

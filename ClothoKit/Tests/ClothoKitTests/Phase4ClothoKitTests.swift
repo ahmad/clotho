@@ -308,6 +308,63 @@ final class Phase4ClothoKitTests: XCTestCase {
         )
     }
 
+    func testStripBoilerplatePreservesDotsInFilenamesVersionsURLsAndEllipses() {
+        // Filenames stay intact.
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Updated push.rs and Cargo.toml"),
+            "Updated push.rs and Cargo.toml"
+        )
+
+        // Semantic versions stay intact.
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Upgraded to 0.1.37"),
+            "Upgraded to 0.1.37"
+        )
+
+        // Ellipses and URLs (including query punctuation) stay intact.
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Wait... see https://clotho.app/docs"),
+            "Wait... see https://clotho.app/docs"
+        )
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("foo..."),
+            "foo..."
+        )
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("See https://clotho.app/docs?a=1&b=2"),
+            "See https://clotho.app/docs?a=1&b=2"
+        )
+
+        // Combined filename + boilerplate sentence strips only the boilerplate.
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Updated push.rs. Claude needs your permission"),
+            "Updated push.rs."
+        )
+
+        // Dotted tool names still match single-sentence boilerplate.
+        XCTAssertTrue(AgentNotice.isRedundantBoilerplate("Claude needs your permission to use mcp.server.tool"))
+        XCTAssertNil(AgentNotice.stripBoilerplate("Claude needs your permission to use mcp.server.tool"))
+        XCTAssertNil(AgentNotice.stripBoilerplate("Claude needs your permission to use mcp.server.tool."))
+
+        // Multi-sentence boilerplate + real sentence containing dotted filenames keeps the real sentence intact.
+        XCTAssertFalse(AgentNotice.isRedundantBoilerplate("Claude needs your permission to use Bash. Run tests in push.rs."))
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Claude needs your permission to use Bash. Run tests in push.rs."),
+            "Run tests in push.rs."
+        )
+        XCTAssertEqual(
+            AgentNotice.stripBoilerplate("Claude needs your permission to use mcp.server.tool. Run tests in push.rs."),
+            "Run tests in push.rs."
+        )
+
+        // End-to-end AgentNotice preserves filenames from Markdown messages (regression for push.rs).
+        let md = "## Done\n\nI fixed **the flaky test** in `push.rs`:\n\n- [docs](https://clotho.app/docs)"
+        let notice = AgentNotice(kind: "claude", state: "done", machine: "dev", workspace: "Clotho",
+                                 project: nil, duration: nil, result: md, tool: nil, toolInput: nil)
+        XCTAssertTrue(notice.body.contains("push.rs"), notice.body)
+        XCTAssertFalse(notice.body.contains("push. rs"), notice.body)
+    }
+
     // MARK: 4. Two-Lane Priority Write Queue
 
     func testPriorityWriteQueueInteractivePreemptsBulkAndPreservesFIFO() {
