@@ -6,6 +6,7 @@ import XCTest
 final class TabsUITests: XCTestCase {
     func testTabsAndAgentRows() throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone's tabs") }
+        executionTimeAllowance = 360
         let app = XCUIApplication()
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES"]
         app.launch()
@@ -30,16 +31,20 @@ final class TabsUITests: XCTestCase {
         }
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // Agents: the permission ask on top with its exact command and Allow/Deny, four lines a row.
+        // Agents: the permission ask with its exact command and Allow/Deny (44pt+ triage card). Earlier tests in
+        // a full suite run may leave older fake agents above it in oldest-first Needs you order, so reveal it.
         app.showTab("Agents")
+        XCTAssertTrue(app.buttons.matching(identifier: "needsYouAgent").firstMatch.waitForExistence(timeout: 15), "no agents")
         let asking = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Allow Bash: npm test -- --watch=false?'")).firstMatch
-        XCTAssertTrue(asking.waitForExistence(timeout: 15), "no permission row")
+        reveal(asking, in: app)
+        XCTAssertTrue(asking.waitForExistence(timeout: 5), "no permission row")
         XCTAssertTrue(asking.label.contains("Local Mac (dev)"), asking.label)
         XCTAssertTrue(asking.label.contains("Claude"), asking.label)
         XCTAssertTrue(asking.label.contains("Needs you"), asking.label)
         let allow = app.buttons["allowRequest"].firstMatch
         let deny = app.buttons["denyRequest"].firstMatch
-        XCTAssertTrue(allow.exists)
+        if !allow.isHittable { app.swipeUp() }
+        XCTAssertTrue(allow.waitForExistence(timeout: 5))
         XCTAssertTrue(deny.exists)
         XCTAssertGreaterThanOrEqual(allow.frame.height, 43.5, "Allow target must be >= 44pt")
         XCTAssertGreaterThanOrEqual(deny.frame.height, 43.5, "Deny target must be >= 44pt")
@@ -47,6 +52,7 @@ final class TabsUITests: XCTestCase {
         XCTAssertFalse(badge.isEmpty, "no badge on Agents")
         // One muted agent for the screenshots: its bell is crossed out, and it moves under Working.
         let erring = app.buttons.matching(NSPredicate(format: "identifier == 'needsYouAgent' AND label CONTAINS 'Error'")).firstMatch
+        reveal(erring, in: app)
         XCTAssertTrue(erring.waitForExistence(timeout: 5))
         erring.press(forDuration: 1.2)
         app.buttons["Mute"].tapWhenSettled()
@@ -57,7 +63,7 @@ final class TabsUITests: XCTestCase {
         app.setWorkingAgents(expanded: true)
         reveal(muted, in: app)
         XCTAssertTrue(muted.exists, "no muted row")
-        for _ in 0..<8 where !asking.isHittable { app.swipeDown() }
+        reveal(asking, in: app, upFirst: false)
         // Two pinned agents: the permission ask, and a running one (Pin on the leading swipe and in the menu).
         asking.press(forDuration: 1.2)
         app.buttons["Pin"].tapWhenSettled()
@@ -65,7 +71,10 @@ final class TabsUITests: XCTestCase {
         reveal(runningRow, in: app)
         runningRow.swipeRight()
         app.buttons["Pin"].tapWhenSettled()
-        for _ in 0..<10 where !app.staticTexts["Pinned"].exists { app.swipeDown() }
+        let navBottom = app.navigationBars.firstMatch.frame.maxY
+        for _ in 0..<14 where !(app.staticTexts["Pinned"].exists && app.staticTexts["Pinned"].frame.minY >= navBottom) {
+            app.swipeDown()
+        }
         XCTAssertTrue(app.staticTexts["Pinned"].waitForExistence(timeout: 5), "no Pinned section")
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier IN {'needsYouAgent', 'doneAgent', 'quietAgent'} AND label CONTAINS 'Pinned'")).count, 2)
         sleep(1)
@@ -101,7 +110,6 @@ final class TabsUITests: XCTestCase {
         app.buttons["Unmute"].tapWhenSettled()
         XCTAssertTrue(muted.waitForNonExistence(timeout: 5))
         let denyButton = app.buttons["denyRequest"].firstMatch
-        let navBottom = app.navigationBars.firstMatch.frame.maxY
         for _ in 0..<10 where !(denyButton.exists && denyButton.isHittable && denyButton.frame.minY >= navBottom + 12) {
             app.swipeDown()
         }
@@ -127,10 +135,18 @@ final class TabsUITests: XCTestCase {
         app.setWorkingAgents(expanded: false)
     }
 
-    /// Scrolls down, then up, until `element` is on screen (a List builds rows only once they're on screen).
-    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<10 where !(element.exists && element.isHittable) { app.swipeUp() }
-        for _ in 0..<20 where !(element.exists && element.isHittable) { app.swipeDown() }
+    /// Scrolls until `element` is cleanly on screen below the navigation bar (a List builds rows only once
+    /// they're on screen, and translucent iOS 27 nav bars can overlap elements at low Y).
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication, upFirst: Bool = true) {
+        let navBottom = app.navigationBars.firstMatch.frame.maxY
+        let clear = { element.exists && element.isHittable && element.frame.minY >= navBottom + 8 }
+        if upFirst {
+            for _ in 0..<8 where !clear() { app.swipeUp() }
+            for _ in 0..<16 where !clear() { app.swipeDown() }
+        } else {
+            for _ in 0..<12 where !clear() { app.swipeDown() }
+            for _ in 0..<12 where !clear() { app.swipeUp() }
+        }
     }
 
     private func newWorkspace(_ app: XCUIApplication) {
