@@ -595,7 +595,7 @@ final class CommandBarTests: XCTestCase {
         let asking = withAgents.first { $0.item.id == "agent|bb|7" }!
         let shown = row(asking)
         XCTAssertEqual(shown.markView?.mark, .needsYou, "the mark every other surface draws")
-        XCTAssertEqual(shown.subtitle?.stringValue, "Allow Bash: cargo test -p clothod · devbox › Infra › deploy api",
+        XCTAssertEqual(shown.subtitle?.stringValue, "Run: cargo test -p clothod · devbox › Infra › deploy api",
                        "the request first, so it is the last thing cut")
         XCTAssertEqual(row(withAgents.first { $0.item.id == "agent|bb|9" }!).subtitle?.stringValue,
                        "devbox › Infra › api review · needs you: Should I push?", "otherwise where it is, then what it says")
@@ -631,7 +631,7 @@ final class CommandBarTests: XCTestCase {
         XCTAssertEqual(narrow.fittingSize.height, shown.fittingSize.height, accuracy: 0.5)
         // In the 620 pt card's row (608 pt) the whole request shows.
         let inCard = try XCTUnwrap(row(asking, width: 608).subtitle)
-        let request = NSAttributedString(string: "Allow Bash: cargo test -p clothod", attributes: [.font: inCard.font!]).size().width
+        let request = NSAttributedString(string: "Run: cargo test -p clothod", attributes: [.font: inCard.font!]).size().width
         XCTAssertGreaterThanOrEqual(inCard.frame.width, request, "the request isn't cut in the card")
     }
 
@@ -668,7 +668,7 @@ final class CommandBarTests: XCTestCase {
         let ask = row(asking, width: 608)
         XCTAssertNil(ask.changesLabel, "the request keeps the room")
         XCTAssertTrue(ask.accessibilityLabel()?.hasSuffix("128 lines added, 32 removed, in 6 files") == true)
-        let request = NSAttributedString(string: "Allow Bash: cargo test -p clothod", attributes: [.font: ask.subtitle!.font!]).size().width
+        let request = NSAttributedString(string: "Run: cargo test -p clothod", attributes: [.font: ask.subtitle!.font!]).size().width
         XCTAssertGreaterThanOrEqual(ask.subtitle!.frame.width, request, "and shows whole")
     }
 
@@ -724,9 +724,9 @@ final class CommandBarTests: XCTestCase {
         XCTAssertEqual(titles.first, "Show Overview")
         let entry = bar.rows[0].entry
         XCTAssertEqual(entry.symbol, "square.grid.2x2")
-        XCTAssertEqual(entry.keys, "⇧⌘0")
+        XCTAssertEqual(entry.keys, "⌘O")
         let row = QuickOpenRow(entry: entry, indices: [], selected: true, shortcut: 1) {}
-        XCTAssertEqual(row.keysLabel?.stringValue, "⇧⌘0", "its key, at the trailing side")
+        XCTAssertEqual(row.keysLabel?.stringValue, "⌘O", "its key, at the trailing side")
         XCTAssertEqual(row.trailing.arrangedSubviews.count, 2, "the key, then the row's ⌘ number")
         XCTAssertNil(QuickOpenRow(entry: QuickOpenOverlay.entry(for: .newWorktreeTab), indices: [], selected: false, shortcut: 1) {}.keysLabel)
         command(#selector(NSResponder.insertNewline(_:)))
@@ -1134,10 +1134,10 @@ final class CommandBarTests: XCTestCase {
         XCTAssertEqual(asking.branch, "fix-login")
         XCTAssertEqual(asking.since, 100)
         XCTAssertEqual(asking.request?.id, "r1", "the oldest request")
-        XCTAssertEqual(asking.detail, "Allow Bash: cargo test -p clothod", "the exact tool and command")
+        XCTAssertEqual(asking.detail, "Run: cargo test -p clothod", "the exact tool and command")
         let other = try XCTUnwrap(model.all.first { $0.item.id == secondID })
         XCTAssertNil(other.branch, "outside a repo")
-        XCTAssertEqual(other.detail, "Allow Bash: npm test")
+        XCTAssertEqual(other.detail, "Run: npm test")
         let tabRow = try XCTUnwrap(model.all.first { $0.item.id == "tab|\(key)|\(first.tab)" })
         XCTAssertEqual(tabRow.mark, .needsYou)
         XCTAssertEqual(tabRow.branch, "fix-login")
@@ -1173,7 +1173,7 @@ final class CommandBarTests: XCTestCase {
         model = app.commandBarModel()
         bar.apply(all: model.all, outline: model.outline)
         XCTAssertEqual(bar.selectedEntry?.item.id, secondID, "kept by id")
-        XCTAssertEqual(bar.results.first?.entry.detail, "Allow Edit: src/main.rs")
+        XCTAssertEqual(bar.results.first?.entry.detail, "Edit src/main.rs")
         command(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)))
         try await waitFor("the second decision") { fake.decisions.count == 2 }
         XCTAssertEqual(fake.decisions.last?.request, "r2")
@@ -1193,7 +1193,7 @@ final class CommandBarTests: XCTestCase {
         try await waitFor("the agent") { oldConnection.store.state.pane(pane)?.agent != nil }
         let row = try XCTUnwrap(plain.commandBarModel().all.first { $0.item.id == "agent|\(key)|\(pane)" })
         XCTAssertNil(row.request)
-        XCTAssertNotEqual(row.detail, "Allow Bash: ls")
+        XCTAssertNotEqual(row.detail, "Run: ls")
     }
 
     /// Review images of the bar as the app draws it, with an agent in Needs you, light and dark. Runs

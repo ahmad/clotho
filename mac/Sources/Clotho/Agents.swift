@@ -233,16 +233,19 @@ extension AppDelegate {
         }
     }
 
-    /// Answers one permission request (`agent.decide`), optionally passing a `message` on deny.
+    /// Answers one permission, question, or plan request (`agent.decide`), optionally passing a `message`
+    /// on deny or structured `answers` on `AskUserQuestion` allow.
     /// Already answered (in the terminal, or by another device) is fine: it's said in the log, never retried.
-    func decide(machine: MachineKey, pane: PaneID, request: String, _ decision: PermissionDecision, message: String? = nil) {
+    func decide(machine: MachineKey, pane: PaneID, request: String, _ decision: PermissionDecision,
+                message: String? = nil, answers: [String: String]? = nil) {
         guard let backend = connections[machine]?.store.backend else { return }
         let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         let reason = (decision == .deny && trimmed?.isEmpty == false) ? trimmed : nil
-        log("decide \(machine)/\(pane) request \(request): \(decision.rawValue)\(reason != nil ? " (with reason)" : "")")
+        let cleanAnswers = (answers?.isEmpty == false) ? answers : nil
+        log("decide \(machine)/\(pane) request \(request): \(decision.rawValue)\(reason != nil ? " (with reason)" : "")\(cleanAnswers != nil ? " (\(cleanAnswers!.count) answer(s))" : "")")
         Task { @MainActor in
             do {
-                try await backend.decide(pane: pane, request: request, decision: decision, message: reason)
+                try await backend.decide(pane: pane, request: request, decision: decision, message: reason, answers: cleanAnswers)
             } catch let error as BackendError where error.isStale {
                 log("decide \(machine)/\(pane) request \(request): already answered")
             } catch {
@@ -383,12 +386,35 @@ extension AppDelegate {
         if connections[machine]?.store.features.contains(.agentDecide) == true, let requests = agent?.pendingRequests, !requests.isEmpty {
             menu.addItem(.separator())
             for request in requests {
-                menu.addItem(ClosureMenuItem(title: String(request.question.dropLast())) { [weak self] in
-                    self?.decide(machine: machine, pane: pane, request: request.id, .allow)
-                })
-                menu.addItem(ClosureMenuItem(title: "Deny \(request.tool)") { [weak self] in
-                    self?.decide(machine: machine, pane: pane, request: request.id, .deny)
-                })
+                switch request.reqKind {
+                case .plan:
+                    menu.addItem(ClosureMenuItem(title: "Approve Plan") { [weak self] in
+                        self?.decide(machine: machine, pane: pane, request: request.id, .allow)
+                    })
+                    menu.addItem(ClosureMenuItem(title: "Request Plan Changes") { [weak self] in
+                        self?.decide(machine: machine, pane: pane, request: request.id, .deny)
+                    })
+                case .question:
+                    if let firstQ = request.questions.first, !firstQ.multiSelect, request.questions.count == 1, !firstQ.options.isEmpty {
+                        for opt in firstQ.options.prefix(4) {
+                            let label = DiffText.display(opt.label)
+                            menu.addItem(ClosureMenuItem(title: "Answer: \(label)") { [weak self] in
+                                self?.decide(machine: machine, pane: pane, request: request.id, .allow, answers: [firstQ.question: opt.label])
+                            })
+                        }
+                    } else {
+                        menu.addItem(ClosureMenuItem(title: DiffText.display(request.askText)) { [weak self] in
+                            self?.openAgent(machine: machine, pane: pane)
+                        })
+                    }
+                case .permission:
+                    menu.addItem(ClosureMenuItem(title: DiffText.display(request.askText)) { [weak self] in
+                        self?.decide(machine: machine, pane: pane, request: request.id, .allow)
+                    })
+                    menu.addItem(ClosureMenuItem(title: "Deny \(DiffText.display(request.tool))") { [weak self] in
+                        self?.decide(machine: machine, pane: pane, request: request.id, .deny)
+                    })
+                }
             }
         }
         // Replies go to a coding agent that reports through its hooks: a script's report or a program's
@@ -494,11 +520,24 @@ extension AppDelegate {
                                              gitChanges: paneModel?.git?.changes)
         // Answerable from the notification when the daemon can type for us.
         let canReply = session.store.hello?.features.contains(.paneKeys) == true
-        // A permission request the daemon can answer: Allow, Deny, Deny with Reason…, Mute.
+        // A permission, question, or plan request the daemon can answer.
         let request = session.store.features.contains(.agentDecide) && after.state == .waiting ? after.pendingRequests.first : nil
-        let category = Self.noticeCategory(for: after, canReply: canReply, hasRequest: request != nil)
+        var category = Self.noticeCategory(for: after, canReply: canReply, hasRequest: request != nil)
+        var extraUserInfo: [String: Any] = [:]
+        if let request, request.reqKind == .question,
+           request.questions.count == 1,
+           let q = request.questions.first,
+           !q.multiSelect,
+           (1...3).contains(q.options.count),
+           let dynamicCat = Self.dynamicQuestionCategory(requestID: request.id, question: q) {
+            registerDynamicNotificationCategory(dynamicCat)
+            category = dynamicCat.identifier
+            extraUserInfo["question"] = q.question
+            extraUserInfo["choices"] = q.options.map(\.label)
+        }
         postNotification(notice, machine: machine, workspaceID: location?.workspace.id, pane: pane,
-                         tier: tier, category: category, request: request?.id, sound: after.playsSound)
+                         tier: tier, category: category, request: request?.id, sound: after.playsSound,
+                         extraUserInfo: extraUserInfo)
     }
 
     /// Mutable per state in the Agents menu; all on by default.
@@ -541,14 +580,17 @@ extension AppDelegate {
     }
 
     nonisolated static let permissionCategory = AlertNotificationCategory.permission.rawValue
+    nonisolated static let planCategory = AlertNotificationCategory.plan.rawValue
     nonisolated static let questionCategory = AlertNotificationCategory.question.rawValue
     nonisolated static let reviewCategory = AlertNotificationCategory.review.rawValue
     // Backwards-compatible aliases pointing to the upgraded categories.
     nonisolated static let waitingCategory = questionCategory
     nonisolated static let finishedCategory = reviewCategory
+    nonisolated static let dynamicChoiceCategoryPrefix = "agent.question.choices."
 
     /// Signal-only notification categories (retiring blind "Approve (1)" / "Deny (Esc)" keystrokes):
     /// - `agent.permission`: Allow, Deny, Deny with Reason…, Mute
+    /// - `agent.plan`: Approve Plan, Request Changes…, Mute
     /// - `agent.question`: Reply…, Snooze 15m, Mute
     /// - `agent.review`: Resolve, Reply…, Mute
     static func notificationCategories() -> Set<UNNotificationCategory> {
@@ -557,6 +599,10 @@ extension AppDelegate {
         let denyReason = UNTextInputNotificationAction(identifier: "deny_reason", title: "Deny with Reason…",
                                                        options: [.destructive], textInputButtonTitle: "Deny",
                                                        textInputPlaceholder: "Reason for denying…")
+        let approvePlan = UNNotificationAction(identifier: "approve_plan", title: "Approve Plan")
+        let requestChanges = UNTextInputNotificationAction(identifier: "request_changes", title: "Request Changes…",
+                                                           options: [.destructive], textInputButtonTitle: "Send",
+                                                           textInputPlaceholder: "Changes requested…")
         let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply…",
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Your reply")
         let resolve = UNNotificationAction(identifier: "resolve", title: "Resolve")
@@ -564,9 +610,49 @@ extension AppDelegate {
         let mute = UNNotificationAction(identifier: "mute", title: "Mute")
         return [
             UNNotificationCategory(identifier: permissionCategory, actions: [allow, deny, denyReason, mute], intentIdentifiers: []),
+            UNNotificationCategory(identifier: planCategory, actions: [approvePlan, requestChanges, mute], intentIdentifiers: []),
             UNNotificationCategory(identifier: questionCategory, actions: [reply, snooze, mute], intentIdentifiers: []),
             UNNotificationCategory(identifier: reviewCategory, actions: [resolve, reply, mute], intentIdentifiers: []),
         ]
+    }
+
+    /// Builds a dynamic macOS notification category for a single-select `AskUserQuestion` with 1..3 options:
+    /// one action button per sanitized option label (`choice_0`..`choice_2`) plus `Other…` (`choice_other`).
+    static func dynamicQuestionCategory(requestID: String, question: AskQuestion) -> UNNotificationCategory? {
+        guard !question.multiSelect, (1...3).contains(question.options.count) else { return nil }
+        var actions: [UNNotificationAction] = []
+        for (idx, option) in question.options.enumerated() {
+            let safe = DiffText.display(option.label)
+            let clipped = safe.count > 48 ? String(safe.prefix(47)) + "…" : safe
+            actions.append(UNNotificationAction(identifier: "choice_\(idx)", title: clipped.isEmpty ? "Option \(idx + 1)" : clipped))
+        }
+        actions.append(UNTextInputNotificationAction(
+            identifier: "choice_other",
+            title: "Other…",
+            options: [],
+            textInputButtonTitle: "Send",
+            textInputPlaceholder: "Your answer…"
+        ))
+        let safeID = requestID.unicodeScalars.filter { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }
+        let suffix = String(String.UnicodeScalarView(safeID).prefix(40))
+        return UNNotificationCategory(identifier: dynamicChoiceCategoryPrefix + (suffix.isEmpty ? "q" : suffix),
+                                      actions: actions, intentIdentifiers: [])
+    }
+
+    /// Merges a dynamic choice category into the bounded ring (max 12) and updates `UNUserNotificationCenter`.
+    func registerDynamicNotificationCategory(_ category: UNNotificationCategory) {
+        dynamicNotificationCategories.removeAll { $0.identifier == category.identifier }
+        dynamicNotificationCategories.insert(category, at: 0)
+        if dynamicNotificationCategories.count > 12 {
+            dynamicNotificationCategories.removeLast(dynamicNotificationCategories.count - 12)
+        }
+        let all = Self.notificationCategories().union(dynamicNotificationCategories)
+        if let hook = setNotificationCategoriesHook {
+            hook(all)
+            return
+        }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        UNUserNotificationCenter.current().setNotificationCategories(all)
     }
 
     /// Builds `UNMutableNotificationContent` for a macOS agent banner.
@@ -575,7 +661,8 @@ extension AppDelegate {
     nonisolated static func makeNotificationContent(_ notice: AgentNotice, machine: MachineKey,
                                                     workspaceID: WorkspaceID?, pane: PaneID,
                                                     tier: AlertTier, category: String?,
-                                                    request: String?, sound: Bool) -> UNMutableNotificationContent {
+                                                    request: String?, sound: Bool,
+                                                    extraUserInfo: [String: Any] = [:]) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.subtitle = notice.subtitle
@@ -585,6 +672,7 @@ extension AppDelegate {
         content.sound = (tier == .action && sound) ? .default : nil
         var userInfo: [String: Any] = ["machine": machine, "pane": NSNumber(value: pane)]
         if let request { userInfo["request"] = request }
+        for (k, v) in extraUserInfo { userInfo[k] = v }
         content.userInfo = userInfo
         if let category { content.categoryIdentifier = category }
         return content
@@ -592,9 +680,11 @@ extension AppDelegate {
 
     private func postNotification(_ notice: AgentNotice, machine: MachineKey, workspaceID: WorkspaceID? = nil,
                                   pane: PaneID, tier: AlertTier = .action, category: String? = nil,
-                                  request: String? = nil, sound: Bool = true) {
+                                  request: String? = nil, sound: Bool = true,
+                                  extraUserInfo: [String: Any] = [:]) {
         let content = Self.makeNotificationContent(notice, machine: machine, workspaceID: workspaceID, pane: pane,
-                                                   tier: tier, category: category, request: request, sound: sound)
+                                                   tier: tier, category: category, request: request, sound: sound,
+                                                   extraUserInfo: extraUserInfo)
         let req = UNNotificationRequest(identifier: AlertCoordinator.notificationIdentifier(machine: machine, pane: pane),
                                         content: content, trigger: nil)
         if let postUserNotification {
@@ -638,28 +728,49 @@ extension AppDelegate {
         UNUserNotificationCenter.current().setNotificationCategories(Self.notificationCategories())
         requestNotificationAuthorizationOnce()
         notificationDelegate.onOpen = { [weak self] machine, pane in self?.openAgent(machine: machine, pane: pane) }
-        notificationDelegate.onAction = { [weak self] machine, pane, action, text, request in
-            switch action {
-            case "allow" where request != nil:
-                self?.decide(machine: machine, pane: pane, request: request!, .allow)
-            case "deny" where request != nil:
-                self?.decide(machine: machine, pane: pane, request: request!, .deny)
-            case "deny_reason" where request != nil:
-                self?.decide(machine: machine, pane: pane, request: request!, .deny, message: text)
-            case "reply" where !(text ?? "").isEmpty:
-                self?.reply(machine: machine, pane: pane, text: text, keys: ["enter"])
-            case "resolve":
-                self?.resolveAgent(machine: machine, pane: pane)
-            case "snooze_15m":
-                self?.snoozeNotify(scope: .pane, id: pane, on: machine, minutes: 15)
-            case "mute":
-                self?.muteAgent(machine: machine, pane: pane, muted: true)
-            default: break
-            }
+        notificationDelegate.onAction = { [weak self] machine, pane, action, text, request, userInfo in
+            self?.handleNotificationAction(machine: machine, pane: pane, action: action, text: text, request: request, userInfo: userInfo)
         }
         // Elapsed times in the inbox and the pane headers stay current.
         agentClock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sync() }
+        }
+    }
+
+    /// Dispatches a macOS notification action (permission, plan approval/changes, dynamic question choice,
+    /// `Other…` custom answer, quick reply, resolve, snooze, or mute).
+    func handleNotificationAction(machine: MachineKey, pane: PaneID, action: String, text: String?,
+                                  request: String?, userInfo: [AnyHashable: Any] = [:]) {
+        switch action {
+        case "allow" where request != nil:
+            decide(machine: machine, pane: pane, request: request!, .allow)
+        case "deny" where request != nil:
+            decide(machine: machine, pane: pane, request: request!, .deny)
+        case "deny_reason" where request != nil:
+            decide(machine: machine, pane: pane, request: request!, .deny, message: text)
+        case "approve_plan" where request != nil:
+            decide(machine: machine, pane: pane, request: request!, .allow)
+        case "request_changes" where request != nil:
+            decide(machine: machine, pane: pane, request: request!, .deny, message: text)
+        case "choice_other" where request != nil:
+            let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let question = userInfo["question"] as? String else { return }
+            decide(machine: machine, pane: pane, request: request!, .allow, answers: [question: trimmed])
+        case let choiceAction where choiceAction.hasPrefix("choice_") && request != nil:
+            guard let index = Int(choiceAction.dropFirst("choice_".count)),
+                  let choices = userInfo["choices"] as? [String],
+                  choices.indices.contains(index),
+                  let question = userInfo["question"] as? String else { return }
+            decide(machine: machine, pane: pane, request: request!, .allow, answers: [question: choices[index]])
+        case "reply" where !(text ?? "").isEmpty:
+            reply(machine: machine, pane: pane, text: text, keys: ["enter"])
+        case "resolve":
+            resolveAgent(machine: machine, pane: pane)
+        case "snooze_15m":
+            snoozeNotify(scope: .pane, id: pane, on: machine, minutes: 15)
+        case "mute":
+            muteAgent(machine: machine, pane: pane, muted: true)
+        default: break
         }
     }
 }
@@ -674,9 +785,8 @@ final class AgentsMenuDelegate: NSObject, NSMenuDelegate {
 /// in front too (unless it's the pane being looked at, which never gets one).
 final class AgentNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     var onOpen: ((MachineKey, PaneID) -> Void)?
-    /// A notification button: the action id ("approve", "deny", "reply") and any typed text.
-    /// The request is the permission request the notification was about, if any.
-    var onAction: ((MachineKey, PaneID, String, String?, String?) -> Void)?
+    /// A notification button: action id, any typed text, optional request id, and full userInfo.
+    var onAction: ((MachineKey, PaneID, String, String?, String?, [AnyHashable: Any]) -> Void)?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -695,7 +805,7 @@ final class AgentNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
                     self.onOpen?(machine, pane)
                 } else if action != UNNotificationDismissActionIdentifier {
                     // Answered from the notification: the pane stays where it is.
-                    self.onAction?(machine, pane, action, text, request)
+                    self.onAction?(machine, pane, action, text, request, info)
                 }
             }
         }

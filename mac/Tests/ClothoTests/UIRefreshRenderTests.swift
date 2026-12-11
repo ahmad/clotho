@@ -127,8 +127,8 @@ final class UIRefreshRenderTests: XCTestCase {
                 // Every request starts off for `AskBar.settleDelay`: the pictures show the buttons on.
                 try await wait("the ask bar's buttons") { bar.isEnabled }
                 // The narrow window's pane has no room for all of it: the tool and the command stay.
-                let fits = bar.label.stringValue == "Allow Bash: cargo test -p clothod"
-                XCTAssertTrue(fits || bar.label.stringValue == "Bash: cargo test -p clothod", bar.label.stringValue)
+                let fits = bar.label.stringValue == "Run: cargo test -p clothod"
+                XCTAssertTrue(fits, bar.label.stringValue)
                 XCTAssertEqual(bar.label.lineBreakMode, .byTruncatingTail)
                 if size == "wide" { XCTAssertTrue(fits, "all of it in a wide pane") }
                 XCTAssertTrue(bar.allow.title == (focused == asking ? "Allow ⌘↩" : "Allow") || (!fits && bar.allow.title == "Allow"), bar.allow.title)

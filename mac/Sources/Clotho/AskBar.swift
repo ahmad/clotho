@@ -1,18 +1,21 @@
 import AppKit
 import ClothoKit
 
-// A pane whose agent waits on a permission request the daemon can answer (`agent.decide`) shows the
-// request in a bar at its bottom: "Allow Bash: npm test", then Reason…, Deny, and Allow. With the
-// keyboard in that pane, ⌘↩ allows, ⌘. denies, and ⇧⌘. opens inline Deny with Reason…. When the
-// request or agent carries structured `choices` (`AskUserQuestion`, clothod 0.1.34), clickable choice
-// pills appear cleanly in a second row.
+// A pane whose agent waits on a permission request, structured multiple-choice question (`AskUserQuestion`),
+// or plan review (`ExitPlanMode`) shows the request in a bar at its bottom:
+// - `.permission`: "Run: npm test" / "Edit file.swift", then Reason…, Deny, Allow ⌘↩
+// - `.plan`: "Plan ready to review", Request Changes…, Approve Plan ⌘↩
+// - `.question` (structured `questions`): sanitized question(s), clickable options with muted
+//   descriptions, `multiSelect` checkboxes + Submit, multi-question `1 of N` Back/Next stepper,
+//   inline "Other…" free-text input, and ⌘1/⌘2/⌘3 quick-select hotkeys.
 //
 // Safety is backed by ClothoKit's shared `DecisionGuard` (0.5 s settle delay on new requests and on
-// pane/window focus changes, plus single-flight / retry-delay locking).
+// pane/window focus changes, plus single-flight / retry-delay locking) on EVERY button AND hotkey.
 
 final class AskBar: NSView, NSTextFieldDelegate {
     static var height: CGFloat { max(28, s(30)) }
     static var extraRowHeight: CGFloat { max(26, s(28)) }
+    static var optionRowHeight: CGFloat { max(24, s(26)) }
     /// From the pane's sides, and from its bottom.
     static var margin: CGFloat { s(8) }
     /// How long the buttons stay off after a press whose request didn't leave the model (a failed decide).
@@ -24,36 +27,65 @@ final class AskBar: NSView, NSTextFieldDelegate {
     let label = NSTextField(labelWithString: "")
     /// "+1 more", when other requests wait behind this one.
     let more = NSTextField(labelWithString: "")
-    /// Opens inline Deny with Reason… (`⇧⌘.`). Hidden in narrow panes where `⇧⌘.` still works.
+    /// Opens inline Deny with Reason… (`⇧⌘.`). Hidden in narrow panes or in `.plan`/`.question` mode.
     let denyWithReason = NSButton(title: "Reason…", target: nil, action: nil)
     let deny = NSButton(title: "Deny", target: nil, action: nil)
     let allow = NSButton(title: "Allow", target: nil, action: nil)
-    /// Opens an expandable popover showing the full multi-line command / tool input (`Space` / `⌥↓` / click).
+    /// Opens an expandable popover showing the full multi-line command / tool input (`⌥↓` / click).
     let inspectButton = NSButton(title: "", target: nil, action: nil)
     private(set) var detailPopover: NSPopover?
 
-    /// Inline Deny-with-Reason controls (shown only when `isDenyingWithReason == true`).
+    /// Inline Deny-with-Reason / Plan Request-Changes controls (shown when `isDenyingWithReason == true`).
     let reasonField = NSTextField()
     let reasonSubmit = NSButton(title: "Send Deny", target: nil, action: nil)
     let reasonCancel = NSButton(title: "Cancel", target: nil, action: nil)
     private(set) var isDenyingWithReason = false
 
-    /// Clickable `AskUserQuestion` choice pills (`agent.rich`, clothod 0.1.34).
+    /// Legacy flat `choices` pills (for older daemons without structured `questions`).
     private(set) var choices: [String] = []
     private(set) var choiceButtons: [NSButton] = []
+
+    /// Structured multiple-choice question UI (`agent.questions`, clothod 0.1.37).
+    let questionStepLabel = NSTextField(labelWithString: "")
+    let questionBackButton = NSButton(title: "Back", target: nil, action: nil)
+    let questionNextButton = NSButton(title: "Next", target: nil, action: nil)
+    let questionSubmitButton = NSButton(title: "Submit", target: nil, action: nil)
+    let otherField = NSTextField()
+    let otherSendButton = NSButton(title: "Send", target: nil, action: nil)
+    private(set) var structuredOptionButtons: [NSButton] = []
+    private(set) var structuredOptionDescriptions: [NSTextField] = []
+    private(set) var questionIndex: Int = 0
+    private(set) var selectedAnswers: [String: String] = [:]
+    private(set) var multiSelections: [String: Set<String>] = [:]
 
     private(set) var request: PermissionRequest
     private(set) var decisionGuard = DecisionGuard()
     private var keyGuard = DecisionGuard()
 
     var onDecide: ((PermissionRequest, PermissionDecision, String?) -> Void)?
+    var onAnswer: ((PermissionRequest, [String: String]) -> Void)?
     var onChoose: ((String) -> Void)?
     var onLayoutChange: (() -> Void)?
     var onReturnKeyboard: (() -> Void)?
 
-    /// The pane is the focused one: only there do ⌘↩, ⌘. and ⇧⌘. work, so only there is ⌘↩ shown.
+    /// True when this request carries structured multiple-choice `questions`.
+    var hasStructuredQuestions: Bool {
+        request.reqKind == .question && !request.questions.isEmpty
+    }
+
+    var currentQuestion: AskQuestion? {
+        guard hasStructuredQuestions, request.questions.indices.contains(questionIndex) else { return nil }
+        return request.questions[questionIndex]
+    }
+
+    /// The pane is the focused one: only there do hotkeys work, so only there are hotkey hints shown.
     var isFocused = false {
-        didSet { if isFocused != oldValue { updateAllowTitle() } }
+        didSet {
+            if isFocused != oldValue {
+                updateAllowTitle()
+                if hasStructuredQuestions { rebuildStructuredQuestionViews() }
+            }
+        }
     }
 
     /// The request a press answered, until it leaves the model or `retryDelay` passes.
@@ -71,10 +103,15 @@ final class AskBar: NSView, NSTextFieldDelegate {
     private var settleGeneration: UInt = 0
     private var sentGeneration: UInt = 0
 
-    /// Height this bar wants right now (grows cleanly for inline Deny-with-Reason or `choices` pills).
+    /// Height this bar wants right now (grows cleanly for structured questions, choices pills, or reason input).
     var preferredHeight: CGFloat {
         var total = Self.height
-        if !choiceButtons.isEmpty { total += Self.extraRowHeight }
+        if hasStructuredQuestions {
+            total += CGFloat(structuredOptionButtons.count) * Self.optionRowHeight
+            total += Self.extraRowHeight // Inline "Other…" row
+        } else if !choiceButtons.isEmpty {
+            total += Self.extraRowHeight
+        }
         if isDenyingWithReason { total += Self.extraRowHeight }
         return total
     }
@@ -89,6 +126,9 @@ final class AskBar: NSView, NSTextFieldDelegate {
         label.textColor = Theme.foreground
         more.textColor = Theme.secondaryText
         more.lineBreakMode = .byClipping
+        questionStepLabel.textColor = Theme.secondaryText
+        questionStepLabel.lineBreakMode = .byClipping
+        questionStepLabel.isHidden = true
 
         for (button, action) in [
             (denyWithReason, #selector(denyWithReasonTapped)),
@@ -96,16 +136,20 @@ final class AskBar: NSView, NSTextFieldDelegate {
             (allow, #selector(allowTapped)),
             (reasonSubmit, #selector(submitReasonTapped)),
             (reasonCancel, #selector(cancelReasonTapped)),
+            (questionBackButton, #selector(questionBackTapped)),
+            (questionNextButton, #selector(questionNextTapped)),
+            (questionSubmitButton, #selector(questionSubmitTapped)),
+            (otherSendButton, #selector(otherSendTapped)),
         ] {
             button.bezelStyle = .rounded
             button.controlSize = .small
             button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             button.target = self
             button.action = action
-            // A click on a button leaves the keyboard in the terminal (except when opening reason input).
             button.refusesFirstResponder = true
         }
         allow.bezelColor = .controlAccentColor
+        questionSubmitButton.bezelColor = .controlAccentColor
         denyWithReason.toolTip = "Deny with Reason… (⇧⌘.)"
         deny.toolTip = "Deny (⌘.)"
         allow.toolTip = "Allow (⌘↩)"
@@ -126,7 +170,22 @@ final class AskBar: NSView, NSTextFieldDelegate {
         reasonSubmit.isHidden = true
         reasonCancel.isHidden = true
 
-        for view in [inspectButton, label, more, denyWithReason, deny, allow, reasonField, reasonSubmit, reasonCancel] as [NSView] {
+        otherField.controlSize = .small
+        otherField.placeholderString = "Other… (Return to send)"
+        otherField.delegate = self
+        otherField.isHidden = true
+        otherSendButton.isHidden = true
+        questionBackButton.isHidden = true
+        questionNextButton.isHidden = true
+        questionSubmitButton.isHidden = true
+
+        for view in [
+            inspectButton, label, more, questionStepLabel,
+            questionBackButton, questionNextButton, questionSubmitButton,
+            denyWithReason, deny, allow,
+            otherField, otherSendButton,
+            reasonField, reasonSubmit, reasonCancel,
+        ] as [NSView] {
             addSubview(view)
         }
         applyScale()
@@ -140,8 +199,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
         if let window, notification.object as AnyObject? === window { becameKeyTarget() }
     }
 
-    /// ⌘↩, ⌘. and ⇧⌘. now mean this bar (its pane's terminal took the keyboard, or its window became key):
-    /// re-arm the key settle window via `DecisionGuard`. Mouse buttons stay on since clicks target the bar.
+    /// Re-arms the key settle window via `DecisionGuard` when focus comes to this bar.
     func becameKeyTarget() {
         keyGuard.show(requestID: request.id, now: Date(), settleDelay: 0)
         keyGuard.becameActive(now: Date(), settleDelay: Self.settleDelay)
@@ -151,34 +209,353 @@ final class AskBar: NSView, NSTextFieldDelegate {
 
     /// Fonts at the current zoom.
     func applyScale() {
-        label.font = .monospacedSystemFont(ofSize: s(11.5), weight: .regular)
+        label.font = hasStructuredQuestions || request.reqKind == .plan
+            ? .systemFont(ofSize: s(12), weight: .medium)
+            : .monospacedSystemFont(ofSize: s(11.5), weight: .regular)
         more.font = .systemFont(ofSize: s(11))
+        questionStepLabel.font = .monospacedDigitSystemFont(ofSize: s(11), weight: .medium)
         reasonField.font = .systemFont(ofSize: s(11.5))
+        otherField.font = .systemFont(ofSize: s(11.5))
         needsLayout = true
     }
 
-    /// Shows the oldest request, how many wait behind it, and any structured `choices`.
+    /// Shows the oldest request, how many wait behind it, and any legacy flat `choices`.
     func show(_ request: PermissionRequest, more count: Int, choices: [String] = []) {
         let requestChanged = request.id != self.request.id
+        let questionsChanged = request.questions != self.request.questions || request.reqKind != self.request.reqKind
         if requestChanged {
             self.request = request
+            questionIndex = 0
+            selectedAnswers.removeAll()
+            multiSelections.removeAll()
+            otherField.stringValue = ""
             if isDenyingWithReason { endDenyWithReason(restoreKeyboard: false) }
             armSettle(for: request.id)
         }
         self.request = request
-        let safeAsk = DiffText.display(request.askText)
+        if questionIndex >= request.questions.count { questionIndex = 0 }
+
+        label.font = hasStructuredQuestions || request.reqKind == .plan
+            ? .systemFont(ofSize: s(12), weight: .medium)
+            : .monospacedSystemFont(ofSize: s(11.5), weight: .regular)
+
+        let safeAsk: String
+        if let q = currentQuestion {
+            let safeQ = DiffText.display(q.question)
+            if let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+                safeAsk = "\(DiffText.display(header)): \(safeQ)"
+            } else {
+                safeAsk = safeQ
+            }
+        } else {
+            safeAsk = DiffText.display(request.askText)
+        }
         let safeTool = DiffText.display(request.tool)
         label.stringValue = safeAsk
         label.toolTip = safeAsk
         label.setAccessibilityLabel(safeAsk)
         more.stringValue = count > 0 ? "+\(count) more" : ""
-        allow.setAccessibilityLabel(safeAsk)
-        deny.setAccessibilityLabel("Deny \(safeTool)")
-        denyWithReason.setAccessibilityLabel("Deny \(safeTool) with reason")
 
-        let effectiveChoices = !(request.choices ?? []).isEmpty ? (request.choices ?? []) : choices
-        updateChoices(effectiveChoices)
+        switch request.reqKind {
+        case .plan:
+            allow.setAccessibilityLabel("Approve Plan")
+            deny.title = "Request Changes…"
+            deny.toolTip = "Request Changes… (⇧⌘.)"
+            deny.setAccessibilityLabel("Request Plan Changes")
+            allow.toolTip = "Approve Plan (⌘↩)"
+            reasonField.placeholderString = "Changes requested for the plan (Return to send, Esc to cancel)…"
+            reasonSubmit.title = "Send Feedback"
+        case .question:
+            allow.setAccessibilityLabel("Submit Answer")
+            deny.title = "Dismiss"
+            deny.toolTip = "Dismiss (⌘.)"
+            deny.setAccessibilityLabel("Dismiss question")
+            allow.toolTip = "Allow (⌘↩)"
+            reasonField.placeholderString = "Reason for denying (Return to send, Esc to cancel)…"
+            reasonSubmit.title = "Send Deny"
+        case .permission:
+            allow.setAccessibilityLabel(safeAsk)
+            deny.title = "Deny"
+            deny.toolTip = "Deny (⌘.)"
+            deny.setAccessibilityLabel("Deny \(safeTool)")
+            denyWithReason.setAccessibilityLabel("Deny \(safeTool) with reason")
+            allow.toolTip = "Allow (⌘↩)"
+            reasonField.placeholderString = "Reason for denying (Return to send, Esc to cancel)…"
+            reasonSubmit.title = "Send Deny"
+        }
+        updateAllowTitle()
+
+        if hasStructuredQuestions {
+            updateChoices([])
+            if requestChanged || questionsChanged || structuredOptionButtons.isEmpty {
+                rebuildStructuredQuestionViews()
+            } else {
+                updateStructuredQuestionControls()
+            }
+        } else {
+            clearStructuredQuestionViews()
+            let effectiveChoices = !(request.choices ?? []).isEmpty ? (request.choices ?? []) : choices
+            updateChoices(effectiveChoices)
+        }
+        updateEnabled()
         needsLayout = true
+    }
+
+    // MARK: Structured Multiple-Choice Question Views
+
+    private func clearStructuredQuestionViews() {
+        let hadViews = !structuredOptionButtons.isEmpty || !otherField.isHidden
+        structuredOptionButtons.forEach { $0.removeFromSuperview() }
+        structuredOptionButtons.removeAll()
+        structuredOptionDescriptions.forEach { $0.removeFromSuperview() }
+        structuredOptionDescriptions.removeAll()
+        questionStepLabel.isHidden = true
+        questionBackButton.isHidden = true
+        questionNextButton.isHidden = true
+        questionSubmitButton.isHidden = true
+        otherField.isHidden = true
+        otherSendButton.isHidden = true
+        if hadViews { onLayoutChange?() }
+    }
+
+    private func rebuildStructuredQuestionViews() {
+        structuredOptionButtons.forEach { $0.removeFromSuperview() }
+        structuredOptionButtons.removeAll()
+        structuredOptionDescriptions.forEach { $0.removeFromSuperview() }
+        structuredOptionDescriptions.removeAll()
+
+        guard let q = currentQuestion else {
+            clearStructuredQuestionViews()
+            return
+        }
+
+        let safeQ = DiffText.display(q.question)
+        if let header = q.header?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
+            label.stringValue = "\(DiffText.display(header)): \(safeQ)"
+        } else {
+            label.stringValue = safeQ
+        }
+        label.toolTip = label.stringValue
+        label.setAccessibilityLabel(label.stringValue)
+
+        let selectedSet = multiSelections[q.question] ?? []
+        let singleSelected = selectedAnswers[q.question]
+
+        for (index, option) in q.options.prefix(6).enumerated() {
+            let safeLabel = DiffText.display(option.label)
+            let btn: NSButton
+            if q.multiSelect {
+                btn = NSButton(checkboxWithTitle: safeLabel, target: self, action: #selector(structuredOptionTapped(_:)))
+                btn.state = selectedSet.contains(option.label) ? .on : .off
+                btn.controlSize = .small
+                btn.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+            } else {
+                let hotkeySuffix = (isFocused && index < 3) ? " ⌘\(index + 1)" : ""
+                btn = NSButton(title: "\(index + 1). \(safeLabel)\(hotkeySuffix)", target: self, action: #selector(structuredOptionTapped(_:)))
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                btn.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: singleSelected == option.label ? .semibold : .regular)
+                if singleSelected == option.label {
+                    btn.bezelColor = .controlAccentColor
+                }
+            }
+            btn.tag = index
+            btn.refusesFirstResponder = true
+            btn.setAccessibilityLabel(safeLabel)
+            btn.toolTip = option.description.map { DiffText.display($0) } ?? safeLabel
+            addSubview(btn)
+            structuredOptionButtons.append(btn)
+
+            let descField = NSTextField(labelWithString: option.description.map { DiffText.display($0) } ?? "")
+            descField.font = .systemFont(ofSize: s(11))
+            descField.textColor = Theme.secondaryText
+            descField.lineBreakMode = .byTruncatingTail
+            descField.isHidden = (option.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            addSubview(descField)
+            structuredOptionDescriptions.append(descField)
+        }
+
+        // Restore any custom "Other…" text if user previously typed a non-option answer for this question.
+        let optionLabels = Set(q.options.map(\.label))
+        if let saved = selectedAnswers[q.question], !q.multiSelect, !optionLabels.contains(saved) {
+            otherField.stringValue = saved
+        } else if !isEditingOtherField {
+            otherField.stringValue = ""
+        }
+
+        updateStructuredQuestionControls()
+        updateEnabled()
+        onLayoutChange?()
+        needsLayout = true
+    }
+
+    private var isEditingOtherField: Bool {
+        guard let editor = window?.firstResponder as? NSTextView else { return false }
+        return editor.delegate as AnyObject? === otherField
+    }
+
+    private func updateStructuredQuestionControls() {
+        guard let q = currentQuestion else { return }
+        let total = request.questions.count
+        let isMultiQuestion = total > 1
+        let isLastQuestion = questionIndex == total - 1
+
+        questionStepLabel.isHidden = !isMultiQuestion
+        questionStepLabel.stringValue = isMultiQuestion ? "\(questionIndex + 1) of \(total)" : ""
+
+        questionBackButton.isHidden = !isMultiQuestion
+        questionBackButton.isEnabled = questionIndex > 0
+
+        questionNextButton.isHidden = !(isMultiQuestion && !isLastQuestion)
+        let showSubmit = q.multiSelect || isMultiQuestion
+        questionSubmitButton.isHidden = !showSubmit
+
+        otherField.isHidden = false
+        otherSendButton.isHidden = false
+        otherSendButton.title = (isMultiQuestion && !isLastQuestion) ? "Next" : "Send"
+    }
+
+    @objc private func structuredOptionTapped(_ sender: NSButton) {
+        selectStructuredOption(at: sender.tag, byKey: false)
+    }
+
+    /// Selects or toggles option `index` on the current structured question, enforcing `DecisionGuard`
+    /// (and `keyGuard` when triggered via `⌘1`/`⌘2`/`⌘3`).
+    @discardableResult
+    func selectStructuredOption(at index: Int, byKey: Bool = false) -> Bool {
+        guard hasStructuredQuestions, let q = currentQuestion, q.options.indices.contains(index) else { return false }
+        let now = Date()
+        guard decisionGuard.canDecide(requestID: request.id, at: now) else { return false }
+        if byKey, keyGuard.requestID == request.id, !keyGuard.canDecide(requestID: request.id, at: now) { return false }
+
+        let chosenLabel = q.options[index].label
+        if q.multiSelect {
+            var set = multiSelections[q.question] ?? []
+            if set.contains(chosenLabel) {
+                set.remove(chosenLabel)
+            } else {
+                set.insert(chosenLabel)
+            }
+            multiSelections[q.question] = set
+            let ordered = q.options.map(\.label).filter { set.contains($0) }
+            if ordered.isEmpty {
+                selectedAnswers.removeValue(forKey: q.question)
+            } else {
+                selectedAnswers[q.question] = ordered.joined(separator: ", ")
+            }
+            if structuredOptionButtons.indices.contains(index) {
+                structuredOptionButtons[index].state = set.contains(chosenLabel) ? .on : .off
+            }
+            updateEnabled()
+            return true
+        }
+
+        // Single-select question.
+        selectedAnswers[q.question] = chosenLabel
+        if request.questions.count == 1 {
+            return submitStructuredAnswers(byKey: byKey)
+        }
+        if questionIndex + 1 < request.questions.count {
+            questionIndex += 1
+            rebuildStructuredQuestionViews()
+        } else {
+            rebuildStructuredQuestionViews()
+            // Submit immediately if every question now has an answer.
+            if allQuestionsAnswered {
+                return submitStructuredAnswers(byKey: byKey)
+            }
+        }
+        return true
+    }
+
+    private var allQuestionsAnswered: Bool {
+        request.questions.allSatisfy { q in
+            if let val = selectedAnswers[q.question], !val.isEmpty { return true }
+            return false
+        }
+    }
+
+    private func collectCurrentOtherIfNeeded() {
+        guard let q = currentQuestion else { return }
+        let custom = otherField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !custom.isEmpty else { return }
+        if q.multiSelect {
+            let existing = selectedAnswers[q.question] ?? ""
+            if existing.isEmpty {
+                selectedAnswers[q.question] = custom
+            } else if !existing.contains(custom) {
+                selectedAnswers[q.question] = "\(existing), \(custom)"
+            }
+        } else {
+            selectedAnswers[q.question] = custom
+        }
+    }
+
+    @objc private func questionBackTapped() {
+        guard hasStructuredQuestions, questionIndex > 0 else { return }
+        collectCurrentOtherIfNeeded()
+        questionIndex -= 1
+        rebuildStructuredQuestionViews()
+    }
+
+    @objc private func questionNextTapped() {
+        guard hasStructuredQuestions, questionIndex + 1 < request.questions.count else { return }
+        collectCurrentOtherIfNeeded()
+        questionIndex += 1
+        rebuildStructuredQuestionViews()
+    }
+
+    @objc private func questionSubmitTapped() {
+        _ = submitStructuredAnswers(byKey: false)
+    }
+
+    @objc private func otherSendTapped() {
+        guard hasStructuredQuestions, let q = currentQuestion else { return }
+        let custom = otherField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !custom.isEmpty else { return }
+        if q.multiSelect {
+            collectCurrentOtherIfNeeded()
+        } else {
+            selectedAnswers[q.question] = custom
+        }
+        if questionIndex + 1 < request.questions.count {
+            otherField.stringValue = ""
+            questionIndex += 1
+            rebuildStructuredQuestionViews()
+        } else {
+            _ = submitStructuredAnswers(byKey: false)
+        }
+    }
+
+    /// Submits structured `answers` via `agent.decide(decision: .allow, answers:)`, strictly enforcing
+    /// `DecisionGuard` (and `keyGuard` when triggered by keyboard).
+    @discardableResult
+    func submitStructuredAnswers(byKey: Bool = false) -> Bool {
+        guard hasStructuredQuestions else { return false }
+        collectCurrentOtherIfNeeded()
+        let answers = selectedAnswers.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !answers.isEmpty else { return false }
+
+        let now = Date()
+        if byKey, keyGuard.requestID == request.id, !keyGuard.canDecide(requestID: request.id, at: now) { return false }
+        guard decisionGuard.beginDecision(requestID: request.id, decision: .allow, now: now) else { return false }
+        sentGeneration &+= 1
+        let generation = sentGeneration
+        let decidedID = request.id
+        updateEnabled()
+        onAnswer?(request, answers)
+        if onAnswer == nil {
+            // Backwards-compatible fallback when only `onDecide` is wired.
+            onDecide?(request, .allow, nil)
+        }
+        onReturnKeyboard?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.retryDelay) { [weak self] in
+            guard let self, sentGeneration == generation, case .sending(let id, _) = decisionGuard.phase, id == decidedID else { return }
+            decisionGuard.reset()
+            decisionGuard.show(requestID: request.id, now: Date(), settleDelay: 0)
+            updateEnabled()
+        }
+        return true
     }
 
     private func updateChoices(_ newChoices: [String]) {
@@ -230,7 +607,12 @@ final class AskBar: NSView, NSTextFieldDelegate {
         updateEnabled()
     }
 
-    var isEnabled: Bool { allow.isEnabled && decisionGuard.canDecide(requestID: request.id, at: Date()) }
+    var isEnabled: Bool {
+        if hasStructuredQuestions {
+            return decisionGuard.canDecide(requestID: request.id, at: Date())
+        }
+        return allow.isEnabled && decisionGuard.canDecide(requestID: request.id, at: Date())
+    }
 
     private func updateEnabled() {
         let enabled = decisionGuard.canDecide(requestID: request.id, at: Date())
@@ -239,10 +621,19 @@ final class AskBar: NSView, NSTextFieldDelegate {
         denyWithReason.isEnabled = enabled
         reasonSubmit.isEnabled = enabled
         choiceButtons.forEach { $0.isEnabled = enabled }
+        structuredOptionButtons.forEach { $0.isEnabled = enabled }
+        otherSendButton.isEnabled = enabled
+        let hasAnyAnswer = !selectedAnswers.isEmpty || !otherField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        questionSubmitButton.isEnabled = enabled && hasAnyAnswer
     }
 
-    /// Allow's title with room for it: with its key on the focused pane.
-    private var allowTitle: String { isFocused ? "Allow ⌘↩" : "Allow" }
+    /// Primary button's title with room for it: with its key on the focused pane.
+    private var allowTitle: String {
+        switch request.reqKind {
+        case .plan: return isFocused ? "Approve Plan ⌘↩" : "Approve Plan"
+        case .question, .permission: return isFocused ? "Allow ⌘↩" : "Allow"
+        }
+    }
 
     private func updateAllowTitle() {
         allow.title = allowTitle
@@ -250,7 +641,14 @@ final class AskBar: NSView, NSTextFieldDelegate {
     }
 
     @objc private func allowTapped() { detailPopover?.performClose(nil); decide(.allow) }
-    @objc private func denyTapped() { detailPopover?.performClose(nil); decide(.deny) }
+    @objc private func denyTapped() {
+        detailPopover?.performClose(nil)
+        if request.reqKind == .plan {
+            beginDenyWithReason()
+        } else {
+            decide(.deny)
+        }
+    }
     @objc private func denyWithReasonTapped() { detailPopover?.performClose(nil); beginDenyWithReason() }
 
     /// Shows or hides an expandable detail popover displaying the full multi-line command/tool input
@@ -265,7 +663,8 @@ final class AskBar: NSView, NSTextFieldDelegate {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 210))
         let safeTool = DiffText.display(request.tool)
         let safeBody = DiffText.display(request.summary ?? request.askText)
-        let header = NSTextField(labelWithString: "Permission Request · \(safeTool)")
+        let headerTitle = request.reqKind == .plan ? "Plan Review" : "Permission Request · \(safeTool)"
+        let header = NSTextField(labelWithString: headerTitle)
         header.font = .systemFont(ofSize: 12, weight: .semibold)
 
         let textView = NSTextView()
@@ -289,7 +688,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
             NSPasteboard.general.setString(text, forType: .string)
         }
 
-        let popDeny = NSButton(title: "Deny", target: nil, action: nil)
+        let popDeny = NSButton(title: request.reqKind == .plan ? "Request Changes" : "Deny", target: nil, action: nil)
         popDeny.bezelStyle = .rounded
         popDeny.controlSize = .small
         popDeny.isEnabled = isEnabled
@@ -298,7 +697,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
             self?.decide(.deny)
         }
 
-        let popAllow = NSButton(title: "Allow", target: nil, action: nil)
+        let popAllow = NSButton(title: request.reqKind == .plan ? "Approve Plan" : "Allow", target: nil, action: nil)
         popAllow.bezelStyle = .rounded
         popAllow.controlSize = .small
         popAllow.bezelColor = .controlAccentColor
@@ -349,7 +748,7 @@ final class AskBar: NSView, NSTextFieldDelegate {
         endDenyWithReason(restoreKeyboard: true)
     }
 
-    /// Opens the inline Deny-with-Reason text field (`⇧⌘.` or "Reason…" button).
+    /// Opens the inline Deny-with-Reason / Request-Changes text field (`⇧⌘.` or button).
     func beginDenyWithReason(byKey: Bool = false) {
         guard isEnabled else { return }
         if byKey, !keyGuard.canDecide(requestID: request.id, at: Date()), keyGuard.requestID == request.id { return }
@@ -378,13 +777,28 @@ final class AskBar: NSView, NSTextFieldDelegate {
         if restoreKeyboard { onReturnKeyboard?() }
     }
 
-    // Return submits Deny with Reason; Esc cancels.
+    func controlTextDidChange(_ obj: Notification) {
+        if (obj.object as AnyObject?) === otherField {
+            updateEnabled()
+        }
+    }
+
+    // Return submits Deny with Reason or Other… answer; Esc cancels.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if selector == #selector(NSResponder.insertNewline(_:)) {
+            if control === otherField {
+                otherSendTapped()
+                return true
+            }
             submitReasonTapped()
             return true
         }
         if selector == #selector(NSResponder.cancelOperation(_:)) {
+            if control === otherField {
+                otherField.stringValue = ""
+                onReturnKeyboard?()
+                return true
+            }
             cancelReasonTapped()
             return true
         }
@@ -428,8 +842,8 @@ final class AskBar: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
-    /// Lays out top row (label, +N more, Reason…, Deny, Allow), optional choices row, and optional
-    /// inline Deny-with-Reason row.
+    /// Lays out top row, optional structured question rows + Other… row, legacy choices row, and optional
+    /// inline Deny-with-Reason / Plan Feedback row.
     override func layout() {
         super.layout()
         let rowHeight = Self.height
@@ -437,6 +851,88 @@ final class AskBar: NSView, NSTextFieldDelegate {
             let frame = NSRect(x: x, y: yOffset + ((h - size.height) / 2).rounded(), width: max(0, size.width), height: size.height)
             if view.frame != frame { view.frame = frame }
         }
+
+        let inset = s(6), gap = s(6), leading = s(10)
+
+        if hasStructuredQuestions {
+            allow.isHidden = true
+            denyWithReason.isHidden = true
+            inspectButton.isHidden = true
+            deny.isHidden = false
+
+            var right = bounds.width - inset
+            let trailingButtons: [NSButton] = [questionSubmitButton, questionNextButton, questionBackButton, deny]
+            for btn in trailingButtons where !btn.isHidden {
+                let sz = btn.fittingSize
+                right -= sz.width
+                placeInRow(btn, x: right, yOffset: 0, height: rowHeight, size: sz)
+                right -= gap
+            }
+            if !questionStepLabel.isHidden {
+                let stepSz = questionStepLabel.textSize
+                right -= stepSz.width
+                placeInRow(questionStepLabel, x: right, yOffset: 0, height: rowHeight, size: stepSz)
+                right -= gap
+            }
+            more.isHidden = more.stringValue.isEmpty || (right - leading < s(180))
+            if !more.isHidden {
+                let moreSz = more.textSize
+                right -= moreSz.width
+                placeInRow(more, x: right, yOffset: 0, height: rowHeight, size: moreSz)
+                right -= gap
+            }
+            let labelSize = label.textSize
+            placeInRow(label, x: leading, yOffset: 0, height: rowHeight,
+                       size: NSSize(width: min(labelSize.width.rounded(.up), max(0, right - leading)), height: labelSize.height))
+
+            var y = rowHeight
+            for (idx, btn) in structuredOptionButtons.enumerated() {
+                let btnSize = btn.fittingSize
+                let maxBtnW = max(s(60), bounds.width - leading - inset)
+                let btnW = min(btnSize.width, maxBtnW)
+                placeInRow(btn, x: leading, yOffset: y, height: Self.optionRowHeight, size: NSSize(width: btnW, height: btnSize.height))
+
+                if structuredOptionDescriptions.indices.contains(idx) {
+                    let desc = structuredOptionDescriptions[idx]
+                    let descX = leading + btnW + s(8)
+                    let descAvail = bounds.width - inset - descX
+                    if !desc.stringValue.isEmpty, descAvail >= s(60) {
+                        desc.isHidden = false
+                        let dsz = desc.textSize
+                        placeInRow(desc, x: descX, yOffset: y, height: Self.optionRowHeight,
+                                   size: NSSize(width: min(dsz.width.rounded(.up), descAvail), height: dsz.height))
+                    } else {
+                        desc.isHidden = true
+                    }
+                }
+                y += Self.optionRowHeight
+            }
+
+            // Inline "Other…" input row
+            let sendSz = otherSendButton.fittingSize
+            let sendX = bounds.width - inset - sendSz.width
+            placeInRow(otherSendButton, x: sendX, yOffset: y, height: Self.extraRowHeight, size: sendSz)
+            let fieldW = max(s(40), sendX - gap - leading)
+            let fieldH = min(Self.extraRowHeight - s(4), otherField.fittingSize.height)
+            placeInRow(otherField, x: leading, yOffset: y, height: Self.extraRowHeight, size: NSSize(width: fieldW, height: fieldH))
+            y += Self.extraRowHeight
+
+            if isDenyingWithReason {
+                layoutReasonRow(y: y, leading: leading, inset: inset, gap: gap)
+            }
+            return
+        }
+
+        // Standard `.permission` or `.plan` mode.
+        allow.isHidden = false
+        deny.isHidden = false
+        questionStepLabel.isHidden = true
+        questionBackButton.isHidden = true
+        questionNextButton.isHidden = true
+        questionSubmitButton.isHidden = true
+        otherField.isHidden = true
+        otherSendButton.isHidden = true
+
         func set(_ text: String) -> CGFloat {
             if label.stringValue != text { label.stringValue = text }
             return label.textSize.width
@@ -444,12 +940,12 @@ final class AskBar: NSView, NSTextFieldDelegate {
         func title(_ title: String) {
             if allow.title != title { allow.title = title }
         }
-        let inset = s(6), gap = s(6), leading = s(10)
-        /// What the label gets with Allow and Deny alone.
         func room() -> CGFloat { bounds.width - inset - allow.fittingSize.width - gap - deny.fittingSize.width - gap - leading }
         title(allowTitle)
-        if set(request.askText) > room(), set(request.askSubject) > room() {
-            title("Allow")
+        let safeAsk = DiffText.display(request.askText)
+        let safeSubject = DiffText.display(request.askSubject)
+        if set(safeAsk) > room(), set(safeSubject) > room() {
+            title(request.reqKind == .plan ? "Approve Plan" : "Allow")
         }
         var right = bounds.width - inset
         for button in [allow, deny] {
@@ -459,10 +955,10 @@ final class AskBar: NSView, NSTextFieldDelegate {
             right -= gap
         }
 
-        // Show inline "Reason…" button only when there's comfortable room beside the request text.
+        // Show inline "Reason…" button only for standard `.permission` when there's comfortable room.
         let reasonBtnSize = denyWithReason.fittingSize
         let withReasonBtn = right - leading - reasonBtnSize.width - gap
-        let showsReasonBtn = !isDenyingWithReason && withReasonBtn >= max(label.textSize.width, s(220))
+        let showsReasonBtn = request.reqKind == .permission && !isDenyingWithReason && withReasonBtn >= max(label.textSize.width, s(220))
         denyWithReason.isHidden = !showsReasonBtn
         if showsReasonBtn {
             right -= reasonBtnSize.width
@@ -512,21 +1008,30 @@ final class AskBar: NSView, NSTextFieldDelegate {
         }
 
         if isDenyingWithReason {
-            var rx = bounds.width - inset
-            for btn in [reasonSubmit, reasonCancel] {
-                let sz = btn.fittingSize
-                rx -= sz.width
-                placeInRow(btn, x: rx, yOffset: y, height: Self.extraRowHeight, size: sz)
-                rx -= gap
-            }
-            let fieldW = max(s(40), rx - leading)
-            let fieldH = min(Self.extraRowHeight - s(4), reasonField.fittingSize.height)
-            placeInRow(reasonField, x: leading, yOffset: y, height: Self.extraRowHeight, size: NSSize(width: fieldW, height: fieldH))
+            layoutReasonRow(y: y, leading: leading, inset: inset, gap: gap)
         }
+    }
+
+    private func layoutReasonRow(y: CGFloat, leading: CGFloat, inset: CGFloat, gap: CGFloat) {
+        func placeInRow(_ view: NSView, x: CGFloat, yOffset: CGFloat, height h: CGFloat, size: NSSize) {
+            let frame = NSRect(x: x, y: yOffset + ((h - size.height) / 2).rounded(), width: max(0, size.width), height: size.height)
+            if view.frame != frame { view.frame = frame }
+        }
+        var rx = bounds.width - inset
+        for btn in [reasonSubmit, reasonCancel] {
+            let sz = btn.fittingSize
+            rx -= sz.width
+            placeInRow(btn, x: rx, yOffset: y, height: Self.extraRowHeight, size: sz)
+            rx -= gap
+        }
+        let fieldW = max(s(40), rx - leading)
+        let fieldH = min(Self.extraRowHeight - s(4), reasonField.fittingSize.height)
+        placeInRow(reasonField, x: leading, yOffset: y, height: Self.extraRowHeight, size: NSSize(width: fieldW, height: fieldH))
     }
 
     // Clicking the request label opens the expandable command inspector; other clicks stay on the bar.
     override func mouseDown(with event: NSEvent) {
+        guard !hasStructuredQuestions else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if label.frame.contains(pt) { toggleInspectPopover() }
     }
@@ -708,6 +1213,7 @@ extension PaneHostView {
         return NSRect(x: QuickReplyBar.margin, y: bounds.height - bottomOffset - QuickReplyBar.margin - h,
                       width: max(0, bounds.width - QuickReplyBar.margin * 2), height: h)
     }
+
     /// Shows, updates or removes the bar for `chrome`: the oldest request the daemon can answer.
     func updateAskBar() {
         let asks = chrome.asks
@@ -715,15 +1221,14 @@ extension PaneHostView {
             guard let bar = askBar else { return }
             bar.removeFromSuperview()
             askBar = nil
-            // The terminal gets its rows back (layout sends the viewport).
             needsLayout = true
             return
         }
         let choices = chrome.agent?.pendingChoices ?? []
         let bar = askBar ?? {
-            // Every new bar starts off (`AskBar.settleDelay`): the user hasn't read its request yet.
             let bar = AskBar(first, choices: choices)
             bar.onDecide = { [weak self] request, decision, message in self?.onDecide?(request.id, decision, message) }
+            bar.onAnswer = { [weak self] request, answers in self?.onAnswer?(request.id, answers) }
             bar.onChoose = { [weak self] choice in self?.onChoose?(choice) }
             bar.onLayoutChange = { [weak self] in self?.needsLayout = true }
             bar.onReturnKeyboard = { [weak self] in self?.onReturnKeyboard?() }
@@ -751,9 +1256,12 @@ extension PaneHostView {
                       width: max(0, bounds.width - AskBar.margin * 2), height: h)
     }
 
-    /// ⌘↩ allows, ⌘. denies, and ⇧⌘. opens inline Deny with Reason… for the request shown in the pane
-    /// whose terminal has the keyboard. True when the key was handled (caller drops the event); anything
-    /// else goes on untouched so ⌘. still reaches the terminal as ESC when no request shows.
+    /// Handles hotkeys for the active pane's AskBar:
+    /// - `⌘1` / `⌘2` / `⌘3`: quick-select options 1–3 on structured `.question` requests (DecisionGuard-protected!)
+    /// - `⌘↩`: allows permission, approves plan, or submits structured question answers
+    /// - `⌘.`: denies request
+    /// - `⇧⌘.`: opens inline Deny with Reason / Request Changes feedback
+    /// - `⌥↓`: inspects full command
     static func handleAskKey(_ event: NSEvent, firstResponder: NSResponder?) -> Bool {
         guard let terminal = firstResponder as? PaneTerminalView, let host = terminal.superview as? PaneHostView,
               let bar = host.askBar else { return false }
@@ -769,23 +1277,33 @@ extension PaneHostView {
             return true
         }
         guard mods == .command else { return false }
-        let decision: PermissionDecision
-        if [36, 76].contains(event.keyCode) {
-            decision = .allow
-        } else if event.charactersIgnoringModifiers == "." {
-            decision = .deny
-        } else {
-            return false
+        // ⌘1 / ⌘2 / ⌘3 quick-select for structured multiple-choice questions (with 0.5s DecisionGuard).
+        if bar.hasStructuredQuestions, let q = bar.currentQuestion,
+           let ch = event.charactersIgnoringModifiers, let idx = ["1", "2", "3"].firstIndex(of: ch),
+           idx < q.options.count {
+            if !event.isARepeat { _ = bar.selectStructuredOption(at: idx, byKey: true) }
+            return true
         }
-        // A held key is swallowed and never answers: its repeats can arrive after the next request has
-        // taken this one's place.
-        if !event.isARepeat { bar.decide(decision, byKey: true) }
-        return true
+        if [36, 76].contains(event.keyCode) {
+            if !event.isARepeat {
+                if bar.hasStructuredQuestions {
+                    _ = bar.submitStructuredAnswers(byKey: true)
+                } else {
+                    bar.decide(.allow, byKey: true)
+                }
+            }
+            return true
+        }
+        if event.charactersIgnoringModifiers == "." {
+            if !event.isARepeat { bar.decide(.deny, byKey: true) }
+            return true
+        }
+        return false
     }
 }
 
 extension PermissionRequest {
-    /// "Bash: npm test": the request without its "Allow ", for beside an Allow button with little room.
+    /// Subject without a leading `"Allow "` for compact permission bars with little room.
     var askSubject: String {
         let text = askText
         return text.hasPrefix("Allow ") ? String(text.dropFirst("Allow ".count)) : text

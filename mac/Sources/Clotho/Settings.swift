@@ -334,6 +334,8 @@ final class TerminalSettingsController: NSViewController {
     private(set) var lineSpacingPopup: NSPopUpButton?
     private(set) var cursorStyleControl: NSSegmentedControl?
     private(set) var optionAsMetaSwitch: NSSwitch?
+    private(set) var copyOnSelectSwitch: NSSwitch?
+    private(set) var useMetalSwitch: NSSwitch?
 
     init(app: AppDelegate) {
         self.app = app
@@ -486,9 +488,24 @@ final class TerminalSettingsController: NSViewController {
         targets.append(metaTarget)
         optionAsMetaSwitch = metaSwitch
 
-        return formSection("Cursor & Input", FormGroup([
+        let (copySelectSwitch, copySelectTarget) = SettingsStyle.toggle(on: TerminalPreferences.copyOnSelect, label: "Copy on select") { on in
+            TerminalPreferences.copyOnSelect = on
+        }
+        targets.append(copySelectTarget)
+        copyOnSelectSwitch = copySelectSwitch
+
+        let (metalSwitch, metalTarget) = SettingsStyle.toggle(on: TerminalPreferences.useMetal, label: "GPU Acceleration (Metal)") { [weak app] on in
+            TerminalPreferences.useMetal = on
+            app?.applyTerminalPreferences()
+        }
+        targets.append(metalTarget)
+        useMetalSwitch = metalSwitch
+
+        return formSection("Cursor, Selection & Rendering", FormGroup([
             FormRow("Cursor style", caption: "Applied immediately to open terminals", control: cursor),
             FormRow("Option as Meta key", caption: "Sends ESC prefix for ⌥-key shortcuts in shells and editors", control: metaSwitch),
+            FormRow("Copy on select", caption: "Automatically smart-copies selected terminal text on mouse-up", control: copySelectSwitch),
+            FormRow("GPU Acceleration (Metal)", caption: "Renders terminals on the GPU (falls back to CoreGraphics when unavailable)", control: metalSwitch),
         ]))
     }
 }

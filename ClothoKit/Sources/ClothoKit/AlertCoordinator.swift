@@ -24,6 +24,8 @@ public struct AlertPaneKey: Hashable, Sendable, Comparable {
 public enum AlertNotificationCategory: String, Sendable, CaseIterable {
     /// Permission request: Allow, Deny, Deny with Reason…, Mute.
     case permission = "agent.permission"
+    /// Plan review request (`ExitPlanMode` / `EnterPlanMode`): Approve Plan, Request Changes…, Mute.
+    case plan = "agent.plan"
     /// Tier-1 action without a permission request (question / waiting / error): Reply…, Snooze 15m, Mute.
     case question = "agent.question"
     /// Tier-2 review (finished turn): Resolve, Reply…, Mute.
@@ -172,7 +174,13 @@ public enum AlertCoordinator {
     /// - OSC notifications, non-coding scripts, or panes that don't accept replies -> `nil`.
     public static func notificationCategory(for agent: AgentInfo, canReply: Bool,
                                             hasRequest: Bool) -> AlertNotificationCategory? {
-        if hasRequest { return .permission }
+        if hasRequest {
+            switch agent.pendingRequests.first?.reqKind ?? .permission {
+            case .plan: return .plan
+            case .question: return .question
+            case .permission: return .permission
+            }
+        }
         guard canReply, !agent.isOscSourced, AgentKind.of(agent.kind).isCodingAgent else { return nil }
         return agent.effectiveTier == .review ? .review : .question
     }

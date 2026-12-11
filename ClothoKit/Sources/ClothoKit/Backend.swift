@@ -153,9 +153,14 @@ public struct Hello: Codable, Equatable, Sendable {
         case syncDelta = "sync.delta"
         /// Privacy-safe daemon telemetry RPC (`daemon.health`, 0.1.36).
         case daemonHealth = "daemon.health"
-        /// Optional zstd-compressed `SNAPSHOT_ZSTD` (type 6) frames (0.1.36). Defined for protocol
-        /// parity; clients only advertise it when a bounded RFC 8878 zstd decoder is linked.
+        /// Optional zstd-compressed `SNAPSHOT_ZSTD` (type 6) frames (0.1.36). Advertised by `ClothodBackend`
+        /// backed by the offline pure-C `ClothoZstd` target (`<= 16 MiB` bounded streaming decompression).
         case snapshotZstd = "snapshot.zstd"
+        /// Structured `AskUserQuestion` `questions`, `req_kind` (`question`/`plan`/`permission`),
+        /// `agent.decide` `answers`, boilerplate suppression, and encrypted push `rk`/`qs` (0.1.37).
+        case agentQuestions = "agent.questions"
+        /// Async chunked `pane.paste` and hardened one-shot `pane.paste_file` (0.1.37).
+        case panePaste = "pane.paste"
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -543,6 +548,18 @@ public protocol SessionBackend: AnyObject, Sendable {
     /// `BackendError` whose `isStale` is true when the request was already answered or retired.
     func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?) async throws
 
+    /// Answers a permission, question, or plan request (`agent.decide`), optionally sending structured
+    /// `answers` (`{"<question>": "<answer>"}`, feature `agent.questions`, clothod 0.1.37) on allow.
+    func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?, answers: [String: String]?) async throws
+
+    /// Pastes UTF-8 text into `pane` via async chunked `pane.paste` (feature `pane.paste`, clothod 0.1.37).
+    /// When `bracketed` is nil, the daemon resolves it from the pane's current `?2004` mode.
+    func pasteText(pane: PaneID, text: String, bracketed: Bool?) async throws -> PasteResult
+
+    /// Uploads a file (`<= 4 MiB` decoded) in one RPC into `~/.cache/clotho/paste/` and optionally pastes
+    /// its shell-escaped path into `pane` (`pane.paste_file`, feature `pane.paste`, clothod 0.1.37).
+    func pasteFile(pane: PaneID, name: String, data: Data, pastePath: Bool) async throws -> PasteFileResult
+
     /// Searches the scrollback the daemon keeps for a pane (`pane.search`), newest match first, when hello's
     /// `features` contains `.paneSearch`. A bad regex or an empty query fails with `bad_request`.
     func searchPane(_ pane: PaneID, query: String, options: PaneSearchOptions) async throws -> PaneSearchResult
@@ -725,6 +742,23 @@ public extension SessionBackend {
 
     func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?) async throws {
         throw BackendError(code: "unknown_method", message: "this backend can't answer permission requests")
+    }
+
+    func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?, answers: [String: String]?) async throws {
+        try await decide(pane: pane, request: request, decision: decision, message: message)
+    }
+
+    func decidePermission(pane: PaneID, request: String, decision: PermissionDecision, message: String? = nil,
+                          answers: [String: String]? = nil) async throws {
+        try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
+    }
+
+    func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't support pane.paste")
+    }
+
+    func pasteFile(pane: PaneID, name: String, data: Data, pastePath: Bool = true) async throws -> PasteFileResult {
+        throw BackendError(code: "unknown_method", message: "this backend doesn't support pane.paste_file")
     }
 
     func agentHistory(_ pane: PaneID, limit: Int?, since: Double?) async throws -> AgentHistory {

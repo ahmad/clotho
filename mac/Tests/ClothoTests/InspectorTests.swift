@@ -368,6 +368,11 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.clearActivePane(_:)), #selector(AppDelegate.splitPane(_:)), #selector(AppDelegate.closePane(_:)),
         #selector(AppDelegate.maximizePane(_:)), #selector(AppDelegate.focusPane(_:)), #selector(AppDelegate.resizePane(_:)),
         #selector(AppDelegate.resolveActiveAgent(_:)),
+        #selector(AppDelegate.cleanCopyActivePane(_:)), #selector(AppDelegate.semanticCopyActivePane(_:)),
+        #selector(AppDelegate.copyLastAgentReply(_:)), #selector(AppDelegate.copyLastCommandOutput(_:)),
+        #selector(AppDelegate.copyLastCodeBlock(_:)), #selector(AppDelegate.toggleCopyMode(_:)),
+        #selector(AppDelegate.pasteAsFileActivePane(_:)), #selector(AppDelegate.showPasteHistory(_:)),
+        #selector(AppDelegate.jumpToPreviousCommand(_:)), #selector(AppDelegate.jumpToNextCommand(_:)),
     ]
 
     /// Every other menu command: none acts on a pane. Copy, Paste and Select All go to whatever has the

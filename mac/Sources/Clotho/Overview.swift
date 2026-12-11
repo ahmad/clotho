@@ -1,7 +1,7 @@
 import AppKit
 import ClothoKit
 
-// The Overview in the window (View ▸ Overview, ⇧⌘0, "> Show Overview"): every agent's card, over all of
+// The Overview in the window (View ▸ Overview, ⌘O, "> Show Overview"): every agent's card, over all of
 // the window under the window buttons. The view is OverviewView.swift and its model OverviewModel.swift.
 //
 // It covers the sidebar, the tab bar, the panes and the inspector, and the rule for what is covered is the
@@ -39,6 +39,9 @@ extension AppDelegate {
         view.quickLookDrawer.onDecide = { [weak self] key, requestID, decision, message in
             self?.decide(machine: key.machine, pane: key.pane, request: requestID, decision, message: message)
         }
+        view.quickLookDrawer.onAnswer = { [weak self] key, requestID, answers in
+            self?.decide(machine: key.machine, pane: key.pane, request: requestID, .allow, answers: answers)
+        }
         view.quickLookDrawer.onReply = { [weak self] key, text in
             self?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
         }
@@ -66,7 +69,7 @@ extension AppDelegate {
         return view
     }
 
-    /// View ▸ Overview (⇧⌘0): shows it, or goes back.
+    /// View ▸ Overview (⌘O): shows it, or goes back.
     @objc func toggleOverview(_ sender: Any?) {
         log("overview: \(isOverviewShown ? "hide" : "show") (\(Self.describeTrigger(sender)))")
         if isOverviewShown { closeOverview() } else { showOverview() }
@@ -98,7 +101,7 @@ extension AppDelegate {
         if quickOpen == nil, shortcutsOverlay == nil, fileBrowser == nil { _ = window.makeFirstResponder(overview) }
     }
 
-    /// Back to the window (Back, Esc, ⇧⌘0, ⌘W, or a command for what it covers). The peeks end, what was
+    /// Back to the window (Back, Esc, ⌘O, ⌘W, or a command for what it covers). The peeks end, what was
     /// covered is uncovered, and the keyboard goes back to where it came from: the centre diff if that is
     /// up, else the focused pane's terminal. `restoreKeyboard` false leaves the keyboard to the caller.
     func closeOverview(restoreKeyboard: Bool = true) {

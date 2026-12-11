@@ -194,9 +194,10 @@ extension AppDelegate {
     private func makeHost(for pane: Pane, on session: MachineConnection) -> PaneHostView {
         let key = PaneKey(machine: session.key, pane: pane.id)
         let host = PaneHostView(pane: pane, store: session.store, font: Self.terminalFont(size: terminalFontSize))
+        host.warmRetention = warmPaneRetention
         host.terminal.machine = session.key
         host.terminal.onDropFiles = { [weak self] urls in self?.dropFiles(urls, on: key) }
-        host.terminal.onPaste = { [weak self] terminal in self?.pasteImage(into: terminal, key: .command) ?? false }
+        host.terminal.onPaste = { [weak self] terminal in self?.handleTerminalPaste(into: terminal, key: .command) ?? false }
         host.terminal.onOpenLink = { [weak self] target in self?.openSemanticTerminalLink(target, machine: key.machine, pane: key.pane) }
         host.terminal.contextMenu = { [weak self] in self?.paneMenu(for: key) }
         host.terminal.isCovered = { [weak self] in self?.isPaneAreaCovered == true }
@@ -204,8 +205,14 @@ extension AppDelegate {
         host.onDecide = { [weak self] request, decision, message in
             self?.decide(machine: key.machine, pane: key.pane, request: request, decision, message: message)
         }
+        host.onAnswer = { [weak self] request, answers in
+            self?.decide(machine: key.machine, pane: key.pane, request: request, .allow, answers: answers)
+        }
         host.onChoose = { [weak self] choice in
             self?.reply(machine: key.machine, pane: key.pane, text: choice, keys: ["enter"])
+        }
+        if let cachedScreen = launchCache.screenSnapshot(machine: session.key, pane: pane.id) {
+            host.seedCachedScreen(cachedScreen)
         }
         host.agentMenu = { [weak self, weak session] in
             guard let self else { return nil }
@@ -327,6 +334,9 @@ extension AppDelegate {
             // Typing in a pane that took the keyboard without the user (see `sync`) is the user at it.
             paneFocusReporter?.userActed()
             if let terminal = window.firstResponder as? PaneTerminalView {
+                // Vim Keyboard Copy Mode (`⇧⌘X`): consumes navigation, search, selection & yank keys while active.
+                if let host = terminal.superview as? PaneHostView, let copyMode = host.copyMode,
+                   copyMode.handleKeyEvent(event) { return nil }
                 // ⌘↩ allows and ⌘. denies the permission request shown in this pane (AskBar.swift). Only
                 // then: with no request showing, ⌘. reaches the terminal as before.
                 if PaneHostView.handleAskKey(event, firstResponder: terminal) { return nil }
@@ -447,5 +457,177 @@ extension AppDelegate {
         noticeBar?.removeFromSuperview()
         noticeBar = nil
         splitTop?.constant = 0
+    }
+
+    // MARK: Phase 4 Terminal Copy, Semantic Copy, Copy Mode & OSC 133 Command Jump
+
+    /// `⌥⇧⌘C`: Clean Copy — strips TUI box gutters (`│`, `┃`, `║`, box borders) via `TerminalCopy.smartClean`.
+    @objc func cleanCopyActivePane(_ sender: Any?) {
+        focusedPaneHostForAction()?.terminal.cleanCopy()
+    }
+
+    /// `⇧⌘X`: Toggles Vim Keyboard Copy Mode on the focused pane.
+    @objc func toggleCopyMode(_ sender: Any?) {
+        focusedPaneHostForAction()?.toggleCopyMode()
+    }
+
+    /// `⌥⌘C`: 1-key Semantic Copy — copies the agent's last reply (`agent.turns`) if present,
+    /// otherwise the last OSC 133 shell command output (`pane.command_output`).
+    @objc func semanticCopyActivePane(_ sender: Any?) {
+        guard let host = focusedPaneHostForAction() else { return }
+        let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
+        guard let session = connections[key.machine] else { return }
+        let paneModel = session.store.state.pane(key.pane)
+        if paneModel?.agent != nil {
+            copyLastAgentReply(sender)
+        } else {
+            copyLastCommandOutput(sender)
+        }
+    }
+
+    /// Copies the active pane agent's last reply (`agent.turns`, falling back to `agent.plainMessage`).
+    @objc func copyLastAgentReply(_ sender: Any?) {
+        guard let host = focusedPaneHostForAction() else { return }
+        let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
+        guard let session = connections[key.machine] else { return }
+        let fallback = session.store.state.pane(key.pane)?.agent?.plainMessage
+
+        Task { @MainActor [weak self, weak host] in
+            var text: String?
+            if session.store.features.contains(.agentTurns),
+               let result = try? await session.store.backend.agentTurns(key.pane, limit: 10, sinceTurn: nil) {
+                let candidate = result.turns.reversed().first { ($0.fullReply?.isEmpty == false) || ($0.summary?.isEmpty == false) }
+                    ?? result.active
+                text = candidate?.fullReply ?? candidate?.summary
+            }
+            text = text ?? fallback
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                host?.showToast("No agent reply to copy")
+                return
+            }
+            self?.writeToClipboard(TerminalCopy.smartClean(text), on: host, toast: "Copied last reply")
+        }
+    }
+
+    /// Copies the last OSC 133 command output (`pane.command_output`) from the active pane.
+    @objc func copyLastCommandOutput(_ sender: Any?) {
+        guard let host = focusedPaneHostForAction() else { return }
+        let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
+        guard let session = connections[key.machine] else { return }
+
+        guard session.store.features.contains(.paneCommands) else {
+            host.showToast("Command output unavailable")
+            return
+        }
+        Task { @MainActor [weak self, weak host] in
+            do {
+                let out = try await session.store.backend.paneCommandOutput(key.pane, index: nil)
+                let cleaned = TerminalCopy.smartClean(out.output)
+                guard !cleaned.isEmpty else {
+                    host?.showToast("Last command had no output")
+                    return
+                }
+                self?.writeToClipboard(cleaned, on: host, toast: "Copied last output")
+            } catch {
+                host?.showToast("No command output to copy")
+            }
+        }
+    }
+
+    /// Extracts fenced code blocks (`TerminalCopy.extractCodeBlocks`) from the agent's last reply or
+    /// last command output and copies the most recent code block cleanly.
+    @objc func copyLastCodeBlock(_ sender: Any?) {
+        guard let host = focusedPaneHostForAction() else { return }
+        let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
+        guard let session = connections[key.machine] else { return }
+        let fallbackMessage = session.store.state.pane(key.pane)?.agent?.message
+
+        Task { @MainActor [weak self, weak host] in
+            var sources: [String] = []
+            if session.store.features.contains(.agentTurns),
+               let turns = try? await session.store.backend.agentTurns(key.pane, limit: 10, sinceTurn: nil) {
+                for turn in turns.turns.reversed() {
+                    if let full = turn.fullReply, !full.isEmpty { sources.append(full) }
+                }
+            }
+            if let fallbackMessage, !fallbackMessage.isEmpty { sources.append(fallbackMessage) }
+            if session.store.features.contains(.paneCommands),
+               let out = try? await session.store.backend.paneCommandOutput(key.pane, index: nil),
+               !out.output.isEmpty {
+                sources.append(out.output)
+            }
+            for src in sources {
+                if let block = TerminalCopy.extractCodeBlocks(from: src).last, !block.code.isEmpty {
+                    let langSuffix = block.language.map { " (\($0))" } ?? ""
+                    self?.writeToClipboard(block.code, on: host, toast: "Copied code block\(langSuffix)")
+                    return
+                }
+            }
+            host?.showToast("No code block found")
+        }
+    }
+
+    private func writeToClipboard(_ text: String, on host: PaneHostView?, toast: String) {
+        if let writer = host?.terminal.writeClipboard {
+            writer(text)
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        host?.showToast(toast)
+    }
+
+    /// `⌘↑`: Jump scrollback up to the previous OSC 133 shell command prompt.
+    @objc func jumpToPreviousCommand(_ sender: Any?) {
+        jumpCommandPrompt(direction: .previous)
+    }
+
+    /// `⌘↓`: Jump scrollback down to the next OSC 133 shell command prompt.
+    @objc func jumpToNextCommand(_ sender: Any?) {
+        jumpCommandPrompt(direction: .next)
+    }
+
+    private func jumpCommandPrompt(direction: CommandJump.Direction) {
+        guard let host = focusedPaneHostForAction() else { return }
+        let key = PaneKey(machine: host.terminal.machine, pane: host.paneID)
+        guard let session = connections[key.machine], session.store.features.contains(.paneCommands) else {
+            host.showToast("Command prompts unavailable")
+            return
+        }
+        Task { @MainActor [weak host] in
+            guard let host, let geom = host.terminal.bufferGeometry else { return }
+            guard let result = try? await session.store.backend.paneCommands(key.pane, limit: 200),
+                  !result.commands.isEmpty else {
+                host.showToast("No command marks recorded")
+                return
+            }
+            if let row = CommandJump.targetRow(commands: result.commands, currentTop: geom.top,
+                                               totalLines: geom.lineCount, direction: direction) {
+                host.terminal.scrollTo(row: row)
+            } else {
+                host.showToast(direction == .previous ? "At oldest command" : "At newest command")
+            }
+        }
+    }
+}
+
+/// Pure, testable OSC 133 command prompt scroll target calculator.
+enum CommandJump {
+    enum Direction {
+        case previous
+        case next
+    }
+
+    static func targetRow(commands: [CommandMark], currentTop: Int, totalLines: Int, direction: Direction) -> Int? {
+        guard !commands.isEmpty, totalLines > 0 else { return nil }
+        let maxReported = commands.map { max($0.rowStart, $0.rowEnd) }.max() ?? 0
+        let offset = Int(maxReported) >= totalLines ? (Int(maxReported) - (totalLines - 1)) : 0
+        let rows = Array(Set(commands.map { min(max(0, Int($0.rowStart) - offset), totalLines - 1) })).sorted()
+        switch direction {
+        case .previous:
+            return rows.last { $0 < currentTop }
+        case .next:
+            return rows.first { $0 > currentTop }
+        }
     }
 }

@@ -42,10 +42,19 @@ extension AppDelegate {
         add("Copy", "c", [.command]) { terminal.copy(terminal) }
         // Copy with nothing selected would empty the clipboard.
         menu.items.last?.isEnabled = terminal.hasSelection
+        add("Clean Copy", "C", [.command, .option]) { terminal.cleanCopy() }
+        menu.items.last?.isEnabled = terminal.hasSelection
+        add("Copy Last Reply", "", []) { [weak self] in self?.copyLastAgentReply(nil) }
+        add("Copy Last Output", "", []) { [weak self] in self?.copyLastCommandOutput(nil) }
+        add("Copy Code Block", "", []) { [weak self] in self?.copyLastCodeBlock(nil) }
+        add("Copy Mode", "X", [.command]) { [weak self] in self?.toggleCopyMode(nil) }
+        menu.addItem(.separator())
         add("Paste", "v", [.command]) { [weak self] in
             self?.uncoverPanes()
             terminal.paste(terminal)
         }
+        add("Paste as File", "V", [.command, .option]) { [weak self] in self?.pasteAsFileActivePane(nil) }
+        add("Paste History…", "V", [.command]) { [weak self] in self?.showPasteHistory(nil) }
         add("Select All", "a", [.command]) { terminal.selectAll(nil) }
         add("Clear", "k", [.command]) { [weak self] in self?.clear(pane: key.pane) }
         add("Find…", "f", [.command]) { [weak self] in

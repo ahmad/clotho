@@ -106,15 +106,15 @@ final class AgentStatusGroupTests: XCTestCase {
         func title(_ state: String, _ needsUser: Bool?, workspace: String? = "Platform", tab: String? = "cargo test") -> String? {
             AgentNotice.placeTitle(state: state, needsUser: needsUser, workspace: workspace, tab: tab)
         }
-        // Needs you: the daemon says so, or the agent waits or failed.
-        XCTAssertEqual(title("done", true), "Needs you · Platform › cargo test")
-        XCTAssertEqual(title("running", true), "Needs you · Platform › cargo test")
-        XCTAssertEqual(title("waiting", false), "Needs you · Platform › cargo test")
-        XCTAssertEqual(title("error", false), "Needs you · Platform › cargo test")
+        // Needs you: leads directly with Workspace › Tab (drops the old "Needs you · " prefix so titles fit).
+        XCTAssertEqual(title("done", true), "Platform › cargo test")
+        XCTAssertEqual(title("running", true), "Platform › cargo test")
+        XCTAssertEqual(title("waiting", false), "Platform › cargo test")
+        XCTAssertEqual(title("error", false), "Platform › cargo test")
         // Done: a turn that only finished.
         XCTAssertEqual(title("done", false), "Done · Platform › cargo test")
         // No tab.
-        XCTAssertEqual(title("done", true, tab: nil), "Needs you · Platform")
+        XCTAssertEqual(title("done", true, tab: nil), "Platform")
         XCTAssertEqual(title("done", false, tab: ""), "Done · Platform")
         // An older daemon: no such title.
         XCTAssertNil(title("done", nil))
@@ -133,8 +133,8 @@ final class AgentStatusGroupTests: XCTestCase {
             AgentNotice(info: AgentInfo(kind: "claude", state: state, message: "Fixed it.", attention: true, needsUser: needsUser),
                         machine: "devbox", workspace: workspace, cwd: "/home/me/api-server", tab: tab)
         }
-        XCTAssertEqual(notice(.done, true, tab: "cargo test").title, "Needs you · Platform › cargo test")
-        XCTAssertEqual(notice(.waiting, true, tab: "cargo test").title, "Needs you · Platform › cargo test")
+        XCTAssertEqual(notice(.done, true, tab: "cargo test").title, "Platform › cargo test")
+        XCTAssertEqual(notice(.waiting, true, tab: "cargo test").title, "Platform › cargo test")
         XCTAssertEqual(notice(.done, false, tab: "cargo test").title, "Done · Platform › cargo test")
         // Without a tab: the title as it was.
         XCTAssertEqual(notice(.done, true, tab: nil).title, "Platform · Claude needs you")
@@ -144,7 +144,7 @@ final class AgentStatusGroupTests: XCTestCase {
         XCTAssertEqual(notice(.done, true, workspace: nil, tab: "cargo test").title, "Claude needs you on devbox", "no workspace")
         XCTAssertEqual(notice(.running, false, tab: "cargo test").title, "Platform · Claude is working")
         // An empty tab name still takes the place's title, without the tab.
-        XCTAssertEqual(notice(.done, true, tab: "").title, "Needs you · Platform")
+        XCTAssertEqual(notice(.done, true, tab: "").title, "Platform")
         // Only the title differs.
         for (state, needsUser) in [(.done, true), (.done, false), (.waiting, true), (.done, nil)] as [(AgentInfo.State, Bool?)] {
             let with = notice(state, needsUser, tab: "cargo test"), without = notice(state, needsUser, tab: nil)

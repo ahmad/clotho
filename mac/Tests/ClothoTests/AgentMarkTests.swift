@@ -107,16 +107,17 @@ final class AgentMarkTests: XCTestCase {
     // MARK: Texts
 
     func testAskText() {
-        XCTAssertEqual(PermissionRequest(id: "r1", tool: "Bash", summary: "npm test").askText, "Allow Bash: npm test")
-        XCTAssertEqual(PermissionRequest(id: "r2", tool: "Edit").askText, "Allow Edit")
-        XCTAssertEqual(PermissionRequest(id: "r3", tool: "Bash", summary: "ls  -la\n| wc").askText, "Allow Bash: ls -la | wc")
-        XCTAssertEqual(PermissionRequest(id: "r4", tool: "Bash", summary: "test -f a?").askText, "Allow Bash: test -f a?", "only the question's own mark goes")
+        XCTAssertEqual(PermissionRequest(id: "r1", tool: "Bash", summary: "npm test").askText, "Run: npm test")
+        XCTAssertEqual(PermissionRequest(id: "r2", tool: "Edit").askText, "Edit file")
+        XCTAssertEqual(PermissionRequest(id: "r3", tool: "Bash", summary: "ls  -la\n| wc").askText, "Run: ls -la | wc")
+        XCTAssertEqual(PermissionRequest(id: "r4", tool: "Bash", summary: "test -f a?").askText, "Run: test -f a?", "keeps user punctuation intact")
+        XCTAssertEqual(PermissionRequest(id: "r5", tool: "WebFetch", summary: "example.com").askText, "Allow WebFetch: example.com")
     }
 
     func testInboxText() {
         let requests = [PermissionRequest(id: "r1", tool: "Bash", summary: "npm test"), PermissionRequest(id: "r2", tool: "Edit", summary: "a.swift")]
         XCTAssertEqual(agent(.waiting, message: "Claude needs your permission to use Bash", requests: requests, summary: "Running the tests").inboxText,
-                       "Allow Bash: npm test", "the oldest pending request")
+                       "Run: npm test", "the oldest pending request")
         XCTAssertEqual(agent(.done, needsUser: true, message: "All set.\n\nWhich **database** should I use?", summary: "Which database?").inboxText,
                        "Which database?", "the daemon's summary of what it asks")
         let said = agent(.done, needsUser: false, message: "Fixed the build.\nTests pass.").inboxText

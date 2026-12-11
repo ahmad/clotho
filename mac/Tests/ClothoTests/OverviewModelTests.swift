@@ -134,7 +134,7 @@ final class OverviewModelTests: XCTestCase {
         let ask = card(entry(1, .waiting, message: "Claude needs your permission to use Bash",
                              requests: [PermissionRequest(id: "r1", tool: "Bash", summary: "cargo test --workspace"),
                                         PermissionRequest(id: "r2", tool: "Edit", summary: "main.rs")]))
-        XCTAssertEqual(ask.message, "Allow Bash: cargo test --workspace")
+        XCTAssertEqual(ask.message, "Run: cargo test --workspace")
         XCTAssertEqual(card(entry(1, .done, needsUser: false, message: "All tests pass.")).message, "All tests pass.")
         XCTAssertNil(card(entry(1, .running, attention: nil)).message)
     }
@@ -183,7 +183,7 @@ final class OverviewModelTests: XCTestCase {
         let git = PaneGit(repo: "clotho", branch: "main", changes: .init(uncommitted: .init(files: 6, added: 128, removed: 32)))
         let ask = card(entry(1, .waiting, ago: 150, requests: [PermissionRequest(id: "r", tool: "Bash", summary: "cargo test")]),
                        source(git: [1: git]))
-        XCTAssertEqual(ask.spoken, "Needs you: clotho › alerts. Allow Bash: cargo test. devbox, Claude. Waiting 2 min. Branch main. "
+        XCTAssertEqual(ask.spoken, "Needs you: clotho › alerts. Run: cargo test. devbox, Claude. Waiting 2 min. Branch main. "
             + "128 lines added, 32 removed, in 6 files.")
 
         let done = card(entry(2, .done, needsUser: false, message: "All tests pass.", ago: 23 * 60, took: 8 * 60), source())

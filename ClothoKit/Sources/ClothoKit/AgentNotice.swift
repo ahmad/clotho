@@ -3,9 +3,9 @@ import Foundation
 /// The text of a notification about an agent: one renderer for the Mac's notifications, the iOS app's
 /// banners and the iOS push extension.
 ///
-///     title     Platform · Claude finished
-///     subtitle  devbox · api-server · 4m
-///     body      Allow Bash: npm test?   (or the start of the agent's last message)
+///     title     Platform › api-server   (or "Done · Platform › api-server" for plain Done)
+///     subtitle  Claude · devbox · api-server · 4m
+///     body      Run: npm test           (or the question + compact choices, plan review, or summary)
 ///
 /// The workspace is the pane's, from the client's model (the push record's `w`), and the project is the
 /// last part of the pane's cwd (`pj`). The time is the turn's length, once it ended. With no workspace
@@ -19,19 +19,23 @@ public struct AgentNotice: Equatable, Sendable {
     /// The longest body, in characters; longer results are cut at a word with an ellipsis.
     public static let bodyLimit = 240
 
-    /// From plain fields, as a push record carries them (`k`, `s`, `w`, `pj`, `d`, `msg`, `tool`, `cmd`, `sm`).
+    /// From plain fields, as a push record carries them (`k`, `s`, `w`, `pj`, `d`, `msg`, `tool`, `cmd`,
+    /// `sm`, `rk`, `qs`, `choices`).
     /// `state` is the raw state name; `result` is the agent's message (for done, its last reply), in
     /// Markdown. `summary` is the daemon's one-line summary of it. `fallback` is the body when there is
     /// neither (the prompt, a tab title).
     ///
-    /// The body: for a permission ask, "Allow Bash: npm test?" whole, then the summary in the room left.
-    /// Otherwise the summary, else the message as plain text (`PlainText`), else the fallback.
+    /// Tool-aware copy:
+    /// - `question` / `AskUserQuestion`: leads directly with the question text + compact choices preview
+    ///   (`1. A · 2. B · 3. C`). Never `"Allow AskUserQuestion:"`.
+    /// - `plan` / `ExitPlanMode`: `"Plan ready to review"` (plus short context if present).
+    /// - `Bash`: `"Run: <cmd>"`.
+    /// - `Edit` / `Write` / `MultiEdit`: `"Edit <file>"` / `"Write <file>"`.
+    /// - Never doubles `??` and never appends redundant `"Claude needs your permission..."` /
+    ///   `"Waiting for your input"` boilerplate.
     ///
-    /// `needsUser` is the agent's `needs_user` (a push record's `nu`): true reads "Claude needs you",
-    /// false on a done turn "Claude is done", and nil (older daemons) words it by the state as before.
-    ///
-    /// With a `tab` (the tab's display name) the title is the place's, when `placeTitle` has one: "Needs
-    /// you · Platform › cargo test". Without a tab the title is as above.
+    /// With a `tab` (the tab's display name) the title is the place's, when `placeTitle` has one:
+    /// `"Platform › cargo test"` for needs-you alerts and `"Done · Platform › cargo test"` for plain Done.
     ///
     /// `plainText` is for an agent with `source: "osc"` (clothod 0.1.33): its text is any program's
     /// output, plain by contract. Then `result`, `summary` and `fallback` go through `plainLine`, never
@@ -39,7 +43,8 @@ public struct AgentNotice: Equatable, Sendable {
     public init(kind: String, state: String, machine: String, workspace: String?, project: String?, duration: TimeInterval?,
                 result: String?, tool: String?, toolInput: String?, fallback: String? = nil, summary: String? = nil,
                 needsUser: Bool? = nil, tab: String? = nil, plainText: Bool = false,
-                gitChanges: String? = nil, includeAgentInSubtitle: Bool = false) {
+                gitChanges: String? = nil, includeAgentInSubtitle: Bool = false,
+                reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil, choices: [String]? = nil) {
         let rawState = state
         let state = AgentInfo.State(rawValue: state) ?? .unknown
         let shortName = AgentInfo.shortName(ofKind: kind)
@@ -65,65 +70,283 @@ public struct AgentNotice: Equatable, Sendable {
             body = Self.clip(text, to: Self.bodyLimit)
             return
         }
-        let summary = summary.map(PlainText.oneLine)?.nonEmpty
-        if let ask = Self.permissionAsk(state: state, message: result, tool: tool, toolInput: toolInput) {
-            let flat = Self.clip(ask, to: .max)
-            let room = Self.bodyLimit - flat.count - 1
-            body = flat + (summary.flatMap { room >= 8 ? " " + Self.clip($0, to: room) : nil } ?? "")
+        let cleanSummary = Self.stripBoilerplate(summary.map(PlainText.oneLine))
+        let cleanResult = Self.stripBoilerplate(result.map(PlainText.oneLine))
+        let cleanFallback = Self.stripBoilerplate(fallback.map(PlainText.oneLine))
+        let resolvedKind = reqKind ?? ((questions?.isEmpty == false) ? .question : PermissionRequestKind.inferred(fromTool: tool))
+
+        if let ask = Self.permissionAsk(
+            state: state,
+            message: result,
+            tool: tool,
+            toolInput: toolInput,
+            reqKind: reqKind,
+            questions: questions,
+            choices: choices,
+            context: cleanSummary ?? cleanResult
+        ) {
+            if resolvedKind == .question || resolvedKind == .plan {
+                body = Self.clip(ask, to: Self.bodyLimit)
+            } else {
+                let flat = Self.clip(ask, to: .max)
+                let sep = (flat.last.map { "?!.…".contains($0) } == true) ? " " : " · "
+                let room = Self.bodyLimit - flat.count - sep.count
+                let extra = cleanSummary.flatMap { extra -> String? in
+                    guard extra.caseInsensitiveCompare(flat) != .orderedSame, room >= 8 else { return nil }
+                    return sep + Self.clip(extra, to: room)
+                }
+                body = flat + (extra ?? "")
+            }
         } else {
-            let text = summary ?? result.map(PlainText.oneLine)?.nonEmpty ?? fallback.map(PlainText.oneLine)?.nonEmpty ?? ""
+            let text = cleanSummary ?? cleanResult ?? cleanFallback ?? ""
             body = Self.clip(text, to: Self.bodyLimit)
         }
     }
 
     /// From a pane's agent. `cwd` is the pane's; its last part names the project. With no result the body
-    /// is the turn's prompt. A pending permission request (the oldest) names the tool it asks about.
+    /// is the turn's prompt. A pending permission request (the oldest) names the tool/question/plan it asks about.
     /// `tab` is the tab's display name (see the other init).
     public init(info: AgentInfo, machine: String, workspace: String? = nil, cwd: String? = nil, tab: String? = nil,
                 gitChanges: PaneGit.Changes? = nil, includeAgentInSubtitle: Bool = false) {
-        self.init(kind: info.kind, state: info.state.rawValue, machine: machine, workspace: workspace,
-                  project: cwd.flatMap(Self.project), duration: info.turnDuration, result: info.message,
-                  tool: info.pendingRequests.first?.tool ?? info.tool,
-                  toolInput: info.pendingRequests.first.map(\.summary) ?? info.toolInput, fallback: info.prompt,
-                  summary: info.summary, needsUser: info.needsUser, tab: tab, plainText: info.isOscSourced,
-                  gitChanges: ChangeCountText.compact(gitChanges), includeAgentInSubtitle: includeAgentInSubtitle)
+        let head = info.pendingRequests.first
+        let questions = info.pendingQuestions
+        let choices = info.pendingChoices
+        let reqKind: PermissionRequestKind? = head?.reqKind ?? (questions.isEmpty ? nil : .question)
+        self.init(
+            kind: info.kind,
+            state: info.state.rawValue,
+            machine: machine,
+            workspace: workspace,
+            project: cwd.flatMap(Self.project),
+            duration: info.turnDuration,
+            result: info.message,
+            tool: head?.tool ?? info.tool,
+            toolInput: head?.summary ?? info.toolInput,
+            fallback: info.prompt,
+            summary: info.summary,
+            needsUser: info.needsUser,
+            tab: tab,
+            plainText: info.isOscSourced,
+            gitChanges: ChangeCountText.compact(gitChanges),
+            includeAgentInSubtitle: includeAgentInSubtitle,
+            reqKind: reqKind,
+            questions: questions.isEmpty ? nil : questions,
+            choices: choices.isEmpty ? nil : choices
+        )
     }
 
-    /// A title that leads with what the notification asks and says where: "Needs you · Platform › cargo
-    /// test" when the user has to act (`needsUser`, or a waiting or failed agent), "Done · Platform ›
-    /// cargo test" for a turn that just finished; without a tab, "Needs you · Platform". Nil when there
-    /// is no such title: `needsUser` isn't known (an older daemon), there is no workspace, or the state
-    /// is neither. `state` is the raw state name.
+    /// A title that leads cleanly with where the alert comes from:
+    /// - Needs-you (`needsUser == true`, `waiting`, or `error`): `"Platform › cargo test"` (drops the old
+    ///   `"Needs you · "` prefix so titles fit cleanly without truncating; without a tab, `"Platform"`).
+    /// - Plain Done (`state == "done"` and `needsUser == false`): `"Done · Platform › cargo test"`
+    ///   (without a tab, `"Done · Platform"`).
+    /// Nil when `needsUser` isn't known (older daemon), there is no workspace, or the state is neither.
     public static func placeTitle(state: String, needsUser: Bool?, workspace: String?, tab: String?) -> String? {
         guard let needsUser, let workspace, !workspace.isEmpty else { return nil }
-        let lead: AgentStatusGroup
+        let place = (tab?.isEmpty == false) ? "\(workspace) › \(tab!)" : workspace
         if needsUser || state == "waiting" || state == "error" {
-            lead = .needsYou
+            return place
         } else if state == "done" {
-            lead = .done
+            return "\(AgentStatusGroup.done.title) · \(place)"
         } else {
             return nil
         }
-        guard let tab, !tab.isEmpty else { return "\(lead.title) · \(workspace)" }
-        return "\(lead.title) · \(workspace) › \(tab)"
     }
 
-    /// What the agent came to. A permission wait (waiting, with a tool, and a message that mentions
-    /// permission or is empty) reads "Allow Bash: npm test?" ("Allow Bash?" without input). The check
-    /// matters because the tool is the turn's last one: a question ("Which database should I use?")
-    /// must not read as "Allow Bash: ls?". Anything else, done turns included, is the message.
-    /// The message comes back as plain text (`PlainText.oneLine`).
-    public static func result(state: AgentInfo.State, message: String?, tool: String?, toolInput: String?) -> String? {
-        permissionAsk(state: state, message: message, tool: tool, toolInput: toolInput) ?? message.map(PlainText.oneLine)?.nonEmpty
+    /// What the agent came to: tool-aware ask for waiting permission/question/plan prompts, else the
+    /// cleaned message with redundant boilerplate stripped.
+    public static func result(state: AgentInfo.State, message: String?, tool: String?, toolInput: String?,
+                              reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil,
+                              choices: [String]? = nil) -> String? {
+        let cleanMessage = stripBoilerplate(message.map(PlainText.oneLine))
+        return permissionAsk(state: state, message: message, tool: tool, toolInput: toolInput,
+                             reqKind: reqKind, questions: questions, choices: choices, context: cleanMessage)
+            ?? cleanMessage
     }
 
-    /// "Allow Bash: npm test?" for a permission wait, else nil. The command stays exactly as given
-    /// (only its whitespace is collapsed): it's what the user is asked to allow.
-    public static func permissionAsk(state: AgentInfo.State, message: String?, tool: String?, toolInput: String?) -> String? {
-        let message = message?.nonEmpty
-        guard state == .waiting, let tool = tool?.nonEmpty, message == nil || message!.lowercased().contains("permission") else { return nil }
+    /// Tool-aware copy for a waiting permission, question, or plan prompt, or nil when not a permission wait.
+    public static func permissionAsk(state: AgentInfo.State, message: String?, tool: String?, toolInput: String?,
+                                     reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil,
+                                     choices: [String]? = nil, context: String? = nil) -> String? {
+        guard state == .waiting else { return nil }
+        let rawMessage = message?.nonEmpty
+        let hasStructuredQuestions = questions?.isEmpty == false
+        let normalizedTool = tool?.nonEmpty
+        let isSpecialTool = normalizedTool == "AskUserQuestion"
+            || normalizedTool == "ExitPlanMode"
+            || normalizedTool == "EnterPlanMode"
+        if reqKind == nil && !hasStructuredQuestions {
+            guard normalizedTool != nil else { return nil }
+            guard isSpecialTool || rawMessage == nil || isPermissionMessage(rawMessage!) else { return nil }
+        }
+        return formatPermissionAsk(
+            tool: normalizedTool,
+            toolInput: toolInput,
+            reqKind: reqKind,
+            questions: questions,
+            choices: choices,
+            context: context ?? stripBoilerplate(rawMessage.map(PlainText.oneLine))
+        )
+    }
+
+    /// Formats a permission, question, or plan request into crisp, tool-aware human copy:
+    /// - `.question` / `AskUserQuestion`: `<question>` (+ compact `1. A · 2. B · 3. C` options preview).
+    /// - `.plan` / `ExitPlanMode` / `EnterPlanMode`: `"Plan ready to review"` (+ short context if present).
+    /// - `Bash`: `"Run: <cmd>"` (or `"Run command"`).
+    /// - `Edit` / `MultiEdit`: `"Edit <file>"` (or `"Edit file"`).
+    /// - `Write`: `"Write <file>"` (or `"Write file"`).
+    /// - Other tools: `"Allow <Tool>: <input>?"` without ever doubling `?` after `?`, `!`, `.`, or `…`.
+    public static func formatPermissionAsk(tool: String?, toolInput: String?,
+                                           reqKind: PermissionRequestKind? = nil,
+                                           questions: [AskQuestion]? = nil,
+                                           choices: [String]? = nil,
+                                           context: String? = nil) -> String? {
         let input = toolInput.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }?.nonEmpty
-        return "Allow \(tool)" + (input.map { ": \($0)" } ?? "") + "?"
+        let cleanContext = stripBoilerplate(context.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") })
+        let kind = reqKind ?? ((questions?.isEmpty == false) ? .question : PermissionRequestKind.inferred(fromTool: tool))
+
+        switch kind {
+        case .question:
+            let primaryQuestion = questions?.first?.question
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ").nonEmpty
+                ?? input
+                ?? cleanContext
+                ?? "Question for you"
+            let rawOptions: [String]
+            if let qOpts = questions?.first?.options, !qOpts.isEmpty {
+                rawOptions = qOpts.map { $0.label.split(whereSeparator: \.isWhitespace).joined(separator: " ") }.filter { !$0.isEmpty }
+            } else if let choices, !choices.isEmpty {
+                rawOptions = choices.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }.filter { !$0.isEmpty }
+            } else {
+                rawOptions = []
+            }
+            guard !rawOptions.isEmpty else { return primaryQuestion }
+            let preview = rawOptions.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " · ")
+            if let last = primaryQuestion.last, "?!.…:".contains(last) {
+                return "\(primaryQuestion) \(preview)"
+            }
+            return "\(primaryQuestion): \(preview)"
+
+        case .plan:
+            let base = "Plan ready to review"
+            let note = input ?? cleanContext
+            if let note, note.caseInsensitiveCompare(base) != .orderedSame {
+                return "\(base): \(note)"
+            }
+            return base
+
+        case .permission:
+            guard let tool = tool?.nonEmpty else { return nil }
+            switch tool {
+            case "Bash":
+                return input.map { "Run: \($0)" } ?? "Run command"
+            case "Edit", "MultiEdit":
+                return input.map { "Edit \($0)" } ?? "Edit file"
+            case "Write":
+                return input.map { "Write \($0)" } ?? "Write file"
+            default:
+                let base = "Allow \(tool)" + (input.map { ": \($0)" } ?? "")
+                return appendQuestionMarkIfNeeded(base)
+            }
+        }
+    }
+
+    /// Appends `?` only when `text` does not already end with `?`, `!`, `.`, or `…` (never double `??`).
+    public static func appendQuestionMarkIfNeeded(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return trimmed }
+        if "?!.…".contains(last) { return trimmed }
+        return trimmed + "?"
+    }
+
+    /// True if `message` looks like a daemon/hook permission prompt notification (used to tell a
+    /// waiting tool permission apart from a freeform question after a previous tool call).
+    public static func isPermissionMessage(_ message: String) -> Bool {
+        message.lowercased().contains("permission")
+    }
+
+    /// True when the entire string is redundant agent prompt boilerplate such as
+    /// `"Claude needs your permission"`, `"Claude needs your permission to use Bash"`,
+    /// `"Claude needs your input"`, `"Claude is waiting for your input"`, or `"Waiting for your input"`.
+    public static func isRedundantBoilerplate(_ text: String) -> Bool {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?…"))
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .lowercased()
+        guard !normalized.isEmpty else { return false }
+        return matchesBoilerplateSentence(normalized)
+    }
+
+    /// Removes redundant permission/input boilerplate sentences from `text`, returning `nil` if nothing
+    /// meaningful remains. Works cleanly for both 0.1.37 and older daemons.
+    public static func stripBoilerplate(_ text: String?) -> String? {
+        guard let raw = text?.nonEmpty else { return nil }
+        let flat = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if isRedundantBoilerplate(flat) { return nil }
+
+        // Split on sentence boundaries and drop any sentence that is pure boilerplate.
+        var kept: [String] = []
+        var current = ""
+        for ch in flat {
+            current.append(ch)
+            if ".!?…".contains(ch) {
+                let piece = current.trimmingCharacters(in: .whitespaces)
+                if !piece.isEmpty && !isRedundantBoilerplate(piece) {
+                    kept.append(piece)
+                }
+                current = ""
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty && !isRedundantBoilerplate(tail) {
+            kept.append(tail)
+        }
+        let joined = kept.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return joined.isEmpty ? nil : joined
+    }
+
+    private static func matchesBoilerplateSentence(_ lower: String) -> Bool {
+        let exact: Set<String> = [
+            "claude needs your permission",
+            "claude needs your input",
+            "claude is waiting for your input",
+            "waiting for your input",
+            "waiting for input",
+            "needs your permission",
+            "needs your input",
+            "agent needs your permission",
+            "agent needs your input",
+            "agent is waiting for your input",
+        ]
+        if exact.contains(lower) { return true }
+
+        // Only match prefix forms when this is a single sentence (no internal sentence terminators),
+        // so "Claude needs your permission to use Bash. Run the full suite." keeps the second sentence.
+        let isSingleSentence = !lower.contains(where: { ".!?…".contains($0) })
+        guard isSingleSentence else { return false }
+
+        let prefixes = [
+            "claude needs your permission to use ",
+            "claude needs your permission for ",
+            "needs your permission to use ",
+            "needs your permission for ",
+            "agent needs your permission to use ",
+            "agent needs your permission for ",
+        ]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+
+        // Also match "<agent> needs your permission[ to use ...]" / "<agent> is waiting for your input"
+        // / "<agent> needs your input" for any single-word agent prefix (Codex, Gemini, Copilot, etc.).
+        if let space = lower.firstIndex(of: " ") {
+            let rest = String(lower[lower.index(after: space)...])
+            if rest == "needs your permission" || rest == "needs your input" || rest == "is waiting for your input"
+                || rest.hasPrefix("needs your permission to use ") || rest.hasPrefix("needs your permission for ") {
+                return true
+            }
+        }
+        return false
     }
 
     /// The project a cwd is in: its last component ("/home/me/api-server/" is "api-server"); nil for
@@ -200,11 +423,22 @@ extension AgentInfo {
     /// script's report or a program's notification has nobody to answer.
     public var acceptsReplies: Bool { isHookSourced && AgentKind.of(kind).isCodingAgent }
 
-    /// What the agent came to (see `AgentNotice.result`): "Allow Bash: npm test?" for a permission wait,
-    /// else its message. An osc agent's message stays plain text (`AgentNotice.plainLine`).
+    /// What the agent came to (see `AgentNotice.result`): tool-aware ask for a waiting permission/question/plan,
+    /// else its cleaned message. An osc agent's message stays plain text (`AgentNotice.plainLine`).
     public var result: String? {
         if isOscSourced { return message.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 } }
-        return AgentNotice.result(state: state, message: message, tool: tool, toolInput: toolInput)
+        let head = pendingRequests.first
+        let qs = pendingQuestions
+        let ch = pendingChoices
+        return AgentNotice.result(
+            state: state,
+            message: message,
+            tool: head?.tool ?? tool,
+            toolInput: head?.summary ?? toolInput,
+            reqKind: head?.reqKind ?? (qs.isEmpty ? nil : .question),
+            questions: qs.isEmpty ? nil : qs,
+            choices: ch.isEmpty ? nil : ch
+        )
     }
 
     /// Whether a notification about this agent plays its sound: not for a plain Done (done, with
@@ -212,8 +446,9 @@ extension AgentInfo {
     /// daemon (`needsUser` nil).
     public var playsSound: Bool { !(state == .done && needsUser == false) }
 
-    /// What the agent is at, on one line, for rows and subtitles: a permission ask ("Allow Bash: npm
-    /// test?") exactly, else the daemon's summary, else the message as plain text. Nil when there's none.
+    /// What the agent is at, on one line, for rows and subtitles: a tool-aware permission/question/plan ask
+    /// ("Run: npm test", "Plan ready to review", question + options), else the daemon's summary, else
+    /// the message as plain text (with redundant boilerplate stripped). Nil when there's none.
     ///
     /// An osc agent's is its message, else its summary, through `AgentNotice.plainLine` only. The
     /// message goes first: clothod 0.1.33 strips Markdown from an osc summary, which the text isn't.
@@ -222,9 +457,23 @@ extension AgentInfo {
             return message.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 }
                 ?? summary.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 }
         }
-        return AgentNotice.permissionAsk(state: state, message: message, tool: tool, toolInput: toolInput)
-            ?? summary.map(PlainText.oneLine).flatMap { $0.isEmpty ? nil : $0 }
-            ?? message.map(PlainText.oneLine).flatMap { $0.isEmpty ? nil : $0 }
+        let head = pendingRequests.first
+        let qs = pendingQuestions
+        let ch = pendingChoices
+        let cleanSummary = AgentNotice.stripBoilerplate(summary.map(PlainText.oneLine))
+        let cleanMessage = AgentNotice.stripBoilerplate(message.map(PlainText.oneLine))
+        return AgentNotice.permissionAsk(
+            state: state,
+            message: message,
+            tool: head?.tool ?? tool,
+            toolInput: head?.summary ?? toolInput,
+            reqKind: head?.reqKind ?? (qs.isEmpty ? nil : .question),
+            questions: qs.isEmpty ? nil : qs,
+            choices: ch.isEmpty ? nil : ch,
+            context: cleanSummary ?? cleanMessage
+        )
+            ?? cleanSummary
+            ?? cleanMessage
     }
 }
 

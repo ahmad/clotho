@@ -105,7 +105,7 @@ final class ClearerAlertsTests: XCTestCase {
     func testNoticeWords() {
         // As the Mac posts them: with the pane's tab.
         func title(_ info: AgentInfo) -> String { AgentNotice(info: info, machine: "Mac", workspace: "Platform", tab: "cargo test").title }
-        XCTAssertEqual(title(agent(.done, needsUser: true)), "Needs you · Platform › cargo test")
+        XCTAssertEqual(title(agent(.done, needsUser: true)), "Platform › cargo test")
         XCTAssertEqual(title(agent(.done, needsUser: false)), "Done · Platform › cargo test")
         XCTAssertEqual(title(agent(.done)), "Platform · Claude finished", "an older daemon's, as before")
     }

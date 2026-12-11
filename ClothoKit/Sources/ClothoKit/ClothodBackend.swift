@@ -38,9 +38,11 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     /// Wire frame type constant for `SNAPSHOT_ZSTD` (`T_SNAPSHOT_ZSTD = 6`, clothod 0.1.36).
     public static let snapshotZstdFrameType: UInt8 = 6
     /// Client opt-in features advertised in `hello`.
-    /// `sync.delta` is enabled; `snapshot.zstd` is intentionally omitted because Apple's Foundation /
-    /// Compression SDKs do not ship a standard RFC 8878 zstd decoder without adding external dependencies.
-    public static let clientHelloFeatures: [String] = [Hello.Feature.syncDelta.rawValue]
+    /// Both `sync.delta` and `snapshot.zstd` (backed by offline pure-C `ClothoZstd`) are enabled.
+    public static let clientHelloFeatures: [String] = [
+        Hello.Feature.syncDelta.rawValue,
+        Hello.Feature.snapshotZstd.rawValue,
+    ]
 
     enum FrameType: UInt8 {
         case json = 1, output = 2, input = 3, snapshot = 4, fileData = 5, snapshotZstd = 6
@@ -88,7 +90,7 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     /// Counts every change to `peekSubscription`, so a reply to an older one is told apart.
     private var peekGeneration = 0
 
-    private let writeQueue = DispatchQueue(label: "clotho.clothod.write")
+    private let writeQueue = PriorityWriteQueue(label: "clotho.clothod.write")
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -128,6 +130,7 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
             return (self.connection, Array(pending.values))
         }
         connection?.close()
+        writeQueue.clearPending()
         // Requests in flight would otherwise wait forever: the closed connection is no longer current.
         waiting.forEach { $0.resume(throwing: BackendError(code: "disconnected", message: "the backend was stopped")) }
         failFileStreams(BackendError(code: "disconnected", message: "the backend was stopped"))
@@ -171,6 +174,9 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     /// Why the first connect failed, for a pause right after it.
     private var lastFailure = ""
     private var lastReceived = Date.distantPast
+    /// Number of `T_SNAPSHOT_ZSTD` (type 6) frames successfully decompressed on this backend (test visibility).
+    var zstdSnapshotCount: Int { locked { _zstdSnapshotCount } }
+    private var _zstdSnapshotCount = 0
 
     /// A link can stall silently (a sleeping network, a wedged SSH connection), so when nothing has
     /// arrived for `interval`, ping; if no reply comes in twice that, drop the connection, which starts a
@@ -281,15 +287,16 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     }
 
     private func connectionClosed(_ closed: ByteStream, reason: String) {
-        let failed: [CheckedContinuation<Any, Error>] = locked {
-            guard connection === closed else { return [] }
+        let (failed, cleared): ([CheckedContinuation<Any, Error>], Bool) = locked {
+            guard connection === closed else { return ([], false) }
             connection = nil
             defer {
                 pending.removeAll()
                 replyHooks.removeAll()
             }
-            return Array(pending.values)
+            return (Array(pending.values), true)
         }
+        if cleared { writeQueue.clearPending() }
         failed.forEach { $0.resume(throwing: BackendError(code: "disconnected", message: reason)) }
         failFileStreams(BackendError(code: "disconnected", message: reason))
         let shouldReconnect: Bool = locked {
@@ -727,9 +734,42 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
     }
 
     public func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?) async throws {
+        try await decide(pane: pane, request: request, decision: decision, message: message, answers: nil)
+    }
+
+    public func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?,
+                       answers: [String: String]?) async throws {
         var params: [String: Any] = ["pane": pane, "request": request, "decision": decision.rawValue]
         if decision == .deny, let message, !message.isEmpty { params["message"] = String(message.prefix(300)) }
+        if let answers, !answers.isEmpty { params["answers"] = answers }
         _ = try await self.request("agent.decide", params)
+    }
+
+    public func decidePermission(pane: PaneID, request: String, decision: PermissionDecision,
+                                 message: String? = nil, answers: [String: String]? = nil) async throws {
+        try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
+    }
+
+    public func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {
+        guard text.utf8.count <= TerminalPaste.maxPasteTextBytes else {
+            throw BackendError(code: "bad_request", message: "paste text exceeds 2 MiB limit")
+        }
+        var params: [String: Any] = ["pane": pane, "text": text]
+        if let bracketed { params["bracketed"] = bracketed }
+        return try Self.decode(PasteResult.self, from: try await request("pane.paste", params))
+    }
+
+    public func pasteFile(pane: PaneID, name: String, data: Data, pastePath: Bool = true) async throws -> PasteFileResult {
+        guard data.count <= TerminalPaste.maxPasteFileBytes else {
+            throw BackendError(code: "bad_request", message: "paste file exceeds 4 MiB limit")
+        }
+        let params: [String: Any] = [
+            "pane": pane,
+            "name": name,
+            "data_base64": data.base64EncodedString(),
+            "paste_path": pastePath,
+        ]
+        return try Self.decode(PasteFileResult.self, from: try await request("pane.paste_file", params))
     }
 
     public func searchPane(_ pane: PaneID, query: String, options: PaneSearchOptions) async throws -> PaneSearchResult {
@@ -822,7 +862,10 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         frame.appendBigEndian(UInt32(body.count + 1))
         frame.append(type.rawValue)
         frame.append(body)
-        writeQueue.async { connection.write(frame) }
+        let lane: PriorityWriteQueue.Lane = (type == .fileData) ? .bulk : .interactive
+        writeQueue.enqueue(lane: lane, frame: frame) { data in
+            connection.write(data)
+        }
     }
 
     // MARK: Incoming frames (on the connection's read thread, in order)
@@ -861,8 +904,22 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
             let fin = body[body.startIndex + 16] & 1 != 0
             handleFileData(stream: stream, offset: offset, fin: fin, bytes: body.subdata(in: body.startIndex + 17 ..< body.endIndex))
         case .snapshotZstd:
-            // Client does not advertise `snapshot.zstd`; ignore safely if a peer ever emits frame type 6.
-            configuration.log?("ignoring unexpected SNAPSHOT_ZSTD frame (\(body.count)B; zstd not negotiated)")
+            guard body.count >= 20 else { return }
+            let pane = body.readBigEndian(UInt64.self, at: 0), seq = body.readBigEndian(UInt64.self, at: 8)
+            let cols = Int(body.readBigEndian(UInt16.self, at: 16)), rows = Int(body.readBigEndian(UInt16.self, at: 18))
+            let compressed = body.subdata(in: body.startIndex + 20 ..< body.endIndex)
+            do {
+                let bytes = try ZstdDecoder.decompress(compressed, maxBytes: Self.maxFrame)
+                configuration.trace?("← SNAPSHOT_ZSTD pane \(pane) seq \(seq) \(cols)x\(rows) \(compressed.count)B → \(bytes.count)B")
+                locked {
+                    _zstdSnapshotCount += 1
+                    deliveredSeq[pane] = seq
+                    continuation.yield(.snapshot(pane, seq: seq, cols: cols, rows: rows, bytes: bytes))
+                }
+            } catch {
+                configuration.log?("SNAPSHOT_ZSTD decode failed for pane \(pane) (\(compressed.count)B): \(error.localizedDescription); closing connection")
+                locked { connection }?.close()
+            }
         case .input, nil:
             // Unknown frame types are ignored.
             break

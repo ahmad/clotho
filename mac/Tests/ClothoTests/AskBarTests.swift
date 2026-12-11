@@ -101,7 +101,7 @@ final class AskBarTests: XCTestCase {
 
         try await ask([npmTest], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: npm test", "no question mark beside the buttons")
+        XCTAssertEqual(bar.label.stringValue, "Run: npm test", "clean tool-aware copy")
         XCTAssertEqual(bar.label.font?.isFixedPitch, true, "monospaced")
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThanOrEqual(bar.label.frame.width, bar.label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 10_000)).width,
@@ -133,14 +133,14 @@ final class AskBarTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(host.terminal.frame.maxY, bar.frame.minY + 0.5, "the terminal ends above the bar")
 
-        // A long command: "Allow " and the tail go, the tool and the command's start stay; the tooltip has it all.
+        // A long command: truncates at the tail so the command's start stays visible; the tooltip has it all.
         let command = "cd /a/very/long/path && " + (1...40).map { "step-\($0)" }.joined(separator: " && ")
         try await ask([PermissionRequest(id: "r2", tool: "Bash", summary: command)], in: host, pane)
         XCTAssertTrue(host.askBar === bar, "the same bar")
         XCTAssertEqual(bar.label.lineBreakMode, .byTruncatingTail)
-        XCTAssertEqual(bar.label.stringValue, "Bash: \(command)", "the button says Allow")
+        XCTAssertEqual(bar.label.stringValue, "Run: \(command)")
         XCTAssertLessThan(bar.label.frame.width, bar.label.intrinsicContentSize.width, "truncated")
-        XCTAssertEqual(bar.label.toolTip, "Allow Bash: \(command)")
+        XCTAssertEqual(bar.label.toolTip, "Run: \(command)")
         XCTAssertLessThanOrEqual(bar.label.frame.maxX, bar.deny.frame.minX, "never under the buttons")
 
         // Answered (here or anywhere): the bar goes and the rows come back.
@@ -158,7 +158,7 @@ final class AskBarTests: XCTestCase {
         }
         try await ask([npmTest, PermissionRequest(id: "r2", tool: "Edit", summary: "main.swift")], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: npm test", "the oldest")
+        XCTAssertEqual(bar.label.stringValue, "Run: npm test", "the oldest")
         XCTAssertEqual(bar.more.stringValue, "+1 more")
         XCTAssertFalse(bar.more.isHidden)
         XCTAssertLessThanOrEqual(bar.label.frame.maxX, bar.more.frame.minX)
@@ -178,7 +178,7 @@ final class AskBarTests: XCTestCase {
         // The next one takes its place, with the buttons back on.
         sync(host, pane)
         XCTAssertTrue(host.askBar === bar)
-        XCTAssertEqual(bar.label.stringValue, "Allow Edit: main.swift")
+        XCTAssertEqual(bar.label.stringValue, "Edit main.swift")
         XCTAssertTrue(bar.more.isHidden)
         XCTAssertTrue(bar.allow.isEnabled && bar.deny.isEnabled)
         bar.deny.performClick(nil)
@@ -275,12 +275,12 @@ final class AskBarTests: XCTestCase {
         try await ask([PermissionRequest(id: "r1", tool: "Bash", summary: "npm run build -- --production --verbose"),
                        PermissionRequest(id: "r2", tool: "Edit", summary: "main.swift")], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
-        // The request keeps the room: no "Allow " before it, no key on the button, no "+1 more".
-        XCTAssertEqual(bar.label.stringValue, "Bash: npm run build -- --production --verbose")
+        // The request keeps the room: no key on the button, no "+1 more".
+        XCTAssertEqual(bar.label.stringValue, "Run: npm run build -- --production --verbose")
         XCTAssertEqual(bar.label.lineBreakMode, .byTruncatingTail, "the tool and the command's start show")
         XCTAssertEqual(bar.allow.title, "Allow")
         XCTAssertTrue(bar.more.isHidden)
-        XCTAssertEqual(bar.label.toolTip, "Allow Bash: npm run build -- --production --verbose")
+        XCTAssertEqual(bar.label.toolTip, "Run: npm run build -- --production --verbose")
         let character = ("M" as NSString).size(withAttributes: [.font: bar.label.font!]).width
         XCTAssertGreaterThanOrEqual(bar.label.frame.width, character * 9, "room for the tool and a word of the command")
         XCTAssertTrue(host.bounds.contains(bar.frame), "\(bar.frame)")
@@ -303,7 +303,7 @@ final class AskBarTests: XCTestCase {
         host.frame.size.width = 600
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(bar.allow.title, "Allow ⌘↩")
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: npm run build -- --production --verbose")
+        XCTAssertEqual(bar.label.stringValue, "Run: npm run build -- --production --verbose")
         XCTAssertFalse(bar.more.isHidden)
     }
 
@@ -311,8 +311,8 @@ final class AskBarTests: XCTestCase {
     func testANarrowLabelKeepsTheToolAndTheStartOfTheCommand() async throws {
         let (host, pane) = try await host(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
         let request = PermissionRequest(id: "r1", tool: "Bash", summary: "cargo test -p clothod --test e2e holder_survives_a_server_restart")
-        XCTAssertEqual(request.askSubject, "Bash: cargo test -p clothod --test e2e holder_survives_a_server_restart")
-        XCTAssertEqual(PermissionRequest(id: "r2", tool: "Edit").askSubject, "Edit")
+        XCTAssertEqual(request.askSubject, "Run: cargo test -p clothod --test e2e holder_survives_a_server_restart")
+        XCTAssertEqual(PermissionRequest(id: "r2", tool: "Edit").askSubject, "Edit file")
         try await ask([request], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
         let character = ("M" as NSString).size(withAttributes: [.font: bar.label.font!]).width
@@ -320,13 +320,13 @@ final class AskBarTests: XCTestCase {
             host.frame.size.width = width
             host.layoutSubtreeIfNeeded()
             XCTAssertEqual(bar.label.stringValue, request.askSubject, "at \(width)")
-            XCTAssertGreaterThanOrEqual(bar.label.frame.width, character * 9, "\"Bash: ca…\" at the least, at \(width)")
+            XCTAssertGreaterThanOrEqual(bar.label.frame.width, character * 9, "\"Run: ca…\" at the least, at \(width)")
             XCTAssertLessThanOrEqual(bar.label.frame.maxX, bar.deny.frame.minX)
         }
-        // A short request shows whole where it fits, "Allow " and all.
+        // A short request shows whole where it fits.
         host.frame.size.width = 320
         try await ask([npmTest], in: host, pane)
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: npm test")
+        XCTAssertEqual(bar.label.stringValue, "Run: npm test")
         XCTAssertGreaterThanOrEqual(bar.label.frame.width, bar.label.textSize.width)
     }
 
@@ -388,7 +388,7 @@ final class AskBarTests: XCTestCase {
         XCTAssertEqual(decided, ["r1 allow"])
 
         try await ask([second], in: host, pane)
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: rm -rf build")
+        XCTAssertEqual(bar.label.stringValue, "Run: rm -rf build")
         XCTAssertFalse(bar.allow.isEnabled, "off while the new request settles")
         XCTAssertFalse(bar.deny.isEnabled)
         XCTAssertTrue(PaneHostView.handleAskKey(allow, firstResponder: window.firstResponder), "the second tap is swallowed")
@@ -431,7 +431,7 @@ final class AskBarTests: XCTestCase {
         XCTAssertNil(host.askBar)
         try await ask([PermissionRequest(id: "r2", tool: "Bash", summary: "rm -rf build")], in: host, pane)
         let bar = try XCTUnwrap(host.askBar)
-        XCTAssertEqual(bar.label.stringValue, "Allow Bash: rm -rf build")
+        XCTAssertEqual(bar.label.stringValue, "Run: rm -rf build")
         XCTAssertFalse(bar.allow.isEnabled, "a new bar right after the last one starts off")
         XCTAssertFalse(bar.deny.isEnabled)
         XCTAssertTrue(handled(allow), "the second tap is swallowed")

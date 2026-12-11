@@ -65,9 +65,12 @@ final class MenuShortcutTests: XCTestCase {
             XCTAssertEqual(item?.displayKeys, display)
             XCTAssertEqual(item?.listed, true)
         }
-        // Phase 1 & Phase 2 triage & navigation hotkeys.
+        // Phase 1, Phase 2 & Phase 4 triage, navigation, copy, and paste hotkeys.
         for (keys, title) in [("⇧⌘J", "Jump to Next Needs You"), ("⇧⌘E", "Resolve Agent"),
-                              ("⇧⌘B", "Turn Review"), ("⇧⌘Z", "Zen Mode"), ("⇧⌘P", "Command Palette…")] {
+                              ("⇧⌘B", "Turn Review"), ("⇧⌘Z", "Zen Mode"), ("⇧⌘P", "Command Palette…"),
+                              ("⌘O", "Overview"), ("⌥⇧⌘C", "Clean Copy"), ("⌥⌘C", "Copy Last Reply / Output"),
+                              ("⇧⌘X", "Copy Mode"), ("⇧⌘V", "Paste History…"), ("⌥⇧⌘V", "Paste as File"),
+                              ("⌘↑", "Previous Command"), ("⌘↓", "Next Command")] {
             XCTAssertEqual(AppDelegate.shortcuts.first { $0.displayKeys == keys && !$0.hiddenInMenu }?.title, title, keys)
         }
         // Every key from before is still where it was.
@@ -78,17 +81,20 @@ final class MenuShortcutTests: XCTestCase {
         }
     }
 
-    /// The Overview is ⇧⌘0, in the View menu; ⌘0 stays Actual Size and ⌥⌘0 the terminal's. A key press of
-    /// ⇧⌘0 reports ")", which is how AppKit finds the item.
+    /// The Overview is ⌘O, in the View menu; File Browser stays ⇧⌘O; ⌘0 stays Actual Size and ⌥⌘0 the terminal's.
     func testTheOverviewKey() throws {
         _ = NSApplication.shared
         let overview = try XCTUnwrap(AppDelegate.shortcuts.first { $0.title == "Overview" })
         XCTAssertEqual(overview.menu, "View")
-        XCTAssertEqual(overview.displayKeys, "⇧⌘0")
-        XCTAssertEqual(Shortcut.overviewKeys, "⇧⌘0")
+        XCTAssertEqual(overview.displayKeys, "⌘O")
+        XCTAssertEqual(Shortcut.overviewKeys, "⌘O")
         XCTAssertEqual(overview.action, #selector(AppDelegate.toggleOverview(_:)))
-        XCTAssertEqual(overview.menuKey.0, ")")
+        XCTAssertEqual(overview.menuKey.0, "o")
         XCTAssertEqual(overview.menuKey.1, .command)
+        let browser = try XCTUnwrap(AppDelegate.shortcuts.first { $0.title == "File Browser" })
+        XCTAssertEqual(browser.displayKeys, "⇧⌘O")
+        XCTAssertEqual(browser.menuKey.0, "O")
+        XCTAssertEqual(browser.menuKey.1, .command)
         XCTAssertEqual(AppDelegate.shortcuts.first { $0.displayKeys == "⌘0" }?.title, "Actual Size", "unchanged")
         XCTAssertEqual(AppDelegate.shortcuts.first { $0.displayKeys == "⌥⌘0" }?.title, "Actual Terminal Text Size", "unchanged")
         let keyed = AppDelegate.shortcuts.filter { !$0.key.isEmpty }.map { "\($0.modifiers.rawValue)|\($0.key)" }
@@ -104,15 +110,16 @@ final class MenuShortcutTests: XCTestCase {
             item.action = #selector(Recorder.hit(_:))
             item.target = recorder
         }
-        func press(_ characters: String, _ flags: NSEvent.ModifierFlags) throws -> [String] {
+        func press(_ characters: String, _ flags: NSEvent.ModifierFlags, keyCode: UInt16 = 31) throws -> [String] {
             recorder.fired = []
             _ = menu.performKeyEquivalent(with: try XCTUnwrap(NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 29)))
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode)))
             return recorder.fired
         }
-        XCTAssertEqual(try press(")", [.command, .shift]), ["Overview"])
-        XCTAssertEqual(try press("0", .command), ["Actual Size"])
+        XCTAssertEqual(try press("o", .command), ["Overview"])
+        XCTAssertEqual(try press("O", [.command, .shift]), ["File Browser"])
+        XCTAssertEqual(try press("0", .command, keyCode: 29), ["Actual Size"])
     }
 
     func testSlashKeys() {

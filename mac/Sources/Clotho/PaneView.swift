@@ -22,18 +22,85 @@ final class PaneTerminalView: TerminalView {
     // Files dropped on the terminal upload to the pane's folder; holding ⌥ types their paths instead.
     var onDropFiles: (([URL]) -> Void)?
     /// Asked first on paste: (⌘V, Edit › Paste, the pane menu's Paste). True when it took the paste
-    /// (an image, see ImagePaste); false pastes the clipboard's text as before.
+    /// (image, >10 KiB prompt, or daemon `pane.paste`); false pastes small single-line text natively.
     var onPaste: ((PaneTerminalView) -> Bool)?
+    /// Called after Smart Copy (`⌘C`), Clean Copy (`⌥⇧⌘C`), or Copy-on-Select writes to the clipboard.
+    var onDidCopy: ((String) -> Void)?
+    /// Called when app mouse reporting or Select Mode override state changes.
+    var onMouseModeChanged: ((Bool, Bool) -> Void)?
     /// Called when the user ⌘-clicks a detected semantic URL (`http`/`https`) or `file:line(:col)` path.
     var onOpenLink: ((TerminalLinkTarget) -> Void)?
+
+    /// Whether the program inside this pane has enabled terminal mouse reporting (`mouseMode != .off`).
+    var isAppMouseModeActive: Bool {
+        guard let term = swiftTermTerminal else { return false }
+        return term.terminalLock.withLock { term.mouseMode != .off }
+    }
+
+    /// Temporary Select Mode override toggled from `PaneHeader`'s Mouse/Select Mode pill.
+    private(set) var selectModeOverride = false
+    /// Test-visible hook for inspecting clipboard writes without touching system pasteboard in unit tests.
+    var writeClipboard: ((String) -> Void)?
 
     /// Underline overlay shown beneath a semantic link while hovering with ⌘ held.
     private let linkUnderlineLayer = CALayer()
     private(set) var hoveredLinkTarget: TerminalLinkTarget?
+    private var selectionBeforeMouseDown: String?
+    private var edgeScrollTimer: Timer?
+    private var edgeScrollDirection: Int = 0
+    private var edgeScrollLines: Int = 1
+
+    deinit {
+        edgeScrollTimer?.invalidate()
+    }
 
     override func paste(_ sender: Any) {
         if onPaste?(self) == true { return }
         super.paste(sender)
+    }
+
+    /// Smart Copy (`⌘C`): cleans trailing spaces & rejoins soft-wraps via `TerminalCopy.smartClean`
+    /// and triggers a subtle non-blocking `"Copied"` HUD toast pill over the pane.
+    override func copy(_ sender: Any) {
+        performCopy(stripBoxGutters: false, toast: "Copied")
+    }
+
+    /// Clean Copy (`⌥⇧⌘C`): strips TUI box gutters (`│`, `┃`, `║`, box borders) via `TerminalCopy.smartClean`
+    /// and triggers a `"Copied (Clean)"` HUD toast pill over the pane.
+    func cleanCopy() {
+        performCopy(stripBoxGutters: true, toast: "Copied (Clean)")
+    }
+
+    @discardableResult
+    func performCopy(stripBoxGutters: Bool, toast: String) -> String? {
+        guard let raw = getSelection(), !raw.isEmpty else { return nil }
+        let cleaned = TerminalCopy.smartClean(raw, stripBoxGutters: stripBoxGutters)
+        guard !cleaned.isEmpty else { return nil }
+        if let writeClipboard {
+            writeClipboard(cleaned)
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cleaned, forType: .string)
+        }
+        onDidCopy?(toast)
+        return cleaned
+    }
+
+    /// Toggles temporary Select Mode (bypassing terminal mouse reporting for drag selection).
+    func setSelectModeOverride(_ enabled: Bool) {
+        guard selectModeOverride != enabled else { return }
+        selectModeOverride = enabled
+        allowMouseReporting = !enabled && !optionSelecting
+        onMouseModeChanged?(isAppMouseModeActive, selectModeOverride)
+    }
+
+    func refreshMouseModeIndicator() {
+        let active = isAppMouseModeActive
+        if !active && selectModeOverride {
+            selectModeOverride = false
+            allowMouseReporting = !optionSelecting
+        }
+        onMouseModeChanged?(active, selectModeOverride)
     }
 
     /// Tests stand in for a key window, which a test's window never is: the terminal then has focus
@@ -192,6 +259,8 @@ final class PaneTerminalView: TerminalView {
             optionSelecting = true
             allowMouseReporting = false
         }
+        selectionBeforeMouseDown = getSelection()
+        stopEdgeAutoScroll()
         super.mouseDown(with: event)
     }
 
@@ -239,9 +308,11 @@ final class PaneTerminalView: TerminalView {
     override func mouseDragged(with event: NSEvent) {
         if swallowLeftClick { return }
         super.mouseDragged(with: event)
+        updateEdgeAutoScroll(for: event)
     }
 
     override func mouseUp(with event: NSEvent) {
+        stopEdgeAutoScroll()
         if swallowLeftClick {
             swallowLeftClick = false
             return
@@ -249,8 +320,59 @@ final class PaneTerminalView: TerminalView {
         super.mouseUp(with: event)
         if optionSelecting {
             optionSelecting = false
-            allowMouseReporting = true
+            allowMouseReporting = !selectModeOverride
         }
+        if TerminalPreferences.copyOnSelect {
+            if let selected = getSelection(), !selected.isEmpty, selected != selectionBeforeMouseDown {
+                _ = performCopy(stripBoxGutters: false, toast: "Copied")
+            }
+        }
+        selectionBeforeMouseDown = nil
+    }
+
+    /// Smooth drag-past-edge auto-scroll while dragging a selection above or below the pane bounds.
+    private func updateEdgeAutoScroll(for event: NSEvent) {
+        let selecting = !allowMouseReporting || optionSelecting || !isAppMouseModeActive
+        guard selecting else {
+            stopEdgeAutoScroll()
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        // `PaneTerminalView` is unflipped: y > bounds.maxY is above the top edge (scroll up into history);
+        // y < bounds.minY is below the bottom edge (scroll down toward live output).
+        if pt.y > bounds.maxY {
+            let overshoot = pt.y - bounds.maxY
+            startEdgeAutoScroll(direction: -1, lines: min(4, max(1, Int(overshoot / 18) + 1)))
+        } else if pt.y < bounds.minY {
+            let overshoot = bounds.minY - pt.y
+            startEdgeAutoScroll(direction: 1, lines: min(4, max(1, Int(overshoot / 18) + 1)))
+        } else {
+            stopEdgeAutoScroll()
+        }
+    }
+
+    private func startEdgeAutoScroll(direction: Int, lines: Int) {
+        edgeScrollDirection = direction
+        edgeScrollLines = lines
+        guard edgeScrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.edgeScrollDirection < 0 {
+                    self.scrollUp(lines: self.edgeScrollLines)
+                } else if self.edgeScrollDirection > 0 {
+                    self.scrollDown(lines: self.edgeScrollLines)
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        edgeScrollTimer = timer
+    }
+
+    private func stopEdgeAutoScroll() {
+        edgeScrollTimer?.invalidate()
+        edgeScrollTimer = nil
+        edgeScrollDirection = 0
     }
 
     // MARK: The pane menu
@@ -385,8 +507,25 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     }
     /// Answers a permission request by its id (the ask bar's buttons, ⌘↩, ⌘., and ⇧⌘. Deny with Reason).
     var onDecide: ((String, PermissionDecision, String?) -> Void)?
+    /// Answers a structured `AskUserQuestion` request with `answers` via `agent.decide`.
+    var onAnswer: ((String, [String: String]) -> Void)?
     /// Sends a chosen `AskUserQuestion` choice to the pane (text + Enter).
     var onChoose: ((String) -> Void)?
+    /// Vim Keyboard Copy Mode (`⇧⌘X`), while active on this pane (`CopyMode.swift`).
+    var copyMode: PaneCopyModeController?
+    /// Non-blocking inline prompt for pastes > 10 KiB (`Large paste (N KB) — Paste inline | Paste as File`).
+    private(set) var largePasteBar: LargePasteBar?
+    /// Subtle non-blocking HUD toast pill floating over the pane (`"Copied"`, `"Pasting image…"`, etc.).
+    private(set) var toastView: PaneToastView?
+    private var toastHideWork: DispatchWorkItem?
+    /// Most recent HUD toast message shown on this pane (test visibility).
+    private(set) var lastToastMessage: String?
+    /// Warm pane retention manager keeping recently hidden panes subscribed for 15s (max 6 panes).
+    weak var warmRetention: WarmPaneRetention?
+    /// True when SwiftTerm's Metal renderer was successfully enabled on this terminal view.
+    private(set) var isMetalActive = false
+    /// Whether this pane has been seeded with cached screen text before live snapshot arrives.
+    private(set) var hasCachedScreenSeed = false
     /// The agent's menu, for the header's chip.
     var agentMenu: (() -> NSMenu?)?
     /// Gives the keyboard back when the find bar closes (the app's `returnKeyboard(to:)`).
@@ -410,10 +549,16 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     /// The PTY size, which the terminal always matches.
     private(set) var paneSize: Size
     private var sentViewport: Size?
-    private var subscribed = false
-    // Output arriving within one run loop turn is fed in one call.
+    private(set) var subscribed = false
+    /// Display-paced output coalescing interval (~8ms / 120Hz); flushes immediately when idle >= 8ms so
+    /// interactive typing echo incurs 0ms added latency.
+    static let outputCoalesceInterval: TimeInterval = 0.008
     private var pending = Data()
     private var flushScheduled = false
+    private var pendingFlushWork: DispatchWorkItem?
+    private var lastOutputFlushTime: CFAbsoluteTime = 0
+    /// Number of flushed output batches (test visibility for coalescing & zero-latency echo checks).
+    private(set) var outputFlushCount = 0
 
     var isFocusedPane = false {
         didSet {
@@ -445,13 +590,22 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         defaultSelection = terminal.selectedTextBackgroundColor
         applyTheme(force: true)
         terminal.optionAsMetaKey = TerminalPreferences.optionAsMeta
+        applyMetalRenderer()
         applyCursorStyle()
         terminal.enableFileDrops()
         terminal.withoutReplies { terminal.resize(cols: pane.cols, rows: pane.rows) }
+        terminal.onDidCopy = { [weak self] toast in self?.showToast(toast) }
+        terminal.onMouseModeChanged = { [weak self] active, selectMode in
+            self?.header.updateMouseMode(active: active, selectMode: selectMode)
+        }
         addSubview(terminal)
         addSubview(header)
         header.chip.onMenu = { [weak self] in self?.agentMenu?() }
         header.onShowChanges = { [weak self] in self?.onShowChanges?() }
+        header.onToggleSelectMode = { [weak self] in
+            guard let self else { return }
+            self.terminal.setSelectModeOverride(!self.terminal.selectModeOverride)
+        }
         // Until the first sync brings the rest.
         chrome = PaneChrome(command: pane.command, cwd: pane.cwd)
         header.show(chrome)
@@ -480,16 +634,25 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     // MARK: Subscription
 
-    // Panes subscribe while they're on screen and resume from their last seq when they come back.
+    // Panes subscribe while on screen; hiding a pane on a tab switch keeps it warm for 15s (up to 6
+    // recent panes) via `warmRetention` so returning is an instant 0ms switch.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        let key = PaneKey(machine: terminal.machine, pane: paneID)
         if window != nil {
+            warmRetention?.cancel(key)
             subscribe()
             installLinkFlagsMonitor()
         } else {
-            unsubscribe()
             removeLinkFlagsMonitor()
             terminal.clearHoveredLink()
+            if let warmRetention, subscribed {
+                warmRetention.park(key) { [weak self] in
+                    self?.unsubscribe()
+                }
+            } else {
+                unsubscribe()
+            }
         }
     }
 
@@ -534,6 +697,8 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     func unsubscribe() {
         wantsSubscription = false
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
         guard subscribed else { return }
         subscribed = false
         flush()
@@ -545,6 +710,11 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     /// Called when the pane leaves the model for good (or a secondary window closes).
     func detach() {
+        let key = PaneKey(machine: terminal.machine, pane: paneID)
+        warmRetention?.cancel(key)
+        exitCopyMode()
+        dismissLargePastePrompt()
+        toastHideWork?.cancel()
         removeLinkFlagsMonitor()
         terminal.clearHoveredLink()
         unsubscribe()
@@ -552,6 +722,15 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
         scaleObserver = nil
         removeFromSuperview()
+    }
+
+    /// Seeds the terminal with lightweight cached screen text on launch before SSH connects.
+    /// Cleared automatically when the live daemon snapshot arrives.
+    func seedCachedScreen(_ text: String) {
+        guard haveSeq == nil, !hasCachedScreenSeed, !text.isEmpty else { return }
+        hasCachedScreenSeed = true
+        let crlf = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
+        terminal.feedFromBackend(Data(crlf.utf8))
     }
 
     // MARK: PaneDataSink
@@ -577,17 +756,32 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         pending.append(bytes)
         guard !flushScheduled else { return }
         flushScheduled = true
-        DispatchQueue.main.async { [weak self] in self?.flush() }
+        let elapsed = CFAbsoluteTimeGetCurrent() - lastOutputFlushTime
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        pendingFlushWork = work
+        if elapsed >= Self.outputCoalesceInterval {
+            // Idle >= 8ms: flush immediately on the next main turn so typing echo has 0ms added latency.
+            DispatchQueue.main.async(execute: work)
+        } else {
+            // Active output burst: pace at ~8ms (120Hz) to coalesce rapid chunks cleanly.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.outputCoalesceInterval - elapsed), execute: work)
+        }
     }
 
     func paneSnapshot(seq: UInt64, cols: Int, rows: Int, bytes: Data) {
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        flushScheduled = false
         pending.removeAll()
+        hasCachedScreenSeed = false
         let traced = isTraced
         applySize(Size(cols: cols, rows: rows))
         defer { if traced { ClickTrace.mark("content") } }
         // The snapshot starts with a full reset, so earlier state doesn't matter.
         terminal.feedFromBackend(bytes)
         haveSeq = seq
+        lastOutputFlushTime = CFAbsoluteTimeGetCurrent()
+        terminal.refreshMouseModeIndicator()
         if search != nil {
             search?.outputArrived()
             searchLayoutChanged()
@@ -622,10 +816,14 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     }
 
     private func flush() {
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
         flushScheduled = false
         guard !pending.isEmpty else { return }
         let bytes = pending
         pending = Data()
+        lastOutputFlushTime = CFAbsoluteTimeGetCurrent()
+        outputFlushCount += 1
         let traced = isTraced
         if traced {
             ClickTrace.measure("feed \(bytes.count) bytes") { terminal.feedFromBackend(bytes) }
@@ -634,6 +832,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
             terminal.feedFromBackend(bytes)
         }
         haveSeq = (haveSeq ?? 0) + UInt64(bytes.count)
+        terminal.refreshMouseModeIndicator()
         if search != nil {
             search?.outputArrived()
             searchLayoutChanged()
@@ -661,7 +860,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         // Every pane has the header, so a new pane's first size (`size` given) counts it too. This pane
         // also keeps room for its ask bar while one shows, and in a repo for the git strip, whether or
         // not it's focused.
-        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + quickReplyBarHeight + gitStripHeight : 0)
+        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + quickReplyBarHeight + largePasteBarHeight + gitStripHeight : 0)
         return Size(cols: max(2, Int(width / cell.width)), rows: max(1, Int(height / cell.height)))
     }
 
@@ -740,6 +939,12 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
             quickReplyBar.frame = quickReplyBarFrame
             quickReplyBar.needsLayout = true
         }
+        if let largePasteBar, largePasteBar.frame != largePasteBarFrame {
+            largePasteBar.frame = largePasteBarFrame
+            largePasteBar.needsLayout = true
+        }
+        if let toastView { positionToast(toastView) }
+        copyMode?.render()
         updateOutline()
         gitStrip?.frame = NSRect(x: 0, y: bounds.height - GitStrip.height, width: bounds.width, height: GitStrip.height)
         searchLayoutChanged()
@@ -773,15 +978,29 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     /// The palette key the terminal was last given (`themeID|dark`), so unchanged paints are skipped.
     private var appliedThemeKey: String?
 
-    /// Applies terminal preferences (line spacing, Option-as-Meta, cursor style) live to this pane.
+    /// Applies terminal preferences (line spacing, Option-as-Meta, Metal GPU renderer, cursor style) live.
     func applyTerminalPreferences() {
         if terminal.lineSpacing != TerminalPreferences.lineSpacing {
             terminal.lineSpacing = TerminalPreferences.lineSpacing
             needsLayout = true
         }
         terminal.optionAsMetaKey = TerminalPreferences.optionAsMeta
+        applyMetalRenderer()
         applyCursorStyle()
         terminal.needsDisplay = true
+    }
+
+    /// Enables or disables SwiftTerm's Metal GPU renderer based on `TerminalPreferences.useMetal`,
+    /// falling back gracefully to CoreGraphics when Metal is unavailable (e.g. headless CI/VM).
+    func applyMetalRenderer() {
+        let wantMetal = TerminalPreferences.useMetal
+        do {
+            try terminal.setUseMetal(wantMetal)
+            isMetalActive = wantMetal
+        } catch {
+            isMetalActive = false
+            try? terminal.setUseMetal(false)
+        }
     }
 
     private func applyCursorStyle() {
@@ -850,8 +1069,262 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     // Titles and folders come from the daemon's model.
     func setTerminalTitle(source: TerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    func scrolled(source: TerminalView, position: Double) { searchLayoutChanged() }
+    func scrolled(source: TerminalView, position: Double) {
+        searchLayoutChanged()
+        copyMode?.render()
+    }
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     // The daemon reports bells as events.
     func bell(source: TerminalView) {}
+
+    // MARK: HUD Toast, Large Paste Bar & Vim Copy Mode
+
+    /// Shows a subtle non-blocking capsule toast pill over the bottom-center of this pane.
+    func showToast(_ text: String, duration: TimeInterval = 1.4) {
+        lastToastMessage = text
+        toastHideWork?.cancel()
+        let toast = toastView ?? {
+            let v = PaneToastView()
+            addSubview(v)
+            toastView = v
+            return v
+        }()
+        toast.setText(text)
+        toast.alphaValue = 1
+        toast.isHidden = false
+        positionToast(toast)
+
+        let work = DispatchWorkItem { [weak self, weak toast] in
+            MainActor.assumeIsolated {
+                guard let toast else { return }
+                let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && NSClassFromString("XCTestCase") == nil
+                if animate {
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = 0.2
+                        toast.animator().alphaValue = 0
+                    }, completionHandler: {
+                        MainActor.assumeIsolated {
+                            toast.isHidden = true
+                            self?.toastHideWork = nil
+                        }
+                    })
+                } else {
+                    toast.isHidden = true
+                    self?.toastHideWork = nil
+                }
+            }
+        }
+        toastHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func positionToast(_ toast: PaneToastView) {
+        let size = toast.fittingSize
+        let bottomOffset = gitStripHeight + askBarHeight + quickReplyBarHeight + largePasteBarHeight + s(12)
+        let x = ((bounds.width - size.width) / 2).rounded()
+        let y = max(PaneHeader.height + s(8), bounds.height - bottomOffset - size.height)
+        toast.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    var largePasteBarHeight: CGFloat {
+        guard let bar = largePasteBar else { return 0 }
+        return bar.preferredHeight + AskBar.margin
+    }
+
+    var largePasteBarFrame: NSRect {
+        let h = largePasteBar?.preferredHeight ?? AskBar.height
+        let bottomOffset = gitStripHeight + askBarHeight + quickReplyBarHeight
+        return NSRect(x: AskBar.margin, y: bounds.height - bottomOffset - AskBar.margin - h,
+                      width: max(0, bounds.width - AskBar.margin * 2), height: h)
+    }
+
+    /// Shows a non-blocking inline bar offering `"Paste inline"` vs `"Paste as File"` for pastes > 10 KiB.
+    func showLargePastePrompt(text: String, onInline: @escaping () -> Void, onAsFile: @escaping () -> Void) {
+        dismissLargePastePrompt()
+        let kb = max(1, (text.utf8.count + 512) / 1024)
+        let bar = LargePasteBar(
+            kb: kb,
+            onInline: { [weak self] in
+                self?.dismissLargePastePrompt()
+                onInline()
+            },
+            onAsFile: { [weak self] in
+                self?.dismissLargePastePrompt()
+                onAsFile()
+            },
+            onCancel: { [weak self] in
+                self?.dismissLargePastePrompt()
+            }
+        )
+        addSubview(bar)
+        largePasteBar = bar
+        needsLayout = true
+    }
+
+    func dismissLargePastePrompt() {
+        guard let bar = largePasteBar else { return }
+        bar.removeFromSuperview()
+        largePasteBar = nil
+        needsLayout = true
+    }
+
+    /// Toggles Vim Keyboard Copy Mode (`⇧⌘X`) on this pane.
+    func toggleCopyMode() {
+        if copyMode != nil { exitCopyMode() } else { enterCopyMode() }
+    }
+
+    func enterCopyMode() {
+        guard copyMode == nil else { return }
+        let controller = PaneCopyModeController(host: self)
+        controller.onExit = { [weak self] in self?.exitCopyMode() }
+        controller.onYank = { [weak self] text in
+            guard let self, !text.isEmpty else { return }
+            if let writer = self.terminal.writeClipboard {
+                writer(text)
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+            self.showToast("Copied")
+        }
+        copyMode = controller
+        addSubview(controller.overlay)
+        addSubview(controller.badge)
+        let top = controller.badge.topAnchor.constraint(equalTo: topAnchor, constant: Self.belowHeader)
+        belowHeaderConstraints.add(top)
+        NSLayoutConstraint.activate([
+            top,
+            controller.badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PaneFindBar.trailingInset),
+        ])
+        controller.render()
+    }
+
+    func exitCopyMode() {
+        guard let controller = copyMode else { return }
+        copyMode = nil
+        controller.overlay.removeFromSuperview()
+        controller.badge.removeFromSuperview()
+    }
+}
+
+/// Subtle non-blocking capsule toast pill floating over a pane (`"Copied"`, `"Copied (Clean)"`, etc.).
+final class PaneToastView: NSView {
+    let label = NSTextField(labelWithString: "")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+        ])
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func setText(_ text: String) {
+        label.stringValue = DiffText.display(text)
+    }
+
+    func applyColors() {
+        withAppearance {
+            layer?.backgroundColor = Theme.raised.withAlphaComponent(0.95).cgColor
+            layer?.borderColor = Theme.border.cgColor
+            label.textColor = Theme.foreground
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+}
+
+/// Non-blocking inline bar offering `"Paste inline"` vs `"Paste as File"` for pastes > 10 KiB.
+final class LargePasteBar: NSView {
+    let label = NSTextField(labelWithString: "")
+    let pasteInlineButton = NSButton(title: "Paste inline", target: nil, action: nil)
+    let pasteAsFileButton = NSButton(title: "Paste as File", target: nil, action: nil)
+    let cancelButton = NSButton(title: "", target: nil, action: nil)
+
+    var preferredHeight: CGFloat { max(28, s(30)) }
+    override var isFlipped: Bool { true }
+
+    init(kb: Int, onInline: @escaping () -> Void, onAsFile: @escaping () -> Void, onCancel: @escaping () -> Void) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        label.stringValue = "Large paste (\(kb) KB)"
+        label.font = .systemFont(ofSize: s(11.5), weight: .medium)
+        label.textColor = Theme.foreground
+        label.lineBreakMode = .byTruncatingTail
+
+        pasteInlineButton.bezelStyle = .rounded
+        pasteInlineButton.controlSize = .small
+        pasteInlineButton.refusesFirstResponder = true
+        pasteInlineButton.onClick(onInline)
+
+        pasteAsFileButton.bezelStyle = .rounded
+        pasteAsFileButton.controlSize = .small
+        pasteAsFileButton.bezelColor = .controlAccentColor
+        pasteAsFileButton.refusesFirstResponder = true
+        pasteAsFileButton.onClick(onAsFile)
+
+        cancelButton.isBordered = false
+        cancelButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Cancel")?
+            .withSymbolConfiguration(.init(pointSize: s(10), weight: .semibold))
+        cancelButton.contentTintColor = Theme.dimText
+        cancelButton.refusesFirstResponder = true
+        cancelButton.onClick(onCancel)
+
+        for v in [label, pasteInlineButton, pasteAsFileButton, cancelButton] as [NSView] {
+            addSubview(v)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = Theme.sidebar.cgColor
+        layer?.borderColor = Theme.accent.withAlphaComponent(0.6).cgColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+    }
+
+    override func layout() {
+        super.layout()
+        let pad = s(8), gap = s(6), h = bounds.height
+        func place(_ v: NSView, x: CGFloat, size: NSSize) {
+            v.frame = NSRect(x: x, y: ((h - size.height) / 2).rounded(), width: max(0, size.width), height: size.height)
+        }
+        var right = bounds.width - pad
+        let cancelSz = NSSize(width: s(18), height: s(18))
+        right -= cancelSz.width
+        place(cancelButton, x: right, size: cancelSz)
+        right -= gap
+        let fileSz = pasteAsFileButton.fittingSize
+        right -= fileSz.width
+        place(pasteAsFileButton, x: right, size: fileSz)
+        right -= gap
+        let inlineSz = pasteInlineButton.fittingSize
+        right -= inlineSz.width
+        place(pasteInlineButton, x: right, size: inlineSz)
+        right -= gap
+        let lblSz = label.textSize
+        place(label, x: pad, size: NSSize(width: min(lblSz.width, max(0, right - pad)), height: lblSz.height))
+    }
 }

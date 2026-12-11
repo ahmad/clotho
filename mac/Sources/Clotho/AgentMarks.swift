@@ -119,8 +119,16 @@ extension AgentInfo {
 }
 
 extension PermissionRequest {
-    /// "Allow Bash: npm test": the question without its "?", for a row or a button beside Allow and Deny.
-    var askText: String { String(question.dropLast()) }
+    /// Human-readable request line for a row, ask bar, or button beside Allow and Deny.
+    /// Drops a trailing "?" only for legacy `"Allow <Tool>...?"` prompts so tool-aware copy
+    /// (`"Run: npm test"`, `"Edit file.swift"`, `"Which DB?"`, `"Plan ready to review"`) stays intact.
+    var askText: String {
+        let q = question
+        if q.hasPrefix("Allow "), q.hasSuffix("?") {
+            return String(q.dropLast())
+        }
+        return q
+    }
 }
 
 /// The sidebar's inbox: every agent with a mark, in three sections.

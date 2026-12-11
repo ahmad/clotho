@@ -20,6 +20,14 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
 
     /// Tracks expanded cards (for multi-line commands/messages) keyed by `"machine|pane"`.
     private var expandedKeys: Set<String> = []
+    /// Per-card draft state for multi-question / multi-select `AskUserQuestion` prompts.
+    struct QuestionDraft {
+        var requestID: String
+        var step: Int = 0
+        var answers: [String: String] = [:]
+        var multi: [String: Set<String>] = [:]
+    }
+    private(set) var questionDrafts: [String: QuestionDraft] = [:]
     /// Per-card `DecisionGuard` enforcing the 0.5 s settle window on every popover triage card.
     private(set) var guards: [String: DecisionGuard] = [:]
     private var settleTimer: Timer?
@@ -244,12 +252,14 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             let nextRequestID = entry.info.pendingRequests.first?.id
             if prevRequestID != nextRequestID {
                 retryTimers.removeValue(forKey: cardKey)?.invalidate()
+                questionDrafts.removeValue(forKey: cardKey)
             }
             guardState.show(requestID: nextRequestID, now: now)
             guards[cardKey] = guardState
         }
         for staleKey in guards.keys where !activeKeys.contains(staleKey) {
             retryTimers.removeValue(forKey: staleKey)?.invalidate()
+            questionDrafts.removeValue(forKey: staleKey)
         }
         guards = guards.filter { activeKeys.contains($0.key) }
 
@@ -349,34 +359,38 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         bodyStack.addArrangedSubview(headerBtn)
 
         let rawFullText: String
-        if let req = entry.info.pendingRequests.first {
+        let headReq = entry.info.pendingRequests.first
+        let hasStructuredQuestions = headReq?.reqKind == .question && !(headReq?.questions.isEmpty ?? true)
+        if let req = headReq {
             rawFullText = req.question
         } else {
             rawFullText = entry.info.headline ?? entry.info.message ?? entry.info.state.label
         }
         let fullText = DiffText.display(rawFullText)
 
-        let headline = NSTextField(wrappingLabelWithString: fullText)
-        headline.font = entry.info.pendingRequests.isEmpty
-            ? .systemFont(ofSize: 11.5)
-            : .monospacedSystemFont(ofSize: 11, weight: .regular)
-        headline.textColor = .labelColor
-        headline.maximumNumberOfLines = expanded ? 0 : 2
-        headline.lineBreakMode = .byTruncatingTail
-        headline.isSelectable = true
-        bodyStack.addArrangedSubview(headline)
+        if !hasStructuredQuestions {
+            let headline = NSTextField(wrappingLabelWithString: fullText)
+            headline.font = entry.info.pendingRequests.isEmpty || headReq?.reqKind == .plan
+                ? .systemFont(ofSize: 11.5, weight: headReq?.reqKind == .plan ? .medium : .regular)
+                : .monospacedSystemFont(ofSize: 11, weight: .regular)
+            headline.textColor = .labelColor
+            headline.maximumNumberOfLines = expanded ? 0 : 2
+            headline.lineBreakMode = .byTruncatingTail
+            headline.isSelectable = true
+            bodyStack.addArrangedSubview(headline)
 
-        if fullText.count > 70 || fullText.contains("\n") {
-            let expandBtn = NSButton(title: expanded ? "Show Less" : "Expand Command…", target: nil, action: nil)
-            expandBtn.isBordered = false
-            expandBtn.font = .systemFont(ofSize: 10.5)
-            expandBtn.contentTintColor = Theme.accent
-            expandBtn.onClick { [weak self] in
-                guard let self else { return }
-                if expandedKeys.contains(cardKey) { expandedKeys.remove(cardKey) } else { expandedKeys.insert(cardKey) }
-                reload()
+            if fullText.count > 70 || fullText.contains("\n") {
+                let expandBtn = NSButton(title: expanded ? "Show Less" : "Expand Command…", target: nil, action: nil)
+                expandBtn.isBordered = false
+                expandBtn.font = .systemFont(ofSize: 10.5)
+                expandBtn.contentTintColor = Theme.accent
+                expandBtn.onClick { [weak self] in
+                    guard let self else { return }
+                    if expandedKeys.contains(cardKey) { expandedKeys.remove(cardKey) } else { expandedKeys.insert(cardKey) }
+                    reload()
+                }
+                bodyStack.addArrangedSubview(expandBtn)
             }
-            bodyStack.addArrangedSubview(expandBtn)
         }
 
         let actionRow = NSStackView()
@@ -386,55 +400,105 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         let store = app?.connections[entry.machine]?.store
         let canDecide = store?.features.contains(.agentDecide) == true
 
-        if let req = entry.info.pendingRequests.first, canDecide {
+        if let req = headReq, canDecide {
             let canAct = guards[cardKey]?.canDecide(requestID: req.id) ?? false
-            let allowBtn = NSButton(title: "Allow", target: nil, action: nil)
-            allowBtn.bezelStyle = .rounded
-            allowBtn.controlSize = .small
-            allowBtn.isEnabled = canAct
-            allowBtn.onClick { [weak self] in self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .allow, message: nil) }
-
-            let denyBtn = NSButton(title: "Deny", target: nil, action: nil)
-            denyBtn.bezelStyle = .rounded
-            denyBtn.controlSize = .small
-            denyBtn.isEnabled = canAct
-            denyBtn.onClick { [weak self] in self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: nil) }
-
-            let reasonField = NSTextField(string: "")
-            reasonField.placeholderString = "Deny reason…"
-            reasonField.controlSize = .small
-            reasonField.font = .systemFont(ofSize: 11)
-            reasonField.delegate = self
-            reasonField.isHidden = true
-
-            let submitReason: () -> Void = { [weak self, weak reasonField] in
-                guard let self, let field = reasonField else { return }
-                let msg = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.view.window?.makeFirstResponder(nil)
-                _ = self.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: msg.isEmpty ? nil : msg)
-            }
-            fieldSubmitHandlers[ObjectIdentifier(reasonField)] = submitReason
-
-            let reasonBtn = NSButton(title: "Reason…", target: nil, action: nil)
-            reasonBtn.bezelStyle = .rounded
-            reasonBtn.controlSize = .small
-            reasonBtn.isEnabled = canAct
-            reasonBtn.onClick { [weak reasonField] in
-                guard let field = reasonField else { return }
-                if field.isHidden {
-                    field.isHidden = false
-                    field.window?.makeFirstResponder(field)
-                } else {
-                    submitReason()
+            switch req.reqKind {
+            case .question where !req.questions.isEmpty:
+                buildStructuredQuestionCard(cardKey: cardKey, entry: entry, request: req, canAct: canAct, into: bodyStack)
+            case .plan:
+                let approveBtn = NSButton(title: "Approve Plan", target: nil, action: nil)
+                approveBtn.bezelStyle = .rounded
+                approveBtn.controlSize = .small
+                approveBtn.bezelColor = .controlAccentColor
+                approveBtn.isEnabled = canAct
+                approveBtn.onClick { [weak self] in
+                    _ = self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .allow, message: nil)
                 }
-            }
 
-            actionRow.addArrangedSubview(allowBtn)
-            actionRow.addArrangedSubview(denyBtn)
-            actionRow.addArrangedSubview(reasonBtn)
-            bodyStack.addArrangedSubview(actionRow)
-            bodyStack.addArrangedSubview(reasonField)
-            reasonField.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+                let feedbackField = NSTextField(string: "")
+                feedbackField.placeholderString = "Changes requested for the plan…"
+                feedbackField.controlSize = .small
+                feedbackField.font = .systemFont(ofSize: 11)
+                feedbackField.delegate = self
+                feedbackField.isHidden = true
+
+                let submitChanges: () -> Void = { [weak self, weak feedbackField] in
+                    guard let self, let field = feedbackField else { return }
+                    let msg = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.view.window?.makeFirstResponder(nil)
+                    _ = self.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: msg.isEmpty ? nil : msg)
+                }
+                fieldSubmitHandlers[ObjectIdentifier(feedbackField)] = submitChanges
+
+                let changesBtn = NSButton(title: "Request Changes…", target: nil, action: nil)
+                changesBtn.bezelStyle = .rounded
+                changesBtn.controlSize = .small
+                changesBtn.isEnabled = canAct
+                changesBtn.onClick { [weak feedbackField] in
+                    guard let field = feedbackField else { return }
+                    if field.isHidden {
+                        field.isHidden = false
+                        field.window?.makeFirstResponder(field)
+                    } else {
+                        submitChanges()
+                    }
+                }
+
+                actionRow.addArrangedSubview(approveBtn)
+                actionRow.addArrangedSubview(changesBtn)
+                bodyStack.addArrangedSubview(actionRow)
+                bodyStack.addArrangedSubview(feedbackField)
+                feedbackField.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+            case .permission, .question:
+                let allowBtn = NSButton(title: "Allow", target: nil, action: nil)
+                allowBtn.bezelStyle = .rounded
+                allowBtn.controlSize = .small
+                allowBtn.isEnabled = canAct
+                allowBtn.onClick { [weak self] in _ = self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .allow, message: nil) }
+
+                let denyBtn = NSButton(title: "Deny", target: nil, action: nil)
+                denyBtn.bezelStyle = .rounded
+                denyBtn.controlSize = .small
+                denyBtn.isEnabled = canAct
+                denyBtn.onClick { [weak self] in _ = self?.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: nil) }
+
+                let reasonField = NSTextField(string: "")
+                reasonField.placeholderString = "Deny reason…"
+                reasonField.controlSize = .small
+                reasonField.font = .systemFont(ofSize: 11)
+                reasonField.delegate = self
+                reasonField.isHidden = true
+
+                let submitReason: () -> Void = { [weak self, weak reasonField] in
+                    guard let self, let field = reasonField else { return }
+                    let msg = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.view.window?.makeFirstResponder(nil)
+                    _ = self.performDecision(cardKey: cardKey, entry: entry, request: req, decision: .deny, message: msg.isEmpty ? nil : msg)
+                }
+                fieldSubmitHandlers[ObjectIdentifier(reasonField)] = submitReason
+
+                let reasonBtn = NSButton(title: "Reason…", target: nil, action: nil)
+                reasonBtn.bezelStyle = .rounded
+                reasonBtn.controlSize = .small
+                reasonBtn.isEnabled = canAct
+                reasonBtn.onClick { [weak reasonField] in
+                    guard let field = reasonField else { return }
+                    if field.isHidden {
+                        field.isHidden = false
+                        field.window?.makeFirstResponder(field)
+                    } else {
+                        submitReason()
+                    }
+                }
+
+                actionRow.addArrangedSubview(allowBtn)
+                actionRow.addArrangedSubview(denyBtn)
+                actionRow.addArrangedSubview(reasonBtn)
+                bodyStack.addArrangedSubview(actionRow)
+                bodyStack.addArrangedSubview(reasonField)
+                reasonField.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+            }
         } else if entry.canReply && entry.info.acceptsReplies {
             // Quick choices if present (AskUserQuestion)
             if !entry.info.pendingChoices.isEmpty {
@@ -565,6 +629,218 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
 
     /// Optional decision callback override (tests inspect decisions without a live backend).
     var onDecide: ((MachineKey, PaneID, String, PermissionDecision, String?) -> Void)?
+    /// Optional structured-answer callback override (tests inspect `answers` without a live backend).
+    var onAnswer: ((MachineKey, PaneID, String, [String: String]) -> Void)?
+
+    private func buildStructuredQuestionCard(cardKey: String, entry: AgentEntry, request req: PermissionRequest,
+                                             canAct: Bool, into bodyStack: NSStackView) {
+        var draft = questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+        if draft.requestID != req.id { draft = QuestionDraft(requestID: req.id) }
+        if draft.step >= req.questions.count { draft.step = 0 }
+        questionDrafts[cardKey] = draft
+
+        let total = req.questions.count
+        let q = req.questions[draft.step]
+        let isMultiQuestion = total > 1
+        let isLastQuestion = draft.step == total - 1
+
+        let headerPrefix = q.header.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : DiffText.display($0) }
+        let stepPrefix = isMultiQuestion ? "[\(draft.step + 1) of \(total)] " : ""
+        let qTitle = stepPrefix + (headerPrefix.map { "\($0): " } ?? "") + DiffText.display(q.question)
+
+        let questionLabel = NSTextField(wrappingLabelWithString: qTitle)
+        questionLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        questionLabel.textColor = .labelColor
+        questionLabel.isSelectable = true
+        bodyStack.addArrangedSubview(questionLabel)
+
+        let selectedMulti = draft.multi[q.question] ?? []
+        let singleSelected = draft.answers[q.question]
+
+        for option in q.options.prefix(6) {
+            let safeLabel = DiffText.display(option.label)
+            let optStack = NSStackView()
+            optStack.orientation = .vertical
+            optStack.alignment = .leading
+            optStack.spacing = 1
+
+            let btn: NSButton
+            if q.multiSelect {
+                btn = NSButton(checkboxWithTitle: safeLabel, target: nil, action: nil)
+                btn.controlSize = .small
+                btn.font = .systemFont(ofSize: 11.5, weight: .medium)
+                btn.state = selectedMulti.contains(option.label) ? .on : .off
+                btn.isEnabled = canAct
+                btn.onClick { [weak self] in
+                    guard let self else { return }
+                    var d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+                    var set = d.multi[q.question] ?? []
+                    if set.contains(option.label) { set.remove(option.label) } else { set.insert(option.label) }
+                    d.multi[q.question] = set
+                    let ordered = q.options.map(\.label).filter { set.contains($0) }
+                    if ordered.isEmpty { d.answers.removeValue(forKey: q.question) }
+                    else { d.answers[q.question] = ordered.joined(separator: ", ") }
+                    self.questionDrafts[cardKey] = d
+                    self.reload(force: true)
+                }
+            } else {
+                btn = NSButton(title: safeLabel, target: nil, action: nil)
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                btn.isEnabled = canAct
+                if singleSelected == option.label { btn.bezelColor = .controlAccentColor }
+                btn.onClick { [weak self] in
+                    guard let self else { return }
+                    var d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+                    d.answers[q.question] = option.label
+                    if total == 1 {
+                        self.questionDrafts[cardKey] = d
+                        _ = self.performAnswer(cardKey: cardKey, entry: entry, request: req, answers: d.answers)
+                    } else if d.step + 1 < total {
+                        d.step += 1
+                        self.questionDrafts[cardKey] = d
+                        self.reload(force: true)
+                    } else {
+                        self.questionDrafts[cardKey] = d
+                        let allAnswered = req.questions.allSatisfy { !(d.answers[$0.question] ?? "").isEmpty }
+                        if allAnswered {
+                            _ = self.performAnswer(cardKey: cardKey, entry: entry, request: req, answers: d.answers)
+                        } else {
+                            self.reload(force: true)
+                        }
+                    }
+                }
+            }
+            optStack.addArrangedSubview(btn)
+            if let desc = option.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                let descLabel = NSTextField(wrappingLabelWithString: DiffText.display(desc))
+                descLabel.font = .systemFont(ofSize: 10.5)
+                descLabel.textColor = .secondaryLabelColor
+                optStack.addArrangedSubview(descLabel)
+            }
+            bodyStack.addArrangedSubview(optStack)
+        }
+
+        // Inline "Other…" free-text input
+        let otherField = NSTextField(string: "")
+        otherField.placeholderString = "Other…"
+        otherField.controlSize = .small
+        otherField.font = .systemFont(ofSize: 11)
+        otherField.delegate = self
+
+        let submitOther: () -> Void = { [weak self, weak otherField] in
+            guard let self, let field = otherField else { return }
+            let custom = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !custom.isEmpty else { return }
+            var d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+            if q.multiSelect, let prev = d.answers[q.question], !prev.isEmpty {
+                d.answers[q.question] = "\(prev), \(custom)"
+            } else {
+                d.answers[q.question] = custom
+            }
+            field.stringValue = ""
+            self.view.window?.makeFirstResponder(nil)
+            if d.step + 1 < total {
+                d.step += 1
+                self.questionDrafts[cardKey] = d
+                self.reload(force: true)
+            } else {
+                self.questionDrafts[cardKey] = d
+                _ = self.performAnswer(cardKey: cardKey, entry: entry, request: req, answers: d.answers)
+            }
+        }
+        fieldSubmitHandlers[ObjectIdentifier(otherField)] = submitOther
+
+        let otherBtn = NSButton(title: (isMultiQuestion && !isLastQuestion) ? "Next" : "Send", target: nil, action: nil)
+        otherBtn.bezelStyle = .rounded
+        otherBtn.controlSize = .small
+        otherBtn.isEnabled = canAct
+        otherBtn.onClick { submitOther() }
+
+        let otherRow = NSStackView(views: [otherField, otherBtn])
+        otherRow.orientation = .horizontal
+        otherRow.spacing = 6
+        bodyStack.addArrangedSubview(otherRow)
+        otherRow.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+
+        // Multi-question navigation & multi-select Submit row
+        if isMultiQuestion || q.multiSelect {
+            let navRow = NSStackView()
+            navRow.orientation = .horizontal
+            navRow.spacing = 6
+            if isMultiQuestion {
+                let backBtn = NSButton(title: "Back", target: nil, action: nil)
+                backBtn.bezelStyle = .rounded
+                backBtn.controlSize = .small
+                backBtn.isEnabled = draft.step > 0
+                backBtn.onClick { [weak self] in
+                    guard let self else { return }
+                    var d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+                    d.step = max(0, d.step - 1)
+                    self.questionDrafts[cardKey] = d
+                    self.reload(force: true)
+                }
+                navRow.addArrangedSubview(backBtn)
+
+                if !isLastQuestion {
+                    let nextBtn = NSButton(title: "Next", target: nil, action: nil)
+                    nextBtn.bezelStyle = .rounded
+                    nextBtn.controlSize = .small
+                    nextBtn.onClick { [weak self] in
+                        guard let self else { return }
+                        var d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+                        d.step = min(total - 1, d.step + 1)
+                        self.questionDrafts[cardKey] = d
+                        self.reload(force: true)
+                    }
+                    navRow.addArrangedSubview(nextBtn)
+                }
+            }
+            let submitBtn = NSButton(title: "Submit", target: nil, action: nil)
+            submitBtn.bezelStyle = .rounded
+            submitBtn.controlSize = .small
+            submitBtn.bezelColor = .controlAccentColor
+            submitBtn.isEnabled = canAct && !draft.answers.isEmpty
+            submitBtn.onClick { [weak self] in
+                guard let self else { return }
+                let d = self.questionDrafts[cardKey] ?? QuestionDraft(requestID: req.id)
+                _ = self.performAnswer(cardKey: cardKey, entry: entry, request: req, answers: d.answers)
+            }
+            navRow.addArrangedSubview(submitBtn)
+            bodyStack.addArrangedSubview(navRow)
+        }
+    }
+
+    @discardableResult
+    func performAnswer(cardKey: String, entry: AgentEntry, request: PermissionRequest,
+                       answers: [String: String], now: Date = Date()) -> Bool {
+        let nonEmpty = answers.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty else { return false }
+        var guardState = guards[cardKey] ?? DecisionGuard()
+        guard guardState.beginDecision(requestID: request.id, decision: .allow, now: now) else { return false }
+        guards[cardKey] = guardState
+        let requestID = request.id
+        retryTimers[cardKey]?.invalidate()
+        retryTimers[cardKey] = Timer.scheduledTimer(withTimeInterval: Self.retryDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.retryTimers.removeValue(forKey: cardKey)
+                guard var g = self.guards[cardKey],
+                      case .sending(let sendingID, _) = g.phase, sendingID == requestID else { return }
+                g.reset()
+                g.show(requestID: requestID, now: Date(), settleDelay: 0)
+                self.guards[cardKey] = g
+                self.reload()
+            }
+        }
+        if let onAnswer {
+            onAnswer(entry.machine, entry.pane, requestID, nonEmpty)
+        } else {
+            app?.decide(machine: entry.machine, pane: entry.pane, request: requestID, .allow, answers: nonEmpty)
+        }
+        reload(force: true)
+        return true
+    }
 
     @discardableResult
     func performDecision(cardKey: String, entry: AgentEntry, request: PermissionRequest,

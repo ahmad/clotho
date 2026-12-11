@@ -771,11 +771,13 @@ final class AgentNoticeTests: XCTestCase {
         let notice = AgentNotice(info: info, machine: "devbox", workspace: "Platform", cwd: "/srv/api-server")
         XCTAssertEqual(notice.title, "Platform · Claude is waiting")
         XCTAssertEqual(notice.subtitle, "devbox · api-server", "no time while the turn is still going")
-        XCTAssertEqual(notice.body, "Allow Bash: npm test?")
-        // Waiting for an answer, not a permission: the agent's own words.
+        XCTAssertEqual(notice.body, "Run: npm test")
+        // Waiting for an answer with boilerplate message: redundant boilerplate is suppressed cleanly.
         var question = info
         question.message = "Claude is waiting for your input"
-        XCTAssertEqual(AgentNotice(info: question, machine: "m").body, "Claude is waiting for your input")
+        XCTAssertEqual(AgentNotice(info: question, machine: "m").body, "")
+        question.message = "Which database should I use?"
+        XCTAssertEqual(AgentNotice(info: question, machine: "m").body, "Which database should I use?")
     }
 
     func testOlderDaemonKeepsTodaysTitle() {
@@ -794,14 +796,14 @@ final class AgentNoticeTests: XCTestCase {
             AgentNotice(kind: "claude", state: state, machine: "m", workspace: "W", project: nil, duration: nil,
                         result: message, tool: tool, toolInput: input).body
         }
-        XCTAssertEqual(body("waiting", "Claude needs your permission to use Bash"), "Allow Bash: ls -la?")
-        XCTAssertEqual(body("waiting", nil), "Allow Bash: ls -la?", "no message: a permission wait")
-        XCTAssertEqual(body("waiting", "", "Bash", nil), "Allow Bash?")
-        XCTAssertEqual(body("waiting", nil, "Bash", "npm\n  test"), "Allow Bash: npm test?", "input on one line")
+        XCTAssertEqual(body("waiting", "Claude needs your permission to use Bash"), "Run: ls -la")
+        XCTAssertEqual(body("waiting", nil), "Run: ls -la", "no message: a permission wait")
+        XCTAssertEqual(body("waiting", "", "Bash", nil), "Run command")
+        XCTAssertEqual(body("waiting", nil, "Bash", "npm\n  test"), "Run: npm test", "input on one line")
         XCTAssertEqual(body("waiting", "Which database should I use?"), "Which database should I use?",
                        "a question, though the turn's last tool was Bash")
-        XCTAssertEqual(body("waiting", "Claude is waiting for your input", nil, nil), "Claude is waiting for your input")
-        XCTAssertEqual(body("done", nil), "", "a done turn never says Allow")
+        XCTAssertEqual(body("waiting", "Claude is waiting for your input", nil, nil), "", "redundant boilerplate suppressed")
+        XCTAssertEqual(body("done", nil), "", "a done turn never says Run/Allow")
         XCTAssertEqual(body("done", "Shipped it."), "Shipped it.")
     }
 
@@ -982,15 +984,15 @@ final class PermissionRequestTests: XCTestCase {
         let json = #"{"kind":"claude","state":"waiting","requests":[{"id":"r1","tool":"Bash","summary":"npm  test"},{"id":"r2","tool":"Edit","summary":null}]}"#
         let info = try JSONDecoder().decode(AgentInfo.self, from: Data(json.utf8))
         XCTAssertEqual(info.pendingRequests.map(\.id), ["r1", "r2"])
-        XCTAssertEqual(info.pendingRequests[0].question, "Allow Bash: npm test?")
-        XCTAssertEqual(info.pendingRequests[1].question, "Allow Edit?")
+        XCTAssertEqual(info.pendingRequests[0].question, "Run: npm test")
+        XCTAssertEqual(info.pendingRequests[1].question, "Edit file")
         XCTAssertEqual(try JSONDecoder().decode(AgentInfo.self, from: Data(#"{"kind":"codex","state":"done"}"#.utf8)).pendingRequests, [])
         XCTAssertEqual(Hello.Feature(rawValue: "agent.decide"), .agentDecide)
         XCTAssertTrue(BackendError(code: "stale", message: "").isStale)
         // The notification asks about the oldest request.
         let notice = AgentNotice(info: AgentInfo(kind: "claude", state: .waiting, message: "Claude needs your permission to use Bash",
                                                  tool: "Read", toolInput: "x", requests: info.requests), machine: "m", workspace: "W")
-        XCTAssertEqual(notice.body, "Allow Bash: npm test?")
+        XCTAssertEqual(notice.body, "Run: npm test")
     }
 
     func testDecideOnceThenStale() async throws {

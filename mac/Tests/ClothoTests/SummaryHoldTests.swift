@@ -45,7 +45,7 @@ final class SummaryHoldTests: XCTestCase {
         now = agent(summary: "Fixed auth. Should I push?", pending: false)
         now.needsUser = true
         hold.agentChanged(key, to: now)
-        XCTAssertEqual(posted.map(\.title), ["Needs you · Platform › cargo test"])
+        XCTAssertEqual(posted.map(\.title), ["Platform › cargo test"])
         XCTAssertEqual(posted.map(\.sound), [true])
         XCTAssertEqual(posted.map(\.key), [.waiting], "and it follows the Waiting for You switch")
     }

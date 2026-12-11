@@ -61,8 +61,15 @@ extension AppDelegate {
 
     func addSession(_ session: MachineConnection) {
         connections[session.key] = session
+        // Restore cached last-known workspace/tab/pane hierarchy immediately before SSH/daemon connects.
+        if let cached = launchCache.snapshot(for: session.key) {
+            session.store.restore(cached.cachedState)
+        }
         session.store.backend.setTerminalColors(terminalColors)
-        session.store.onChange = { [weak self] in ClickTrace.measure("sync") { self?.sync() } }
+        session.store.onChange = { [weak self] in
+            ClickTrace.measure("sync") { self?.sync() }
+            self?.scheduleLaunchCacheSave()
+        }
         let key = session.key
         session.store.onBell = { [weak self] pane in self?.bell(pane, on: key) }
         session.store.onSettings = { [weak self] _ in self?.settingsWindow?.reload() }
@@ -131,6 +138,8 @@ extension AppDelegate {
             host.detach()
             paneHosts[paneKey] = nil
         }
+        launchCache.remove(machine: key)
+        launchCache.save()
         maximized = maximized.filter { $0.key.machine != key }
         if focusedMachine == key { focusedMachine = Self.localKey }
         sync()

@@ -198,6 +198,12 @@ final class PaneHeader: NSView {
     let gitPill = NSButton()
     /// Compact clickable GitHub PR badge (`#42`): opens only verified `https://github.com/...` URLs.
     let prButton = NSButton()
+    /// Subtle clickable Mouse / Select Mode toggle pill shown when the terminal app enables mouse reporting.
+    let mouseModePill = NSButton()
+    private(set) var isAppMouseModeActive = false
+    private(set) var isSelectModeOverride = false
+    /// Toggles temporary Select Mode (bypassing terminal app mouse reporting for drag selection).
+    var onToggleSelectMode: (() -> Void)?
     let folder = NSTextField(labelWithString: "")
     /// Opens the inspector on Changes when `gitPill` or hover Changes button is clicked.
     var onShowChanges: (() -> Void)?
@@ -262,6 +268,16 @@ final class PaneHeader: NSView {
         prButton.isHidden = true
         prButton.setAccessibilityRole(.button)
 
+        mouseModePill.isBordered = false
+        mouseModePill.wantsLayer = true
+        mouseModePill.layer?.cornerRadius = s(4)
+        mouseModePill.layer?.cornerCurve = .continuous
+        mouseModePill.refusesFirstResponder = true
+        mouseModePill.target = self
+        mouseModePill.action = #selector(mouseModePillClicked)
+        mouseModePill.isHidden = true
+        mouseModePill.setAccessibilityRole(.button)
+
         hoverActions.alphaValue = 0
         hoverActions.isHidden = true
         hoverActions.wantsLayer = true
@@ -286,7 +302,7 @@ final class PaneHeader: NSView {
             hoverActions.addSubview(btn)
         }
 
-        for view in [chip, program, elapsed, gitPill, prButton, folder, hoverActions, progressBar] as [NSView] { addSubview(view) }
+        for view in [chip, program, elapsed, mouseModePill, gitPill, prButton, folder, hoverActions, progressBar] as [NSView] { addSubview(view) }
         applyScale()
         show(chrome)
     }
@@ -297,6 +313,36 @@ final class PaneHeader: NSView {
     @objc private func hoverSplitClicked() { onSplitRight?() }
     @objc private func hoverMaxClicked() { onToggleMaximize?() }
     @objc private func hoverResolveClicked() { onResolve?() }
+    @objc private func mouseModePillClicked() { onToggleSelectMode?() }
+
+    /// Updates the Mouse / Select Mode indicator pill (hidden when the terminal app doesn't capture mouse).
+    func updateMouseMode(active: Bool, selectMode: Bool) {
+        guard active != isAppMouseModeActive || selectMode != isSelectModeOverride || mouseModePill.isHidden == active else { return }
+        isAppMouseModeActive = active
+        isSelectModeOverride = selectMode
+        applyMouseModePill()
+        needsLayout = true
+    }
+
+    private func applyMouseModePill() {
+        mouseModePill.isHidden = !isAppMouseModeActive
+        guard isAppMouseModeActive else { return }
+        let title = isSelectModeOverride ? "Select Mode" : "Mouse"
+        let fg: NSColor = isSelectModeOverride ? Theme.foreground : Theme.secondaryText
+        mouseModePill.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [.font: NSFont.systemFont(ofSize: s(10), weight: .medium), .foregroundColor: fg]
+        )
+        mouseModePill.toolTip = isSelectModeOverride
+            ? "Select Mode active — click to restore Mouse Mode (or ⌥-drag anytime)"
+            : "App captures mouse — click for Select Mode or ⌥-drag to select text"
+        mouseModePill.setAccessibilityLabel(isSelectModeOverride ? "Select Mode active. Click to restore Mouse Mode" : "Mouse Mode active. Click for Select Mode")
+        withAppearance {
+            mouseModePill.layer?.backgroundColor = (isSelectModeOverride
+                ? Theme.accent.withAlphaComponent(0.28)
+                : Theme.pill).cgColor
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -346,6 +392,7 @@ final class PaneHeader: NSView {
         gitPill.contentTintColor = Theme.faintText
         chip.apply()
         updateGitControls()
+        applyMouseModePill()
         needsLayout = true
     }
 
@@ -442,6 +489,11 @@ final class PaneHeader: NSView {
         withAppearance {
             layer?.backgroundColor = Theme.sidebar.cgColor
             bottomLine.backgroundColor = Theme.divider.cgColor
+            if isAppMouseModeActive {
+                mouseModePill.layer?.backgroundColor = (isSelectModeOverride
+                    ? Theme.accent.withAlphaComponent(0.28)
+                    : Theme.pill).cgColor
+            }
         }
         if bottomLine.superlayer == nil { layer?.addSublayer(bottomLine) }
     }
@@ -470,6 +522,21 @@ final class PaneHeader: NSView {
         let leadWidth = min(leadSize.width.rounded(.up), max(0, limit - x))
         place(lead, x: x, width: leadWidth, height: leadSize.height)
         x += leadWidth
+
+        // Optional Mouse / Select Mode indicator pill right after the lead chip/program.
+        if isAppMouseModeActive {
+            let pillW = mouseModePill.attributedTitle.size().width.rounded(.up) + s(12)
+            let pillH = s(16)
+            if limit - x >= gap + pillW {
+                mouseModePill.isHidden = false
+                place(mouseModePill, x: x + gap, width: pillW, height: pillH)
+                x += gap + pillW
+            } else {
+                mouseModePill.isHidden = true
+            }
+        } else {
+            mouseModePill.isHidden = true
+        }
 
         let elapsedSize = elapsed.textSize
         let folderSize = folder.textSize
@@ -589,6 +656,7 @@ final class PaneHeader: NSView {
         addCursorRect(bounds, cursor: .arrow)
         if !gitPill.isHidden { addCursorRect(gitPill.frame, cursor: .pointingHand) }
         if !prButton.isHidden, prURL != nil { addCursorRect(prButton.frame, cursor: .pointingHand) }
+        if !mouseModePill.isHidden { addCursorRect(mouseModePill.frame, cursor: .pointingHand) }
     }
 }
 

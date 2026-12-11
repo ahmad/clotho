@@ -212,6 +212,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             overviewView.quickLookDrawer.onDecide = { [weak self] key, requestID, decision, message in
                 self?.app?.decide(machine: key.machine, pane: key.pane, request: requestID, decision, message: message)
             }
+            overviewView.quickLookDrawer.onAnswer = { [weak self] key, requestID, answers in
+                self?.app?.decide(machine: key.machine, pane: key.pane, request: requestID, .allow, answers: answers)
+            }
             overviewView.quickLookDrawer.onReply = { [weak self] key, text in
                 self?.app?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
             }
@@ -320,13 +323,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     )
                     created.terminal.machine = machine
                     created.terminal.onDropFiles = { [weak app] urls in app?.dropFiles(urls, on: key) }
-                    created.terminal.onPaste = { [weak app] terminal in app?.pasteImage(into: terminal, key: .command) ?? false }
+                    created.terminal.onPaste = { [weak app] terminal in app?.handleTerminalPaste(into: terminal, key: .command) ?? false }
                     created.terminal.onOpenLink = { [weak app] target in
                         app?.openSemanticTerminalLink(target, machine: machine, pane: paneID)
                     }
                     created.terminal.contextMenu = { [weak app] in app?.paneMenu(for: key) }
                     created.onDecide = { [weak app] request, decision, message in
                         app?.decide(machine: machine, pane: paneID, request: request, decision, message: message)
+                    }
+                    created.onAnswer = { [weak app] request, answers in
+                        app?.decide(machine: machine, pane: paneID, request: request, .allow, answers: answers)
                     }
                     created.onChoose = { [weak app] choice in
                         app?.reply(machine: machine, pane: paneID, text: choice, keys: ["enter"])

@@ -865,6 +865,11 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     /// Like clothod: answers one request once; anything else is `stale`. Allow sends the agent back to
     /// work once nothing else waits; deny leaves it waiting on whatever is left (or done).
     public func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?) async throws {
+        try await decide(pane: pane, request: request, decision: decision, message: message, answers: nil)
+    }
+
+    public func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?,
+                       answers: [String: String]?) async throws {
         try locked {
             guard let p = state.panes.firstIndex(where: { $0.id == pane }),
                   let index = state.panes[p].agent?.requests?.firstIndex(where: { $0.id == request }) else {
@@ -872,6 +877,7 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             }
             state.panes[p].agent?.requests?.remove(at: index)
             decisions.append((pane, request, decision, message))
+            decisionRecords.append(DecisionRecord(pane: pane, request: request, decision: decision, message: message, answers: answers))
             if state.panes[p].agent?.requests?.isEmpty == true, decision == .allow {
                 let resolvedId = state.panes[p].agent?.attentionId
                 state.panes[p].agent?.state = .running
@@ -886,8 +892,70 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
         }
     }
 
+    public struct DecisionRecord: Equatable, Sendable {
+        public var pane: PaneID
+        public var request: String
+        public var decision: PermissionDecision
+        public var message: String?
+        public var answers: [String: String]?
+    }
+
+    public struct PasteCall: Equatable, Sendable {
+        public var pane: PaneID
+        public var text: String
+        public var bracketed: Bool?
+    }
+
+    public struct PasteFileCall: Equatable, Sendable {
+        public var pane: PaneID
+        public var name: String
+        public var data: Data
+        public var pastePath: Bool
+    }
+
     /// What `decide` was told, in order (tests).
     public private(set) var decisions: [(pane: PaneID, request: String, decision: PermissionDecision, message: String?)] = []
+    /// Full `decide` records including structured `answers` (tests).
+    public var decisionHistory: [DecisionRecord] { locked { decisionRecords } }
+    private var decisionRecords: [DecisionRecord] = []
+    public var pasteCalls: [PasteCall] { locked { recordedPastes } }
+    private var recordedPastes: [PasteCall] = []
+    public var pasteFileCalls: [PasteFileCall] { locked { recordedPasteFiles } }
+    private var recordedPasteFiles: [PasteFileCall] = []
+
+    public func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {
+        guard text.utf8.count <= TerminalPaste.maxPasteTextBytes else {
+            throw BackendError(code: "bad_request", message: "paste text exceeds 2 MiB limit")
+        }
+        try locked {
+            guard state.pane(pane) != nil else { throw notFound("pane \(pane)") }
+            recordedPastes.append(PasteCall(pane: pane, text: text, bracketed: bracketed))
+        }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
+        let useBracketed = bracketed ?? false
+        let payload = useBracketed ? "\u{1b}[200~\(normalized)\u{1b}[201~" : normalized
+        let data = Data(payload.utf8)
+        sendInput(pane, data)
+        return PasteResult(bytes: data.count, bracketed: useBracketed)
+    }
+
+    public func pasteFile(pane: PaneID, name: String, data: Data, pastePath: Bool = true) async throws -> PasteFileResult {
+        guard data.count <= TerminalPaste.maxPasteFileBytes else {
+            throw BackendError(code: "bad_request", message: "paste file exceeds 4 MiB limit")
+        }
+        try locked {
+            guard state.pane(pane) != nil else { throw notFound("pane \(pane)") }
+            recordedPasteFiles.append(PasteFileCall(pane: pane, name: name, data: data, pastePath: pastePath))
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("clotho-fake-paste")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent(name).path
+        try? data.write(to: URL(fileURLWithPath: path))
+        if pastePath {
+            sendInput(pane, Data(path.utf8))
+        }
+        return PasteFileResult(path: path, bytes: data.count)
+    }
 
     /// Marks a pane as restored after a restart (nil clears it), as clothod's `restore` does, for building
     /// and testing the note without rebooting anything.

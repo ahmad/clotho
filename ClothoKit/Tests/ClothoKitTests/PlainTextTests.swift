@@ -97,12 +97,12 @@ final class PlainTextTests: XCTestCase {
         let ask = AgentNotice(kind: "claude", state: "waiting", machine: "m", workspace: "W", project: nil, duration: nil,
                               result: "Claude needs your permission to use Bash", tool: "Bash", toolInput: "rm -rf build/ && npm   test",
                               summary: "Wants to clean and rerun the tests.")
-        XCTAssertEqual(ask.body, "Allow Bash: rm -rf build/ && npm test? Wants to clean and rerun the tests.")
+        XCTAssertEqual(ask.body, "Run: rm -rf build/ && npm test · Wants to clean and rerun the tests.")
         // A long command is never cut; the summary gets what room is left, or none.
         let long = String(repeating: "x", count: 235)
         let crowded = AgentNotice(kind: "claude", state: "waiting", machine: "m", workspace: nil, project: nil, duration: nil,
                                   result: nil, tool: "Bash", toolInput: long, summary: "Builds it.")
-        XCTAssertEqual(crowded.body, "Allow Bash: \(long)?")
+        XCTAssertEqual(crowded.body, "Run: \(long)")
 
         // From the model: AgentInfo's summary, and the one-line headline rows show.
         var info = AgentInfo(kind: "claude", state: .done, message: "## Done\n- **one**\n- two", summary: nil)
@@ -113,7 +113,7 @@ final class PlainTextTests: XCTestCase {
         XCTAssertEqual(info.headline, "Two things done.")
         let waiting = AgentInfo(kind: "claude", state: .waiting, message: "Claude needs your permission to use Bash", tool: "Bash",
                                 toolInput: "npm test", summary: "Runs the tests.")
-        XCTAssertEqual(waiting.headline, "Allow Bash: npm test?")
+        XCTAssertEqual(waiting.headline, "Run: npm test")
         // The prompt fallback is plain too.
         let prompted = AgentNotice(kind: "claude", state: "done", machine: "m", workspace: nil, project: nil, duration: nil,
                                    result: nil, tool: nil, toolInput: nil, fallback: "fix `auth` **now**")

@@ -146,6 +146,8 @@ enum TerminalPreferences {
     static let lineSpacingKey = "TerminalLineSpacing"
     static let optionAsMetaKey = "TerminalOptionAsMeta"
     static let cursorStyleKey = "TerminalCursorStyle"
+    static let copyOnSelectKey = "TerminalCopyOnSelect"
+    static let useMetalKey = "TerminalUseMetal"
 
     static let fontChoices: [(id: String, title: String)] = [
         ("auto", "Auto (Hack Nerd Font)"),
@@ -184,6 +186,18 @@ enum TerminalPreferences {
     static var cursorStyle: CursorStyle {
         get { CursorStyle(rawValue: UserDefaults.standard.string(forKey: cursorStyleKey) ?? "") ?? .block }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: cursorStyleKey) }
+    }
+
+    /// Opt-in copy-on-select (default `false`): automatically smart-copies selection on mouse-up.
+    static var copyOnSelect: Bool {
+        get { UserDefaults.standard.object(forKey: copyOnSelectKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: copyOnSelectKey) }
+    }
+
+    /// GPU-accelerated SwiftTerm Metal renderer (default `true`; gracefully falls back to CoreGraphics when unavailable).
+    static var useMetal: Bool {
+        get { UserDefaults.standard.object(forKey: useMetalKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: useMetalKey) }
     }
 }
 
@@ -574,6 +588,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     /// Notification delivery hook (overridden in tests to inspect built `UNNotificationRequest`s).
     var postUserNotification: ((UNNotificationRequest) -> Void)?
+    /// Dynamic choice notification categories registered for recent `AskUserQuestion` prompts (capped to 12).
+    var dynamicNotificationCategories: [UNNotificationCategory] = []
+    /// Hook for tests to inspect registered `UNNotificationCategory` sets without an app bundle.
+    var setNotificationCategoriesHook: ((Set<UNNotificationCategory>) -> Void)?
+    /// Purely in-memory ring of recent terminal pastes (`⇧⌘V` Paste History).
+    var pasteHistory = PasteHistoryBuffer()
+    /// Popover displaying `pasteHistory` (`PasteHistoryPopover.swift`).
+    var pasteHistoryPopover: NSPopover?
+    /// Disk-backed launch cache (`LaunchCache.swift`) for instant restore before SSH connects.
+    var launchCache = LaunchCache()
+    var launchCacheSaveWork: DispatchWorkItem?
+    /// Warm pane retention manager keeping up to 6 recently hidden panes subscribed for 15s (`PaneView.swift`).
+    let warmPaneRetention = WarmPaneRetention()
     var notificationAuthorizationRequested = false
     var agentHistoryWindows: [PaneKey: AgentHistoryWindowController] = [:]
     lazy var updates = Updates()
@@ -1748,8 +1775,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func scheduleLaunchCacheSave() {
+        guard launchCache.fileURL != nil else { return }
+        launchCacheSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.saveLaunchCacheNow() }
+        }
+        launchCacheSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    func saveLaunchCacheNow() {
+        launchCacheSaveWork?.cancel()
+        launchCacheSaveWork = nil
+        for (key, session) in connections {
+            guard !session.store.state.workspaces.isEmpty else { continue }
+            let cached = session.store.cacheSnapshot()
+            var screens: [PaneID: String] = [:]
+            for (paneKey, host) in paneHosts where paneKey.machine == key {
+                let text = host.terminal.visibleScreenText()
+                if !text.isEmpty { screens[paneKey.pane] = text }
+            }
+            launchCache.update(machine: key, state: cached, screens: screens)
+        }
+        launchCache.save()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         log("quitting")
+        saveLaunchCacheNow()
+        warmPaneRetention.evictAll()
         for secondary in secondaryWindows { secondary.closeThisWindow() }
         secondaryWindows.removeAll()
         menuBarController?.stop()

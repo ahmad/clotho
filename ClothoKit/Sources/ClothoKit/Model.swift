@@ -418,6 +418,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var attentionId: UInt64?
     /// Structured answer options from `AskUserQuestion` or similar rich prompts (`agent.rich`, clothod 0.1.34).
     public var choices: [String]?
+    /// Structured questions extracted from `AskUserQuestion` (`agent.questions`, clothod 0.1.37).
+    public var questions: [AskQuestion]?
     /// True when a hooked running agent stayed silent beyond `stall_timeout_secs` (`agent.turns`, clothod 0.1.35).
     public var stalled: Bool?
 
@@ -437,6 +439,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         case tier
         case attentionId = "attention_id"
         case choices
+        case questions
         case stalled
     }
 
@@ -445,7 +448,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
                 prompt: String? = nil, tool: String? = nil, toolInput: String? = nil, turnStarted: Double? = nil,
                 requests: [PermissionRequest]? = nil, summary: String? = nil, summaryPending: Bool? = nil,
                 needsUser: Bool? = nil, settling: Bool? = nil, tier: AlertTier? = nil,
-                attentionId: UInt64? = nil, choices: [String]? = nil, stalled: Bool? = nil) {
+                attentionId: UInt64? = nil, choices: [String]? = nil, questions: [AskQuestion]? = nil,
+                stalled: Bool? = nil) {
         self.kind = kind
         self.state = state
         self.source = source
@@ -467,6 +471,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         self.tier = tier
         self.attentionId = attentionId
         self.choices = choices
+        self.questions = questions
         self.stalled = stalled
     }
 
@@ -494,16 +499,27 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         tier = try? c.decodeIfPresent(AlertTier.self, forKey: .tier)
         attentionId = try c.decodeIfPresent(UInt64.self, forKey: .attentionId)
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
+        questions = try? c.decodeIfPresent([AskQuestion].self, forKey: .questions)
         stalled = try c.decodeIfPresent(Bool.self, forKey: .stalled)
     }
 
     /// The permission requests waiting for an answer; empty when none.
     public var pendingRequests: [PermissionRequest] { requests ?? [] }
 
+    /// Structured questions offered on the head pending request or mirrored on this agent; empty when none.
+    public var pendingQuestions: [AskQuestion] {
+        if let reqQuestions = pendingRequests.first?.questions, !reqQuestions.isEmpty { return reqQuestions }
+        if let questions, !questions.isEmpty { return questions }
+        return []
+    }
+
     /// Choices offered on this agent (or its first pending request); empty when none.
     public var pendingChoices: [String] {
         if let choices, !choices.isEmpty { return choices }
         if let reqChoices = pendingRequests.first?.choices, !reqChoices.isEmpty { return reqChoices }
+        if let firstOptions = pendingQuestions.first?.options, !firstOptions.isEmpty {
+            return firstOptions.map(\.label)
+        }
         return []
     }
 
@@ -547,28 +563,174 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var isQuiet: Bool { state == .waiting && !needsAttention }
 }
 
-/// A tool call an agent asks permission for (an entry of `AgentInfo.requests`).
+/// Semantic classification of a `PermissionRequest` (`agent.questions`, clothod 0.1.37).
+public enum PermissionRequestKind: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    /// Interactive multiple-choice question (`AskUserQuestion`).
+    case question
+    /// Plan review approval (`ExitPlanMode` / `EnterPlanMode`).
+    case plan
+    /// Standard tool approval (`Bash`, `Edit`, `Write`, etc.).
+    case permission
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = PermissionRequestKind(rawValue: raw) ?? .permission
+    }
+
+    /// Backwards-compatible fallback when talking to daemons older than 0.1.37 that omit `req_kind`.
+    public static func inferred(fromTool tool: String?) -> PermissionRequestKind {
+        switch tool {
+        case "AskUserQuestion": return .question
+        case "ExitPlanMode", "EnterPlanMode": return .plan
+        default: return .permission
+        }
+    }
+
+    /// Decodes compact push payload `rk` token (`"q"` / `"p"` / `"t"`).
+    public static func fromPushCode(_ code: String?) -> PermissionRequestKind? {
+        switch code {
+        case "q", "question": return .question
+        case "p", "plan": return .plan
+        case "t", "permission": return .permission
+        default: return nil
+        }
+    }
+
+    /// Compact push payload `rk` token (`"q"` / `"p"` / `"t"`).
+    public var pushCode: String {
+        switch self {
+        case .question: return "q"
+        case .plan: return "p"
+        case .permission: return "t"
+        }
+    }
+}
+
+/// One selectable option in an `AskQuestion` (`agent.questions`, clothod 0.1.37).
+public struct AskQuestionOption: Codable, Equatable, Hashable, Sendable {
+    public var label: String
+    public var description: String?
+
+    public init(label: String, description: String? = nil) {
+        self.label = label
+        self.description = description
+    }
+}
+
+/// One structured question in an `AskUserQuestion` prompt (`agent.questions`, clothod 0.1.37).
+public struct AskQuestion: Codable, Equatable, Hashable, Sendable {
+    public var question: String
+    public var header: String?
+    public var multiSelect: Bool
+    public var options: [AskQuestionOption]
+
+    enum CodingKeys: String, CodingKey {
+        case question, header
+        case multiSelect = "multi_select"
+        case options
+    }
+
+    public init(question: String, header: String? = nil, multiSelect: Bool = false, options: [AskQuestionOption] = []) {
+        self.question = question
+        self.header = header
+        self.multiSelect = multiSelect
+        self.options = options
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        question = try c.decode(String.self, forKey: .question)
+        header = try c.decodeIfPresent(String.self, forKey: .header)
+        multiSelect = try c.decodeIfPresent(Bool.self, forKey: .multiSelect) ?? false
+        options = try c.decodeIfPresent([AskQuestionOption].self, forKey: .options) ?? []
+    }
+}
+
+/// Result of `pane.paste` (`pane.paste`, clothod 0.1.37).
+public struct PasteResult: Codable, Equatable, Sendable {
+    public var bytes: Int
+    public var bracketed: Bool
+
+    public init(bytes: Int, bracketed: Bool) {
+        self.bytes = bytes
+        self.bracketed = bracketed
+    }
+}
+
+/// Result of `pane.paste_file` (`pane.paste`, clothod 0.1.37).
+public struct PasteFileResult: Codable, Equatable, Sendable {
+    public var path: String
+    public var bytes: Int
+
+    public init(path: String, bytes: Int) {
+        self.path = path
+        self.bytes = bytes
+    }
+}
+
+/// A tool call, question, or plan review an agent waits on (an entry of `AgentInfo.requests`).
 public struct PermissionRequest: Codable, Equatable, Sendable, Identifiable {
     /// The daemon's id for this request; it only ever names this one.
     public var id: String
-    /// "Bash", "Edit", …
+    /// "Bash", "Edit", "AskUserQuestion", "ExitPlanMode", …
     public var tool: String
-    /// Its key input ("npm test", a file path), or nil.
+    /// Its key input ("npm test", a file path, a question), or nil.
     public var summary: String?
-    /// Structured options for interactive tools such as `AskUserQuestion` (`agent.rich`, clothod 0.1.34).
+    /// Semantic kind (`question`, `plan`, or `permission`), falling back to `tool` on older daemons.
+    public var reqKind: PermissionRequestKind
+    /// Flat option labels for backwards compatibility (`agent.rich`, clothod 0.1.34).
     public var choices: [String]?
+    /// Structured questions with options/descriptions/multi-select (`agent.questions`, clothod 0.1.37).
+    public var questions: [AskQuestion]
 
-    public init(id: String, tool: String, summary: String? = nil, choices: [String]? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case id, tool, summary, choices, questions
+        case reqKind = "req_kind"
+    }
+
+    public init(id: String, tool: String, summary: String? = nil, choices: [String]? = nil,
+                reqKind: PermissionRequestKind? = nil, questions: [AskQuestion] = []) {
         self.id = id
         self.tool = tool
         self.summary = summary
         self.choices = choices
+        self.reqKind = reqKind ?? PermissionRequestKind.inferred(fromTool: tool)
+        self.questions = questions
     }
 
-    /// "Allow Bash: npm test?"
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        tool = try c.decode(String.self, forKey: .tool)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        choices = try c.decodeIfPresent([String].self, forKey: .choices)
+        let decodedKind = try? c.decodeIfPresent(PermissionRequestKind.self, forKey: .reqKind)
+        reqKind = decodedKind ?? PermissionRequestKind.inferred(fromTool: tool)
+        questions = (try? c.decodeIfPresent([AskQuestion].self, forKey: .questions)) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(tool, forKey: .tool)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encode(reqKind, forKey: .reqKind)
+        try c.encodeIfPresent(choices, forKey: .choices)
+        if !questions.isEmpty {
+            try c.encode(questions, forKey: .questions)
+        }
+    }
+
+    /// Human-readable, tool-aware summary of this request (never "Allow Bash:", "Allow AskUserQuestion:",
+    /// "Allow ExitPlanMode:", or double "??").
     public var question: String {
-        let input = summary.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }.flatMap { $0.isEmpty ? nil : $0 }
-        return "Allow \(tool)" + (input.map { ": \($0)" } ?? "") + "?"
+        AgentNotice.formatPermissionAsk(
+            tool: tool,
+            toolInput: summary,
+            reqKind: reqKind,
+            questions: questions.isEmpty ? nil : questions,
+            choices: choices
+        ) ?? AgentNotice.appendQuestionMarkIfNeeded("Allow \(tool)")
     }
 }
 

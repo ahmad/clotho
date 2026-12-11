@@ -80,12 +80,28 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
     public var gitChanges: String?
     /// Structured options for interactive questions (`AskUserQuestion`).
     public var choices: [String]?
+    /// Permission request kind (`rk`: `"q"` / `"p"` / `"t"`, feature `agent.questions`, clothod 0.1.37).
+    public var reqKind: PermissionRequestKind?
+    /// Structured questions (`qs`: `[{q, h?, ms?, o: [{l, d?}]}]`, feature `agent.questions`, clothod 0.1.37).
+    public var questions: [AskQuestion]?
     /// Authoritative Tier-1 needs-you pane IDs currently active on this machine (for badge sync).
     public var needsYouPanes: [PaneID]?
     /// Additional coalesced review/done turns bundled into this push.
     public var batch: [PushBatchItem]?
     /// Fixed-size padding string (ignored by readers).
     public var pad: String?
+
+    private struct CompactOption: Codable {
+        var l: String
+        var d: String?
+    }
+
+    private struct CompactQuestion: Codable {
+        var q: String
+        var h: String?
+        var ms: Bool?
+        var o: [CompactOption]?
+    }
 
     enum CodingKeys: String, CodingKey {
         case version = "v"
@@ -111,6 +127,8 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         case replyable
         case gitChanges = "gc"
         case choices
+        case reqKind = "rk"
+        case questions = "qs"
         case needsYouPanes = "ny"
         case batch
         case pad
@@ -123,6 +141,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
                 requestID: String? = nil, duration: Double? = nil, summary: String? = nil,
                 needsUser: Bool? = nil, tierCode: String? = nil, source: String? = nil,
                 replyable: Bool? = nil, gitChanges: String? = nil, choices: [String]? = nil,
+                reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil,
                 needsYouPanes: [PaneID]? = nil, batch: [PushBatchItem]? = nil, pad: String? = nil) {
         self.version = version
         self.machine = machine
@@ -147,6 +166,8 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         self.replyable = replyable
         self.gitChanges = gitChanges
         self.choices = choices
+        self.reqKind = reqKind
+        self.questions = questions
         self.needsYouPanes = needsYouPanes
         self.batch = batch
         self.pad = pad
@@ -177,9 +198,65 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         replyable = try c.decodeIfPresent(Bool.self, forKey: .replyable)
         gitChanges = try c.decodeIfPresent(String.self, forKey: .gitChanges)
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
+        let rawRK = try? c.decodeIfPresent(String.self, forKey: .reqKind)
+        reqKind = PermissionRequestKind.fromPushCode(rawRK)
+        if let compact = try? c.decodeIfPresent([CompactQuestion].self, forKey: .questions) {
+            questions = compact.map { item in
+                AskQuestion(
+                    question: item.q,
+                    header: item.h,
+                    multiSelect: item.ms ?? false,
+                    options: (item.o ?? []).map { AskQuestionOption(label: $0.l, description: $0.d) }
+                )
+            }
+        } else {
+            questions = nil
+        }
         needsYouPanes = try c.decodeIfPresent([PaneID].self, forKey: .needsYouPanes)
         batch = try c.decodeIfPresent([PushBatchItem].self, forKey: .batch)
         pad = try c.decodeIfPresent(String.self, forKey: .pad)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(machine, forKey: .machine)
+        try c.encode(pane, forKey: .pane)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(state, forKey: .state)
+        try c.encode(message, forKey: .message)
+        try c.encode(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(workspace, forKey: .workspace)
+        try c.encodeIfPresent(workspaceID, forKey: .workspaceID)
+        try c.encodeIfPresent(tab, forKey: .tab)
+        try c.encodeIfPresent(project, forKey: .project)
+        try c.encodeIfPresent(prompt, forKey: .prompt)
+        try c.encodeIfPresent(tool, forKey: .tool)
+        try c.encodeIfPresent(toolInput, forKey: .toolInput)
+        try c.encodeIfPresent(requestID, forKey: .requestID)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(needsUser, forKey: .needsUser)
+        try c.encodeIfPresent(tierCode, forKey: .tierCode)
+        try c.encodeIfPresent(source, forKey: .source)
+        try c.encodeIfPresent(replyable, forKey: .replyable)
+        try c.encodeIfPresent(gitChanges, forKey: .gitChanges)
+        try c.encodeIfPresent(choices, forKey: .choices)
+        try c.encodeIfPresent(reqKind?.pushCode, forKey: .reqKind)
+        if let questions, !questions.isEmpty {
+            let compact = questions.map { q in
+                CompactQuestion(
+                    q: q.question,
+                    h: q.header,
+                    ms: q.multiSelect ? true : nil,
+                    o: q.options.map { CompactOption(l: $0.label, d: $0.description) }
+                )
+            }
+            try c.encode(compact, forKey: .questions)
+        }
+        try c.encodeIfPresent(needsYouPanes, forKey: .needsYouPanes)
+        try c.encodeIfPresent(batch, forKey: .batch)
+        try c.encodeIfPresent(pad, forKey: .pad)
     }
 
     /// Resolved urgency tier from `tr`, falling back cleanly for v1 payloads.
@@ -230,9 +307,20 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         AlertCoordinator.threadIdentifier(machine: machineID, workspaceID: workspaceID)
     }
 
-    /// Canonical notification category (`agent.permission`, `agent.question`, `agent.review`, or `nil`).
+    /// Resolved permission request kind (`rk` when present, falling back to `tool` name for v1).
+    public var effectiveReqKind: PermissionRequestKind {
+        reqKind ?? ((questions?.isEmpty == false) ? .question : PermissionRequestKind.inferred(fromTool: tool))
+    }
+
+    /// Canonical notification category (`agent.permission`, `agent.plan`, `agent.question`, `agent.review`, or `nil`).
     public var category: AlertNotificationCategory? {
-        if hasPermissionRequest { return .permission }
+        if hasPermissionRequest {
+            switch effectiveReqKind {
+            case .plan: return .plan
+            case .question: return .question
+            case .permission: return .permission
+            }
+        }
         guard canReply else { return nil }
         return tier == .review ? .review : .question
     }
@@ -258,7 +346,10 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
             tab: tab,
             plainText: isOscSourced,
             gitChanges: gitChanges,
-            includeAgentInSubtitle: usedPlaceTitle
+            includeAgentInSubtitle: usedPlaceTitle,
+            reqKind: reqKind,
+            questions: questions,
+            choices: choices
         )
         if let batch {
             let extra = batch.filter { $0.pane != pane }.count

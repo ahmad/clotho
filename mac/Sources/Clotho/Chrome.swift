@@ -2309,7 +2309,7 @@ final class SidebarFooter: NSView {
     static var height: CGFloat { s(34) }
     var onMachines: (() -> Void)?
     var onSettings: (() -> Void)?
-    /// Opens/toggles Overview (`⇧⌘0`) directly from sidebar chrome.
+    /// Opens/toggles Overview (`⌘O`) directly from sidebar chrome.
     var onOverview: (() -> Void)?
     /// Light, Dark or Match System, chosen here.
     var onSetAppearance: ((Theme.Mode) -> Void)?
@@ -2318,7 +2318,7 @@ final class SidebarFooter: NSView {
     private(set) var settingsButton: QuietButton!
     /// A click switches between Light and Dark; its right-click menu also offers Match System.
     private(set) var appearanceButton: QuietButton!
-    /// Visible Overview (`⇧⌘0`) button with live Tier-1 badge pill at the trailing end of the footer.
+    /// Visible Overview (`⌘O`) button with live Tier-1 badge pill at the trailing end of the footer.
     private(set) var overviewButton: QuietButton!
     private(set) var overviewBadge = NSTextField(labelWithString: "")
     private let separator = NSView()
@@ -2337,7 +2337,7 @@ final class SidebarFooter: NSView {
         settingsButton.toolTip = "Settings (⌘,)"
         appearanceButton = QuietButton(symbol: "moon", label: "Appearance", pointSize: s(12)) { [weak self] in self?.toggleAppearance() }
         overviewButton = QuietButton(symbol: "square.grid.2x2", label: "Overview", pointSize: s(12)) { [weak self] in self?.onOverview?() }
-        overviewButton.toolTip = "Overview (⇧⌘0)"
+        overviewButton.toolTip = "Overview (\(Shortcut.overviewKeys))"
 
         overviewBadge.font = NSFont.monospacedDigitSystemFont(ofSize: s(9.5), weight: .bold)
         overviewBadge.textColor = .black
@@ -2378,11 +2378,11 @@ final class SidebarFooter: NSView {
         overviewBadge.isHidden = count <= 0
         if count > 0 {
             overviewBadge.stringValue = " \(count) "
-            overviewButton.toolTip = "Overview (⇧⌘0) — \(count) need\(count == 1 ? "s" : "") you"
+            overviewButton.toolTip = "Overview (\(Shortcut.overviewKeys)) — \(count) need\(count == 1 ? "s" : "") you"
             overviewButton.setAccessibilityLabel("Overview, \(count) needs you")
         } else {
             overviewBadge.stringValue = ""
-            overviewButton.toolTip = "Overview (⇧⌘0)"
+            overviewButton.toolTip = "Overview (\(Shortcut.overviewKeys))"
             overviewButton.setAccessibilityLabel("Overview")
         }
     }

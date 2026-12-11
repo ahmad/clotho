@@ -23,9 +23,9 @@ final class Phase3ProtocolAndPairingTests: XCTestCase {
         XCTAssertTrue(hello.features.contains(.daemonHealth))
         XCTAssertTrue(hello.features.contains(.snapshotZstd))
         XCTAssertEqual(ClothodBackend.snapshotZstdFrameType, 6)
-        // Client advertises sync.delta, and honestly does NOT advertise snapshot.zstd without a linked zstd decoder.
+        // Client advertises sync.delta and snapshot.zstd (backed by pure-C ClothoZstd).
         XCTAssertTrue(ClothodBackend.clientHelloFeatures.contains(Hello.Feature.syncDelta.rawValue))
-        XCTAssertFalse(ClothodBackend.clientHelloFeatures.contains(Hello.Feature.snapshotZstd.rawValue))
+        XCTAssertTrue(ClothodBackend.clientHelloFeatures.contains(Hello.Feature.snapshotZstd.rawValue))
     }
 
     // MARK: 2. daemon.health Decoding & Privacy

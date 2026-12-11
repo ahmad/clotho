@@ -34,6 +34,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     let askDetailScroll = NSScrollView()
     let askDetailView = NSTextView()
     let choicesStack = NSStackView()
+    let structuredQuestionStack = NSStackView()
     let reasonField = NSTextField()
     let allowButton = NSButton(title: "Allow", target: nil, action: nil)
     let denyButton = NSButton(title: "Deny", target: nil, action: nil)
@@ -54,10 +55,17 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     private var activeObserver: NSObjectProtocol?
     private(set) var currentDetail: OverviewQuickLookDetail?
     private(set) var showingReasonInput = false
+    private(set) var questionStep: Int = 0
+    private(set) var questionAnswers: [String: String] = [:]
+    private(set) var questionMulti: [String: Set<String>] = [:]
+    private var structuredActionButtons: [NSButton] = []
+    private var structuredOtherField: NSTextField?
+    private var structuredOtherSubmit: (() -> Void)?
 
     var onClose: (() -> Void)?
     var onOpenPane: ((PaneKey) -> Void)?
     var onDecide: ((PaneKey, String, PermissionDecision, String?) -> Void)?
+    var onAnswer: ((PaneKey, String, [String: String]) -> Void)?
     var onReply: ((PaneKey, String) -> Void)?
     var onOpenChangedFile: ((PaneKey, GitChangedFile, GitChangeGroup) -> Void)?
 
@@ -121,6 +129,11 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         choicesStack.orientation = .horizontal
         choicesStack.spacing = s(6)
 
+        structuredQuestionStack.orientation = .vertical
+        structuredQuestionStack.alignment = .leading
+        structuredQuestionStack.spacing = s(6)
+        structuredQuestionStack.isHidden = true
+
         allowButton.bezelStyle = .rounded
         allowButton.controlSize = .small
         allowButton.contentTintColor = Theme.success
@@ -148,7 +161,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         buttonsRow.orientation = .horizontal
         buttonsRow.spacing = s(6)
 
-        let askStack = NSStackView(views: [askTitleLabel, askDetailScroll, choicesStack, buttonsRow, reasonField])
+        let askStack = NSStackView(views: [askTitleLabel, askDetailScroll, structuredQuestionStack, choicesStack, buttonsRow, reasonField])
         askStack.orientation = .vertical
         askStack.alignment = .leading
         askStack.spacing = s(6)
@@ -163,6 +176,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             askDetailScroll.widthAnchor.constraint(equalTo: askStack.widthAnchor, constant: -s(20)),
             askDetailScroll.heightAnchor.constraint(lessThanOrEqualToConstant: s(92)),
             askDetailScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: s(32)),
+            structuredQuestionStack.widthAnchor.constraint(equalTo: askStack.widthAnchor, constant: -s(20)),
             buttonsRow.widthAnchor.constraint(equalTo: askStack.widthAnchor, constant: -s(20)),
             reasonField.widthAnchor.constraint(equalTo: askStack.widthAnchor, constant: -s(20)),
         ])
@@ -276,6 +290,12 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         showingReasonInput = false
         reasonField.stringValue = ""
         reasonField.isHidden = true
+        questionStep = 0
+        questionAnswers.removeAll()
+        questionMulti.removeAll()
+        structuredActionButtons.removeAll()
+        structuredOtherField = nil
+        structuredOtherSubmit = nil
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -312,39 +332,87 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         let request = detail.canDecide ? detail.agent?.pendingRequests.first : nil
         if let request {
             askContainer.isHidden = false
-            askTitleLabel.stringValue = "Permission requested: \(DiffText.display(request.tool))"
-            let fullBody = DiffText.display(request.summary ?? request.askText)
-            askDetailView.string = fullBody
             if request.id != prevRequestID {
                 retryTimer?.invalidate()
                 retryTimer = nil
                 showingReasonInput = false
                 reasonField.stringValue = ""
                 reasonField.isHidden = true
+                questionStep = 0
+                questionAnswers.removeAll()
+                questionMulti.removeAll()
                 decisionGuard.show(requestID: request.id, now: now)
                 scheduleSettleRefresh(now: now)
             }
-            refreshDecisionButtons(requestID: request.id, now: now)
 
-            // AskUserQuestion choice pills if present.
-            for view in choicesStack.arrangedSubviews {
-                choicesStack.removeArrangedSubview(view)
-                view.removeFromSuperview()
-            }
-            let choices = request.choices ?? detail.agent?.choices ?? []
-            choicesStack.isHidden = choices.isEmpty || !detail.canReply
-            for choice in choices.prefix(4) {
-                let safeChoice = DiffText.display(choice)
-                let btn = ClosureButton(title: safeChoice) { [weak self] in
-                    guard let self, let key = currentDetail?.card.key else { return }
-                    onReply?(key, choice)
+            let buttonsRow = allowButton.superview
+            switch request.reqKind {
+            case .question where !request.questions.isEmpty:
+                askTitleLabel.stringValue = request.questions.count > 1
+                    ? "Question \(questionStep + 1) of \(request.questions.count)"
+                    : "Question"
+                askDetailScroll.isHidden = true
+                choicesStack.isHidden = true
+                buttonsRow?.isHidden = true
+                structuredQuestionStack.isHidden = false
+                rebuildStructuredQuestions(for: request, now: now)
+
+            case .plan:
+                structuredQuestionStack.isHidden = true
+                structuredActionButtons.removeAll()
+                structuredOtherField = nil
+                structuredOtherSubmit = nil
+                askDetailScroll.isHidden = false
+                choicesStack.isHidden = true
+                buttonsRow?.isHidden = false
+                askTitleLabel.stringValue = "Plan ready to review"
+                let fullBody = DiffText.display(request.summary ?? "Review the proposed plan before proceeding.")
+                askDetailView.string = fullBody
+                allowButton.title = "Approve Plan"
+                denyButton.isHidden = true
+                denyReasonButton.title = "Request Changes…"
+                reasonField.placeholderString = "Changes requested for the plan… (↩ sends)"
+
+            case .permission, .question:
+                structuredQuestionStack.isHidden = true
+                structuredActionButtons.removeAll()
+                structuredOtherField = nil
+                structuredOtherSubmit = nil
+                askDetailScroll.isHidden = false
+                buttonsRow?.isHidden = false
+                allowButton.title = "Allow"
+                denyButton.isHidden = false
+                denyReasonButton.title = "Deny with Reason…"
+                reasonField.placeholderString = "Reason for denying… (↩ sends)"
+                askTitleLabel.stringValue = DiffText.display(request.askText)
+                let fullBody = DiffText.display(request.summary ?? request.askText)
+                askDetailView.string = fullBody
+
+                // Legacy AskUserQuestion flat choice pills if present.
+                for view in choicesStack.arrangedSubviews {
+                    choicesStack.removeArrangedSubview(view)
+                    view.removeFromSuperview()
                 }
-                btn.bezelStyle = .rounded
-                btn.controlSize = .small
-                choicesStack.addArrangedSubview(btn)
+                let choices = request.choices ?? detail.agent?.choices ?? []
+                choicesStack.isHidden = choices.isEmpty || !detail.canReply
+                for choice in choices.prefix(4) {
+                    let safeChoice = DiffText.display(choice)
+                    let btn = ClosureButton(title: safeChoice) { [weak self] in
+                        guard let self, let key = currentDetail?.card.key else { return }
+                        onReply?(key, choice)
+                    }
+                    btn.bezelStyle = .rounded
+                    btn.controlSize = .small
+                    choicesStack.addArrangedSubview(btn)
+                }
             }
+            refreshDecisionButtons(requestID: request.id, now: now)
         } else {
             askContainer.isHidden = true
+            structuredQuestionStack.isHidden = true
+            structuredActionButtons.removeAll()
+            structuredOtherField = nil
+            structuredOtherSubmit = nil
             settleTimer?.invalidate()
             settleTimer = nil
             retryTimer?.invalidate()
@@ -404,6 +472,204 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         allowButton.isEnabled = ready
         denyButton.isEnabled = ready
         denyReasonButton.isEnabled = ready
+        structuredActionButtons.forEach { $0.isEnabled = ready }
+    }
+
+    private func rebuildStructuredQuestions(for request: PermissionRequest, now: Date) {
+        for view in structuredQuestionStack.arrangedSubviews {
+            structuredQuestionStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        structuredActionButtons.removeAll()
+        structuredOtherField = nil
+        structuredOtherSubmit = nil
+
+        guard !request.questions.isEmpty else { return }
+        if questionStep >= request.questions.count { questionStep = 0 }
+        let total = request.questions.count
+        let q = request.questions[questionStep]
+        let isMultiQuestion = total > 1
+        let isLastQuestion = questionStep == total - 1
+        let ready = decisionGuard.canDecide(requestID: request.id, at: now)
+
+        let headerPrefix = q.header.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : DiffText.display($0) }
+        let qText = (headerPrefix.map { "\($0): " } ?? "") + DiffText.display(q.question)
+        let qLabel = NSTextField(wrappingLabelWithString: qText)
+        qLabel.font = .systemFont(ofSize: s(12), weight: .medium)
+        qLabel.textColor = Theme.foreground
+        qLabel.isSelectable = true
+        structuredQuestionStack.addArrangedSubview(qLabel)
+
+        let selectedMulti = questionMulti[q.question] ?? []
+        let singleSelected = questionAnswers[q.question]
+
+        for option in q.options.prefix(6) {
+            let safeLabel = DiffText.display(option.label)
+            let optStack = NSStackView()
+            optStack.orientation = .vertical
+            optStack.alignment = .leading
+            optStack.spacing = 1
+
+            let btn: NSButton
+            if q.multiSelect {
+                btn = NSButton(checkboxWithTitle: safeLabel, target: nil, action: nil)
+                btn.controlSize = .small
+                btn.font = .systemFont(ofSize: s(11.5), weight: .medium)
+                btn.state = selectedMulti.contains(option.label) ? .on : .off
+                btn.isEnabled = ready
+                btn.onClick { [weak self] in
+                    guard let self else { return }
+                    var set = self.questionMulti[q.question] ?? []
+                    if set.contains(option.label) { set.remove(option.label) } else { set.insert(option.label) }
+                    self.questionMulti[q.question] = set
+                    let ordered = q.options.map(\.label).filter { set.contains($0) }
+                    if ordered.isEmpty { self.questionAnswers.removeValue(forKey: q.question) }
+                    else { self.questionAnswers[q.question] = ordered.joined(separator: ", ") }
+                    self.rebuildStructuredQuestions(for: request, now: Date())
+                }
+            } else {
+                btn = ClosureButton(title: safeLabel) { [weak self] in
+                    guard let self else { return }
+                    self.questionAnswers[q.question] = option.label
+                    if total == 1 {
+                        _ = self.submitAnswers(self.questionAnswers)
+                    } else if self.questionStep + 1 < total {
+                        self.questionStep += 1
+                        self.askTitleLabel.stringValue = "Question \(self.questionStep + 1) of \(total)"
+                        self.rebuildStructuredQuestions(for: request, now: Date())
+                    } else {
+                        let allAnswered = request.questions.allSatisfy { !(self.questionAnswers[$0.question] ?? "").isEmpty }
+                        if allAnswered {
+                            _ = self.submitAnswers(self.questionAnswers)
+                        } else {
+                            self.rebuildStructuredQuestions(for: request, now: Date())
+                        }
+                    }
+                }
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                btn.isEnabled = ready
+                if singleSelected == option.label { btn.bezelColor = .controlAccentColor }
+            }
+            structuredActionButtons.append(btn)
+            optStack.addArrangedSubview(btn)
+
+            if let desc = option.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                let descLabel = NSTextField(wrappingLabelWithString: DiffText.display(desc))
+                descLabel.font = .systemFont(ofSize: s(10.5))
+                descLabel.textColor = Theme.dimText
+                optStack.addArrangedSubview(descLabel)
+            }
+            structuredQuestionStack.addArrangedSubview(optStack)
+        }
+
+        let otherField = NSTextField(string: "")
+        otherField.placeholderString = "Other… (↩ sends)"
+        otherField.controlSize = .small
+        otherField.font = .systemFont(ofSize: s(11))
+        otherField.delegate = self
+        structuredOtherField = otherField
+
+        let submitOther: () -> Void = { [weak self, weak otherField] in
+            guard let self, let field = otherField else { return }
+            let custom = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !custom.isEmpty else { return }
+            if q.multiSelect, let prev = self.questionAnswers[q.question], !prev.isEmpty {
+                self.questionAnswers[q.question] = "\(prev), \(custom)"
+            } else {
+                self.questionAnswers[q.question] = custom
+            }
+            field.stringValue = ""
+            if self.questionStep + 1 < total {
+                self.questionStep += 1
+                self.askTitleLabel.stringValue = "Question \(self.questionStep + 1) of \(total)"
+                self.rebuildStructuredQuestions(for: request, now: Date())
+            } else {
+                _ = self.submitAnswers(self.questionAnswers)
+            }
+        }
+        structuredOtherSubmit = submitOther
+
+        let sendOtherBtn = ClosureButton(title: (isMultiQuestion && !isLastQuestion) ? "Next" : "Send") { submitOther() }
+        sendOtherBtn.bezelStyle = .rounded
+        sendOtherBtn.controlSize = .small
+        sendOtherBtn.isEnabled = ready
+        structuredActionButtons.append(sendOtherBtn)
+
+        let otherRow = NSStackView(views: [otherField, sendOtherBtn])
+        otherRow.orientation = .horizontal
+        otherRow.spacing = s(6)
+        structuredQuestionStack.addArrangedSubview(otherRow)
+        otherRow.widthAnchor.constraint(equalTo: structuredQuestionStack.widthAnchor).isActive = true
+
+        if isMultiQuestion || q.multiSelect {
+            let navRow = NSStackView()
+            navRow.orientation = .horizontal
+            navRow.spacing = s(6)
+            if isMultiQuestion {
+                let backBtn = ClosureButton(title: "Back") { [weak self] in
+                    guard let self else { return }
+                    self.questionStep = max(0, self.questionStep - 1)
+                    self.askTitleLabel.stringValue = "Question \(self.questionStep + 1) of \(total)"
+                    self.rebuildStructuredQuestions(for: request, now: Date())
+                }
+                backBtn.bezelStyle = .rounded
+                backBtn.controlSize = .small
+                backBtn.isEnabled = questionStep > 0
+                navRow.addArrangedSubview(backBtn)
+
+                if !isLastQuestion {
+                    let nextBtn = ClosureButton(title: "Next") { [weak self] in
+                        guard let self else { return }
+                        self.questionStep = min(total - 1, self.questionStep + 1)
+                        self.askTitleLabel.stringValue = "Question \(self.questionStep + 1) of \(total)"
+                        self.rebuildStructuredQuestions(for: request, now: Date())
+                    }
+                    nextBtn.bezelStyle = .rounded
+                    nextBtn.controlSize = .small
+                    navRow.addArrangedSubview(nextBtn)
+                }
+            }
+            let submitBtn = ClosureButton(title: "Submit") { [weak self] in
+                guard let self else { return }
+                _ = self.submitAnswers(self.questionAnswers)
+            }
+            submitBtn.bezelStyle = .rounded
+            submitBtn.controlSize = .small
+            submitBtn.bezelColor = .controlAccentColor
+            submitBtn.isEnabled = ready && !questionAnswers.isEmpty
+            structuredActionButtons.append(submitBtn)
+            navRow.addArrangedSubview(submitBtn)
+            structuredQuestionStack.addArrangedSubview(navRow)
+        }
+    }
+
+    /// Runs `DecisionGuard.beginDecision` before sending structured question answers.
+    @discardableResult
+    func submitAnswers(_ answers: [String: String], now: Date = Date()) -> Bool {
+        let nonEmpty = answers.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !nonEmpty.isEmpty,
+              let detail = currentDetail,
+              let request = detail.agent?.pendingRequests.first,
+              decisionGuard.beginDecision(requestID: request.id, decision: .allow, now: now) else {
+            return false
+        }
+        refreshDecisionButtons(requestID: request.id, now: now)
+        let requestID = request.id
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: Self.retryDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.retryTimer = nil
+                guard self.currentDetail?.agent?.pendingRequests.first?.id == requestID,
+                      case .sending(let sendingID, _) = self.decisionGuard.phase, sendingID == requestID else { return }
+                self.decisionGuard.reset()
+                self.decisionGuard.show(requestID: requestID, now: Date(), settleDelay: 0)
+                self.refreshDecisionButtons(requestID: requestID)
+            }
+        }
+        onAnswer?(detail.card.key, requestID, nonEmpty)
+        return true
     }
 
     @objc private func allowClicked() {
@@ -465,6 +731,10 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
                 showingReasonInput = false
                 reasonField.isHidden = true
                 reasonField.stringValue = ""
+                return true
+            }
+            if control === structuredOtherField {
+                structuredOtherSubmit?()
                 return true
             }
             if control === replyField {

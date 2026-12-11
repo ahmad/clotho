@@ -24,10 +24,10 @@ struct Shortcut {
         ("Down", String(UnicodeScalar(NSDownArrowFunctionKey)!), "↓"),
     ]
 
-    /// The Overview's key, here only: ⇧⌘0. (⌘0 is View ▸ Actual Size.) To change it, change this, the
-    /// row in docs/usage.md and MenuShortcutTests.
-    static let overviewKey: (key: String, modifiers: NSEvent.ModifierFlags) = ("0", [.command, .shift])
-    /// "⇧⌘0", as the menu shows it.
+    /// The Overview's key, here only: ⌘O. (⇧⌘O is Window ▸ File Browser.) To change it, change this,
+    /// the row in docs/usage.md and MenuShortcutTests.
+    static let overviewKey: (key: String, modifiers: NSEvent.ModifierFlags) = ("o", [.command])
+    /// "⌘O", as the menu shows it.
     static var overviewKeys: String { symbols(for: overviewKey.modifiers) + keySymbol(overviewKey.key) }
 
     var displayKeys: String {
@@ -87,7 +87,15 @@ extension AppDelegate {
             Shortcut(menu: "File", title: "Add Machine…", key: "", action: #selector(addMachine(_:)), listed: false),
 
             Shortcut(menu: "Edit", title: "Copy", key: "c", action: #selector(NSText.copy(_:))),
+            Shortcut(menu: "Edit", title: "Clean Copy", key: "c", modifiers: [.command, .option, .shift], action: #selector(cleanCopyActivePane(_:))),
+            Shortcut(menu: "Edit", title: "Copy Last Reply / Output", key: "c", modifiers: [.command, .option], action: #selector(semanticCopyActivePane(_:))),
+            Shortcut(menu: "Edit", title: "Copy Last Reply", key: "", modifiers: [], action: #selector(copyLastAgentReply(_:)), listed: false),
+            Shortcut(menu: "Edit", title: "Copy Last Output", key: "", modifiers: [], action: #selector(copyLastCommandOutput(_:)), listed: false),
+            Shortcut(menu: "Edit", title: "Copy Code Block", key: "", modifiers: [], action: #selector(copyLastCodeBlock(_:)), listed: false),
+            Shortcut(menu: "Edit", title: "Copy Mode", key: "x", modifiers: [.command, .shift], action: #selector(toggleCopyMode(_:))),
             Shortcut(menu: "Edit", title: "Paste", key: "v", action: #selector(NSText.paste(_:))),
+            Shortcut(menu: "Edit", title: "Paste as File", key: "v", modifiers: [.command, .option, .shift], action: #selector(pasteAsFileActivePane(_:))),
+            Shortcut(menu: "Edit", title: "Paste History…", key: "v", modifiers: [.command, .shift], action: #selector(showPasteHistory(_:))),
             Shortcut(menu: "Edit", title: "Select All", key: "a", action: #selector(NSText.selectAll(_:))),
             Shortcut(menu: "Edit", title: "Clear", key: "k", action: #selector(clearActivePane(_:))),
             // The pane's find bar (PaneSearch.swift): Next goes up to older output, Previous back down.
@@ -144,6 +152,8 @@ extension AppDelegate {
             Shortcut(menu: "Pane", title: "Maximize Pane", key: "\r", modifiers: [.command, .shift], action: #selector(maximizePane(_:))),
             Shortcut(menu: "Pane", title: "Jump to Next Needs You", key: "j", modifiers: [.command, .shift], action: #selector(jumpToNextNeedsYou(_:))),
             Shortcut(menu: "Pane", title: "Resolve Agent", key: "e", modifiers: [.command, .shift], action: #selector(resolveActiveAgent(_:))),
+            Shortcut(menu: "Pane", title: "Previous Command", key: Shortcut.arrows[2].key, modifiers: .command, action: #selector(jumpToPreviousCommand(_:))),
+            Shortcut(menu: "Pane", title: "Next Command", key: Shortcut.arrows[3].key, modifiers: .command, action: #selector(jumpToNextCommand(_:))),
         ]
         // Tags index into Shortcut.arrows: left, right, up, down.
         for (i, arrow) in Shortcut.arrows.enumerated() {
@@ -537,9 +547,10 @@ final class ShortcutsOverlay: NSView {
     /// Contextual shortcuts that live outside the main menu bar (`AskBar`, `Overview`, and `Diff`).
     static let extraSections: [String: [(title: String, keys: String)]] = [
         "Permission Bar": [
-            ("Allow Request", "⌘↩"),
+            ("Allow / Approve Plan", "⌘↩"),
+            ("Quick-Select Option 1–3", "⌘1 … ⌘3"),
             ("Deny Request", "⌘."),
-            ("Deny with Reason…", "⇧⌘."),
+            ("Deny / Feedback…", "⇧⌘."),
             ("Inspect Full Command", "⌥↓"),
         ],
         "Overview": [

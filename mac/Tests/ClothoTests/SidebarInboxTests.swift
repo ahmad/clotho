@@ -138,7 +138,7 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertEqual(sidebar.order.prefix(4), [.agent("local", 5), .agent("local", 4), .agent("local", 3), .agent("local", 2)],
                        "the longest wait first, then Done")
         XCTAssertEqual(agentRows.prefix(3).map(\.mark.mark), [.needsYou, .error, .needsYou])
-        XCTAssertEqual(agentRows.prefix(3).map(\.summary.stringValue), ["Should I push it?", "The build failed.", "Allow Bash: cargo test"])
+        XCTAssertEqual(agentRows.prefix(3).map(\.summary.stringValue), ["Should I push it?", "The build failed.", "Run: cargo test"])
     }
 
     func testDoneHoldsPlainFinishedTurnsWithAttention() {
@@ -245,7 +245,7 @@ final class SidebarInboxTests: XCTestCase {
         UserDefaults.standard.set(true, forKey: SidebarView.workingExpandedKey)
         update(mixed)
         let waiting = agentRows[2]
-        XCTAssertEqual(waiting.accessibilityLabel(), "Needs you: Claude Code, clotho › alerts on devbox. Allow Bash: cargo test")
+        XCTAssertEqual(waiting.accessibilityLabel(), "Needs you: Claude Code, clotho › alerts on devbox. Run: cargo test")
         XCTAssertEqual(waiting.toolTip, waiting.accessibilityLabel())
         XCTAssertEqual(agentRows[1].accessibilityLabel(), "Error: Claude Code, api › build on devbox. The build failed.")
         XCTAssertEqual(agentRows[3].accessibilityLabel(), "Done: Claude Code, web › tests on devbox. All 212 tests pass.")
