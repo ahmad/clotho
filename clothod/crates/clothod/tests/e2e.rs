@@ -1673,6 +1673,75 @@ fn hooks_install_is_idempotent_and_uninstall_restores() {
     assert_eq!(doc["model"].as_str(), Some("o3"));
 }
 
+/// `clothod hooks` for Antigravity, in a home of the test's own: `status` lists exactly the
+/// four agents that have hooks (Gemini CLI is not one any more), `install antigravity` sets one
+/// `clotho` key in `~/.gemini/config/hooks.json` beside the user's own hooks, once, and
+/// `uninstall` gives the file back as it was.
+#[test]
+fn hooks_status_lists_antigravity_and_its_install_is_idempotent() {
+    let env = Env::empty();
+    let home = env.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let command = |args: &[&str]| Command::new(test_bin()).args(args).env("HOME", &home).env_remove("COPILOT_HOME").env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).output().unwrap();
+    let run = |args: &[&str]| {
+        let out = command(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let status = || run(&["hooks", "status"]).lines().map(String::from).collect::<Vec<_>>();
+    assert_eq!(status(), ["claude: not installed", "codex: not installed", "antigravity: not installed", "copilot: not installed"]);
+
+    // Into a home that has no ~/.gemini yet: the file is made, and goes again with our key.
+    let file = home.join(".gemini/config/hooks.json");
+    assert!(run(&["hooks", "install", "antigravity"]).contains("installed"));
+    let made: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(made.as_object().unwrap().keys().collect::<Vec<_>>(), ["clotho"], "{made}");
+    assert_eq!(status()[2], "antigravity: installed");
+    assert!(run(&["hooks", "uninstall", "antigravity"]).contains("uninstalled"));
+    assert!(!file.exists(), "a file that held only our key goes with it");
+    assert!(run(&["hooks", "uninstall", "antigravity"]).contains("not installed"));
+
+    // Beside the user's own hook: theirs stays as it was and where it was.
+    let original = r#"{
+  "mine": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "echo mine"
+      }
+    ]
+  }
+}
+"#;
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(status()[2], "antigravity: not installed");
+    assert!(run(&["hooks", "install", "antigravity"]).contains("installed"));
+    assert!(run(&["hooks", "install", "antigravity"]).contains("already installed"), "idempotent");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(s.as_object().unwrap().keys().collect::<Vec<_>>(), ["mine", "clotho"], "{s}");
+    assert_eq!(s["mine"]["Stop"][0]["command"], "echo mine", "the user's hook is kept");
+    let printed: Value = serde_json::from_str(&run(&["hooks", "print", "antigravity"])).unwrap();
+    assert_eq!(s["clotho"], printed["clotho"], "what is installed is what `hooks print` shows");
+    for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
+        assert_eq!(s["clotho"][event].as_array().map(Vec::len), Some(1), "{event}: {s}");
+    }
+    assert!(s["clotho"].to_string().contains("report --antigravity-hook"), "{s}");
+    assert!(std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("hooks.json.clotho-backup-")));
+    assert_eq!(status(), ["claude: not installed", "codex: not installed", "antigravity: installed", "copilot: not installed"]);
+    assert!(run(&["hooks", "uninstall", "antigravity"]).contains("uninstalled"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original, "uninstall restores the file");
+    assert_eq!(status()[2], "antigravity: not installed");
+
+    // Gemini CLI's hooks are retired: nothing to print or install, and nothing is written.
+    // Uninstall still takes the name, for what an older clothod left.
+    for action in ["print", "install"] {
+        let out = command(&["hooks", action, "gemini"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("antigravity"), "{action}: {out:?}");
+    }
+    assert!(!home.join(".gemini/settings.json").exists());
+    assert!(run(&["hooks", "uninstall", "gemini"]).contains("not installed"));
+}
+
 /// Panes from older holders have no CLOTHOD_SOCKET. `report` must still reach the daemon the
 /// pane belongs to, and never another daemon that happens to have a pane with the same id.
 #[tokio::test]
@@ -4282,7 +4351,7 @@ fn hooks_from_an_older_build_are_outdated_and_reinstall_replaces_them() {
 // ---- restore after restart ---------------------------------------------------------------
 
 /// An instance that keeps a layout file (in its own data dir, never the user's), with stand-in
-/// `claude` and `codex` on PATH that record how they were run.
+/// `claude`, `codex` and `agy` on PATH that record how they were run.
 struct RestoreEnv {
     env: Env,
     vars: Vec<(String, String)>,
@@ -4296,7 +4365,7 @@ impl RestoreEnv {
         let stubs = env.dir.path().join("stubs");
         std::fs::create_dir_all(&stubs).unwrap();
         let rec = env.dir.path().join("agents.rec");
-        for name in ["claude", "codex"] {
+        for name in ["claude", "codex", "agy"] {
             let f = stubs.join(name);
             // Each run also leaves its environment in env-<name>.txt.
             let envf = env.dir.path().join(format!("env-{name}.txt"));
@@ -4700,6 +4769,67 @@ async fn agents_without_a_session_are_continued_only_when_unambiguous() {
     assert_eq!(count(json!("codex"), Value::Null, true), 1, "{s}");
     assert_eq!(count(json!("claude"), json!("eeee5555-known"), false), 1, "{s}");
     assert_eq!(count(Value::Null, Value::Null, false), 3, "bare shells: both in the shared folder, the guess next to the known one; {s}");
+}
+
+/// Antigravity is resumed by its conversation id or not at all: a saved agent with a session
+/// (from its hooks) gets `agy --conversation=<id>` typed, and one without (found by its name,
+/// `agy` or the desktop app's `antigravity`, alone in its folder or not) gets a bare shell,
+/// never a continue line.
+#[tokio::test]
+async fn antigravity_is_resumed_by_its_conversation_or_not_at_all() {
+    let mut r = RestoreEnv::new();
+    let c = r.env.client().await;
+    let root = r.env.dir.path().to_path_buf();
+    let (hooked, alone, app, fake) = (root.join("hooked"), root.join("alone"), root.join("app"), root.join("fake"));
+    for d in [&hooked, &alone, &app, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // Stand-ins found by detection, never on PATH (the restore's line runs the recording stub).
+    for name in ["agy", "antigravity"] {
+        script_file(&fake.join(name), "#!/bin/sh\nsleep 120\n");
+    }
+    let w = c.request("workspace.create", with(with(sh(), json!({"cwd": hooked.display().to_string()})), json!({"name": "w"}))).await.unwrap();
+    let (h, ws) = (w["pane"].as_u64().unwrap(), w["workspace"].clone());
+    let tab_in = |d: &std::path::Path| with(with(sh(), json!({"cwd": d.display().to_string()})), json!({"workspace": ws}));
+    let a = c.request("tab.create", tab_in(&alone)).await.unwrap()["pane"].as_u64().unwrap();
+    let d = c.request("tab.create", tab_in(&app)).await.unwrap()["pane"].as_u64().unwrap();
+    // With a session, as its hooks report it: a stand-in that reports and stays.
+    let conversation = "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b";
+    let payload = root.join("agy-hook.json");
+    std::fs::write(&payload, json!({"hookEventName": "PreInvocation", "conversationId": conversation, "lastUserInput": "hi", "transcriptPath": "/t.jsonl"}).to_string()).unwrap();
+    let script = root.join("agy-hooked.sh");
+    std::fs::write(&script, format!("'{}' report --antigravity-hook < '{}'\nexec sleep 120\n", test_bin(), payload.display())).unwrap();
+    c.input(h, format!("sh '{}'\r", script.display()).as_bytes());
+    let agent = wait_agent(&c, h, "the hooked agent's session", |x| x["session"] == conversation).await;
+    assert_eq!((agent["kind"].clone(), agent["source"].clone()), (json!("antigravity"), json!("hook")), "{agent}");
+    // Without one: by name only.
+    c.input(a, format!("'{}'\r", fake.join("agy").display()).as_bytes());
+    c.input(d, format!("'{}'\r", fake.join("antigravity").display()).as_bytes());
+    for p in [a, d] {
+        let agent = wait_agent(&c, p, "a detected antigravity", |x| x["kind"] == "antigravity").await;
+        assert!(agent["session"].is_null(), "{agent}");
+    }
+    let saved = r.wait_layout("saved with three agents", |l| l["panes"].as_object().unwrap().values().filter(|p| p["agent"]["kind"] == "antigravity").count() == 3).await;
+    assert_eq!(saved["panes"][h.to_string()]["agent"]["session"], conversation, "{saved}");
+    assert!(saved["panes"][a.to_string()]["agent"].get("session").is_none() && saved["panes"][d.to_string()]["agent"].get("session").is_none(), "{saved}");
+    drop(c);
+    r.reboot();
+
+    let c = r.env.client().await;
+    let deadline = Instant::now() + T;
+    while r.rec().lines().count() < 1 {
+        assert!(Instant::now() < deadline, "not resumed: {:?}\n{}", r.layout(), r.env.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Nothing more is typed, in any pane.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(r.rec().trim(), format!("agy --conversation={conversation} in {}", real(&hooked)));
+    let s = c.request("state.get", json!({})).await.unwrap();
+    let marks: Vec<Value> = s["panes"].as_array().unwrap().iter().map(|p| p["restored"].clone()).collect();
+    assert_eq!(marks.len(), 3, "{s}");
+    let count = |agent: Value, session: Value| marks.iter().filter(|m| m["agent"] == agent && m["session"] == session && m["continued"] == false).count();
+    assert_eq!(count(json!("antigravity"), json!(conversation)), 1, "{s}");
+    assert_eq!(count(Value::Null, Value::Null), 2, "bare shells for the two without a session: {s}");
 }
 
 /// What must never restore: a serve that adopts a running holder (a crash, an in-place
@@ -8166,6 +8296,248 @@ async fn osc_7501_states_drive_the_panes_agent() {
     wait_agent(&c, p, "gone with the command", |a| a.is_null()).await;
 }
 
+/// A rise the pane's limit refuses is not lost. A pane's output gets three rises in a row; a
+/// fourth alerting state (agy: permission, done, question, then the done that never showed)
+/// is kept, the newest one only, and applied once the limit has a rise again.
+#[tokio::test]
+async fn psp_rise_refused_is_applied_on_refill() {
+    const REFILL: Duration = Duration::from_millis(6000);
+    let env = env_with(&[("CLOTHOD_TEST_OSC_REFILL_MS", "6000"), ("CLOTHOD_TEST_SETTLE_MS", "300")]);
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    let p = new_pane(&c, sh()).await;
+    osc_printer(&env, &c, p).await;
+    let send = |s: &str| c.input(p, format!("7501;{s}\r").as_bytes());
+    let working = || async {
+        send("state=working:app=mytool");
+        let a = wait_agent(&c, p, "working", |a| a["state"] == "running").await;
+        assert_eq!(a["attention"], false, "{a}");
+    };
+
+    // Three rises: a permission, a finished turn ("First done."), a question.
+    send("state=blocked:kind=permission:app=mytool");
+    wait_agent(&c, p, "the permission", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    let first = Instant::now();
+    working().await;
+    send("state=done:app=mytool:msg=Rmlyc3QgZG9uZS4=");
+    wait_agent(&c, p, "the first done", |a| a["state"] == "done" && a["message"] == "First done.").await;
+    working().await;
+    send("state=blocked:kind=question:app=mytool");
+    wait_agent(&c, p, "the question", |a| a["state"] == "waiting" && a["message"] == "Has a question for you").await;
+    working().await;
+    // The fourth, "Second done.", while the pane is out of rises.
+    assert!(first.elapsed() + Duration::from_millis(1500) < REFILL, "too slow to show anything: the four took {:?}", first.elapsed());
+    events(&mut ev);
+    send("state=done:app=mytool:msg=U2Vjb25kIGRvbmUu");
+    let a = wait_agent(&c, p, "the fourth state, after the refill", |a| a["state"] == "done" && a["message"] == "Second done.").await;
+    assert_eq!((a["kind"].clone(), a["source"].clone()), (json!("mytool"), json!("osc")), "{a}");
+    // Not before: the limit still stands, the state only waited for it.
+    assert!(first.elapsed() + Duration::from_millis(500) >= REFILL, "shown after {:?}: the limit was skipped", first.elapsed());
+    // It is a finished turn like any other: it settles, then rises once.
+    let a = wait_agent(&c, p, "its rise", |a| a["attention"] == true).await;
+    assert_eq!((a["state"].clone(), a["message"].clone(), a["needs_user"].clone()), (json!("done"), json!("Second done."), json!(false)), "{a}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ev = events(&mut ev);
+    let rises = named(&ev, "agent", p).into_iter().filter(|e| e["agent"]["attention"] == true).count();
+    assert_eq!(rises, 1, "one rise for the kept state: {ev:?}");
+    ack(&c, p).await;
+    end_osc_printer(&c, p).await;
+    wait_agent(&c, p, "gone with the program", |a| a.is_null()).await;
+}
+
+/// What clothod writes back to a pane whose program asked `OSC 7501 ; ?`.
+const PSP_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// A script that asks `OSC 7501 ; ?` as agy does at its start, reads what comes back on its
+/// terminal (for up to 1.5 s after the last byte) into `<name>.reply`, and says so in
+/// `<name>.asked`. `then` runs after that.
+fn psp_asker(env: &Env, name: &str, then: &str) -> PathBuf {
+    let dir = env.dir.path();
+    let file = dir.join("scripts").join(name);
+    let (reply, asked) = (dir.join(format!("{name}.reply")), dir.join(format!("{name}.asked")));
+    let body = format!(
+        "#!/bin/sh\nsaved=$(stty -g)\nstty -icanon -echo min 0 time 15\nprintf '\\033]7501;?\\033\\\\'\ndd bs=1 count=200 2>/dev/null > '{}'\nstty \"$saved\"\necho asked > '{}'\n{then}\n",
+        reply.display(),
+        asked.display()
+    );
+    script_file(&file, &body);
+    file
+}
+
+/// Antigravity with nothing installed. `agy` asks `OSC 7501 ; ?` and reports nothing without
+/// an answer: clothod answers when the pane's foreground program is Antigravity, and to no one
+/// else. From then on the reports are the agent: an `osc` agent of kind `antigravity`, through
+/// running, waiting (with its text) and done, gone when agy exits.
+#[tokio::test]
+async fn antigravity_psp_query_is_answered_and_drives_the_agent() {
+    let env = env_with(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]);
+    let c = env.client().await;
+    let mut ev = watching(&env).await;
+    let p = new_pane(&c, sh()).await;
+    // The stand-in: the query, then each line typed to it as an OSC sequence, until Ctrl-D.
+    let agy = psp_asker(&env, "agy", r#"echo printer-ready; while IFS= read -r s; do printf '\033]%s\033\\' "$s"; done; echo printer-ended"#);
+    c.input(p, format!("{}\r", agy.display()).as_bytes());
+    wait_file(&env.dir.path().join("agy.asked")).await;
+    let reply = std::fs::read(env.dir.path().join("agy.reply")).unwrap();
+    assert_eq!(reply, PSP_REPLY, "the reply agy read: {:?}", String::from_utf8_lossy(&reply));
+    wait_for_text(&c, p, T, |l| has_line(l, "printer-ready")).await.unwrap();
+    assert!(!daemon_text(&c, p).await.0.iter().any(|l| l.contains("states=")), "the reply is agy's to read, not shown");
+
+    let send = |s: &str| c.input(p, format!("{s}\r").as_bytes());
+    let is_agy = |a: &Value, what: &str| assert_eq!((a["kind"].clone(), a["source"].clone()), (json!("antigravity"), json!("osc")), "{what}: {a}");
+    // Idle, as agy says at its prompt: the agent is its own reporter from here, and no news.
+    send("7501;state=idle:app=antigravity");
+    let a = wait_agent(&c, p, "idle, from agy itself", |a| a["source"] == "osc" && a["state"] == "done").await;
+    is_agy(&a, "idle");
+    assert_eq!((a["attention"].clone(), a["settling"].clone(), a["message"].clone()), (json!(false), json!(false), Value::Null), "{a}");
+    send("7501;state=working:app=antigravity");
+    let a = wait_agent(&c, p, "working", |a| a["state"] == "running").await;
+    is_agy(&a, "working");
+    assert_eq!(a["attention"], false, "{a}");
+    // A notification beside its own reports says nothing more: ignored.
+    send("9;Antigravity needs your attention");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["message"].clone()), (json!("running"), json!(false), Value::Null), "{a}");
+    // "Run npm install?" in base64.
+    events(&mut ev);
+    send("7501;state=blocked:kind=permission:app=antigravity:msg=UnVuIG5wbSBpbnN0YWxsPw==");
+    let a = wait_agent(&c, p, "blocked", |a| a["state"] == "waiting").await;
+    is_agy(&a, "blocked");
+    assert_eq!((a["attention"].clone(), a["needs_user"].clone(), a["message"].clone()), (json!(true), json!(true), json!("Run npm install?")), "{a}");
+    send("7501;state=working:app=antigravity");
+    let a = wait_agent(&c, p, "working again", |a| a["state"] == "running").await;
+    is_agy(&a, "working again");
+    assert_eq!(a["attention"], false, "working again clears attention");
+    // "Installed 3 packages." in base64: a finished turn settles, then rises as a plain Done.
+    send("7501;state=done:app=antigravity:msg=SW5zdGFsbGVkIDMgcGFja2FnZXMu");
+    let a = wait_agent(&c, p, "done", |a| a["state"] == "done" && a["message"] == "Installed 3 packages.").await;
+    is_agy(&a, "done");
+    let a = wait_agent(&c, p, "the rise", |a| a["attention"] == true).await;
+    assert_eq!((a["state"].clone(), a["needs_user"].clone(), a["message"].clone(), a["summary_pending"].clone()), (json!("done"), json!(false), json!("Installed 3 packages."), json!(false)), "{a}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = events(&mut ev);
+    let rises = named(&seen, "agent", p).into_iter().filter(|e| e["agent"]["attention"] == true).count();
+    assert_eq!(rises, 2, "one rise for blocked, one for done: {seen:?}");
+    // Seen, and back at its prompt: when agy exits while idle, nothing is left.
+    ack(&c, p).await;
+    send("7501;state=idle:app=antigravity");
+    let a = wait_agent(&c, p, "idle again", |a| a["state"] == "done" && a["message"].is_null()).await;
+    is_agy(&a, "idle again");
+    assert_eq!(a["attention"], false, "{a}");
+    end_osc_printer(&c, p).await;
+    wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
+
+    // The same query from a program of another name: no answer, and nothing typed back.
+    let other = psp_asker(&env, "mytool", "echo asked-and-done");
+    c.input(p, format!("{}\r", other.display()).as_bytes());
+    wait_file(&env.dir.path().join("mytool.asked")).await;
+    let reply = std::fs::read(env.dir.path().join("mytool.reply")).unwrap();
+    assert!(reply.is_empty(), "a program that is not Antigravity was answered: {:?}", String::from_utf8_lossy(&reply));
+    let lines = wait_for_text(&c, p, T, |l| has_line(l, "asked-and-done")).await.unwrap();
+    assert!(!lines.iter().any(|l| l.contains("states=")), "{lines:?}");
+    assert!(pane_agent(&c, p).await.is_null());
+}
+
+/// Antigravity with its hooks installed. The hooks give the prompt, the tool and its command,
+/// the reply and the conversation to resume; they have no event for "it asks the user", so
+/// that one state still comes from agy's own `OSC 7501` `blocked` (and the `working` that ends
+/// it). The agent stays the hooks': `source: "hook"` throughout.
+#[tokio::test]
+async fn antigravity_hooks_and_psp_together() {
+    let env = env_with(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]);
+    let c = env.client().await;
+    let dir = env.dir.path();
+    // The command `hooks print antigravity` gives, as agy would run it: it calls
+    // <install base>/current/clothod, so install there first.
+    let base = dir.join("bin");
+    let run = |args: &[&str]| {
+        let out = Command::new(test_bin()).args(args).env("CLOTHOD_INSTALL_DIR", &base).env("HOME", dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["install"]);
+    let printed: Value = serde_json::from_str(&run(&["hooks", "print", "antigravity"])).unwrap();
+    assert_eq!(printed.as_object().unwrap().keys().collect::<Vec<_>>(), ["clotho"], "one key of clotho's own: {printed}");
+    let cmd = printed["clotho"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap_or_else(|| panic!("{printed}")).to_string();
+    assert!(cmd.contains("report --antigravity-hook") && cmd.contains(&base.join("current/clothod").display().to_string()), "{cmd}");
+    assert_eq!(printed["clotho"]["PreToolUse"][0]["matcher"], "*", "{printed}");
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        assert_eq!(printed["clotho"][event][0]["command"], cmd.as_str(), "{event}: {printed}");
+    }
+    assert_eq!(printed["clotho"]["PostToolUse"][0]["hooks"][0]["command"], cmd.as_str(), "{printed}");
+    let hook = dir.join("scripts/agy-hook");
+    script_file(&hook, &format!("#!/bin/sh\n{cmd}\n"));
+
+    // The payloads, as agy's hooks send them (camelCase), and its transcript: JSON lines, the
+    // turn's reply being the last PLANNER_RESPONSE after the USER_INPUT.
+    let conversation = "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b";
+    let transcript = dir.join("transcript.jsonl");
+    let reply = format!("Installed the dependencies. {}Should I also update the lockfile?", "Every package resolved without a warning. ".repeat(9));
+    assert!(reply.chars().count() > 300, "long enough to be cut, so that its end is told apart");
+    let steps = [
+        json!({"type": "USER_INPUT", "content": "an earlier prompt"}),
+        json!({"type": "PLANNER_RESPONSE", "content": "An earlier reply."}),
+        json!({"type": "USER_INPUT", "content": "install the deps"}),
+        json!({"type": "PLANNER_RESPONSE", "content": "", "toolCalls": [{"name": "run_command"}]}),
+        json!({"type": "PLANNER_RESPONSE", "content": reply}),
+    ];
+    std::fs::write(&transcript, steps.iter().map(|s| format!("{s}\n")).collect::<String>()).unwrap();
+    let payload = |name: &str, more: Value| {
+        let f = dir.join(format!("{name}.json"));
+        let common = json!({"hookEventName": name, "conversationId": conversation, "lastUserInput": "install the deps", "transcriptPath": transcript.display().to_string()});
+        std::fs::write(&f, with(common, more).to_string()).unwrap();
+        format!("'{}' < '{}'", hook.display(), f.display())
+    };
+    let prompt = payload("PreInvocation", json!({}));
+    let pre = payload("PreToolUse", json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "npm install", "Cwd": "/p"}}}));
+    let stop = payload("Stop", json!({"fullyIdle": true}));
+    // The stand-in agy: each step waits for a line typed to it.
+    let agy = dir.join("scripts/agy");
+    let blocked = r"printf '\033]7501;state=blocked:kind=permission:app=antigravity:msg=UnVuIG5wbSBpbnN0YWxsPw==\033\\'";
+    let working = r"printf '\033]7501;state=working:app=antigravity\033\\'";
+    script_file(&agy, &format!("#!/bin/sh\n{prompt}\n{pre}\nread x\n{blocked}\nread x\n{working}\nread x\n{stop}\nread x\n"));
+    let p = new_pane(&c, sh()).await;
+    c.input(p, format!("{}\r", agy.display()).as_bytes());
+    let step = || c.input(p, b"\r");
+    let hooked = |a: &Value, what: &str| {
+        assert_eq!((a["kind"].clone(), a["source"].clone(), a["session"].clone()), (json!("antigravity"), json!("hook"), json!(conversation)), "{what}: {a}");
+    };
+    let tool = |a: &Value| (a["tool"].clone(), a["tool_input"].clone());
+    let its_tool = (json!("run_command"), json!("npm install"));
+
+    // The hooks: the prompt, then the tool and its command, and the conversation as the session.
+    let a = wait_agent(&c, p, "the tool, from the hook", |a| a["tool"] == "run_command").await;
+    hooked(&a, "PreToolUse");
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["prompt"].clone()), (json!("running"), json!(false), json!("install the deps")), "{a}");
+    assert_eq!(tool(&a), its_tool, "{a}");
+    // agy asks: only its 7501 report says so. The hooks' agent waits, with what it had.
+    step();
+    let a = wait_agent(&c, p, "waiting, from its blocked report", |a| a["state"] == "waiting").await;
+    hooked(&a, "blocked");
+    assert_eq!((a["attention"].clone(), a["message"].clone()), (json!(true), json!("Run npm install?")), "{a}");
+    assert_eq!(tool(&a), its_tool, "the tool and command are kept: {a}");
+    // Answered: its working report ends the wait.
+    step();
+    let a = wait_agent(&c, p, "running again", |a| a["state"] == "running").await;
+    hooked(&a, "working");
+    assert_eq!((a["attention"].clone(), a["message"].clone()), (json!(false), Value::Null), "{a}");
+    // Stop: the reply is read from the transcript. The message is its start; its end (the
+    // `tail`) is what the label reads, and it asks something.
+    step();
+    let a = wait_agent(&c, p, "done, from the hook", |a| a["state"] == "done").await;
+    hooked(&a, "Stop");
+    let message = a["message"].as_str().unwrap_or_else(|| panic!("a message: {a}"));
+    assert!(message.starts_with("Installed the dependencies. Every package resolved") && message.chars().count() <= 301, "{message}");
+    assert!(!message.contains("lockfile") && !message.contains("earlier"), "{message}");
+    let a = wait_agent(&c, p, "the rise", |a| a["attention"] == true && a["summary_pending"] == false).await;
+    hooked(&a, "the rise");
+    assert_eq!((a["state"].clone(), a["needs_user"].clone()), (json!("done"), json!(true)), "the reply's end asks: {a}");
+    ack(&c, p).await;
+    step();
+    wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
+}
+
 /// `clothod report` by hand, from a script or a prompt: what calls the user outlives the script
 /// and goes when seen, `--needs-user` decides a finished step's label, `--kind` names it,
 /// `running` ends with the script, and errors are said with an exit status.
@@ -8295,6 +8667,32 @@ async fn each_known_agent_kind_is_detected_by_its_name() {
     let other = bin.join("viewer");
     script_file(&other, "#!/bin/sh\nsleep 3\n");
     c.input(p, format!("{} gemini amp; echo viewed\r", other.display()).as_bytes());
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(pane_agent(&c, p).await.is_null());
+    wait_for_text(&c, p, T, |l| has_line(l, "viewed")).await.unwrap();
+}
+
+/// Antigravity is found under both of its names: `agy` (its terminal agent) and `antigravity`.
+/// The Gemini CLI it replaced is still its own kind.
+#[tokio::test]
+async fn detects_antigravity_by_both_names() {
+    let env = Env::new();
+    let c = env.client().await;
+    let p = new_pane(&c, sh()).await;
+    let bin = env.dir.path().join("agents");
+    for (name, kind) in [("agy", "antigravity"), ("antigravity", "antigravity"), ("gemini", "gemini")] {
+        let fake = bin.join(name);
+        script_file(&fake, "#!/bin/sh\nsleep 60\n");
+        c.input(p, format!("{}\r", fake.display()).as_bytes());
+        let a = wait_agent(&c, p, name, |a| !a.is_null()).await;
+        assert_eq!((a["kind"].clone(), a["source"].clone(), a["attention"].clone()), (json!(kind), json!("detected"), json!(false)), "{name}: {a}");
+        c.input(p, b"\x03");
+        wait_agent(&c, p, "cleared when it exits", |a| a.is_null()).await;
+    }
+    // A program that only has such a name among its arguments is none.
+    let other = bin.join("viewer");
+    script_file(&other, "#!/bin/sh\nsleep 3\n");
+    c.input(p, format!("{} agy antigravity; echo viewed\r", other.display()).as_bytes());
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert!(pane_agent(&c, p).await.is_null());
     wait_for_text(&c, p, T, |l| has_line(l, "viewed")).await.unwrap();
@@ -9383,7 +9781,9 @@ async fn phase1_hooks_rpc_status_install_uninstall() {
     assert!(st["agents"].as_array().unwrap().iter().all(|a| a["installed"] == false));
 
     events(&mut ev);
-    for agent in ["claude", "codex", "gemini", "copilot"] {
+    let listed: Vec<Value> = st["agents"].as_array().unwrap().iter().map(|a| a["agent"].clone()).collect();
+    assert_eq!(listed, [json!("claude"), json!("codex"), json!("antigravity"), json!("copilot")]);
+    for agent in ["claude", "codex", "antigravity", "copilot"] {
         let r = c.request("hooks.install", json!({"agent": agent})).await.unwrap();
         let entry = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == agent).unwrap();
         assert_eq!(entry["installed"], true, "{agent}: {r}");
@@ -9398,13 +9798,18 @@ async fn phase1_hooks_rpc_status_install_uninstall() {
     assert!(seen.iter().any(|(n, _)| n == "hooks"), "hooks.install should broadcast `hooks` event");
 
     assert_eq!(err_code(&c, "hooks.install", json!({"agent": "unknown"})).await, "bad_request");
+    // Gemini CLI's hooks are retired: not installed any more, and still uninstalled.
+    assert_eq!(err_code(&c, "hooks.install", json!({"agent": "gemini"})).await, "bad_request");
+    assert!(!hooks_home.join(".gemini/settings.json").exists());
+    let r = c.request("hooks.uninstall", json!({"agent": "gemini"})).await.unwrap();
+    assert!(r["agents"].as_array().unwrap().iter().all(|a| a["agent"] != "gemini"), "{r}");
 
     // Passing a `home` param must NEVER escape CLOTHOD_HOOKS_HOME.
     let escape = env.dir.path().join("escape-home");
     c.request("hooks.install", json!({"agent": "claude", "home": escape.to_string_lossy()})).await.unwrap();
     assert!(!escape.exists(), "params.home must not escape CLOTHOD_HOOKS_HOME");
 
-    for agent in ["claude", "codex", "gemini", "copilot"] {
+    for agent in ["claude", "codex", "antigravity", "copilot"] {
         let r = c.request("hooks.uninstall", json!({"agent": agent})).await.unwrap();
         let entry = r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == agent).unwrap();
         assert_eq!(entry["installed"], false, "{agent}: {r}");

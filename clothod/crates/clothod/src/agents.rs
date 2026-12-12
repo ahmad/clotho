@@ -21,8 +21,19 @@ const CODEX_ARG0: &str = "clotho-notify";
 /// The words `clothod report` takes as a state: the agent states, and `clear` (no agent).
 const REPORT_STATES: [&str; 6] = ["starting", "running", "waiting", "done", "error", "clear"];
 
-const REPORT_FLAGS: [&str; 10] =
-    ["--state", "--agent", "--kind", "--message", "--tail", "--session", "--needs-user", "--claude-hook", "--gemini-hook", "--codex-notify"];
+const REPORT_FLAGS: [&str; 11] = [
+    "--state",
+    "--agent",
+    "--kind",
+    "--message",
+    "--tail",
+    "--session",
+    "--needs-user",
+    "--claude-hook",
+    "--gemini-hook",
+    "--antigravity-hook",
+    "--codex-notify",
+];
 
 const REPORT_USAGE: &str = "usage: clothod report --state <starting|running|waiting|done|error|clear> [--kind NAME] [--message TEXT] [--needs-user yes|no] [--tail TEXT]";
 
@@ -46,8 +57,11 @@ fn failed(message: impl Into<String>) -> Failure {
 enum HookInput {
     /// `--claude-hook`: Claude Code's hook JSON on stdin.
     Claude,
-    /// `--gemini-hook`: Gemini CLI's hook JSON on stdin.
+    /// `--gemini-hook`: Gemini CLI's hook JSON on stdin. Retired from `clothod hooks`, but
+    /// entries installed earlier still call it until they are uninstalled.
     Gemini,
+    /// `--antigravity-hook`: Antigravity's (`agy`) hook JSON on stdin.
+    Antigravity,
     /// `--codex-notify <JSON>`: Codex's notify payload, the next argument.
     Codex(String),
 }
@@ -103,6 +117,7 @@ fn parse_report(args: &[String]) -> Result<ReportArgs, Failure> {
             },
             "--claude-hook" => r.hook = Some(HookInput::Claude),
             "--gemini-hook" => r.hook = Some(HookInput::Gemini),
+            "--antigravity-hook" => r.hook = Some(HookInput::Antigravity),
             "--codex-notify" => r.hook = Some(HookInput::Codex(it.next().cloned().unwrap_or_else(|| "{}".into()))),
             s if !s.starts_with("--") && r.state.is_none() && REPORT_STATES.contains(&s) => r.state = Some(s.into()),
             s => {
@@ -127,7 +142,7 @@ fn parse_report(args: &[String]) -> Result<ReportArgs, Failure> {
 /// `clothod report ...`: tell the daemon what the agent in this pane is doing.
 ///
 /// Hooks run it on every agent event (a bare state word, `--claude-hook`, `--gemini-hook`,
-/// `--codex-notify`), so in those forms it is quick, never prints, and always "succeeds":
+/// `--antigravity-hook`, `--codex-notify`), so in those forms it is quick, never prints, and always "succeeds":
 /// outside clotho or with no daemon it just does nothing. `--state` is the form to type or
 /// script: it prints what went wrong and exits 2 for a usage error, 1 when the report didn't
 /// reach the pane's daemon or the daemon refused it.
@@ -193,6 +208,15 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
             kind = Some("gemini".into());
             message = m;
             extra = e;
+        }
+        Some(HookInput::Antigravity) => {
+            let Some(v) = stdin_json() else { return Ok(()) };
+            let Some(r) = antigravity_hook(&v) else { return Ok(()) };
+            state = Some(r.state.into());
+            kind = Some("antigravity".into());
+            message = r.message;
+            session = r.session;
+            extra = r.extra;
         }
         Some(HookInput::Codex(payload)) => {
             let Ok(v) = serde_json::from_str::<Value>(&payload) else { return Ok(()) };
@@ -781,6 +805,137 @@ fn gemini_hook(v: &Value) -> Option<(&'static str, Option<String>, Vec<(&'static
     })
 }
 
+/// What an Antigravity hook event reports.
+#[derive(Debug, PartialEq)]
+struct AntigravityReport {
+    state: &'static str,
+    message: Option<String>,
+    /// The conversation `agy --conversation=<id>` resumes.
+    session: Option<String>,
+    /// agent.report's prompt / tool / tool_input / tool_event / tool_error / tail / full_reply.
+    extra: Vec<(&'static str, String)>,
+}
+
+/// What an Antigravity (`agy`) hook event reports, or None for events that say nothing about
+/// the agent's state. The payload is Antigravity's hook input (its bundled docs, hooks.md):
+/// camelCase, with `hookEventName`, `conversationId`, `lastUserInput` and `transcriptPath` on
+/// every event, `invocationNum` (PreInvocation), `toolCall` and `error` (PreToolUse,
+/// PostToolUse), `terminationReason`, `error` and `fullyIdle` (Stop).
+///
+/// Nothing here waits for the user: Antigravity's hooks have no permission event, and
+/// PreToolUse fires for every tool whether or not it will ask. So no choices, questions or
+/// permission request are ever sent.
+fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
+    let conversation = v["conversationId"].as_str();
+    let root = v["rootConversationId"].as_str();
+    // A subagent's events carry the conversation that started it: its Stop must not end the
+    // root's turn, so none of its events report. (agy 1.5.27 sends `rootConversationId` equal
+    // to `conversationId` on the root's events; it is not in the bundled docs, and no
+    // subagent's payload was captured: that half is unverified.)
+    if root.is_some_and(|r| conversation != Some(r)) {
+        return None;
+    }
+    let session = root.or(conversation).filter(|s| safe_session(s)).map(String::from);
+    let tool = || {
+        let mut e = Vec::new();
+        if let Some(name) = v["toolCall"]["name"].as_str() {
+            e.push(("tool", name.chars().take(64).collect()));
+            e.extend(antigravity_tool_input(name, &v["toolCall"]["args"]).map(|i| ("tool_input", i)));
+        }
+        e
+    };
+    let (state, message, extra): (&'static str, Option<String>, Vec<(&'static str, String)>) = match v["hookEventName"].as_str().unwrap_or("") {
+        "SessionStart" => ("starting", None, vec![]),
+        // Before every model call, not once per prompt: only call 0 starts the turn. (agy
+        // 1.5.27 sends the 0; protojson may leave a zero out, so absent is 0 too.)
+        "PreInvocation" => match v["invocationNum"].as_u64().unwrap_or(0) {
+            0 => ("running", None, vec![("prompt", v["lastUserInput"].as_str().map(user_prompt).unwrap_or_default())]),
+            _ => ("running", None, vec![]),
+        },
+        "PreToolUse" => {
+            let mut e = tool();
+            e.push(("tool_event", "pre".into()));
+            ("running", None, e)
+        }
+        "PostToolUse" => {
+            let mut e = tool();
+            match v["error"].as_str().map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()) {
+                Some(err) => {
+                    e.push(("tool_error", err));
+                    e.push(("tool_event", "fail".into()));
+                }
+                None => e.push(("tool_event", "post".into())),
+            }
+            ("running", None, e)
+        }
+        "Stop" => match v["terminationReason"].as_str().unwrap_or("") {
+            "ERROR" => ("error", v["error"].as_str().map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), vec![]),
+            // Background tasks are still going, so the agent isn't done. From the bundled docs
+            // only: no `fullyIdle: false` payload was captured.
+            _ if v["fullyIdle"].as_bool() == Some(false) => ("running", None, vec![]),
+            "USER_CANCELED" => ("done", None, vec![]),
+            // The payload has no reply: it is the last thing the transcript records.
+            _ => {
+                let reply = v["transcriptPath"].as_str().and_then(|p| antigravity_last_reply(Path::new(p)));
+                let reply = reply.as_deref();
+                let mut e: Vec<(&'static str, String)> = reply.and_then(reply_tail).map(|t| ("tail", t)).into_iter().collect();
+                e.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
+                ("done", reply.map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), e)
+            }
+        },
+        _ => return None,
+    };
+    Some(AntigravityReport { state, message, session, extra })
+}
+
+/// An Antigravity tool call's key input: the command line for `run_command`, else whatever
+/// [`tool_input`] makes of a tool it doesn't know (the first text among its arguments).
+fn antigravity_tool_input(name: &str, args: &Value) -> Option<String> {
+    let key = match name {
+        "run_command" => "CommandLine",
+        _ => "",
+    };
+    let own = args.get(key).and_then(Value::as_str).map(|t| one_line(t, TOOL_INPUT_MAX));
+    own.or_else(|| tool_input(name, args)).filter(|t| !t.is_empty())
+}
+
+/// Most of an Antigravity transcript read for the turn's reply: its end.
+const ANTIGRAVITY_TRANSCRIPT_MAX: u64 = 1 << 20;
+
+/// The reply the turn that just stopped ended with, from Antigravity's transcript (JSON lines,
+/// one per step): the `content` of the last `PLANNER_RESPONSE`. The search goes back from the
+/// end and stops at the line that records the user's input (`USER_INPUT`), so an earlier
+/// turn's reply is never taken for this one's. Anything unexpected (no such file, not a
+/// regular file, a line that isn't JSON, a last response that only called tools) is no reply.
+fn antigravity_last_reply(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let start = f.metadata().ok()?.len().saturating_sub(ANTIGRAVITY_TRANSCRIPT_MAX);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.take(ANTIGRAVITY_TRANSCRIPT_MAX).read_to_end(&mut buf).ok()?;
+    let mut text = &buf[..];
+    if start > 0 {
+        // The read began inside a line: drop what's left of it.
+        text = &text[text.iter().position(|b| *b == b'\n')? + 1..];
+    }
+    for line in text.rsplit(|b| *b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let step: Value = serde_json::from_slice(line).ok()?;
+        match step["type"].as_str() {
+            Some("PLANNER_RESPONSE") => return step["content"].as_str().filter(|c| !c.trim().is_empty()).map(String::from),
+            Some("USER_INPUT") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// One attempt: Ok(Ok(result)) if this daemon took the request, Ok(Err(error)) if it refused it
 /// (another daemon's pane, typically): the reply's `error`, with its `code` and `message`.
 fn send_report(socket: &Path, method: &str, params: &Value, timeout: Option<Duration>) -> Result<std::result::Result<Value, Value>> {
@@ -873,6 +1028,11 @@ fn gemini_settings_in(base: &Path) -> PathBuf {
     base.join(".gemini").join("settings.json")
 }
 
+/// Antigravity's user-level hooks file: an object of named hooks, of which ours is `clotho`.
+fn antigravity_hooks_in(base: &Path) -> PathBuf {
+    base.join(".gemini").join("config").join("hooks.json")
+}
+
 fn codex_config_in(base: &Path) -> PathBuf {
     base.join(".codex").join("config.toml")
 }
@@ -894,9 +1054,13 @@ fn claude_settings() -> Result<PathBuf> {
 }
 
 /// Gemini CLI's user settings, whose `hooks` object has Claude Code's shape (its
-/// docs/hooks/index.md).
+/// docs/hooks/index.md). Only `hooks uninstall gemini` still goes there.
 fn gemini_settings() -> Result<PathBuf> {
     Ok(gemini_settings_in(&home()?))
+}
+
+fn antigravity_hooks() -> Result<PathBuf> {
+    Ok(antigravity_hooks_in(&home()?))
 }
 
 /// Our own file among Copilot CLI's user-level hook files: it loads every `*.json` in
@@ -945,29 +1109,24 @@ fn claude_snippet() -> Value {
     json!({"hooks": hooks})
 }
 
-/// Gemini CLI events and their matcher. Each runs its command through the shell with the
-/// event's JSON on stdin, in Gemini's own environment (so `$CLOTHO_PANE` is there).
-const GEMINI_EVENTS: [(&str, Option<&str>); 7] = [
-    ("SessionStart", None),
-    ("BeforeAgent", None),
-    ("BeforeTool", Some("*")),
-    ("AfterTool", Some("*")),
-    ("AfterAgent", None),
-    ("Notification", None),
-    ("SessionEnd", None),
-];
+/// Our name among the hooks in Antigravity's hooks file: the top-level key we own.
+const ANTIGRAVITY_HOOK_NAME: &str = "clotho";
 
-fn gemini_snippet() -> Value {
-    let mut hooks = Map::new();
-    for (event, matcher) in GEMINI_EVENTS {
-        let mut group = Map::new();
-        if let Some(m) = matcher {
-            group.insert("matcher".into(), json!(m));
-        }
-        group.insert("hooks".into(), json!([{"name": "clotho", "type": "command", "command": report_command("--gemini-hook")}]));
-        hooks.insert(event.into(), json!([Value::Object(group)]));
+/// How long Antigravity lets one of our hooks run, in seconds. Its hooks block the agent's
+/// loop, and its default is 30.
+const ANTIGRAVITY_TIMEOUT_S: u64 = 5;
+
+/// What `clotho` holds in Antigravity's hooks file. Tool events take groups with a matcher;
+/// the others take the handlers directly. The command prints nothing: these hooks fail open
+/// on empty output (seen on agy 1.5.27, and in its bundled docs).
+fn antigravity_snippet() -> Value {
+    let handler = json!({"type": "command", "command": report_command("--antigravity-hook"), "timeout": ANTIGRAVITY_TIMEOUT_S});
+    let mut hook = Map::new();
+    for (event, grouped) in [("SessionStart", false), ("PreInvocation", false), ("PreToolUse", true), ("PostToolUse", true), ("Stop", false)] {
+        let handlers = if grouped { json!([{"matcher": "*", "hooks": [handler]}]) } else { json!([handler]) };
+        hook.insert(event.into(), handlers);
     }
-    json!({"hooks": hooks})
+    Value::Object(hook)
 }
 
 /// Copilot CLI events, the state each reports, and a matcher (on a notification's type: only
@@ -1049,7 +1208,8 @@ fn read_json(path: &Path) -> Result<Value> {
     }
 }
 
-/// Remove our entries from a settings object (Claude Code's, or Gemini CLI's: the same shape);
+/// Remove our entries from a settings object (Claude Code's, or the retired Gemini CLI's: the
+/// same shape);
 /// returns whether anything changed. A group, an event or the `hooks` object goes only when
 /// removing ours emptied it: what the user left empty stays as it was.
 fn claude_remove(settings: &mut Value) -> bool {
@@ -1147,8 +1307,8 @@ fn uninstall_claude() -> Result<String> {
     uninstall_hooks(&claude_settings()?)
 }
 
-/// Merge `snippet`'s hooks into the settings file at `path` (Claude Code's, or Gemini CLI's),
-/// keeping everything else in it, after a backup.
+/// Merge `snippet`'s hooks into the settings file at `path` (Claude Code's), keeping
+/// everything else in it, after a backup.
 fn install_hooks(path: &Path, snippet: &Value) -> Result<String> {
     Ok(install_hooks_detail(path, snippet)?.0)
 }
@@ -1193,6 +1353,73 @@ fn uninstall_hooks_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)
     }
     let bak = backup(path)?;
     write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&settings)?).as_bytes())?;
+    Ok((format!("{}: uninstalled", path.display()), true, bak))
+}
+
+/// Whether a named hook in Antigravity's hooks file is one we wrote: one of its handlers,
+/// directly under an event or in a matcher's group, runs our command.
+fn antigravity_is_ours(hook: &Value) -> bool {
+    let events = hook.as_object().into_iter().flat_map(|h| h.values());
+    events.flat_map(|l| l.as_array().into_iter().flatten()).any(|h| is_ours(h) || h["hooks"].as_array().is_some_and(|g| g.iter().any(is_ours)))
+}
+
+/// "installed", "outdated", "conflict" (a `clotho` hook that isn't ours) or "not installed"
+/// for the contents of Antigravity's hooks file.
+fn antigravity_status(file: &Value) -> &'static str {
+    match file.get(ANTIGRAVITY_HOOK_NAME) {
+        None => "not installed",
+        Some(h) if *h == antigravity_snippet() => "installed",
+        Some(h) if antigravity_is_ours(h) => "outdated",
+        Some(_) => "conflict",
+    }
+}
+
+/// Set our one key in Antigravity's hooks file, after a backup. Every other named hook stays
+/// as it was and where it was; a `clotho` hook that isn't ours is left alone.
+fn install_antigravity(path: &Path) -> Result<String> {
+    Ok(install_antigravity_detail(path)?.0)
+}
+
+fn install_antigravity_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
+    let mut file = read_json(path)?;
+    let status = antigravity_status(&file);
+    let Some(hooks) = file.as_object_mut() else { bail!("{} is not a JSON object; not touching it", path.display()) };
+    match status {
+        "installed" => return Ok((format!("{}: already installed", path.display()), false, None)),
+        "conflict" => bail!("\"{ANTIGRAVITY_HOOK_NAME}\" in {} is not clotho's; not touching it", path.display()),
+        _ => {}
+    }
+    hooks.insert(ANTIGRAVITY_HOOK_NAME.into(), antigravity_snippet());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let bak = backup(path)?;
+    write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&file)?).as_bytes())?;
+    Ok((format!("{}: installed", path.display()), true, bak))
+}
+
+fn uninstall_antigravity(path: &Path) -> Result<String> {
+    Ok(uninstall_antigravity_detail(path)?.0)
+}
+
+/// Take our key out, after a backup. A file that held nothing else goes with it.
+fn uninstall_antigravity_detail(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
+    if !path.exists() {
+        return Ok((format!("{}: not installed", path.display()), false, None));
+    }
+    let mut file = read_json(path)?;
+    if !matches!(antigravity_status(&file), "installed" | "outdated") {
+        return Ok((format!("{}: not installed", path.display()), false, None));
+    }
+    let hooks = file.as_object_mut().expect("a status other than not installed means an object");
+    hooks.shift_remove(ANTIGRAVITY_HOOK_NAME);
+    let empty = hooks.is_empty();
+    let bak = backup(path)?;
+    if empty {
+        std::fs::remove_file(path)?;
+    } else {
+        write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&file)?).as_bytes())?;
+    }
     Ok((format!("{}: uninstalled", path.display()), true, bak))
 }
 
@@ -1363,7 +1590,10 @@ fn hooks_err(code: &'static str, message: impl Into<String>) -> HooksError {
     HooksError { code, message: message.into() }
 }
 
-const HOOK_AGENT_LIST: [&str; 4] = ["claude", "codex", "gemini", "copilot"];
+const HOOK_AGENT_LIST: [&str; 4] = ["claude", "codex", "antigravity", "copilot"];
+
+/// Why `gemini` is no longer installed or printed. Uninstall still takes the name.
+const GEMINI_RETIRED: &str = "Gemini CLI hooks are retired (Antigravity replaced it): use \"clothod hooks install antigravity\"; \"clothod hooks uninstall gemini\" still removes Clotho's old entries from ~/.gemini/settings.json";
 
 fn hooks_base(write: bool) -> std::result::Result<(PathBuf, bool), HooksError> {
     if let Some(d) = std::env::var_os("CLOTHOD_HOOKS_HOME").filter(|d| !d.is_empty()) {
@@ -1380,8 +1610,10 @@ fn agent_hook_path(agent: &str, base: &Path, honor_copilot_home: bool) -> PathBu
     match agent {
         "claude" => claude_settings_in(base),
         "codex" => codex_config_in(base),
-        "gemini" => gemini_settings_in(base),
+        "antigravity" => antigravity_hooks_in(base),
         "copilot" => copilot_hooks_file_in(base, honor_copilot_home),
+        // Retired: only `hooks.uninstall` still reaches it.
+        "gemini" => gemini_settings_in(base),
         _ => unreachable!(),
     }
 }
@@ -1395,8 +1627,13 @@ fn agent_hook_status_json(agent: &str, base: &Path, honor_copilot_home: bool) ->
             Ok(s) => (match claude_status(&s) { "installed" => "installed", "outdated" => "outdated", _ => "not_installed" }, false, None),
             Err(e) => ("invalid", false, Some(e.to_string())),
         },
-        "gemini" => match read_json(&path) {
-            Ok(s) => (match hooks_status(&s, &gemini_snippet()) { "installed" => "installed", "outdated" => "outdated", _ => "not_installed" }, false, None),
+        "antigravity" => match read_json(&path) {
+            Ok(f) => match antigravity_status(&f) {
+                "installed" => ("installed", false, None),
+                "outdated" => ("outdated", false, None),
+                "conflict" => ("conflict", false, Some(format!("\"{ANTIGRAVITY_HOOK_NAME}\" in {} is not clotho's", path.display()))),
+                _ => ("not_installed", false, None),
+            },
             Err(e) => ("invalid", false, Some(e.to_string())),
         },
         "codex" => match read_toml(&path) {
@@ -1444,14 +1681,20 @@ fn hooks_status_list(base: &Path, honor_copilot_home: bool) -> Vec<Value> {
     HOOK_AGENT_LIST.iter().map(|a| agent_hook_status_json(a, base, honor_copilot_home)).collect()
 }
 
-fn parse_hook_agents(params: &Value) -> std::result::Result<Vec<&'static str>, HooksError> {
+/// The agents a `hooks.install` or `hooks.uninstall` names. `gemini` is retired: uninstall
+/// still takes it (to remove what an older clothod installed), install says where to go.
+fn parse_hook_agents(params: &Value, op: &str) -> std::result::Result<Vec<&'static str>, HooksError> {
     let mut requested: Vec<&'static str> = Vec::new();
     let resolve = |s: &str| -> std::result::Result<&'static str, HooksError> {
-        HOOK_AGENT_LIST
-            .iter()
-            .copied()
-            .find(|a| *a == s)
-            .ok_or_else(|| hooks_err("bad_request", format!("unknown hook agent `{s}` (expected one of {HOOK_AGENTS})")))
+        match s {
+            "gemini" if op == "uninstall" => Ok("gemini"),
+            "gemini" => Err(hooks_err("bad_request", GEMINI_RETIRED)),
+            _ => HOOK_AGENT_LIST
+                .iter()
+                .copied()
+                .find(|a| *a == s)
+                .ok_or_else(|| hooks_err("bad_request", format!("unknown hook agent `{s}` (expected one of {HOOK_AGENTS})"))),
+        }
     };
     if let Some(arr) = params.get("agents") {
         let arr = arr.as_array().ok_or_else(|| hooks_err("bad_request", "agents must be an array of agent names"))?;
@@ -1489,7 +1732,7 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
     match op {
         "status" => Ok((json!({"agents": hooks_status_list(base, honor_copilot)}), false)),
         "install" | "uninstall" => {
-            let agents = parse_hook_agents(params)?;
+            let agents = parse_hook_agents(params, op)?;
             let mut results = Vec::new();
             let mut any_changed = false;
             for agent in agents {
@@ -1498,7 +1741,7 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
                     match agent {
                         "claude" => install_hooks_detail(&path, &claude_snippet()),
                         "codex" => install_codex_at(&path),
-                        "gemini" => install_hooks_detail(&path, &gemini_snippet()),
+                        "antigravity" => install_antigravity_detail(&path),
                         "copilot" => install_copilot_detail(&path),
                         _ => unreachable!(),
                     }
@@ -1506,8 +1749,9 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
                     match agent {
                         "claude" => uninstall_hooks_detail(&path),
                         "codex" => uninstall_codex_at(&path),
-                        "gemini" => uninstall_hooks_detail(&path),
+                        "antigravity" => uninstall_antigravity_detail(&path),
                         "copilot" => uninstall_copilot_detail(&path),
+                        "gemini" => uninstall_hooks_detail(&path),
                         _ => unreachable!(),
                     }
                 };
@@ -1517,12 +1761,14 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
                     hooks_err(code, msg)
                 })?;
                 any_changed |= changed;
-                let st = agent_hook_status_json(agent, base, honor_copilot);
+                // The retired name has no status of its own: once its uninstall went through,
+                // nothing of ours is left there.
+                let status = if agent == "gemini" { json!("not_installed") } else { agent_hook_status_json(agent, base, honor_copilot)["status"].take() };
                 results.push(json!({
                     "agent": agent,
                     "file": path.to_string_lossy(),
                     "changed": changed,
-                    "status": st["status"],
+                    "status": status,
                     "backup": backup.map(|b| b.to_string_lossy().into_owned()),
                     "message": message,
                 }));
@@ -1535,44 +1781,52 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
 
 /// The agents `clothod hooks` knows: those whose own documentation confirms where hooks are
 /// configured, which events there are, and how the command is run.
-const HOOK_AGENTS: &str = "claude|codex|gemini|copilot";
+const HOOK_AGENTS: &str = "claude|codex|antigravity|copilot";
 
-/// `clothod hooks <print|install|uninstall|status> [claude|codex|gemini|copilot]`.
+/// `clothod hooks <print|install|uninstall|status> [claude|codex|antigravity|copilot]`.
+/// `gemini` is retired: only `uninstall gemini` still works.
 /// `install_self` makes sure `<base>/current` exists (the hooks call it).
 pub fn hooks(args: &[String], install_self: impl Fn() -> Result<()>) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("status");
     let agent = args.get(1).map(String::as_str);
     match (action, agent) {
         ("print", Some("claude")) => println!("{}", serde_json::to_string_pretty(&claude_snippet())?),
-        ("print", Some("gemini")) => println!("{}", serde_json::to_string_pretty(&gemini_snippet())?),
+        ("print" | "install", Some("gemini")) => bail!(GEMINI_RETIRED),
+        ("print", Some("antigravity")) => println!("{}", serde_json::to_string_pretty(&json!({ANTIGRAVITY_HOOK_NAME: antigravity_snippet()}))?),
         ("print", Some("copilot")) => println!("{}", serde_json::to_string_pretty(&copilot_snippet())?),
         ("print", Some("codex")) => {
             let mut doc = toml_edit::DocumentMut::new();
             set_notify(&mut doc, Some(vec!["/bin/sh".into(), "-c".into(), codex_script(), CODEX_ARG0.into()]));
             print!("{doc}");
         }
-        ("install", Some(a @ ("claude" | "codex" | "gemini" | "copilot"))) => {
+        ("install", Some(a @ ("claude" | "codex" | "antigravity" | "copilot"))) => {
             install_self()?;
             let done = match a {
                 "claude" => install_claude()?,
                 "codex" => install_codex()?,
-                "gemini" => install_hooks(&gemini_settings()?, &gemini_snippet())?,
+                "antigravity" => install_antigravity(&antigravity_hooks()?)?,
                 _ => install_copilot(&copilot_hooks_file()?)?,
             };
             println!("{done}");
         }
         ("uninstall", Some("claude")) => println!("{}", uninstall_claude()?),
         ("uninstall", Some("codex")) => println!("{}", uninstall_codex()?),
+        ("uninstall", Some("antigravity")) => println!("{}", uninstall_antigravity(&antigravity_hooks()?)?),
+        // Retired, but what an older clothod installed can still be taken out.
         ("uninstall", Some("gemini")) => println!("{}", uninstall_hooks(&gemini_settings()?)?),
         ("uninstall", Some("copilot")) => println!("{}", uninstall_copilot(&copilot_hooks_file()?)?),
         ("status", _) => {
             // `outdated`: installed by an older clothod; `hooks install` brings it up to date.
             let claude = read_json(&claude_settings()?).map(|s| claude_status(&s)).unwrap_or("not installed");
             let codex = codex_status(read_toml(&codex_config()?).ok().and_then(|d| codex_notify(&d)).as_deref());
-            let gemini = read_json(&gemini_settings()?).map(|s| hooks_status(&s, &gemini_snippet())).unwrap_or("not installed");
+            // A `clotho` hook there that isn't ours is not an install of ours.
+            let antigravity = read_json(&antigravity_hooks()?).map_or("not installed", |f| match antigravity_status(&f) {
+                "conflict" => "not installed",
+                s => s,
+            });
             println!("claude: {claude}");
             println!("codex: {codex}");
-            println!("gemini: {gemini}");
+            println!("antigravity: {antigravity}");
             println!("copilot: {}", copilot_status(&copilot_hooks_file()?));
         }
         _ => bail!("usage: clothod hooks <print|install|uninstall> <{HOOK_AGENTS}>, or clothod hooks status"),
@@ -1773,6 +2027,7 @@ mod tests {
         // The agents' own payloads.
         assert_eq!(parse(&["--claude-hook"]).unwrap().hook, Some(HookInput::Claude));
         assert_eq!(parse(&["--gemini-hook"]).unwrap().hook, Some(HookInput::Gemini));
+        assert_eq!(parse(&["--antigravity-hook"]).unwrap().hook, Some(HookInput::Antigravity));
         assert_eq!(parse(&["--codex-notify", "{\"type\":\"x\"}"]).unwrap().hook, Some(HookInput::Codex("{\"type\":\"x\"}".into())));
     }
 
@@ -1859,102 +2114,314 @@ mod tests {
         std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{name}.clotho-backup-"))).count()
     }
 
-    /// Gemini CLI's settings.json: installed into a temp home, never the real one.
+    /// Payloads as Antigravity's bundled hooks.md gives them (camelCase).
     #[test]
-    fn gemini_hooks_install_is_idempotent_and_uninstall_restores() {
-        let snippet = gemini_snippet();
-        // What `hooks print gemini` shows: every event runs our command, tool events for any tool.
-        for (event, matcher) in GEMINI_EVENTS {
-            let group = &snippet["hooks"][event][0];
-            assert_eq!(group["matcher"].as_str(), matcher, "{event}");
-            assert_eq!(group["hooks"][0]["type"], "command", "{event}");
-            let command = group["hooks"][0]["command"].as_str().unwrap();
-            assert!(command.contains("report --gemini-hook") && command.ends_with(MARKER), "{event}: {command}");
+    fn antigravity_hook_events() {
+        let hook = |j: &str| antigravity_hook(&serde_json::from_str(j).unwrap());
+        let id = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        let base = format!(r#""conversationId":"{id}","workspacePaths":["/tmp/p"],"transcriptPath":"/nonexistent/transcript.jsonl","modelName":"auto","lastUserInput":"\n fix the build\nand test","cwd":"/tmp/p""#);
+        let ev = |rest: &str| format!("{{{base},{rest}}}");
+        let report = |state: &'static str, message: Option<&str>, extra: Vec<(&'static str, &str)>| {
+            Some(AntigravityReport { state, message: message.map(String::from), session: Some(id.to_string()), extra: extra.into_iter().map(|(k, v)| (k, v.to_string())).collect() })
+        };
+        assert_eq!(hook(&ev(r#""hookEventName":"SessionStart""#)), report("starting", None, vec![]));
+        // The prompt goes with the turn's first model call only (0, which protojson may leave out).
+        assert_eq!(hook(&ev(r#""hookEventName":"PreInvocation","invocationNum":0,"initialNumSteps":2"#)), report("running", None, vec![("prompt", "fix the build")]));
+        assert_eq!(hook(&ev(r#""hookEventName":"PreInvocation","initialNumSteps":2"#)), report("running", None, vec![("prompt", "fix the build")]));
+        assert_eq!(hook(&ev(r#""hookEventName":"PreInvocation","invocationNum":3,"initialNumSteps":10"#)), report("running", None, vec![]));
+        assert_eq!(
+            hook(&ev(r#""hookEventName":"PreToolUse","stepIdx":19,"toolCall":{"id":"toolu_01","name":"run_command","args":{"Cwd":"/tmp/p","CommandLine":"npm  test"}}"#)),
+            report("running", None, vec![("tool", "run_command"), ("tool_input", "npm test"), ("tool_event", "pre")])
+        );
+        // A tool we don't know: the first text among its arguments.
+        assert_eq!(
+            hook(&ev(r#""hookEventName":"PreToolUse","toolCall":{"id":"t2","name":"view_file","args":{"StartLine":1,"AbsolutePath":"/tmp/p/a.rs"}}"#)),
+            report("running", None, vec![("tool", "view_file"), ("tool_input", "/tmp/p/a.rs"), ("tool_event", "pre")])
+        );
+        assert_eq!(hook(&ev(r#""hookEventName":"PreToolUse","toolCall":{"id":"t3","name":"list_things"}"#)), report("running", None, vec![("tool", "list_things"), ("tool_event", "pre")]));
+        assert_eq!(
+            hook(&ev(r#""hookEventName":"PostToolUse","stepIdx":5,"toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"npm test"}}"#)),
+            report("running", None, vec![("tool", "run_command"), ("tool_input", "npm test"), ("tool_event", "post")])
+        );
+        assert_eq!(
+            hook(&ev(r#""hookEventName":"PostToolUse","toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"npm test"}},"error":"exit\nstatus 1""#)),
+            report("running", None, vec![("tool", "run_command"), ("tool_input", "npm test"), ("tool_error", "exit status 1"), ("tool_event", "fail")])
+        );
+        assert_eq!(hook(&ev(r#""hookEventName":"PostToolUse","toolCall":{"name":"run_command","args":{}},"error":"""#)), report("running", None, vec![("tool", "run_command"), ("tool_event", "post")]));
+        // Stop, by why the loop ended. No transcript here, so a finished turn has no message.
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","error":"","fullyIdle":true"#)), report("done", None, vec![]));
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"MAX_INVOCATIONS""#)), report("done", None, vec![]));
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"ERROR","error":"model\nunavailable","fullyIdle":true"#)), report("error", Some("model unavailable"), vec![]));
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"ERROR","fullyIdle":false"#)), report("error", None, vec![]));
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"USER_CANCELED","fullyIdle":true"#)), report("done", None, vec![]));
+        // Background tasks still going: not done yet.
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false"#)), report("running", None, vec![]));
+        assert_eq!(hook(&ev(r#""hookEventName":"Stop","terminationReason":"USER_CANCELED","fullyIdle":false"#)), report("running", None, vec![]));
+
+        // A finished turn's reply comes from the transcript: message, tail and full reply.
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript.jsonl");
+        let stop = |reply: &str| {
+            let lines = [json!({"type": "USER_INPUT", "content": "hi"}), json!({"type": "PLANNER_RESPONSE", "content": reply})];
+            std::fs::write(&transcript, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+            let payload = json!({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "conversationId": id, "transcriptPath": transcript});
+            antigravity_hook(&payload).unwrap()
+        };
+        let short = stop("Done.\n\n- one");
+        assert_eq!((short.state, short.message.as_deref()), ("done", Some("Done. - one")));
+        assert_eq!(short.extra, vec![("full_reply", "Done.\n\n- one".to_string())]);
+        let long = stop(&format!("{}Push it?", "word ".repeat(200)));
+        assert_eq!(long.message.unwrap().chars().count(), RESULT_MAX);
+        assert!(long.extra[0].0 == "tail" && long.extra[0].1.ends_with("Push it?"));
+        assert_eq!(long.extra[1].0, "full_reply");
+        // An error or a cancel never reads it.
+        let canceled = antigravity_hook(&json!({"hookEventName": "Stop", "terminationReason": "USER_CANCELED", "conversationId": id, "transcriptPath": transcript})).unwrap();
+        assert_eq!((canceled.state, canceled.message, canceled.extra), ("done", None, vec![]));
+
+        // The session is the root conversation; a subagent (another root) reports nothing.
+        assert_eq!(hook(&format!(r#"{{"hookEventName":"SessionStart","conversationId":"{id}","rootConversationId":"{id}"}}"#)), report("starting", None, vec![]));
+        for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"] {
+            assert_eq!(hook(&format!(r#"{{"hookEventName":"{event}","conversationId":"sub-1","rootConversationId":"{id}","terminationReason":"NO_TOOL_CALL"}}"#)), None, "{event}");
         }
-        assert_eq!(snippet["hooks"].as_object().unwrap().len(), GEMINI_EVENTS.len());
+        // An id clothod won't type is no session, but the state still reports.
+        let unsafe_id = hook(r#"{"hookEventName":"SessionStart","conversationId":"--resume x"}"#).unwrap();
+        assert_eq!((unsafe_id.state, unsafe_id.session), ("starting", None));
+        assert_eq!(hook(r#"{"hookEventName":"SessionStart"}"#).unwrap().session, None);
+        // Events that say nothing about the agent's state.
+        for quiet in ["PostInvocation", "SessionEnd", "Notification", ""] {
+            assert_eq!(hook(&ev(&format!(r#""hookEventName":"{quiet}""#))), None, "{quiet}");
+        }
+        assert_eq!(hook("{}"), None);
+    }
+
+    #[test]
+    fn antigravity_last_reply_is_this_turns_last_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let write = |lines: &[Value]| std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let turn_one = vec![
+            json!({"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "rules"}),
+            json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix it"}),
+            json!({"type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": [{"name": "run_command"}]}),
+            json!({"type": "GENERIC", "source": "MODEL", "content": "ran"}),
+            json!({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "Fixed the build."}),
+        ];
+        write(&turn_one);
+        assert_eq!(antigravity_last_reply(&path).as_deref(), Some("Fixed the build."));
+        // Two turns: the last turn's reply, whatever follows it in the file.
+        let mut two = turn_one.clone();
+        two.extend([
+            json!({"type": "USER_INPUT", "content": "and the tests?"}),
+            json!({"type": "PLANNER_RESPONSE", "content": "Narration before a tool.", "tool_calls": [{"name": "run_command"}]}),
+            json!({"type": "GENERIC", "content": "ran"}),
+            json!({"type": "PLANNER_RESPONSE", "content": "All 12 pass.\n\nShip it?"}),
+            json!({"type": "CHECKPOINT", "source": "SYSTEM", "content": "saved"}),
+        ]);
+        write(&two);
+        assert_eq!(antigravity_last_reply(&path).as_deref(), Some("All 12 pass.\n\nShip it?"));
+        // A turn with no response yet never takes the turn before's.
+        let mut none = two.clone();
+        none.extend([json!({"type": "USER_INPUT", "content": "again"}), json!({"type": "GENERIC", "content": "working"})]);
+        write(&none);
+        assert_eq!(antigravity_last_reply(&path), None);
+        // A last response that only called tools is no reply.
+        let mut tools = two.clone();
+        tools.push(json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "view_file"}]}));
+        write(&tools);
+        assert_eq!(antigravity_last_reply(&path), None);
+        // What can't be read is no reply: a tail that isn't JSON, nothing, no file, a directory.
+        let good = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{good}{{ not json\n")).unwrap();
+        assert_eq!(antigravity_last_reply(&path), None);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(antigravity_last_reply(&path), None);
+        assert_eq!(antigravity_last_reply(&dir.path().join("missing.jsonl")), None);
+        assert_eq!(antigravity_last_reply(dir.path()), None);
+        // Only the end of a long transcript is read: the reply there is found, and the line the
+        // read began inside (not JSON from where it starts) is dropped, not an error.
+        let filler = json!({"type": "GENERIC", "content": "x".repeat(4096)});
+        let mut big: Vec<Value> = vec![json!({"type": "USER_INPUT", "content": "go"})];
+        big.extend(std::iter::repeat_n(filler, 400));
+        big.push(json!({"type": "PLANNER_RESPONSE", "content": "At the end."}));
+        write(&big);
+        assert!(std::fs::metadata(&path).unwrap().len() > ANTIGRAVITY_TRANSCRIPT_MAX);
+        assert_eq!(antigravity_last_reply(&path).as_deref(), Some("At the end."));
+    }
+
+    /// Antigravity's hooks.json: installed into a temp home, never the real one.
+    #[test]
+    fn antigravity_hooks_install_is_idempotent_and_keeps_other_keys() {
+        let snippet = antigravity_snippet();
+        // What `hooks print antigravity` shows under "clotho": flat handlers, and tool events
+        // grouped under a matcher for any tool.
+        assert_eq!(snippet.as_object().unwrap().keys().collect::<Vec<_>>(), ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]);
+        for event in ["SessionStart", "PreInvocation", "Stop"] {
+            let h = &snippet[event][0];
+            assert_eq!((&h["type"], &h["timeout"]), (&json!("command"), &json!(5)), "{event}");
+            let command = h["command"].as_str().unwrap();
+            assert!(command.contains("report --antigravity-hook; true") && command.ends_with(MARKER), "{event}: {command}");
+            assert_eq!(snippet[event].as_array().unwrap().len(), 1, "{event}");
+        }
+        for event in ["PreToolUse", "PostToolUse"] {
+            assert_eq!(snippet[event], json!([{"matcher": "*", "hooks": [snippet["Stop"][0]]}]), "{event}");
+        }
+        assert!(antigravity_is_ours(&snippet));
 
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".gemini");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        // The user's own: other settings, a hook on an event we also use, one we don't, and an
-        // event they left empty.
+        let path = antigravity_hooks_in(home.path());
+        assert_eq!(path, home.path().join(".gemini").join("config").join("hooks.json"));
+        let dir = path.parent().unwrap().to_path_buf();
+        let status = |p: &Path| antigravity_status(&read_json(p).unwrap());
+        // A fresh home: nothing to uninstall, and install makes `.gemini/config` and the file.
+        assert_eq!(status(&path), "not installed");
+        assert!(uninstall_antigravity(&path).unwrap().ends_with(": not installed"));
+        assert!(!dir.exists());
+        assert!(install_antigravity(&path).unwrap().ends_with(": installed"));
+        assert_eq!(read_json(&path).unwrap(), json!({"clotho": snippet}));
+        assert_eq!(backups(&dir, "hooks.json"), 0, "there was no file to back up");
+        // Ours was the only key: uninstall deletes the file (after a backup).
+        assert!(uninstall_antigravity(&path).unwrap().ends_with(": uninstalled"));
+        assert!(!path.exists());
+        assert_eq!(backups(&dir, "hooks.json"), 1);
+        for bak in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::remove_file(bak.path()).unwrap();
+        }
+
+        // The user's own named hooks, before and after where ours goes.
         let original = r#"{
-  "theme": "GitHub",
-  "hooks": {
-    "AfterAgent": [
+  "orca-status": {
+    "enabled": true,
+    "Stop": [
       {
+        "type": "command",
+        "command": "~/.orca/status.sh stop",
+        "timeout": 2.5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|view_file",
         "hooks": [
           {
-            "name": "mine",
-            "type": "command",
-            "command": "echo mine"
+            "command": "~/.orca/status.sh tool"
           }
         ]
       }
-    ],
-    "BeforeModel": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "echo model"
-          }
-        ]
-      }
-    ],
-    "PreCompress": []
+    ]
   },
-  "model": {
-    "name": "gemini-pro"
+  "a-disabled-one": {
+    "enabled": false,
+    "PreInvocation": []
   }
 }
 "#;
         std::fs::write(&path, original).unwrap();
-        let status = |p: &Path| hooks_status(&read_json(p).unwrap(), &gemini_snippet());
         assert_eq!(status(&path), "not installed");
-        assert!(install_hooks(&path, &snippet).unwrap().ends_with(": installed"));
-        assert_eq!(backups(&dir, "settings.json"), 1, "a backup of the user's file");
+        assert!(install_antigravity(&path).unwrap().ends_with(": installed"));
+        assert_eq!(backups(&dir, "hooks.json"), 1, "a backup of the user's file");
         let once = std::fs::read_to_string(&path).unwrap();
-        assert!(install_hooks(&path, &snippet).unwrap().ends_with(": already installed"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), once, "idempotent");
+        assert!(once.starts_with(original.trim_end().trim_end_matches('}').trim_end()), "the user's hooks as they were, and first: {once}");
+        let f = read_json(&path).unwrap();
+        assert_eq!(f.as_object().unwrap().keys().collect::<Vec<_>>(), ["orca-status", "a-disabled-one", "clotho"]);
+        assert_eq!(f["clotho"], snippet);
         assert_eq!(status(&path), "installed");
-        let s = read_json(&path).unwrap();
-        assert_eq!((&s["theme"], &s["model"]["name"]), (&json!("GitHub"), &json!("gemini-pro")));
-        let after = s["hooks"]["AfterAgent"].as_array().unwrap();
-        assert_eq!(after.len(), 2);
-        assert_eq!(after[0]["hooks"][0]["command"], "echo mine", "the user's hook kept, and first");
-        assert!(is_ours(&after[1]["hooks"][0]));
-        assert_eq!(s["hooks"]["BeforeModel"][0]["hooks"][0]["command"], "echo model");
-        for (event, _) in GEMINI_EVENTS {
-            assert_eq!(claude_ours(&s).get(event).map(Vec::len), Some(1), "{event}");
-        }
-        // An older clothod's command is outdated, and install replaces it in place.
-        std::fs::write(&path, once.replace("report --gemini-hook", "report --gemini-hook --old")).unwrap();
+        assert!(install_antigravity(&path).unwrap().ends_with(": already installed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), once, "idempotent");
+        assert_eq!(backups(&dir, "hooks.json"), 1);
+        // An older clothod's command is outdated; install repairs it where it is.
+        std::fs::write(&path, once.replace("report --antigravity-hook", "report --antigravity-hook --old")).unwrap();
         assert_eq!(status(&path), "outdated");
-        assert!(install_hooks(&path, &snippet).unwrap().ends_with(": installed"));
+        assert!(install_antigravity(&path).unwrap().ends_with(": installed"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), once);
-        assert!(uninstall_hooks(&path).unwrap().ends_with(": uninstalled"));
+        assert_eq!(backups(&dir, "hooks.json"), 2);
+        // Uninstall takes only our key, and the file is the user's again.
+        assert!(uninstall_antigravity(&path).unwrap().ends_with(": uninstalled"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "uninstall restores the file");
-        assert_eq!(status(&path), "not installed");
-        assert!(uninstall_hooks(&path).unwrap().ends_with(": not installed"));
+        assert_eq!(backups(&dir, "hooks.json"), 3);
+        assert!(uninstall_antigravity(&path).unwrap().ends_with(": not installed"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
-        // No settings yet: install makes the file (and its directory), uninstall leaves `{}`.
-        let fresh = home.path().join("fresh").join(".gemini").join("settings.json");
-        assert_eq!(hooks_status(&read_json(&fresh).unwrap(), &snippet), "not installed");
-        assert!(uninstall_hooks(&fresh).unwrap().ends_with(": not installed"));
-        assert!(!fresh.exists());
-        assert!(install_hooks(&fresh, &snippet).unwrap().ends_with(": installed"));
-        assert_eq!(read_json(&fresh).unwrap(), snippet);
-        uninstall_hooks(&fresh).unwrap();
-        assert_eq!(read_json(&fresh).unwrap(), json!({}));
+        // A `clotho` hook that isn't ours is refused and untouched, by install and uninstall.
+        for foreign in [json!({"Stop": [{"type": "command", "command": "echo theirs"}]}), json!({}), json!("x")] {
+            let theirs = format!("{}\n", serde_json::to_string_pretty(&json!({"orca-status": {}, "clotho": foreign})).unwrap());
+            std::fs::write(&path, &theirs).unwrap();
+            assert_eq!(status(&path), "conflict", "{foreign}");
+            let err = install_antigravity(&path).unwrap_err().to_string();
+            assert!(err.ends_with("is not clotho's; not touching it"), "{err}");
+            assert!(uninstall_antigravity(&path).unwrap().ends_with(": not installed"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+            // Over the RPC it is a conflict, in the error and in the status.
+            assert_eq!(hooks_request_in(home.path(), false, "install", &json!({"agent": "antigravity"})).unwrap_err().code, "conflict");
+            let st = agent_hook_status_json("antigravity", home.path(), false);
+            assert_eq!((&st["status"], &st["installed"]), (&json!("conflict"), &json!(false)), "{st}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        }
         // A file that isn't what we expect is left as it is.
-        std::fs::write(&fresh, "[1, 2]").unwrap();
-        assert!(install_hooks(&fresh, &snippet).is_err());
-        std::fs::write(&fresh, "{ not json").unwrap();
-        assert!(install_hooks(&fresh, &snippet).is_err() && uninstall_hooks(&fresh).is_err());
-        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "{ not json");
+        std::fs::write(&path, "[1, 2]").unwrap();
+        assert!(install_antigravity(&path).is_err());
+        assert!(uninstall_antigravity(&path).unwrap().ends_with(": not installed"));
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(install_antigravity(&path).is_err() && uninstall_antigravity(&path).is_err());
+        assert_eq!(agent_hook_status_json("antigravity", home.path(), false)["status"], "invalid");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        assert_eq!(backups(&dir, "hooks.json"), 3, "nothing refused was backed up");
+    }
+
+    /// Gemini CLI is retired, but what an older clothod installed into its settings.json (the
+    /// seven entries below, as 0.1.x wrote them) can still be removed. A temp home, never the
+    /// real one.
+    #[test]
+    fn gemini_uninstall_still_removes_clothos_entries() {
+        let ours = report_command("--gemini-hook");
+        let entry = |matcher: Option<&str>| {
+            let mut group = Map::new();
+            if let Some(m) = matcher {
+                group.insert("matcher".into(), json!(m));
+            }
+            group.insert("hooks".into(), json!([{"name": "clotho", "type": "command", "command": ours}]));
+            Value::Object(group)
+        };
+        let mine = json!({"hooks": [{"name": "mine", "type": "command", "command": "echo mine"}]});
+        let installed = json!({
+            "theme": "GitHub",
+            "hooks": {
+                "AfterAgent": [mine, entry(None)],
+                "SessionStart": [entry(None)],
+                "BeforeAgent": [entry(None)],
+                "BeforeTool": [entry(Some("*"))],
+                "AfterTool": [entry(Some("*"))],
+                "Notification": [entry(None)],
+                "SessionEnd": [entry(None)],
+            },
+            "model": {"name": "gemini-pro"},
+        });
+        assert_eq!(claude_ours(&installed).len(), 7);
+        let home = tempfile::tempdir().unwrap();
+        let path = gemini_settings_in(home.path());
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&installed).unwrap())).unwrap();
+        assert!(uninstall_hooks(&path).unwrap().ends_with(": uninstalled"));
+        assert_eq!(backups(dir, "settings.json"), 1);
+        // Only ours went: the user's hook and their other settings are as they were.
+        assert_eq!(read_json(&path).unwrap(), json!({"theme": "GitHub", "hooks": {"AfterAgent": [mine]}, "model": {"name": "gemini-pro"}}));
+        assert!(uninstall_hooks(&path).unwrap().ends_with(": not installed"));
+        assert_eq!(backups(dir, "settings.json"), 1);
+
+        // Print and install are refused, with where to go instead, before anything is touched.
+        for action in ["print", "install"] {
+            let installs = std::cell::Cell::new(0);
+            let err = hooks(&strings(&[action, "gemini"]), || {
+                installs.set(installs.get() + 1);
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, GEMINI_RETIRED, "{action}");
+            assert_eq!(installs.get(), 0, "{action}");
+        }
+        assert!(GEMINI_RETIRED.contains("clothod hooks install antigravity") && GEMINI_RETIRED.contains("clothod hooks uninstall gemini"));
+        assert!(!HOOK_AGENT_LIST.contains(&"gemini") && !HOOK_AGENTS.contains("gemini"));
     }
 
     /// Copilot CLI's user-level hooks directory: our own file there, in a temp home.
@@ -2090,7 +2557,9 @@ mod tests {
         assert_eq!(agents.len(), 4);
         assert!(agents.iter().all(|a| a["installed"] == false));
 
-        for a in ["claude", "codex", "gemini", "copilot"] {
+        assert_eq!(agents.iter().map(|a| a["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "antigravity", "copilot"]);
+
+        for a in ["claude", "codex", "antigravity", "copilot"] {
             let (r, mutated) = hooks_request_in(home.path(), false, "install", &json!({"agent": a})).unwrap();
             assert!(mutated, "{a}");
             let entry = r["agents"].as_array().unwrap().iter().find(|e| e["agent"] == a).unwrap();
@@ -2109,12 +2578,43 @@ mod tests {
         // Unknown agent is bad_request.
         assert_eq!(hooks_request_in(home.path(), false, "install", &json!({"agent": "aider"})).unwrap_err().code, "bad_request");
 
-        for a in ["claude", "codex", "gemini", "copilot"] {
+        // Antigravity's file went where it reads it, and other names in it are kept.
+        let agy = home.path().join(".gemini").join("config").join("hooks.json");
+        assert_eq!(read_json(&agy).unwrap(), json!({"clotho": antigravity_snippet()}));
+
+        // Gemini CLI is retired: install is a bad request that says so, and nothing is written.
+        let gemini_path = home.path().join(".gemini").join("settings.json");
+        for params in [json!({"agent": "gemini"}), json!({"agents": ["claude", "gemini"]})] {
+            let e = hooks_request_in(home.path(), false, "install", &params).unwrap_err();
+            assert_eq!((e.code, e.message.as_str()), ("bad_request", GEMINI_RETIRED));
+        }
+        assert!(!gemini_path.exists());
+        // Uninstall still takes the name, and removes what an older clothod installed.
+        let old = json!({"theme": "GitHub", "hooks": {"AfterAgent": [{"hooks": [{"name": "clotho", "type": "command", "command": report_command("--gemini-hook")}]}]}});
+        std::fs::write(&gemini_path, old.to_string()).unwrap();
+        let (r, mutated) = hooks_request_in(home.path(), false, "uninstall", &json!({"agent": "gemini"})).unwrap();
+        assert!(mutated);
+        let res = &r["results"][0];
+        assert_eq!((&res["agent"], &res["changed"], &res["status"]), (&json!("gemini"), &json!(true), &json!("not_installed")), "{res}");
+        assert_eq!(res["file"], json!(gemini_path.to_string_lossy()));
+        assert!(res["backup"].as_str().is_some_and(|b| b.ends_with(".bak")), "{res}");
+        assert_eq!(read_json(&gemini_path).unwrap(), json!({"theme": "GitHub"}));
+        let (r, mutated) = hooks_request_in(home.path(), false, "uninstall", &json!({"agents": ["gemini"]})).unwrap();
+        assert!(!mutated);
+        assert_eq!((&r["results"][0]["changed"], &r["results"][0]["status"]), (&json!(false), &json!("not_installed")));
+        // It is never one of the agents, in a result or in the status.
+        let (st, _) = hooks_request_in(home.path(), false, "status", &json!({})).unwrap();
+        for list in [&r["agents"], &st["agents"]] {
+            assert_eq!(list.as_array().unwrap().iter().map(|a| a["agent"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "antigravity", "copilot"]);
+        }
+
+        for a in ["claude", "codex", "antigravity", "copilot"] {
             let (r, mutated) = hooks_request_in(home.path(), false, "uninstall", &json!({"agent": a})).unwrap();
             assert!(mutated, "{a}");
             let entry = r["agents"].as_array().unwrap().iter().find(|e| e["agent"] == a).unwrap();
             assert_eq!(entry["installed"], false, "{a}: {entry}");
         }
+        assert!(!agy.exists(), "ours was the only hook there, so the file goes");
     }
 
     #[test]

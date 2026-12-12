@@ -127,10 +127,13 @@ remote`, in isolated dirs on the host.
 ## Agent status
 
 The daemon tracks Claude Code, Codex and similar agents per pane. Hooks call `clothod report`, and
-detection covers agents without hooks: OpenCode, Aider, Amp and Cursor Agent are known by name,
-as are Gemini CLI and Copilot CLI before their hooks are installed (spec: `../docs/protocol.md`, "Agents", which has the table of who has
-hooks). `clothod hooks print|install|uninstall claude|codex|gemini|copilot` manages the hooks,
-and `clothod hooks status` says what is installed. `install` edits the user's agent configuration, so apps
+detection covers agents without hooks: OpenCode, Aider, Amp, Cursor Agent and Gemini CLI are known by name
+only, as are Antigravity (`agy`) and Copilot CLI before their hooks are installed (spec: `../docs/protocol.md`, "Agents", which has the table of who has
+hooks). Antigravity also reports its own state over OSC 7501, which clothod answers for it, so it shows
+running, waiting and done with nothing installed; its hooks add the prompt, the tool, the full reply and the
+session to resume. `clothod hooks print|install|uninstall claude|codex|antigravity|copilot` manages the hooks,
+and `clothod hooks status` says what is installed. Gemini CLI's hooks are retired: `clothod hooks uninstall gemini`
+removes the ones an older clothod installed. `install` edits the user's agent configuration, so apps
 run it only after the user confirms.
 
 Any other program can mark its pane too, with nothing installed (since 0.1.33):
@@ -145,7 +148,7 @@ printf '\033]9;Build finished\007'                                       # or ju
 
 With `--state`, `report` says what went wrong and exits non-zero (2 for a usage error, 1 when
 it isn't in a Clotho pane or reached no daemon); in the forms hooks use (a bare state word,
-`--claude-hook`, `--gemini-hook`, `--codex-notify`) it stays silent and exits 0. A waiting, done or error status stays on the pane after the script exits,
+`--claude-hook`, `--antigravity-hook`, `--codex-notify`, and the retired `--gemini-hook`) it stays silent and exits 0. A waiting, done or error status stays on the pane after the script exits,
 until it is acknowledged in an app (acknowledged while the script still runs, it stays listed without the alert until the script
 exits); a running one, and a progress, ends with the process group that reported it: when the last process of that
 pipeline or script has exited, in the background too (`deploy.sh &`), and never while one still runs or is stopped. OSC 9, 99, 777 and

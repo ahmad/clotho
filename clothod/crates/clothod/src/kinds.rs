@@ -1,9 +1,16 @@
 //! Agent kinds: the one table for which programs are agents, what a reported kind may be
 //! called, and which kinds clothod can resume. docs/protocol.md, "Agents".
 //!
-//! Hooks (`clothod hooks`, see `agents.rs`) exist for claude, codex, gemini and copilot. The
-//! other kinds are found by their process name only, and their state comes from the screen and
-//! the terminal (BEL, OSC notifications):
+//! Hooks (`clothod hooks`, see `agents.rs`) exist for claude, codex, antigravity and copilot.
+//! Antigravity (`agy`) also reports its own state over `OSC 7501` ([`speaks_psp`]). The name
+//! `antigravity` is also the Antigravity desktop app's: started in a pane's foreground it is
+//! found as this kind too (on the dev box the `antigravity` binary is that app).
+//!
+//! The other kinds are found by their process name only, and their state comes from the screen
+//! and the terminal (BEL, OSC notifications):
+//! - gemini (the Gemini CLI, which Antigravity replaced) had hooks once. `clothod hooks
+//!   uninstall gemini` still removes Clotho's old entries, and its old hooks' reports are still
+//!   taken;
 //! - opencode and amp extend through plugins, which are code, not a config file to merge into;
 //! - cursor's docs don't say its terminal agent runs the agent hooks of `hooks.json`;
 //! - aider has no hooks. `aider --notifications` runs a desktop notifier where the machine has
@@ -13,9 +20,18 @@
 //!   `aider --notifications-command 'clothod report done --agent aider'` reports each turn's end.
 
 /// Kinds found by an exact process name: (name, kind). Cursor's terminal agent is
-/// `cursor-agent`; its other name, `agent`, is too generic to match.
-const NAMED: [(&str, &str); 6] =
-    [("opencode", "opencode"), ("gemini", "gemini"), ("copilot", "copilot"), ("aider", "aider"), ("amp", "amp"), ("cursor-agent", "cursor")];
+/// `cursor-agent`; its other name, `agent`, is too generic to match. Antigravity's terminal
+/// agent is `agy`; where `agy` is a shell wrapper, the interpreter rule finds it before it execs.
+const NAMED: [(&str, &str); 8] = [
+    ("opencode", "opencode"),
+    ("gemini", "gemini"),
+    ("agy", "antigravity"),
+    ("antigravity", "antigravity"),
+    ("copilot", "copilot"),
+    ("aider", "aider"),
+    ("amp", "amp"),
+    ("cursor-agent", "cursor"),
+];
 
 /// A program that runs a script named in its arguments: `node .../gemini`, `python .../aider`,
 /// or a shell running a wrapper script that carries the agent's name (`#!/bin/sh` in a file
@@ -60,6 +76,12 @@ pub fn known(kind: &str) -> bool {
     matches!(kind, "claude" | "codex") || NAMED.iter().any(|(_, k)| *k == kind)
 }
 
+/// The kinds that speak the terminal's agent-state protocol: clothod answers their
+/// `OSC 7501;?` query, and trusts the state their own `OSC 7501` reports over what it detects.
+pub fn speaks_psp(kind: &str) -> bool {
+    kind == "antigravity"
+}
+
 /// Longest kind name, in bytes.
 const KIND_MAX: usize = 32;
 
@@ -79,8 +101,9 @@ pub fn normalise(kind: &str) -> String {
 /// Whether clothod can type a line that resumes an agent of this kind
 /// ([`crate::layout::resume_line`], [`crate::layout::continue_line`]). No other kind has a
 /// resume command that is both verified and backed by a session id clothod learns.
+/// Antigravity resumes by session id only: it has no continue line.
 pub fn resumable(kind: &str) -> bool {
-    matches!(kind, "claude" | "codex")
+    matches!(kind, "claude" | "codex" | "antigravity")
 }
 
 #[cfg(test)]
@@ -112,7 +135,16 @@ mod tests {
 
     #[test]
     fn each_new_kind_matches_its_own_process_name() {
-        for (name, k) in [("opencode", "opencode"), ("gemini", "gemini"), ("copilot", "copilot"), ("aider", "aider"), ("amp", "amp"), ("cursor-agent", "cursor")] {
+        for (name, k) in [
+            ("opencode", "opencode"),
+            ("gemini", "gemini"),
+            ("agy", "antigravity"),
+            ("antigravity", "antigravity"),
+            ("copilot", "copilot"),
+            ("aider", "aider"),
+            ("amp", "amp"),
+            ("cursor-agent", "cursor"),
+        ] {
             assert_eq!(kind(&[name]), Some(k), "{name}");
             assert_eq!(kind(&[name, "--model", "x"]), Some(k), "{name} with arguments");
             assert_eq!(kind(&[&name.to_uppercase()]), Some(k), "{name} in capitals");
@@ -122,6 +154,23 @@ mod tests {
         assert_eq!(kind(&["cursor"]), None);
         assert_eq!(kind(&["amplify"]), None);
         assert_eq!(kind(&["gemini.py"]), None);
+        assert_eq!(kind(&["agy.sh"]), None);
+        assert_eq!(kind(&["agyx"]), None);
+    }
+
+    #[test]
+    fn antigravity_and_gemini_are_both_known() {
+        assert!(known("antigravity") && known("gemini"));
+        // `agy` is a process name, not a kind.
+        assert!(!known("agy"));
+    }
+
+    #[test]
+    fn only_antigravity_speaks_psp() {
+        assert!(speaks_psp("antigravity"));
+        for k in ["claude", "codex", "gemini", "agy", "opencode", "copilot", "aider", "amp", "cursor", "other", ""] {
+            assert!(!speaks_psp(k), "{k}");
+        }
     }
 
     #[test]
@@ -137,6 +186,9 @@ mod tests {
         // A wrapper script: the shell is the executable.
         assert_eq!(kind(&["dash", "gemini", "sh"]), Some("gemini"));
         assert_eq!(kind(&["sh", "cursor-agent"]), Some("cursor"));
+        // `agy` as a bash wrapper, before it execs.
+        assert_eq!(kind(&["bash", "agy"]), Some("antigravity"));
+        assert_eq!(kind(&["vim", "agy"]), None);
         assert_eq!(kind(&["zsh", "-zsh"]), None);
         assert_eq!(kind(&["bash", "-c"]), None);
         assert_eq!(kind(&["vim", "gemini"]), None);
@@ -163,13 +215,22 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_and_codex_resume() {
-        assert!(resumable("claude") && resumable("codex"));
-        for k in ["opencode", "gemini", "copilot", "aider", "amp", "cursor", "other", "mytool", ""] {
+    fn only_claude_codex_and_antigravity_resume() {
+        assert!(resumable("claude") && resumable("codex") && resumable("antigravity"));
+        for k in ["opencode", "gemini", "agy", "copilot", "aider", "amp", "cursor", "other", "mytool", ""] {
             assert!(!resumable(k), "{k}");
             assert_eq!(crate::layout::continue_line(k), None, "{k}");
             let saved = crate::layout::SavedAgent { kind: k.into(), session: Some("24e0052b-aa".into()) };
             assert_eq!(crate::layout::resume_line(&saved), None, "{k}");
+        }
+        // Antigravity: by session id only.
+        let agy = |s: &str| crate::layout::SavedAgent { kind: "antigravity".into(), session: Some(s.into()) };
+        let id = "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b";
+        assert_eq!(crate::layout::resume_line(&agy(id)), Some(format!("agy --conversation={id}\r")));
+        assert_eq!(crate::layout::continue_line("antigravity"), None);
+        assert_eq!(crate::layout::resume_line(&crate::layout::SavedAgent { kind: "antigravity".into(), session: None }), None);
+        for bad in ["x;rm -rf ~", "$(id)", "--continue", "a b", ""] {
+            assert_eq!(crate::layout::resume_line(&agy(bad)), None, "{bad:?}");
         }
     }
 }

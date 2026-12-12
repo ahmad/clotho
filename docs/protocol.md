@@ -767,9 +767,10 @@ saves the layout to a file and brings it back on the next start.
 - **What is saved.** The model: workspaces (names, order, active tab), tabs (titles, order,
   active pane), split trees (axes, ratios) and focus. For each pane it saves the cwd, the
   command, the size, and the agent: the pane's agent if it is Claude Code or Codex, with its
-  session id when one is known (hooks, or Claude Code's own record; see below). Before 0.1.25
+  session id when one is known (hooks, or Claude Code's own record; see below), or (since
+  0.1.38) Antigravity, which is resumed only with a session from its hooks. Before 0.1.25
   only agents with a session were saved. Claude's hooks send `session_id`; Codex's notify payload
-  sends `thread-id`. Since 0.1.22 the session also survives serve restarts and upgrades (see
+  sends `thread-id`; Antigravity's hooks send its conversation id. Since 0.1.22 the session also survives serve restarts and upgrades (see
   `source` under [Agents](#agents)). A serve that adopts a holder keeps the sessions the file
   already had, for panes where an agent of that kind still runs, until the agent's hooks
   report its own. That covers upgrading from 0.1.21, which didn't keep them. Scrollback, screen
@@ -779,7 +780,8 @@ saves the layout to a file and brings it back on the next start.
   `$CLAUDE_CONFIG_DIR/sessions/<pid>.json` (default `~/.claude/sessions/`), at most every 5 s.
   The daemon only reads it. The record must name that pid and the process's cwd, and the id must
   match the pattern below; otherwise the pane has no session, as before. The session then shows
-  in the pane's `agent.session` too. Codex without its notify hook still has none.
+  in the pane's `agent.session` too. Codex without its notify hook still has none, and neither
+  has Antigravity without its hooks (OSC 7501 carries no session).
 - **Agents that end before a reboot (since 0.1.25).** A reboot or logout ends the agents first
   (they quit on SIGTERM; an interactive shell ignores it) and the daemon a moment later. So when
   a pane's agent goes away and its shell stays, the file keeps that agent and session for 10 s
@@ -809,23 +811,26 @@ saves the layout to a file and brings it back on the next start.
 - **How.** Each saved pane gets a fresh shell in its saved cwd (`$HOME` if that is gone). The
   shell is the saved command if it was a shell, else the user's login shell. Workspace, tab and
   split ids are the saved ones; pane ids are new, and so is `instance`. A pane whose agent had a
-  session gets one line typed into the shell once it is up: `claude --resume=<id>` or
-  `codex resume -- <id>`, so the id can only be read as the session. Flags from the original run are not carried over.
+  session gets one line typed into the shell once it is up: `claude --resume=<id>`,
+  `codex resume -- <id>` or (since 0.1.38) `agy --conversation=<id>`, so the id can only be read
+  as the session. Flags from the original run are not carried over.
   A pane whose agent (Claude Code or Codex) had no known session (since 0.1.25) gets
   `claude --continue` or `codex resume --last` instead, which open the latest conversation in
   the shell's folder. That happens only when it is unambiguous: the pane's saved cwd still
   exists, and no other saved pane had an agent of that kind in that cwd, with a session or
   without. Otherwise the pane gets a bare shell, so two panes never open the same
-  conversation. The agent runs from the
+  conversation. **Antigravity is never continued**: it is resumed by id or not at all, so an
+  Antigravity pane without a session from its hooks gets a bare shell. The agent runs from the
   shell, so the shell stays when it exits. If the resume fails (unknown session, agent not
   installed), the shell shows the error; nothing is retried. Only session ids matching
   `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` are kept at all: one from `agent.report` or a hook that
   doesn't match (it could read as a flag, say) counts as no session. A pane that fails to spawn is left out.
 - **Marking.** A restored pane carries
-  `"restored": {"at": <unix secs>, "agent": "claude"|"codex"|null, "session": <id>|null, "continued": <bool>}`.
+  `"restored": {"at": <unix secs>, "agent": "claude"|"codex"|"antigravity"|null, "session": <id>|null, "continued": <bool>}`.
   `agent` is set when a line was typed: `session` when it resumed that session, or
   `continued: true` (with `session: null`) when it continued the latest conversation in the
-  folder. `continued` is new in 0.1.25; it is false otherwise. The field stays, also across
+  folder. `continued` is new in 0.1.25; it is false otherwise. `"antigravity"` (since 0.1.38)
+  always comes with its `session` and `continued: false`. The field stays, also across
   serve restarts and upgrades, until one of these clears it for every client (a `pane`
   event):
   - `pane.dismiss_restored`;
@@ -910,8 +915,8 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `push.register` | `device`, `handle`, `key`, `label`, `relay`, `env?`, `clear_enabled?` (bool, default false), `done_push?` (`"auto" \| "always" \| "never"`, default `"auto"`) | `{}`: register or update a phone for encrypted push alerts (and optional `/v1/clear` dismissal) |
 | `push.log` | `limit?` (1–200, default 50) | `{"entries": [...], "max": 200}`: privacy-safe ring buffer of push decisions (zero plaintext messages/commands; feature `alerts.v2`) |
 | `hooks.status` | – | `{"agents": [{"agent", "status", "chained", "installed", "up_to_date", "file", "exists", "dir_exists", "error"?}]}` (feature `hooks`); see [Hooks RPC](#hooks-rpc) |
-| `hooks.install` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (only call after explicit user confirmation; feature `hooks`) |
-| `hooks.uninstall` | `agent` (`"claude" \| "codex" \| "gemini" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (feature `hooks`) |
+| `hooks.install` | `agent` (`"claude" \| "codex" \| "antigravity" \| "copilot"`) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (only call after explicit user confirmation; feature `hooks`) |
+| `hooks.uninstall` | `agent` (`"claude" \| "codex" \| "antigravity" \| "copilot"`, or the retired `"gemini"`: it removes the Gemini CLI hooks an older clothod installed) or `agents` (`[string]`) | `{"results": [{"agent", "file", "changed", "status", "backup", "message"}], "agents": [...]}` (feature `hooks`) |
 | `settings.get` | – | the settings object; see [Settings](#settings) |
 | `settings.set` | any settings to change, e.g. `scrollback_lines`, `notification_rewrite`, `min_turn_secs`, `stall_timeout_secs` | the settings object, plus `applied_panes`; see [Settings](#settings) |
 | `service.status` | – | the service object; see [Start at login](#start-at-login) |
@@ -1261,7 +1266,7 @@ otherwise:
 
 | field | |
 |---|---|
-| `kind` | which agent it is: `"claude"`, `"codex"`, `"opencode"`, `"gemini"`, `"copilot"`, `"aider"`, `"amp"`, `"cursor"`, `"other"`, **or any name a reporter gave** (`clothod report --kind deploy`, OSC 7501's `app`): lowercase, 1 to 32 of `a-z 0-9 . _ -`, anything else becomes `"other"`. `"other"` is also a program that only sent a notification. **Clients show a kind they don't know by its name** (as text, with a generic icon), never hide it or fail on it. Before the `agent.kinds` feature (since 0.1.33) only `claude`, `codex` and `other` occur |
+| `kind` | which agent it is: `"claude"`, `"codex"`, `"antigravity"` (since 0.1.38), `"opencode"`, `"gemini"`, `"copilot"`, `"aider"`, `"amp"`, `"cursor"`, `"other"`, **or any name a reporter gave** (`clothod report --kind deploy`, OSC 7501's `app`): lowercase, 1 to 32 of `a-z 0-9 . _ -`, anything else becomes `"other"`. `"other"` is also a program that only sent a notification. **Clients show a kind they don't know by its name** (as text, with a generic icon), never hide it or fail on it. Before the `agent.kinds` feature (since 0.1.33) only `claude`, `codex` and `other` occur |
 | `state` | `"starting"`, `"running"`, `"waiting"` (needs the user: a permission prompt, a question, idle after being asked something), `"done"` (the turn finished), `"error"`. Clients treat unknown values as unknown |
 | `source` | `"hook"` (the agent reports through `clothod report`), `"detected"` (inferred from the pane's processes and output) or `"osc"` (a program in the pane sent a terminal notification or status sequence: OSC 9, 99, 777 or 7501; since 0.1.33, feature `agent.osc`, see [Notifications from any program](#notifications-from-any-program)). Since 0.1.22 a hook-reported agent, with its session, state and turn, is kept across serve restarts and upgrades while its process lives, without new events; before, it reappeared only with its next hook report. Its `requests` are not kept: their hooks were connected to the previous process |
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
@@ -1494,9 +1499,29 @@ Claude.
 | the pane's agent | a notification (9, 99, 777) | OSC 7501 state |
 |---|---|---|
 | none | a new agent: `kind: "other"`, `source: "osc"`, `state: "waiting"`, `needs_user: true`, the message; `attention` rises at once | a new `osc` agent in that state, `kind` from `app` |
-| `source: "osc"` | its state becomes `waiting` with the new message; `attention` rises if it was down | applied |
-| `source: "detected"` | as a BEL, with words: `state: "waiting"`, the message, `attention` raised, no longer a guess. `kind` and `source` stay | only `blocked` is taken, like a notification (its `msg`, or the wording for its `kind`); every other state is ignored, and detection goes on guessing |
-| `source: "hook"` | **ignored whole**: no state, no message, no event, no push | **ignored whole** |
+| `source: "osc"` | its state becomes `waiting` with the new message; `attention` rises if it was down. **Ignored whole** for an agent that reports through OSC 7501 as a kind clothod answers (below) | applied |
+| `source: "detected"` | as a BEL, with words: `state: "waiting"`, the message, `attention` raised, no longer a guess. `kind` and `source` stay | only `blocked` is taken, like a notification (its `msg`, or the wording for its `kind`); every other state is ignored, and detection goes on guessing. **A kind clothod answers** (since 0.1.38): a report whose `app` is the agent's own kind is applied whole, and the agent becomes `source: "osc"` with that kind |
+| `source: "hook"` | **ignored whole**: no state, no message, no event, no push | **ignored whole**. **A kind clothod answers** (since 0.1.38): from a report whose `app` is the agent's own kind, `blocked` is taken, and so is the `working` that ends it; every other report is ignored. `source` stays `"hook"` |
+
+**A kind clothod answers** is one whose `OSC 7501 ; ?` query the daemon answers (see
+[OSC 7501](#osc-7501), "The query"): today only `antigravity`. Such an agent has been told
+that the terminal speaks the protocol, so its 7501 reports are its own exact status, not a
+stray sequence, and they are read as that:
+
+- **Detected.** Antigravity found by its process name starts as a guess. Its first 7501 report
+  that names itself (`app=antigravity`) turns it into an `osc` agent of kind `antigravity`,
+  and from then on every state it reports is applied. A report with another `app`, or none,
+  gets the row's first rule.
+- **Hook-reported.** Antigravity's hooks have no event for "waiting for the user's
+  permission", and 7501 has: so a `blocked` that names itself (`app=antigravity`) raises
+  `waiting` on the hook-reported agent, within the rate limits below, and the `working` that
+  follows that `blocked` puts it back to `running` and clears `attention`. The wait's
+  `message` is the report's text, which is the pane's output: plain text, never sent to a
+  model, as for any `osc` text. Everything else (`done`,
+  `idle`, `error`, `clear`, a `working` at any other time) comes from the hooks alone, which
+  have the prompt, the tool and the full reply.
+- **Its notifications are ignored.** Whatever OSC 9, 99 or 777 such an agent prints for the
+  same moment is dropped, as for a hooked agent: the 7501 report has the state and the text.
 
 `progress` (OSC 9;4, OSC 7501 `progress`) is not in this table: it is taken in every pane and
 sets the pane's `progress`, never an agent (see the pane fields under
@@ -1504,7 +1529,9 @@ sets the pane's `progress`, never an agent (see the pane fields under
 
 The rule in the last row is "the hook wins". An agent that reports through hooks says exactly
 what it does, and Claude Code and others also print a notification sequence for the same
-moment: taking both would alert twice, with worse text. Two more cases follow from it:
+moment: taking both would alert twice, with worse text. (The `blocked` taken from a
+hook-reported Antigravity is the one narrow exception: there the hooks say nothing for that
+moment.) Two more cases follow from it:
 
 - **A hook report takes over an `osc` agent.** The agent becomes the hook's (`source: "hook"`,
   its `kind`, its `session`). When `attention` is already up and the hook reports the same
@@ -1530,8 +1557,13 @@ listed without `attention` until it exits).
 **Rate limits**, per pane, for these sequences only (hook reports are not limited). A program
 in a loop, or `cat` of a file full of them, must not flood the phone or the event stream:
 
-- **Rises:** a bucket of 3, refilled with one every 20 s. A notification that would raise
-  `attention` with the bucket empty is dropped whole.
+- **Rises:** a bucket of 3, refilled with one every 20 s. A notification (9, 99, 777) that
+  would raise `attention` with the bucket empty is dropped whole. An OSC 7501 state whose
+  rise the bucket refuses is **held, not dropped** (since 0.1.38): the daemon keeps the latest
+  such report of the pane and applies it when the bucket refills, so a program's last word
+  (a second `done`, a `blocked`) is shown and told in the end. A later report replaces the
+  held one, and a held `working`, `blocked` or `idle` whose program has exited by then is
+  dropped (see [OSC 7501](#osc-7501)). Before 0.1.38 it was dropped whole like a notification.
 - **The same text again** while `attention` is up: nothing at all.
 - **Other text** while `attention` is up: the message changes, as a `pane` event only (no
   `agent` event, no notification, no new push; a push for this rise that has not gone out yet
@@ -1586,14 +1618,20 @@ What a report becomes:
   arrived: if that process group has ended by the time the report would be applied, the
   report is dropped (the pane's agent is left as it is then).
 - The table under "What happens" applies: for a pane whose agent is hook-reported only
-  `progress` is taken (it is the pane's).
-- **The query is not answered.** A program asks `OSC 7501 ; ?` to learn whether the terminal
-  speaks the protocol, and starts reporting when it does. clothod stays silent, and clients
-  that answer terminal queries themselves must not answer this one. An answer would make Claude
-  Code and Codex report here as well as through their hooks, and what they do after an answer
-  has not been verified. Programs that report without asking are read all the same. A daemon
-  started with `CLOTHOD_TEST_PSP_ANSWER=1` does answer it; that is for trying it out in an
-  ephemeral instance, not something a client can rely on.
+  `progress` is taken (it is the pane's), and for a hook-reported Antigravity also `blocked`
+  and the `working` that ends it.
+- **The query is answered only when the pane's foreground program is Antigravity** (`agy` /
+  `antigravity`, kind `antigravity` by the names detection uses; since 0.1.38). A program asks
+  `OSC 7501 ; ?` to learn whether the terminal speaks the protocol, and starts reporting when
+  it does. Antigravity asks, and reports nothing without an answer, so the daemon writes
+  `OSC 7501 ; ?:states=idle,working,done,blocked,error:kinds=permission,question,auth ST` to
+  that pane's input. For every other program clothod stays silent, as before 0.1.38 it did
+  for all: an answer would make Claude Code and Codex report here as well as through their
+  hooks, and what they do after an answer has not been verified. **Clients that answer
+  terminal queries themselves must not answer this one**, in any pane: the daemon's answer is
+  the only one. Programs that report without asking are read all the same. A daemon started
+  with `CLOTHOD_TEST_PSP_ANSWER=1` answers every pane's query; that is for trying it out in
+  an ephemeral instance, not something a client can rely on.
 
 ### Reporting from your own scripts
 
@@ -1646,7 +1684,7 @@ command, 1 when it isn't in a Clotho pane or reached no daemon), so a script can
   has ended. The exact rule: "Who it ends with" under [Agents](#agents), Clearing.
 - In a pane where a hooked agent (Claude Code, Codex) is the pane's agent, a printed
   notification is ignored: the agent's own report wins.
-- `--kind` with the name of a known agent (`claude`, `codex`, `gemini`, …) is taken as that
+- `--kind` with the name of a known agent (`claude`, `codex`, `antigravity`, …) is taken as that
   agent's own hook, not as a script's: such a status ends when the reporting job exits and
   is not removed by an acknowledgement. Use a name of your own.
 
@@ -1948,13 +1986,20 @@ Feature flag: `alerts.v2`.
 Feature flag: `hooks`. Mirrors the `service.*` trust model so Mac and iOS clients can inspect and
 install agent hooks remotely (only after explicit user confirmation):
 
-- `hooks.status`: returns `{"agents": [{"agent": "claude"|"codex"|"gemini"|"copilot", "status": "installed"|"outdated"|"not_installed"|"conflict"|"invalid", "chained": bool, "installed": bool, "up_to_date": bool, "file": "<path>", "exists": bool, "dir_exists": bool, "error"?: "<msg>"}]}`.
+- `hooks.status`: returns `{"agents": [{"agent": "claude"|"codex"|"antigravity"|"copilot", "status": "installed"|"outdated"|"not_installed"|"conflict"|"invalid", "chained": bool, "installed": bool, "up_to_date": bool, "file": "<path>", "exists": bool, "dir_exists": bool, "error"?: "<msg>"}]}`.
 - `hooks.install {agent | agents}` / `hooks.uninstall {agent | agents}`: atomically updates the
   named agent config file(s) preserving file mode, writes a mode-preserving
   `<file>.clotho-backup-<unix>.bak` backup first, broadcasts a `hooks` event to `events.subscribe`
   clients when any file changed, and returns `{"results": [{"agent", "file", "changed", "status",
   "backup": "<path>"|null, "message"}], "agents": [...]}`.
-- Errors: `bad_request` (missing/unknown agent), `conflict` (foreign `copilot` `clotho.json`),
+- **The agents** are `claude`, `codex`, `antigravity` and `copilot`, in that order (since
+  0.1.38; before, `gemini` stood where `antigravity` does, and there was no `antigravity`).
+  Gemini CLI's hooks are retired: `hooks.status` no longer lists `gemini`, and `hooks.install`
+  refuses it with `bad_request`. `hooks.uninstall` still takes `gemini`, to remove the hooks an
+  older clothod wrote into `~/.gemini/settings.json`; its `agents` reply is the current list.
+  **Clients must accept a `gemini` entry from an older daemon** (and any entry they have no
+  name for): show it or leave it out, never fail on it, and never offer to install it.
+- Errors: `bad_request` (missing/unknown agent), `conflict` (foreign `copilot` `clotho.json`, or a `clotho` key in Antigravity's `hooks.json` that isn't clotho's),
   `hooks_failed` (I/O or parse error). Ephemeral test daemons refuse hook writes unless
   `CLOTHOD_HOOKS_HOME` is set so tests never touch `~/.claude` or `~/.codex`.
 
@@ -1988,16 +2033,20 @@ What a client does:
 - Without hooks, the daemon detects agents by looking at the pane's foreground process group (the
   terminal's `tpgid`, with the process name and argv from `/proc` or `libproc`): a process of a
   known agent (`claude`, `codex`, and with `agent.kinds`, since 0.1.33, `opencode`, `gemini`, `copilot`,
-  `aider`, `amp`, `cursor`; see the table below) means an agent of that `kind` with
+  `aider`, `amp`, `cursor`, and since 0.1.38 `antigravity`; see the table below) means an agent of that `kind` with
   `source: "detected"`. `claude` and `codex` match on any of the process's names (the
   executable, the process name, the first arguments). The others match the process's own name
-  exactly (`cursor-agent` for Cursor; its other name, `agent`, is too generic). The script an
+  exactly (`cursor-agent` for Cursor; its other name, `agent`, is too generic; `agy` and
+  `antigravity` for Antigravity). The script an
   interpreter runs counts too, but only when the process itself is the interpreter: its
   executable is `node`, `bun`, `deno`, `python*`, `sh`, `bash`, `dash` or `zsh`, and the name
   is its process name, argv[0] or first argument. So `node …/gemini`, `python …/aider` and a
   wrapper script called `gemini` are agents; `vim gemini`, `cat node gemini` and
   `sudo bash amp` are not (an interpreter's name among another program's arguments unlocks
-  nothing). The state is inferred:
+  nothing). `agy` is Antigravity's terminal agent; where it is a shell wrapper, the
+  interpreter rule finds it before it execs. The name `antigravity` is also the Antigravity
+  desktop app's launcher: started in a pane's foreground it is found as this kind too, as a
+  guess that never alerts, and it is never resumed without a session from the hooks. The state is inferred:
   recent output means `running`, quiet after activity means `waiting`, and a BEL or a terminal
   notification means `waiting`.
 - Once a pane gets a hook report, detection no longer changes its state. It only clears the field
@@ -2010,8 +2059,9 @@ when a turn ends; detection only where it has none that does, or none that could
 |---|---|---|
 | Claude Code (`claude`) | hooks | `clothod hooks install claude` |
 | Codex (`codex`) | hooks | `clothod hooks install codex` (its `notify` program: turn ends only) |
-| Gemini CLI (`gemini`) | hooks | `clothod hooks install gemini` |
+| Antigravity (`antigravity`, the `agy` program) | its own OSC 7501, and hooks | With nothing installed, clothod answers its `OSC 7501 ; ?` query and it reports running, waiting (with its text) and done ([OSC 7501](#osc-7501)). `clothod hooks install antigravity` adds the prompt, the tool and its command, the full reply (and its `tail`), and the session id for resume; waiting still comes from OSC 7501 `blocked`, since its hooks have no permission event |
 | GitHub Copilot CLI (`copilot`) | hooks | `clothod hooks install copilot` |
+| Gemini CLI (`gemini`) | detection only | its hooks are retired (since 0.1.38): Antigravity replaced it. `clothod hooks uninstall gemini` removes the ones an older clothod installed |
 | OpenCode (`opencode`) | detection only | it is extended through plugins, which are code to write and load, not a config file to merge a command into |
 | Amp (`amp`) | detection only | the same: plugins, no hook commands in a config file |
 | Cursor Agent (`cursor`, the `cursor-agent` program) | detection only | Cursor's docs don't say that its terminal agent runs the hooks of `hooks.json`, so none are installed |
@@ -2019,9 +2069,10 @@ when a turn ends; detection only where it has none that does, or none that could
 | anything else | its own notification (OSC 9, 99, 777, 7501) or `clothod report` | no install; see [Notifications from any program](#notifications-from-any-program) |
 
 A detection-only agent shows as `running` or `waiting` by its output (a guess, which never
-alerts) and alerts when it rings the bell or prints a notification. Only Claude Code and Codex
-sessions are resumed after a restart ([Restore after restart](#restore-after-restart)): the
-other kinds come back as a shell in their folder.
+alerts) and alerts when it rings the bell or prints a notification. Only Claude Code, Codex
+and (with a session from its hooks) Antigravity sessions are resumed after a restart
+([Restore after restart](#restore-after-restart)): the other kinds, and an Antigravity without
+its hooks, come back as a shell in their folder.
 
 `clothod report` usage:
 
@@ -2030,7 +2081,8 @@ clothod report --state <starting|running|waiting|done|error|clear> [--kind NAME]
                [--needs-user yes|no] [--tail TEXT] [--session ID]     # for people and scripts
 clothod report <state> [the same options]   # the hooks' form: silent, always exit 0
 clothod report --claude-hook       # reads Claude Code's hook JSON on stdin and maps the event
-clothod report --gemini-hook       # the same for Gemini CLI's hook JSON
+clothod report --antigravity-hook  # the same for Antigravity's hook JSON
+clothod report --gemini-hook       # retired: Gemini CLI's hook JSON, for hooks an older clothod installed
 clothod report --codex-notify JSON # Codex's notify payload (agent-turn-complete -> done)
 ```
 
@@ -2042,7 +2094,7 @@ clothod report --codex-notify JSON # Codex's notify payload (agent-turn-complete
   [Notification text](#notification-text)): for a `done`, whether it shows as "Needs you" or
   as a plain "Done". `--tail` is `agent.report`'s `tail`.
 - **Hooks never fail an agent.** Without `--state` (a bare state word, `--claude-hook`,
-  `--gemini-hook`, `--codex-notify`, `--claude-permission`) it prints nothing and exits 0
+  `--antigravity-hook`, the retired `--gemini-hook`, `--codex-notify`, `--claude-permission`) it prints nothing and exits 0
   whatever happens, as before, and skips what it can't read: an installed hook must keep
   working whatever a newer agent passes it.
 - **With `--state` (since 0.1.33) it says what went wrong.** That is the form to type or to put in a script.
@@ -2090,28 +2142,62 @@ Installing hooks edits the user's agent configuration, so clients run it only af
 confirms:
 
 ```
-clothod hooks print claude|codex|gemini|copilot       # show the snippet
-clothod hooks install claude|codex|gemini|copilot     # merge into the agent's own config file
-clothod hooks uninstall claude|codex|gemini|copilot   # remove exactly what install added
-clothod hooks status                                  # installed or not, per agent
+clothod hooks print claude|codex|antigravity|copilot              # show the snippet
+clothod hooks install claude|codex|antigravity|copilot            # merge into the agent's own config file
+clothod hooks uninstall claude|codex|antigravity|copilot|gemini   # remove exactly what install added
+clothod hooks status                                              # installed or not, per agent
 ```
 
 | agent | file |
 |---|---|
 | `claude` | `~/.claude/settings.json` |
 | `codex` | `~/.codex/config.toml` (`notify`) |
-| `gemini` | `~/.gemini/settings.json` (its `hooks` object has Claude Code's shape) |
+| `antigravity` | `~/.gemini/config/hooks.json` (one `clotho` key of clotho's own) |
 | `copilot` | `$COPILOT_HOME/hooks/clotho.json`, by default `~/.copilot/hooks/clotho.json`: a file of clotho's own, since Copilot CLI loads every `*.json` there |
 
-Gemini CLI and Copilot CLI (feature `agent.kinds`, since 0.1.33):
+Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33):
 
-- **Gemini CLI.** The hooks run `clothod report --gemini-hook`, which reads Gemini's hook JSON
-  on stdin: `SessionStart` → starting; `BeforeAgent` → running, with its `prompt`;
-  `BeforeTool` → running, with the tool and its input; `AfterTool` → running (a wait for the
-  tool's permission is over); `AfterAgent` → done, with `prompt_response` as the `message`
-  (and its `tail`); `Notification` → waiting, with its message (Gemini's one notification
-  type is a tool's permission prompt); `SessionEnd` → clear. Other events are ignored.
-  `install` merges into the settings file and keeps the user's own hooks, like Claude Code's.
+- **Antigravity.** Its user-level hooks file, `~/.gemini/config/hooks.json`, is an object of
+  named hooks. `install` sets one key there, `clotho`, and leaves every other named hook as
+  and where it was; `uninstall` removes that key (and the file, when nothing else was in
+  it). A `clotho` key that isn't clotho's is left alone: `install` refuses, and
+  `hooks.status` says `conflict` (`hooks status` prints `not installed`). `hooks print
+  antigravity` shows `{"clotho": {...}}`. Each hook runs `clothod report
+  --antigravity-hook` with a 5 s timeout (the hooks block the agent's loop) and prints
+  nothing, which Antigravity reads as "go on". It reads Antigravity's hook JSON on stdin
+  and goes by its `hookEventName`:
+  - `SessionStart` → starting;
+  - `PreInvocation` → running. It fires before every model call: only the first of a turn
+    (`invocationNum` 0 or absent) starts the turn, with `lastUserInput` as the `prompt`;
+  - `PreToolUse` → running, with the tool (`toolCall.name`) and its input (for
+    `run_command`, the command line); `PostToolUse` → running, as the tool's end, with its
+    `error` when it failed. Both are installed with the matcher `*`;
+  - `Stop` → done, or error (with its `error`) when `terminationReason` is `ERROR`, or
+    still running when `fullyIdle` is false (background tasks go on). A `USER_CANCELED`
+    stop is a done without a message.
+  - Other events are ignored. There is no session-end event: the agent goes away when its
+    process does.
+
+  **The reply is read from the transcript.** `Stop` carries no reply, so `report` reads the
+  file `transcriptPath` names (JSON lines; at most its last 1 MiB) for the last
+  `PLANNER_RESPONSE` after the turn's `USER_INPUT`: its `content` becomes the `message`, the
+  `tail` and the `full_reply`. No such line, or a file it can't read, is a done without a
+  message. **The session** is `conversationId` (kept only when it matches the pattern under
+  [Restore after restart](#restore-after-restart)); it is what `agy --conversation=<id>`
+  resumes. Events of a subagent (a `rootConversationId` other than its `conversationId`)
+  are ignored, so its `Stop` doesn't end the root's turn. **There are no permission
+  requests and no hook-reported wait**: Antigravity's hooks have no permission event, and
+  `PreToolUse` fires for every tool whether or not it will ask. `waiting` comes from its
+  OSC 7501 `blocked` (see "What happens" under
+  [Notifications from any program](#notifications-from-any-program)). Checked against agy
+  1.5.27 (payloads and transcript captured from its terminal UI) and its bundled hooks
+  documentation. Not seen in a captured payload: `fullyIdle: false`, `USER_CANCELED`,
+  `ERROR`, and a subagent's events (the root's own carry `rootConversationId` equal to
+  `conversationId`).
+- **Gemini CLI (retired in 0.1.38).** `print` and `install` refuse `gemini` and say to
+  install `antigravity`. `uninstall gemini` still removes clotho's entries from
+  `~/.gemini/settings.json`, and `clothod report --gemini-hook` still reads Gemini's hook
+  JSON, so entries left by an older clothod keep working until they are removed.
 - **Copilot CLI.** Each hook runs `clothod report <state> --agent copilot` and reads nothing
   from stdin: `sessionStart` → starting; `userPromptSubmitted`, `preToolUse` and `postToolUse`
   → running; `notification` of type `permission_prompt` or `elicitation_dialog` → waiting;
@@ -2124,7 +2210,7 @@ Gemini CLI and Copilot CLI (feature `agent.kinds`, since 0.1.33):
   `matcher` on a notification's `notification_type`, the user-level directory) was checked
   against GitHub's hooks reference (docs.github.com, "Hooks configuration", 2026-11-25); it
   has not been run against a real Copilot CLI yet.
-- Neither has permission requests: only Claude Code agents have `requests`.
+- None of them has permission requests: only Claude Code agents have `requests`.
 - The other kinds have no hooks to install (see the table above), and `clothod hooks` refuses
   their names with its usage line.
 
@@ -2133,8 +2219,9 @@ the user's existing hooks. It backs the file up atomically (preserving permissio
 `<file>.clotho-backup-<unix time>.bak` before changing it. For Codex, which allows only one `notify`
 program, an existing one is kept and called after clotho's. `uninstall` puts it back.
 
-`hooks status` prints one `<agent>: <status>` line per agent (`claude`, `codex`, `gemini`,
-`copilot`, in that order; clients must accept more lines). The status is `installed`,
+`hooks status` prints one `<agent>: <status>` line per agent (`claude`, `codex`, `antigravity`,
+`copilot`, in that order; clients must accept more lines, and a `gemini` line from a daemon
+before 0.1.38). The status is `installed`,
 `outdated` (an older clothod's hooks, which `install` replaces in place) or `not installed`.
 For Codex, `installed (chained)` and `outdated (chained)` (since 0.1.17) mean that another
 program took over `notify` and calls clotho's as its `--previous-notify <JSON>`, as Codex
@@ -2701,6 +2788,43 @@ client that knows none of it keeps working against 0.1.33.
   only a name the user gave the Tab), and `k` may be any kind name. A phone that builds its
   title from `tb` needs no change beyond not expecting it to be absent. docs/push.md has the
   record.
+
+### What changes for clients in 0.1.38
+
+Antigravity (`agy`) replaces Gemini CLI. No new feature flag and no `protocol` change: a client
+that knows none of it shows these agents by the kind's name, as for any kind it doesn't know.
+
+- **Kind `antigravity`**, display name "Antigravity". The daemon finds it from the programs
+  `agy` and `antigravity`. The kind `gemini` still exists (a Gemini CLI found by its process
+  name); keep its name and icon.
+- **Where its state comes from.** With nothing installed, the daemon answers Antigravity's
+  `OSC 7501 ; ?` query and the agent reports running, waiting (with its text) and done by
+  itself. With `clothod hooks install antigravity`, the hooks add `prompt`, `tool` and
+  `tool_input`, the full reply (`message`, `tail`, the turn's `full_reply`) and `session`;
+  waiting still comes from OSC 7501. **It has no `requests`**: there is no Allow or Deny for
+  an Antigravity agent, only Claude Code has them. Show its wait like any other agent's.
+- **`source` may be `"osc"` or `"hook"`** for the same kind (and `"detected"` before its first
+  report). As `"osc"` its `message` and `summary` are plain text from the pane's output: no
+  Markdown, no links, and `summary_pending` is never true. As `"hook"` a finished turn's text
+  is as for any hooked agent, but the text of a wait still comes from OSC 7501 and is plain
+  in the same way. Never go by `kind` when deciding how to render the text.
+- **Hooks.** `clothod hooks status` prints the lines `claude`, `codex`, `antigravity`,
+  `copilot`, and `hooks.status` returns those four `agents`. `hooks.install` takes
+  `antigravity` and no longer takes `gemini`. Installing it is a new kind of hook for the
+  user: ask before the first install, as for every agent.
+- **`gemini` compatibility.** A daemon before 0.1.38 lists `gemini` in `hooks.status` and in
+  `hooks status`, and has no `antigravity`: accept both shapes. Don't offer to install
+  `gemini` against any daemon. `hooks.uninstall` with `"gemini"` (`clothod hooks uninstall
+  gemini`) works on 0.1.38 too and removes what an older clothod installed.
+- **`restored.agent` may be `"antigravity"`**, always with its `session` and `continued:
+  false` (`agy --conversation=<id>` was typed). Word the note as for the others ("· resumed
+  Antigravity session"). An Antigravity pane without a session from its hooks comes back as a
+  bare shell with `agent: null`.
+- **The query answer.** The daemon now answers `OSC 7501 ; ?` itself, only in a pane whose
+  foreground program is Antigravity. Clients still never answer it, in any pane.
+- **Held, not dropped.** An OSC 7501 state whose rise the per-pane limit refuses is applied
+  when the limit refills (latest only), so its `agent` event can arrive up to 20 s after the
+  program printed it. Nothing for a client to do.
 
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 

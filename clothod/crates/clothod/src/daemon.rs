@@ -348,6 +348,10 @@ struct Agent {
     /// `message` is text the pane's output gave (a notification taken by a detected agent, or
     /// carried over from an `osc` one): like an `osc` agent's, it is never sent to the model.
     message_from_output: bool,
+    /// A hook-reported agent that speaks OSC 7501 (`kinds::speaks_psp`) is waiting because its
+    /// own `blocked` report said so (`osc_state`): its `working` report ends that wait. Not
+    /// stored: after a restart the next hook report moves it on.
+    osc_blocked: bool,
     /// Canonical 3-tier classification ("action" | "review" | "passive", feature `alerts.v2`).
     tier: AlertTier,
     /// Monotonic id stamped on each attention rise (`agent.resolved` references it).
@@ -524,6 +528,7 @@ impl Agent {
             silent: false,
             needs_user_fixed: None,
             message_from_output: false,
+            osc_blocked: false,
             tier: AlertTier::Passive,
             attention_id: None,
             choices: Vec::new(),
@@ -920,6 +925,9 @@ struct OscReport {
     exit_clears: bool,
     /// Remove the pane's `osc` agent instead (OSC 7501 `clear`).
     clear: bool,
+    /// A plain notification (OSC 9, 99 or 777), not an OSC 7501 state. A 7501 report without
+    /// `app` has no `kind` either, so `kind` alone can't tell them apart.
+    notification: bool,
     /// For a report the flip limit held back: its owner as resolved when it arrived. It is that
     /// program's report, not whatever runs when it is applied.
     held_owner: Option<Owner>,
@@ -949,7 +957,8 @@ struct OscLimit {
     refilled: Instant,
     updates: VecDeque<Instant>,
     flips: VecDeque<Instant>,
-    /// The newest status report the flip limit held back.
+    /// The newest status report a limit held back: a flip over the flip limit, or an OSC 7501
+    /// state whose rise the bucket refused. `osc_tick` tries it again.
     held: Option<OscReport>,
     /// When a `pane` event last told the progress, and whether a newer value waits.
     progress_at: Option<Instant>,
@@ -2983,7 +2992,7 @@ impl Daemon {
                         (None, None) => continue,
                     };
                     let message = clotho_vt::printable(&message, clotho_vt::MAX_NOTIFY_BODY);
-                    self.osc_state(p, OscReport { state: "waiting", message: Some(message), ..OscReport::default() });
+                    self.osc_state(p, OscReport { state: "waiting", message: Some(message), notification: true, ..OscReport::default() });
                 }
                 VtEvent::Progress(progress) => self.osc_progress(p, progress),
                 VtEvent::Status(status) => self.osc_status(p, status),
@@ -3091,13 +3100,18 @@ impl Daemon {
     }
 
     /// An OSC 7501 report (Program Status Protocol) from the pane's output.
+    ///
+    /// The query (`OSC 7501;?`) is answered only when the pane's foreground program (never the
+    /// pane's own shell) is a kind known to speak the protocol (`kinds::speaks_psp`), and for
+    /// tests under `CLOTHOD_TEST_PSP_ANSWER=1`. Nothing else is answered: a program told the
+    /// terminal speaks the protocol starts reporting through it, and what the other hooked
+    /// agents do then (report twice?) is not known.
     fn osc_status(&self, p: &mut Pane, s: clotho_vt::Psp) {
         use clotho_vt::PspState;
         if s.query {
-            // Not answered: a program told the terminal speaks the protocol starts reporting
-            // through it, and what the hooked agents do then (report twice?) is not known yet.
-            // Tests can try it.
-            if std::env::var("CLOTHOD_TEST_PSP_ANSWER").is_ok_and(|v| v == "1") {
+            let forced = std::env::var("CLOTHOD_TEST_PSP_ANSWER").is_ok_and(|v| v == "1");
+            let speaks = || platform::foreground(p.pid).filter(|f| f.pgrp != p.pid).and_then(|f| agent_kind(&f.names)).is_some_and(crate::kinds::speaks_psp);
+            if forced || speaks() {
                 let reply = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\".to_vec();
                 let _ = self.holder.send(Frame::Input { pane: p.id, data: reply }.encode());
             }
@@ -3136,19 +3150,45 @@ impl Daemon {
     }
 
     /// What the pane's output asks for (a notification, or an OSC 7501 state), within the
-    /// pane's limits. A hook-reported agent speaks for itself: nothing here touches it. A
-    /// detected agent takes a notification the way it takes a BEL. Otherwise the pane gets, or
-    /// keeps, an agent of source `osc`.
+    /// pane's limits.
+    ///
+    /// - A hook-reported agent speaks for itself: nothing here touches it. The one exception is
+    ///   a kind that speaks OSC 7501 (`kinds::speaks_psp`) and has no hook for "it asks the
+    ///   user": its own `blocked` report makes it wait, and the `working` that follows ends
+    ///   that wait (`osc_hook_blocked`).
+    /// - A detected agent takes a notification the way it takes a BEL. A detected agent of a
+    ///   `speaks_psp` kind whose OSC 7501 report names that kind becomes its own reporter: the
+    ///   pane's agent turns into one of source `osc` with the reported state.
+    /// - Otherwise the pane gets, or keeps, an agent of source `osc`. While that is of a
+    ///   `speaks_psp` kind, a plain notification is ignored: its 7501 state already said it.
+    ///
+    /// Limits: a notification the rise bucket refuses is dropped whole. An OSC 7501 state it
+    /// refuses is held (`OscLimit::held`) and applied by `osc_tick` once the bucket refills,
+    /// unless a newer report came first.
     fn osc_state(&self, p: &mut Pane, r: OscReport) {
+        let speaks = crate::kinds::speaks_psp;
+        // The program states its own status over OSC 7501: its notification says nothing more.
+        // (A status the user has seen still stands for its running program.)
+        if r.notification && p.agent.as_ref().is_some_and(|a| a.source == "osc" && speaks(&a.kind)) {
+            return;
+        }
         // A status the user has seen (`seen`) is over: this report starts afresh. Its program
         // is most likely the one reporting again, so its owner is kept when nothing better is
         // known.
         let seen = p.agent.clone().filter(|a| a.seen);
         let seen_owner = seen.as_ref().filter(|a| a.source == "osc").map(Agent::owner);
         let cur = p.agent.clone().filter(|a| !a.seen);
+        // A detected agent whose own OSC 7501 report this is: it takes over below.
+        let own = |a: &Agent| !r.notification && speaks(&a.kind) && r.kind.as_deref() == Some(a.kind.as_str());
         match cur.as_ref().map(|a| a.source) {
-            Some("hook") => return,
-            Some("detected") => {
+            Some("hook") => {
+                let a = cur.unwrap();
+                if !a.pane_bound && own(&a) {
+                    self.osc_hook_blocked(p, a, r);
+                }
+                return;
+            }
+            Some("detected") if !own(cur.as_ref().unwrap()) => {
                 // Only what calls the user; detection goes on guessing the rest.
                 if r.state != "waiting" || r.clear {
                     return;
@@ -3178,6 +3218,8 @@ impl Daemon {
             }
             _ => {}
         }
+        // The detected agent that becomes its own reporter (None for any other pane).
+        let detected = cur.clone().filter(|a| a.source == "detected");
         let osc = cur.filter(|a| a.source == "osc");
         if r.clear {
             p.osc.held = None;
@@ -3186,20 +3228,38 @@ impl Daemon {
             }
             return;
         }
+        let was_held = r.held_owner.is_some();
         if osc.as_ref().is_some_and(|a| a.state == r.state && a.message == r.message && a.silent == r.silent) {
+            // The program says again what the pane shows: that is its newest word, and an
+            // older report still held is not applied over it.
+            if !r.notification && !was_held {
+                p.osc.held = None;
+            }
             return;
         }
-        let up = osc.as_ref().is_some_and(|a| a.attention);
+        let up = osc.as_ref().or(detected.as_ref()).is_some_and(|a| a.attention);
         let alerts = matches!(r.state, "waiting" | "done" | "error") && !r.silent;
-        let was_held = r.held_owner.is_some();
         let owner = r.held_owner.unwrap_or_else(|| owner::resolve(p.pid, None, osc.as_ref().map(Agent::owner).or(seen_owner)));
         if !alerts {
             if !p.osc.flip() {
                 p.osc.held = Some(OscReport { held_owner: Some(owner), ..r });
                 return;
             }
-        } else if !(if up { p.osc.update() } else { p.osc.rise() }) {
-            p.osc.drop_one();
+        } else if up {
+            if !p.osc.update() {
+                p.osc.drop_one();
+                return;
+            }
+        } else if !p.osc.rise() {
+            // Counted once per report, not at every try of a held one.
+            if !was_held {
+                p.osc.drop_one();
+            }
+            // A state report is not lost to the bucket: it waits for the refill (`osc_tick`),
+            // unless a newer report replaces it. A notification is dropped whole.
+            if !r.notification {
+                p.osc.held = Some(OscReport { held_owner: Some(owner), ..r });
+            }
             return;
         }
         p.osc.held = None;
@@ -3210,6 +3270,16 @@ impl Daemon {
             return;
         }
         let mut a = osc.unwrap_or_else(|| Agent::blank("other", r.state, "osc"));
+        // What the detected agent leaves to the `osc` one that replaces it (`detect_agent`
+        // carries the same the other way).
+        if let Some(o) = &detected {
+            (a.attention, a.quiet, a.needs_user, a.tier, a.attention_id) = (o.attention, o.quiet, o.needs_user.filter(|_| o.attention), o.tier, o.attention_id);
+            // Detection often reads a quiet agent as waiting before its own report says so:
+            // the same state from the agent itself is news (as a hook taking over is).
+            if r.state == "waiting" {
+                a.attention = true;
+            }
+        }
         if let Some(kind) = r.kind {
             a.kind = kind;
         }
@@ -3225,6 +3295,63 @@ impl Daemon {
             self.set_agent(p, None);
         }
         self.set_agent(p, Some(a));
+    }
+
+    /// An OSC 7501 report by a hook-reported agent `a` of a kind that speaks the protocol, naming
+    /// itself (`osc_state` checked that). Its hooks have no event for "it asks the user", so:
+    /// - `blocked` makes it wait, with the report's text (the pane's output: never for the
+    ///   model), within the pane's rise and update limits. A refused rise is held, as in
+    ///   `osc_state`;
+    /// - `working`, while it waits because of such a report, sets it running again and clears
+    ///   attention as a hook's `running` does.
+    ///
+    /// Everything else is ignored whole: the hooks say it.
+    fn osc_hook_blocked(&self, p: &mut Pane, mut a: Agent, r: OscReport) {
+        let was_held = r.held_owner.is_some();
+        // A newer report of its own replaces a held one.
+        p.osc.held = None;
+        if r.clear {
+            return;
+        }
+        match r.state {
+            "waiting" => {
+                if a.state == "waiting" && a.attention && a.message == r.message {
+                    return;
+                }
+                if a.attention {
+                    if !p.osc.update() {
+                        p.osc.drop_one();
+                        return;
+                    }
+                } else if !p.osc.rise() {
+                    if !was_held {
+                        p.osc.drop_one();
+                    }
+                    let owner = r.held_owner.unwrap_or_else(|| owner::resolve(p.pid, None, None));
+                    p.osc.held = Some(OscReport { held_owner: Some(owner), ..r });
+                    return;
+                }
+                a.message_from_output = true;
+                a.osc_blocked = true;
+                a.stalled = false;
+                if a.state != "waiting" {
+                    a.state = "waiting".into();
+                    a.message = r.message.clone();
+                    self.set_agent(p, Some(a.clone()));
+                }
+                a.message = r.message;
+                a.attention = true;
+                self.set_agent(p, Some(a));
+            }
+            "running" if a.osc_blocked && a.state == "waiting" => {
+                a.state = "running".into();
+                a.message = None;
+                a.message_from_output = false;
+                a.osc_blocked = false;
+                self.set_agent(p, Some(a));
+            }
+            _ => {}
+        }
     }
 
     /// The program in the pane reports progress (None: it ended). It is the pane's `progress`,
@@ -4676,6 +4803,11 @@ impl Daemon {
             self.set_agent(&mut pp, None);
         }
         let prev = pp.agent.clone().filter(|a| a.source == "hook");
+        // Its hooks moved on: a `blocked` of its own that the rise limit still holds
+        // (`osc_hook_blocked`) is older than this report and must not be applied over it.
+        if prev.as_ref().is_some_and(|a| !a.pane_bound && crate::kinds::speaks_psp(&a.kind)) {
+            pp.osc.held = None;
+        }
         // The agent is whatever owns the terminal while it reports.
         let fg = platform::foreground(pp.pid).filter(|f| f.pgrp != pp.pid);
         let pid = fg.as_ref().map(|f| f.pgrp).or(prev.as_ref().and_then(|a| a.pid));
@@ -7025,6 +7157,311 @@ mod tests {
         let mut hook = Agent::blank("claude", "done", "hook");
         hook.message = Some(raw.into());
         assert_eq!(hook.summary().as_deref(), Some("Deploy link rm -rf"));
+    }
+
+    /// A daemon with no holder, clients or stored state, for what `set_agent` needs. Without
+    /// `me` nothing is spawned (settle timers, rewrites, stores).
+    fn test_daemon(dir: &Path) -> Daemon {
+        let (tx, _rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        Daemon {
+            dir: dir.to_path_buf(),
+            instance: "test".into(),
+            build: String::new(),
+            holder_info: json!({}),
+            holder_pid: 0,
+            started_at: Instant::now(),
+            replay_limit: 64 << 10,
+            holder: HolderTx { tx, queued: Arc::new(AtomicUsize::new(0)) },
+            model: Mutex::new(Model::default()),
+            rev: AtomicU64::new(1),
+            panes: Mutex::new(HashMap::new()),
+            spawns: Mutex::new(HashMap::new()),
+            scrollback: AtomicUsize::new(100),
+            recovered_scrollback: HashMap::new(),
+            next_req: AtomicU64::new(1),
+            clients: Mutex::new(HashMap::new()),
+            next_client: AtomicU64::new(1),
+            live: AtomicBool::new(true),
+            dirty: AtomicBool::new(false),
+            stop: Notify::new(),
+            shutdown_all: AtomicBool::new(false),
+            had_real_client: AtomicBool::new(false),
+            colors_seq: AtomicU64::new(0),
+            push: crate::push::Push::load(dir),
+            places: Mutex::new(HashMap::new()),
+            layout: None,
+            git: Mutex::new(GitCache::default()),
+            gh_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            git_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            summary: crate::summary::Summarizer::new(dir, false),
+            me: std::sync::OnceLock::new(),
+            desktop_seen: Mutex::new(None),
+            min_turn_secs: AtomicU64::new(0),
+            min_turn_ms: AtomicU64::new(0),
+            machine_notify: Mutex::new(NotifyPolicy::default()),
+            next_attention_id: AtomicU64::new(1),
+            turns: Arc::new(crate::turns::TurnStore::new(dir.join("turns"))),
+            stall_timeout_secs: AtomicU64::new(0),
+            stall_timeout_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// A pane no process runs in (pid 0: nothing owns its terminal).
+    fn test_pane() -> Pane {
+        let info = PaneInfo { pane: 7, pid: 0, command: vec!["/bin/sh".into()], cols: 80, rows: 24, seq_start: 0, seq_end: 0, resizes: vec![], exited: None };
+        Pane::new(&info, 100, false, 64 << 10)
+    }
+
+    /// An OSC 7501 state report naming its program.
+    fn psp(app: &str, state: &'static str, message: Option<&str>) -> OscReport {
+        OscReport { state, message: message.map(String::from), kind: Some(app.into()), exit_clears: state == "waiting", ..OscReport::default() }
+    }
+
+    fn notification(text: &str) -> OscReport {
+        OscReport { state: "waiting", message: Some(text.into()), notification: true, ..OscReport::default() }
+    }
+
+    fn in_runtime(f: impl FnOnce()) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        f();
+    }
+
+    /// Antigravity's hooks have no permission event: its own OSC 7501 `blocked` makes a
+    /// hook-reported agent wait, and the `working` that follows ends that. No other report, and
+    /// no other kind, moves a hook-reported agent.
+    #[test]
+    fn a_hook_antigravity_agent_takes_blocked_then_working_and_a_hook_claude_agent_neither() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            let mut hook = Agent::blank("antigravity", "running", "hook");
+            hook.tool = Some("run_command".into());
+            d.set_agent(&mut p, Some(hook));
+
+            // What it does not take: done, error, idle, a report under another name or none, a
+            // notification, and a `working` while it is not blocked.
+            for r in [
+                psp("antigravity", "done", Some("All done")),
+                psp("antigravity", "error", Some("It broke")),
+                OscReport { state: "done", silent: true, exit_clears: true, kind: Some("antigravity".into()), ..OscReport::default() },
+                psp("other", "waiting", Some("Not mine")),
+                OscReport { kind: None, ..psp("x", "waiting", Some("No name")) },
+                notification("Antigravity needs you"),
+                psp("antigravity", "running", None),
+                OscReport { clear: true, kind: Some("antigravity".into()), ..OscReport::default() },
+            ] {
+                d.osc_state(&mut p, r);
+                let a = p.agent.as_ref().unwrap();
+                assert_eq!((a.source, a.state.as_str(), a.attention, a.message.as_deref()), ("hook", "running", false, None));
+            }
+
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Allow `npm test`?")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str()), ("hook", "antigravity", "waiting"));
+            assert_eq!(a.message.as_deref(), Some("Allow `npm test`?"));
+            assert!(a.attention && a.osc_blocked && a.message_from_output && a.untrusted_text());
+            assert!(!a.pane_bound && !a.exit_clears, "it stays the hook's agent");
+            assert_eq!(a.needs_user, Some(true));
+            assert_eq!(a.tool.as_deref(), Some("run_command"), "what the hooks told stays");
+            assert_eq!(a.saved().get("osc_blocked"), None, "not stored");
+            assert!(!Agent::from_saved(&a.saved()).unwrap().osc_blocked);
+            // Still not its `done`: the hook reports that.
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            assert_eq!(p.agent.as_ref().unwrap().state, "waiting");
+
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.message.as_deref()), ("hook", "running", None));
+            assert!(!a.attention && !a.osc_blocked && !a.message_from_output);
+            assert_eq!(a.attention_id, None);
+
+            // A wait its hook reported is not the output's to end.
+            let mut waiting = p.agent.clone().unwrap();
+            waiting.state = "waiting".into();
+            d.set_agent(&mut p, Some(waiting));
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            assert_eq!(p.agent.as_ref().unwrap().state, "waiting");
+
+            // A pane-bound report under that name (a script's) is not the agent either.
+            let mut script = Agent::blank("antigravity", "running", "hook");
+            script.pane_bound = true;
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(script));
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Allow?")));
+            assert_eq!(p.agent.as_ref().unwrap().state, "running");
+
+            // Claude speaks for itself through its hooks alone.
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(Agent::blank("claude", "running", "hook")));
+            d.osc_state(&mut p, psp("claude", "waiting", Some("Allow?")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.attention, a.message.as_deref(), a.osc_blocked), ("running", false, None, false));
+            let mut waiting = a;
+            waiting.state = "waiting".into();
+            waiting.osc_blocked = true;
+            d.set_agent(&mut p, Some(waiting));
+            d.osc_state(&mut p, psp("claude", "running", None));
+            assert_eq!(p.agent.as_ref().unwrap().state, "waiting");
+        });
+    }
+
+    /// agy prints an OSC 9 next to its OSC 7501 state: no second alert, and its text does not
+    /// replace the state's. Any other program's notification is taken as before.
+    #[test]
+    fn a_notification_is_ignored_for_an_antigravity_osc_agent_and_taken_for_another() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            let before = p.agent.clone().unwrap();
+            assert_eq!((before.source, before.kind.as_str(), before.state.as_str()), ("osc", "antigravity", "running"));
+            d.osc_state(&mut p, notification("Antigravity: needs your attention"));
+            assert!(p.agent.as_ref() == Some(&before), "running, no alert");
+            assert_eq!(p.osc.dropped, 0, "ignored, not rate-limited");
+
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Allow `npm test`?")));
+            let waiting = p.agent.clone().unwrap();
+            assert!(waiting.attention);
+            d.osc_state(&mut p, notification("Antigravity: needs your attention"));
+            assert!(p.agent.as_ref() == Some(&waiting), "the state's text stands");
+
+            // Seen by the user while agy still runs: its notification is still not news.
+            let mut seen = waiting.clone();
+            seen.seen = true;
+            seen.attention = false;
+            p.agent = Some(seen.clone());
+            d.osc_state(&mut p, notification("Antigravity: needs your attention"));
+            assert!(p.agent.as_ref() == Some(&seen));
+
+            // Another program's status: its notification is taken.
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("mytool", "running", None));
+            d.osc_state(&mut p, notification("Build finished"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.message.as_deref()), ("osc", "mytool", "waiting", Some("Build finished")));
+            assert!(a.attention);
+            // And in a pane with no agent at all.
+            let mut p = test_pane();
+            d.osc_state(&mut p, notification("Build finished"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.attention), ("osc", "other", "waiting", true));
+        });
+    }
+
+    /// The rise bucket holds 3. A fourth OSC 7501 state in a row is not lost: it is held, and
+    /// applied when the bucket refills. A notification over the limit is still dropped whole.
+    #[test]
+    fn a_state_report_the_rise_bucket_refused_is_applied_after_the_refill() {
+        // Only this test reads the refill time with rises refused.
+        std::env::set_var("CLOTHOD_TEST_OSC_REFILL_MS", "600");
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let spend = |p: &mut Pane| {
+                for i in 0..OSC_RISES {
+                    d.osc_state(p, psp("antigravity", "waiting", Some(&format!("Question {i}"))));
+                    assert!(p.agent.as_ref().unwrap().attention, "rise {i}");
+                    d.osc_state(p, psp("antigravity", "running", None));
+                    assert!(!p.agent.as_ref().unwrap().attention);
+                }
+            };
+            let mut p = test_pane();
+            spend(&mut p);
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.attention), ("running", false), "refused for now");
+            assert_eq!(p.osc.held.as_ref().map(|r| (r.state, r.message.as_deref())), Some(("done", Some("All done"))));
+            assert_eq!(p.osc.dropped, 1);
+            // Tried again every second: still refused, and counted once.
+            d.osc_tick(&mut p);
+            d.osc_tick(&mut p);
+            assert_eq!(p.agent.as_ref().unwrap().state, "running");
+            assert!(p.osc.held.is_some());
+            assert_eq!(p.osc.dropped, 1);
+            // A newer refused report replaces it.
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            assert_eq!(p.osc.held.as_ref().map(|r| (r.state, r.message.as_deref())), Some(("waiting", Some("Question 4"))));
+            assert_eq!(p.osc.dropped, 2);
+            assert_eq!(p.agent.as_ref().unwrap().state, "running");
+
+            std::thread::sleep(Duration::from_millis(700));
+            d.osc_tick(&mut p);
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.message.as_deref()), ("osc", "antigravity", "waiting", Some("Question 4")));
+            assert!(a.attention);
+            assert!(p.osc.held.is_none());
+
+            // A held report gives way to a newer one that is applied, and to the program saying
+            // again what the pane shows.
+            let mut p = test_pane();
+            spend(&mut p);
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            assert!(p.osc.held.is_some());
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            assert!(p.osc.held.is_none(), "it works again: the question is over");
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 5")));
+            assert!(p.osc.held.is_some());
+            d.osc_state(&mut p, OscReport { clear: true, kind: Some("antigravity".into()), ..OscReport::default() });
+            assert!(p.osc.held.is_none() && p.agent.is_none());
+
+            // A notification over the limit is dropped whole, as before.
+            let mut p = test_pane();
+            for i in 0..OSC_RISES {
+                d.osc_state(&mut p, notification(&format!("Note {i}")));
+                assert!(p.agent.as_ref().unwrap().attention);
+                d.set_agent(&mut p, None);
+            }
+            d.osc_state(&mut p, notification("Note 4"));
+            assert!(p.agent.is_none() && p.osc.held.is_none());
+            assert_eq!(p.osc.dropped, 1);
+
+            // A hook-reported antigravity agent's refused `blocked` is held the same way, and a
+            // `working` after it drops it.
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(Agent::blank("antigravity", "running", "hook")));
+            for i in 0..OSC_RISES {
+                d.osc_state(&mut p, psp("antigravity", "waiting", Some(&format!("Question {i}"))));
+                assert!(p.agent.as_ref().unwrap().attention, "rise {i}");
+                d.osc_state(&mut p, psp("antigravity", "running", None));
+            }
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            assert_eq!(p.agent.as_ref().unwrap().state, "running");
+            assert!(p.osc.held.is_some());
+            assert_eq!(p.osc.dropped, 1);
+            d.osc_tick(&mut p);
+            assert_eq!(p.osc.dropped, 1);
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            assert!(p.osc.held.is_none());
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 5")));
+            std::thread::sleep(Duration::from_millis(700));
+            d.osc_tick(&mut p);
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.message.as_deref(), a.attention, a.osc_blocked), ("hook", "waiting", Some("Question 5"), true, true));
+
+            // A hook report after a held `blocked` drops it: the hooks moved on, and the old
+            // question is not raised over the turn's end.
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(Agent::blank("antigravity", "running", "hook")));
+            for i in 0..OSC_RISES {
+                d.osc_state(&mut p, psp("antigravity", "waiting", Some(&format!("Question {i}"))));
+                d.osc_state(&mut p, psp("antigravity", "running", None));
+            }
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            assert!(p.osc.held.is_some());
+            let id = p.id;
+            let p = Arc::new(Mutex::new(p));
+            d.panes.lock().unwrap().insert(id, p.clone());
+            assert!(d.agent_report_with_turn(&json!({"pane": id, "state": "done", "kind": "antigravity", "message": "All done"}), None).is_ok());
+            let mut p = p.lock().unwrap();
+            assert!(p.osc.held.is_none());
+            std::thread::sleep(Duration::from_millis(700));
+            d.osc_tick(&mut p);
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.message.as_deref()), ("hook", "done", Some("All done")));
+        });
     }
 
     #[test]

@@ -173,7 +173,7 @@ pub fn forget(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// A session id safe to type into a shell: what Claude Code and Codex use (UUIDs). It starts
+/// A session id safe to type into a shell: what Claude Code, Codex and Antigravity use (UUIDs). It starts
 /// with a letter or digit, so it can never read as a flag (`--dangerously-skip-permissions`).
 /// Ids that fail this are never stored (agents::report, the daemon's agent.report).
 pub fn safe_session(s: &str) -> bool {
@@ -190,6 +190,8 @@ pub fn resume_line(agent: &SavedAgent) -> Option<String> {
         // id is never parsed as anything but the session.
         "claude" => Some(format!("claude --resume={session}\r")),
         "codex" => Some(format!("codex resume -- {session}\r")),
+        // Bound to its flag with `=`, like Claude's.
+        "antigravity" => Some(format!("agy --conversation={session}\r")),
         _ => None,
     }
 }
@@ -201,6 +203,8 @@ pub fn continue_line(kind: &str) -> Option<&'static str> {
     match Some(kind).filter(|k| crate::kinds::resumable(k))? {
         "claude" => Some("claude --continue\r"),
         "codex" => Some("codex resume --last\r"),
+        // None for antigravity: `agy --continue` was never run here, and the kind's name is
+        // shared with the Antigravity desktop app, which such a line must not be typed for.
         _ => None,
     }
 }
@@ -312,10 +316,15 @@ mod tests {
         assert_eq!(resume_line(&a("claude", "24e0052b-aa")).as_deref(), Some("claude --resume=24e0052b-aa\r"));
         assert_eq!(resume_line(&a("codex", "0199a-b")).as_deref(), Some("codex resume -- 0199a-b\r"));
         assert_eq!(resume_line(&a("other", "x")), None);
+        assert_eq!(resume_line(&a("antigravity", "24e0052b-aa")).as_deref(), Some("agy --conversation=24e0052b-aa\r"));
+        assert_eq!(resume_line(&SavedAgent { kind: "antigravity".into(), session: None }), None);
+        assert_eq!(resume_line(&a("antigravity", "--continue")), None);
+        assert_eq!(continue_line("antigravity"), None);
         // Only the kinds `kinds::resumable` names have a line; the newer kinds have none.
-        for kind in ["claude", "codex", "opencode", "gemini", "copilot", "aider", "amp", "cursor", "other", "mytool"] {
+        // Antigravity resumes by id but has no continue line.
+        for kind in ["claude", "codex", "antigravity", "opencode", "gemini", "copilot", "aider", "amp", "cursor", "other", "mytool"] {
             assert_eq!(resume_line(&a(kind, "24e0052b-aa")).is_some(), crate::kinds::resumable(kind), "{kind}");
-            assert_eq!(continue_line(kind).is_some(), crate::kinds::resumable(kind), "{kind}");
+            assert_eq!(continue_line(kind).is_some(), crate::kinds::resumable(kind) && kind != "antigravity", "{kind}");
         }
         for bad in ["", "a b", "x;rm -rf ~", "$(id)", "a\rb", &"x".repeat(129), "--dangerously-skip-permissions", "-c", "-", "_x", "--"] {
             assert_eq!(resume_line(&a("claude", bad)), None, "{bad:?}");

@@ -41,12 +41,16 @@ with no clients and no panes, or when its last client disconnects (exit).
              NAME is the agent's kind (claude, codex, ..., or your own name); --needs-user says
              whether a finished step (done) needs you. Errors are printed: exit 2 for usage, 1
              when the report did not reach the pane's daemon.
-  report <state> [--agent K] ... | --claude-hook | --gemini-hook | --codex-notify JSON
+  report <state> [--agent K] ... | --claude-hook | --antigravity-hook | --gemini-hook
+         | --codex-notify JSON
              the same, from an agent's own hook (always silent, exit 0): a state word, Claude
-             Code's or Gemini CLI's hook JSON on stdin, or Codex's notify JSON as the argument
-  hooks print|install|uninstall claude|codex|gemini|copilot, hooks status
+             Code's, Antigravity's or Gemini CLI's hook JSON on stdin, or Codex's notify JSON
+             as the argument
+  hooks print|install|uninstall claude|codex|antigravity|copilot, hooks status
              agent status hooks in ~/.claude/settings.json, ~/.codex/config.toml,
-             ~/.gemini/settings.json and ~/.copilot/hooks/clotho.json
+             ~/.gemini/config/hooks.json and ~/.copilot/hooks/clotho.json. Gemini CLI hooks
+             are retired: `hooks uninstall gemini` still removes them from
+             ~/.gemini/settings.json
   shell-init zsh|bash|fish
              print an opt-in OSC 133 shell integration script (eval \"$(clothod shell-init zsh)\")
   service install|uninstall|status
