@@ -191,18 +191,25 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
             table.selectRowIndexes([row], byExtendingSelection: false)
         }
         updateAddRemove()
+        // What is shown now: a sync that changes none of it rebuilds nothing.
+        if let app { shownSignature = signature(app) }
         reloadDetails()
     }
 
-    /// Rebuilds when what the rows and details show changes: connections, statuses and loaded settings.
-    func refreshIfNeeded() {
-        guard let app, isViewLoaded else { return }
-        let signature = Machine.all().map { machine in
+    /// What the rows and details show: connections, statuses and loaded settings.
+    private func signature(_ app: AppDelegate) -> String {
+        Machine.all().map { machine in
             let store = app.connections[machine.key]?.store
             return "\(machine.key):\(machine.isEnabled):\(store?.isConnected ?? false):\(store?.retryPaused ?? false):"
                 + "\(store?.hello?.version ?? "-"):\(store?.settings != nil):\(store?.service != nil):"
                 + "\(machine.id.flatMap { app.machineStatus[$0] }.map { "\($0)" } ?? "-")"
         }.joined(separator: ",")
+    }
+
+    /// Rebuilds when what the rows and details show changes.
+    func refreshIfNeeded() {
+        guard let app, isViewLoaded else { return }
+        let signature = signature(app)
         guard signature != shownSignature else { return }
         shownSignature = signature
         if app.connections.values.contains(where: {
