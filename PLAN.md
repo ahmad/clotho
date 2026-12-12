@@ -675,3 +675,16 @@ The iPhone and iPad get the same model after the Mac ships.
 - Order: clothod (B's requests and the peek for C) while the Mac alert change finishes; then mac A + D, mac B,
   mac C; then ios E and B. Generic agent status (OSC 9/99/777/7501, more agents) follows.
 - Main session's call, not asked: a new worktree goes beside the repo as `<repo>-<name>`.
+
+## Antigravity (agy) replaces Gemini CLI (user, 2026-12-12)
+
+- The user: "we need to remove gemini cli hooks and change it to antigravity or agy. It doesn't seem to be working
+  for agy currently."
+- Found by the main session: no machine has a `gemini` program. The two Macs have `agy` (1.5.27 and 1.5.30) and the
+  dev box has `antigravity`. clothod 0.1.33 knows neither name, so those panes show no agent, and its Gemini hooks
+  (reported "installed" on all three machines) are for a tool that isn't there.
+- Decisions: the agent kind is Antigravity, detected from `agy` and `antigravity`; Gemini CLI goes from the hook
+  list and the apps' Agent Status sheet. clothod first (detection, hooks if Antigravity has a hook or notify
+  mechanism that can be verified against the installed tool, removal of Clotho's Gemini entries), then the Mac and
+  the iPhone. Clotho's Gemini hook entries on the three machines are removed (the user asked); installing an
+  Antigravity hook on them is a new kind of hook and waits for the user's click in Agent Status.
