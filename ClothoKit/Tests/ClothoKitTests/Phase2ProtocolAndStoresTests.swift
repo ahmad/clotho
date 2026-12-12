@@ -299,8 +299,8 @@ final class Phase2ProtocolAndStoresTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(hcRatio, 15.0)
     }
 
-    func testCommandListExpandedCoversAllEightAgentsAndTriageCommands() {
-        XCTAssertEqual(AgentKind.allCodingAgents.count, 8)
+    func testCommandListExpandedCoversAllNineAgentsAndTriageCommands() {
+        XCTAssertEqual(AgentKind.allCodingAgents.count, 9)
         XCTAssertEqual(CommandList.allAgentLaunches.map(\.kind), AgentKind.allCodingAgents)
 
         let base = CommandContext(machine: "local", machineName: "Mac", workspace: 1, workspaceName: "Core",

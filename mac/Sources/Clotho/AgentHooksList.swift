@@ -2,11 +2,13 @@ import AppKit
 import ClothoKit
 
 // A machine's agents and their status hooks, one row each: the kind's symbol and name, whether its hooks
-// are installed, and its own Install (or Update) and Remove. The same list is in Settings > Machines and
-// in the "Agent Status…" sheet. The rows are whatever `clothod hooks status` printed, in its order: four
-// agents on clothod 0.1.33 (Claude Code, Codex, Gemini CLI, GitHub Copilot CLI), two on an older one, and
-// any a later one adds. Every button leads to a confirmation that shows what will change
-// (AgentHooks.swift); nothing happens on the first click alone.
+// are installed, and its own Install (or Update) and Remove. The list is in the "Agent Status…" sheet,
+// which Settings > Machines opens too. The rows are whatever the machine's clothod listed, in its order:
+// four agents on clothod 0.1.38 (Claude Code, Codex, Antigravity, GitHub Copilot CLI), two on a much older
+// one, and any a later one adds. A row whose file has a conflict or isn't valid says so and has no buttons.
+// Gemini CLI's hooks are retired: an older clothod's row for it shows only while they are installed, with
+// Remove alone. Every button leads to a confirmation that shows what will change (AgentHooks.swift);
+// nothing happens on the first click alone.
 
 /// One agent's row.
 final class AgentHookRow: NSView {
@@ -14,15 +16,33 @@ final class AgentHookRow: NSView {
     let icon = NSImageView()
     let titleLabel: NSTextField
     let captionLabel: NSTextField
-    /// Under the caption: what the user should know before installing (the Copilot note).
+    /// Under the caption: what the user should know about this agent's hooks (`note(for:)`).
     private(set) var noteLabel: NSTextField?
-    /// Install or Update; nil while the status isn't known.
+    /// Install or Update; nil while the status isn't known, for a conflict or an invalid file, and for a
+    /// retired agent.
     private(set) var installButton: ClosureButton?
+    /// Nil unless the hooks are there.
     private(set) var removeButton: ClosureButton?
     let spinner = NSProgressIndicator()
 
     /// The words under the Copilot row: its hook format has not met a running Copilot CLI yet.
     static let copilotNote = "The GitHub Copilot CLI hook format was checked against GitHub\u{2019}s documentation, not yet against a running Copilot CLI."
+    /// The words under the Antigravity row: where its hooks go, and what they add to what Clotho shows anyway.
+    static let antigravityNote = "Hooks file: ~/.gemini/config/hooks.json. Without the hook Clotho still shows running, waiting and done; "
+        + "the hook adds the prompt, the tool and the conversation to resume."
+    /// The words under a Gemini CLI row from an older clothod: all there is to do is remove them.
+    static let retiredGeminiNote = "Gemini CLI hooks are retired; Antigravity replaced it."
+
+    /// An agent's note, if it has one.
+    static func note(for agent: String) -> String? {
+        switch agent {
+        case "copilot": return copilotNote
+        case "antigravity": return antigravityNote
+        case "gemini": return retiredGeminiNote
+        default: return nil
+        }
+    }
+
     static let checking = "Checking\u{2026}"
     static let unanswered = "clothod on this machine couldn\u{2019}t say"
     /// The room a row's words may take before they wrap, beside the icon and two buttons.
@@ -47,8 +67,10 @@ final class AgentHookRow: NSView {
         titleLabel.font = SettingsStyle.titleFont
         titleLabel.lineBreakMode = .byTruncatingTail
         var texts: [NSView] = [titleLabel, captionLabel]
-        if agent == "copilot" {
-            let note = SettingsStyle.caption(Self.copilotNote)
+        // A caption that says why nothing can be installed is a sentence: it wraps like a note.
+        if line?.state == .conflict || line?.state == .invalid { captionLabel.preferredMaxLayoutWidth = Self.textWidth }
+        if let words = Self.note(for: agent) {
+            let note = SettingsStyle.caption(words)
             note.preferredMaxLayoutWidth = Self.textWidth
             noteLabel = note
             texts.append(note)
@@ -68,13 +90,14 @@ final class AgentHookRow: NSView {
         controls.append(spinner)
         if let line {
             let verb = line.state == .outdated ? "Update" : "Install"
-            if line.state != .installed {
+            // Not over a conflict or an invalid file, and never for a retired agent.
+            if line.state == .notInstalled || line.state == .outdated, !AgentKind.retiredHookable.contains(agent) {
                 let button = ClosureButton(title: verb, action: onInstall)
                 button.setAccessibilityLabel("\(verb) status hooks for \(kind.name)")
                 installButton = button
                 controls.append(button)
             }
-            if line.state != .notInstalled {
+            if line.isThere {
                 let button = ClosureButton(title: "Remove", action: onRemove)
                 button.setAccessibilityLabel("Remove status hooks for \(kind.name)")
                 removeButton = button
@@ -107,7 +130,7 @@ final class AgentHookRow: NSView {
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
             text.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -12),
         ])
-        // The row reads as one group: "Gemini CLI, Not installed", then its buttons.
+        // The row reads as one group: "Codex, Not installed", then its buttons.
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel([kind.name, captionLabel.stringValue, noteLabel?.stringValue].compactMap { $0 }.joined(separator: ", "))
@@ -181,7 +204,7 @@ final class AgentHooksSheet: NSWindow {
     let doneButton: NSButton
 
     static let intro = "Status hooks let an agent tell Clotho exactly when it starts, waits for you, finishes, or hits repeated tool failures (PostToolUseFailure on Claude Code). "
-        + "Each agent has its own, in its own settings. Clotho shows every change before making it and never edits configs without your confirmation."
+        + "For Antigravity they add the prompt, the tool and the conversation to resume. Each agent has its own, in its own settings. Clotho shows every change before making it and never edits configs without your confirmation."
 
     init(app: AppDelegate, key: MachineKey, machineName: String) {
         list = AgentHooksListView(app: app, key: key)

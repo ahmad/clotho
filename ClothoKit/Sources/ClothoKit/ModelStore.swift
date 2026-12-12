@@ -175,7 +175,9 @@ public final class ModelStore: ObservableObject {
         return loaded
     }
 
-    /// Installs hooks for the given agents (nil = all supported) and updates `hooks`.
+    /// Installs hooks for the given agents and updates `hooks`. nil is clothod 0.1.38's list
+    /// (`AgentKind.hookable`); against an older daemon pass the agents from `loadHooks()`, and never
+    /// `gemini`.
     @discardableResult
     public func installHooks(agents: [String]? = nil) async throws -> HooksMutationResult {
         let result = try await backend.hooksInstall(agents: agents)
@@ -183,7 +185,8 @@ public final class ModelStore: ObservableObject {
         return result
     }
 
-    /// Uninstalls hooks for the given agents (nil = all supported) and updates `hooks`.
+    /// Uninstalls hooks for the given agents and updates `hooks`. nil is clothod 0.1.38's list
+    /// (`AgentKind.hookable`); against an older daemon pass the agents from `loadHooks()`.
     @discardableResult
     public func uninstallHooks(agents: [String]? = nil) async throws -> HooksMutationResult {
         let result = try await backend.hooksUninstall(agents: agents)

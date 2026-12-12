@@ -17,8 +17,8 @@ final class AgentStatusAppTests: XCTestCase {
         AppDelegate.openingAgentBringsAppForward = true
     }
 
-    private func launch() async throws -> (app: AppDelegate, fake: FakeBackend) {
-        saved = ChangesFixture.prepare(features: "agent.mute,peek")
+    private func launch(features: String = "agent.mute,peek") async throws -> (app: AppDelegate, fake: FakeBackend) {
+        saved = ChangesFixture.prepare(features: features)
         let app = ChangesFixture.launch()
         try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
         return (app, try XCTUnwrap(app.store.backend as? FakeBackend))
@@ -158,25 +158,32 @@ final class AgentStatusAppTests: XCTestCase {
 
     // MARK: The agent status sheet
 
-    /// A clothod for the sheet: it records every command and keeps which agents are installed.
+    /// A clothod for the sheet, as 0.1.38 prints: it records every command and keeps which agents are
+    /// installed. `changed` hears each install and uninstall (a test of the RPC keeps the fake backend's
+    /// `hooks.status` in step with it).
     private final class FakeClothod: @unchecked Sendable {
         private let lock = NSLock()
         private var all: [[String]] = []
-        private var states = ["claude": "installed", "codex": "outdated (chained)", "gemini": "not installed", "copilot": "not installed"]
+        private var states = ["claude": "installed", "codex": "outdated (chained)", "antigravity": "not installed", "copilot": "not installed"]
+        private let changed: (@Sendable (_ verb: String, _ agent: String) -> Void)?
+        init(changed: (@Sendable (_ verb: String, _ agent: String) -> Void)? = nil) { self.changed = changed }
         var calls: [[String]] { lock.withLock { all } }
         func run(_ arguments: [String]) -> RemoteCommandResult {
             lock.withLock {
                 all.append(arguments)
+                let agent = arguments.last ?? ""
                 switch arguments.dropFirst().first {
                 case "status":
-                    let out = ["claude", "codex", "gemini", "copilot"].map { "\($0): \(states[$0]!)" }.joined(separator: "\n")
+                    let out = ["claude", "codex", "antigravity", "copilot"].map { "\($0): \(states[$0]!)" }.joined(separator: "\n")
                     return RemoteCommandResult(status: 0, stdout: out + "\n", stderr: "")
-                case "print": return RemoteCommandResult(status: 0, stdout: "{ \"hooks\": \"for \(arguments.last ?? "")\" }", stderr: "")
+                case "print": return RemoteCommandResult(status: 0, stdout: "{ \"hooks\": \"for \(agent)\" }", stderr: "")
                 case "install":
-                    states[arguments.last ?? ""] = "installed"
+                    states[agent] = "installed"
+                    changed?("install", agent)
                     return RemoteCommandResult(status: 0, stdout: "installed", stderr: "")
                 case "uninstall":
-                    states[arguments.last ?? ""] = "not installed"
+                    states[agent] = "not installed"
+                    changed?("uninstall", agent)
                     return RemoteCommandResult(status: 0, stdout: "removed", stderr: "")
                 default: return RemoteCommandResult(status: 1, stdout: "", stderr: "unknown")
                 }
@@ -186,6 +193,28 @@ final class AgentStatusAppTests: XCTestCase {
 
     private func changing(_ calls: [[String]]) -> [[String]] { calls.filter { $0.contains("install") || $0.contains("uninstall") } }
 
+    /// Nothing is cut: every label has the room its words need, inside its row, and every button too.
+    private func assertNothingIsCut(_ rows: [AgentHookRow], in sheet: AgentHooksSheet, line: UInt = #line) {
+        sheet.contentView?.layoutSubtreeIfNeeded()
+        for row in rows {
+            for label in [row.titleLabel, row.captionLabel, row.noteLabel].compactMap({ $0 }) {
+                let needs = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 10_000)) ?? .zero
+                XCTAssertGreaterThanOrEqual(label.frame.height + 0.5, needs.height, "\(label.stringValue) has its height", line: line)
+                XCTAssertGreaterThanOrEqual(label.frame.width + 0.5, min(needs.width, AgentHookRow.textWidth), "\(label.stringValue) has its width", line: line)
+                XCTAssertTrue(row.bounds.contains(label.convert(label.bounds, to: row)), "\(label.stringValue) is inside its row", line: line)
+            }
+            for button in [row.installButton, row.removeButton].compactMap({ $0 }) {
+                XCTAssertTrue(row.bounds.contains(button.convert(button.bounds, to: row)), "\(button.title) is inside its row", line: line)
+                XCTAssertTrue(button.isEnabled, line: line)
+                XCTAssertEqual(button.bezelStyle, .rounded, "a native push button", line: line)
+            }
+            let inSheet = row.convert(row.bounds, to: nil)
+            XCTAssertTrue(sheet.contentView?.frame.insetBy(dx: -0.5, dy: -0.5).contains(inSheet) == true, "\(row.titleLabel.stringValue) is inside the sheet", line: line)
+        }
+    }
+
+    /// A daemon without the `hooks` feature (before 0.1.34, or over a path with no RPC): the status comes
+    /// from `clothod hooks status`.
     func testEveryAgentHasItsOwnInstallAndNothingRunsBeforeTheConfirmingClick() async throws {
         let (app, _) = try await launch()
         defer { ChangesFixture.quit(app) }
@@ -203,40 +232,29 @@ final class AgentStatusAppTests: XCTestCase {
         try await ChangesFixture.wait("the status") { sheet.list.rows.first?.removeButton != nil }
 
         var rows = sheet.list.rows
-        XCTAssertEqual(rows.map(\.titleLabel.stringValue), ["Claude Code", "Codex", "Gemini CLI", "GitHub Copilot CLI"])
+        XCTAssertEqual(rows.map(\.titleLabel.stringValue), ["Claude Code", "Codex", "Antigravity", "GitHub Copilot CLI"])
         XCTAssertEqual(rows.map(\.captionLabel.stringValue), ["Installed", "Update available", "Not installed", "Not installed"])
         XCTAssertEqual(rows.map { $0.installButton?.title }, [nil, "Update", "Install", "Install"])
         XCTAssertEqual(rows.map { $0.removeButton?.title }, ["Remove", "Remove", nil, nil])
         XCTAssertTrue(rows.allSatisfy { $0.icon.image != nil })
         XCTAssertEqual(rows[3].noteLabel?.stringValue,
                        "The GitHub Copilot CLI hook format was checked against GitHub\u{2019}s documentation, not yet against a running Copilot CLI.")
-        XCTAssertTrue(rows.dropLast().allSatisfy { $0.noteLabel == nil })
-        XCTAssertEqual(rows[2].installButton?.accessibilityLabel(), "Install status hooks for Gemini CLI")
+        XCTAssertEqual(rows[2].noteLabel?.stringValue,
+                       "Hooks file: ~/.gemini/config/hooks.json. Without the hook Clotho still shows running, waiting and done; the hook adds the prompt, the tool and the conversation to resume.")
+        XCTAssertTrue(rows.prefix(2).allSatisfy { $0.noteLabel == nil })
+        XCTAssertEqual(rows[2].installButton?.accessibilityLabel(), "Install status hooks for Antigravity")
         XCTAssertEqual(rows[1].installButton?.accessibilityLabel(), "Update status hooks for Codex")
         XCTAssertEqual(rows[0].removeButton?.accessibilityLabel(), "Remove status hooks for Claude Code")
-        XCTAssertEqual(rows[2].accessibilityLabel(), "Gemini CLI, Not installed")
+        XCTAssertEqual(rows[1].accessibilityLabel(), "Codex, Update available")
+        XCTAssertEqual(rows[2].accessibilityLabel(), "Antigravity, Not installed, " + AgentHookRow.antigravityNote)
         XCTAssertEqual(app.hooksMenuTitle(local), "Update Agent Status\u{2026}")
-        // Nothing is cut: every label has the room its words need, inside the sheet.
-        sheet.contentView?.layoutSubtreeIfNeeded()
-        for row in rows {
-            for label in [row.titleLabel, row.captionLabel, row.noteLabel].compactMap({ $0 }) {
-                let needs = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: label.frame.width, height: 10_000)) ?? .zero
-                XCTAssertGreaterThanOrEqual(label.frame.height + 0.5, needs.height, "\(label.stringValue) has its height")
-                XCTAssertGreaterThanOrEqual(label.frame.width + 0.5, min(needs.width, AgentHookRow.textWidth), "\(label.stringValue) has its width")
-                XCTAssertTrue(row.bounds.contains(label.convert(label.bounds, to: row)), "\(label.stringValue) is inside its row")
-            }
-            for button in [row.installButton, row.removeButton].compactMap({ $0 }) {
-                XCTAssertTrue(row.bounds.contains(button.convert(button.bounds, to: row)), "\(button.title) is inside its row")
-                XCTAssertTrue(button.isEnabled)
-                XCTAssertEqual(button.bezelStyle, .rounded, "a native push button")
-            }
-        }
+        assertNothingIsCut(rows, in: sheet)
         XCTAssertTrue(sheet.defaultButtonCell === sheet.doneButton.cell, "Return is Done")
 
-        // Install for Gemini CLI: clothod is asked what would change, and that is all until the click.
+        // Install for Antigravity: clothod is asked what would change, and that is all until the click.
         try XCTUnwrap(rows[2].installButton).performClick(nil)
         try await ChangesFixture.wait("the confirmation") { sheet.attachedSheet != nil }
-        XCTAssertTrue(clothod.calls.contains(["hooks", "print", "gemini"]))
+        XCTAssertTrue(clothod.calls.contains(["hooks", "print", "antigravity"]))
         XCTAssertEqual(changing(clothod.calls), [], "nothing installed before the confirming click")
         sheet.endSheet(try XCTUnwrap(sheet.attachedSheet), returnCode: .alertSecondButtonReturn)
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -245,9 +263,9 @@ final class AgentStatusAppTests: XCTestCase {
         try XCTUnwrap(sheet.list.rows[2].installButton).performClick(nil)
         try await ChangesFixture.wait("the confirmation again") { sheet.attachedSheet != nil }
         sheet.endSheet(try XCTUnwrap(sheet.attachedSheet), returnCode: .alertFirstButtonReturn)
-        try await ChangesFixture.wait("the install") { changing(clothod.calls) == [["hooks", "install", "gemini"]] }
+        try await ChangesFixture.wait("the install") { changing(clothod.calls) == [["hooks", "install", "antigravity"]] }
         try await ChangesFixture.wait("the row says so") { sheet.list.rows[2].captionLabel.stringValue == "Installed" && sheet.list.rows[2].removeButton != nil }
-        XCTAssertEqual(changing(clothod.calls), [["hooks", "install", "gemini"]], "one click, one agent")
+        XCTAssertEqual(changing(clothod.calls), [["hooks", "install", "antigravity"]], "one click, one agent")
 
         // Remove for Claude Code asks first too.
         rows = sheet.list.rows
@@ -258,6 +276,129 @@ final class AgentStatusAppTests: XCTestCase {
         try await ChangesFixture.wait("the removal") { changing(clothod.calls).last == ["hooks", "uninstall", "claude"] }
         try await ChangesFixture.wait("the row says so") { sheet.list.rows[0].captionLabel.stringValue == "Not installed" }
         XCTAssertEqual(changing(clothod.calls).count, 2)
+    }
+
+    /// A daemon with the `hooks` feature: the status comes from `hooks.status`, which alone says a file
+    /// has a conflict or isn't valid. As 0.1.38 it lists Antigravity; as 0.1.37 it still lists Gemini CLI,
+    /// which shows only while installed, to be removed. Install and Remove still go through the CLI.
+    func testHooksStatusFromADaemonAt0138AndAt0137() async throws {
+        let (app, fake) = try await launch(features: "agent.mute,peek,hooks")
+        defer { ChangesFixture.quit(app) }
+        let local = AppDelegate.localKey
+        XCTAssertEqual(app.connections[local]?.store.features.contains(.hooks), true)
+        // The launch's own question is over (the fake names no agents yet, and there is no clothod to run).
+        try await ChangesFixture.wait("the launch's answer") { app.agentHooks.unanswered.contains(local) }
+        let at0138 = [hook("claude", .installed), hook("codex", .outdated, chained: true), hook("antigravity", .notInstalled), hook("copilot", .notInstalled)]
+        let answer = UncheckedHooks(at0138)
+        fake.setHooks(at0138)
+        // The CLI's install and uninstall change what the daemon's RPC then says.
+        let clothod = FakeClothod { verb, agent in
+            answer.value = answer.value.map { $0.agent == agent ? hook(agent, verb == "install" ? .installed : .notInstalled) : $0 }
+            fake.setHooks(answer.value)
+        }
+        app.agentHooks.runner = { _, arguments in clothod.run(arguments) }
+        func daemonSays(_ statuses: [AgentHookStatus]) {
+            answer.value = statuses
+            fake.setHooks(statuses)
+            app.refreshHookStatus(local)
+        }
+
+        app.setUpAgentHooks(on: local)
+        let sheet = try XCTUnwrap(app.window.attachedSheet as? AgentHooksSheet)
+        defer { app.window.endSheet(sheet) }
+        func rows() -> [AgentHookRow] { sheet.list.rows }
+        func row(_ agent: String) -> AgentHookRow? { rows().first { $0.agent == agent } }
+        try await ChangesFixture.wait("the status") { rows().first?.removeButton != nil }
+
+        // As 0.1.38: four rows, Antigravity among them and no Gemini CLI.
+        XCTAssertEqual(rows().map(\.titleLabel.stringValue), ["Claude Code", "Codex", "Antigravity", "GitHub Copilot CLI"])
+        XCTAssertEqual(rows().map(\.captionLabel.stringValue), ["Installed", "Update available", "Not installed", "Not installed"])
+        XCTAssertEqual(rows().map { $0.installButton?.title }, [nil, "Update", "Install", "Install"])
+        XCTAssertEqual(rows().map { $0.removeButton?.title }, ["Remove", "Remove", nil, nil])
+        XCTAssertEqual(row("antigravity")?.noteLabel?.stringValue,
+                       "Hooks file: ~/.gemini/config/hooks.json. Without the hook Clotho still shows running, waiting and done; the hook adds the prompt, the tool and the conversation to resume.")
+        XCTAssertNotNil(row("antigravity")?.icon.image)
+        XCTAssertFalse(clothod.calls.contains(["hooks", "status"]), "the RPC answered: the CLI wasn't asked")
+        assertNothingIsCut(rows(), in: sheet)
+
+        // Its file already has a hook named "clotho" that isn't Clotho's: said, with nothing to press.
+        daemonSays(at0138.map { $0.agent == "antigravity" ? hook("antigravity", .conflict, error: "another hook is named clotho") : $0 })
+        let conflict = "Can\u{2019}t install: another hook named \u{201C}clotho\u{201D} is already in ~/.gemini/config/hooks.json"
+        try await ChangesFixture.wait("the conflict") { row("antigravity")?.captionLabel.stringValue == conflict }
+        XCTAssertNil(row("antigravity")?.installButton)
+        XCTAssertNil(row("antigravity")?.removeButton)
+        XCTAssertEqual(row("antigravity")?.accessibilityLabel(), "Antigravity, \(conflict), \(AgentHookRow.antigravityNote)")
+        XCTAssertEqual(rows().map { $0.installButton?.title }, [nil, "Update", nil, "Install"], "the other rows keep theirs")
+        XCTAssertEqual(MachinesSettingsController.hooksSummary(lines: app.agentHooks.lines[local], unanswered: false), "2 of 4 installed, 1 update available")
+        assertNothingIsCut(rows(), in: sheet)
+        app.installHooks(agent: "antigravity", on: local, in: sheet)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(sheet.attachedSheet, "nothing to install over a conflict")
+        XCTAssertFalse(clothod.calls.contains(["hooks", "print", "antigravity"]))
+
+        // Its file isn't valid JSON: the same.
+        daemonSays(at0138.map { $0.agent == "antigravity" ? hook("antigravity", .invalid, error: "expected value at line 1") : $0 })
+        let invalid = "Can\u{2019}t install: ~/.gemini/config/hooks.json isn\u{2019}t valid JSON"
+        try await ChangesFixture.wait("the invalid file") { row("antigravity")?.captionLabel.stringValue == invalid }
+        XCTAssertNil(row("antigravity")?.installButton)
+        XCTAssertNil(row("antigravity")?.removeButton)
+        assertNothingIsCut(rows(), in: sheet)
+        app.installHooks(agent: "antigravity", on: local, in: sheet)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(sheet.attachedSheet, "nor over a file that isn\u{2019}t valid")
+        XCTAssertEqual(clothod.calls, [], "and clothod was never run")
+
+        // The file is fine again: Install asks clothod what would change, and installs on the confirming click.
+        daemonSays(at0138)
+        try await ChangesFixture.wait("Install again") { row("antigravity")?.installButton != nil }
+        try XCTUnwrap(row("antigravity")?.installButton).performClick(nil)
+        try await ChangesFixture.wait("the confirmation") { sheet.attachedSheet != nil }
+        XCTAssertEqual(clothod.calls, [["hooks", "print", "antigravity"]], "nothing installed before the confirming click")
+        sheet.endSheet(try XCTUnwrap(sheet.attachedSheet), returnCode: .alertFirstButtonReturn)
+        try await ChangesFixture.wait("the install") { changing(clothod.calls) == [["hooks", "install", "antigravity"]] }
+        try await ChangesFixture.wait("the row says so") { row("antigravity")?.captionLabel.stringValue == "Installed" && row("antigravity")?.removeButton != nil }
+        XCTAssertNil(row("antigravity")?.installButton)
+
+        // As 0.1.37, with Gemini CLI's hooks still installed: its row is there, with Remove alone.
+        daemonSays([hook("claude", .installed), hook("codex", .installed), hook("gemini", .installed), hook("copilot", .notInstalled)])
+        try await ChangesFixture.wait("the older daemon's rows") {
+            rows().map(\.titleLabel.stringValue) == ["Claude Code", "Codex", "Gemini CLI", "GitHub Copilot CLI"]
+        }
+        let gemini = try XCTUnwrap(row("gemini"))
+        XCTAssertEqual(gemini.captionLabel.stringValue, "Installed")
+        XCTAssertNil(gemini.installButton, "retired: never installed again")
+        XCTAssertEqual(gemini.removeButton?.title, "Remove")
+        XCTAssertEqual(gemini.noteLabel?.stringValue, "Gemini CLI hooks are retired; Antigravity replaced it.")
+        XCTAssertEqual(gemini.accessibilityLabel(), "Gemini CLI, Installed, Gemini CLI hooks are retired; Antigravity replaced it.")
+        XCTAssertEqual(MachinesSettingsController.hooksSummary(lines: app.agentHooks.lines[local], unanswered: false), "3 of 4 installed")
+        assertNothingIsCut(rows(), in: sheet)
+        // Outdated ones can't be updated either.
+        daemonSays([hook("claude", .installed), hook("codex", .installed), hook("gemini", .outdated), hook("copilot", .notInstalled)])
+        try await ChangesFixture.wait("outdated") { row("gemini")?.captionLabel.stringValue == "Update available" }
+        XCTAssertNil(row("gemini")?.installButton)
+        XCTAssertNotNil(row("gemini")?.removeButton)
+        app.installHooks(agent: "gemini", on: local, in: sheet)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(sheet.attachedSheet, "no way to install a retired agent's hooks")
+        XCTAssertFalse(clothod.calls.contains(["hooks", "print", "gemini"]))
+
+        // Remove asks, and runs `hooks uninstall gemini` on the click.
+        try XCTUnwrap(row("gemini")?.removeButton).performClick(nil)
+        try await ChangesFixture.wait("the question") { sheet.attachedSheet != nil }
+        XCTAssertEqual(changing(clothod.calls).count, 1, "nothing removed before the confirming click")
+        sheet.endSheet(try XCTUnwrap(sheet.attachedSheet), returnCode: .alertFirstButtonReturn)
+        try await ChangesFixture.wait("the removal") { changing(clothod.calls).last == ["hooks", "uninstall", "gemini"] }
+
+        // As 0.1.37 with Gemini CLI not installed (as it now is): three rows, and it isn't counted.
+        try await ChangesFixture.wait("three rows") { rows().map(\.titleLabel.stringValue) == ["Claude Code", "Codex", "GitHub Copilot CLI"] }
+        XCTAssertEqual(answer.value.first { $0.agent == "gemini" }?.status, .notInstalled, "the daemon still lists it")
+        XCTAssertEqual(app.agentHooks.lines[local]?.map(\.agent), ["claude", "codex", "copilot"])
+        XCTAssertEqual(MachinesSettingsController.hooksSummary(lines: app.agentHooks.lines[local], unanswered: false), "2 of 3 installed")
+        XCTAssertEqual(app.hooksMenuTitle(local), "Agent Status\u{2026}")
+        assertNothingIsCut(rows(), in: sheet)
+
+        XCTAssertEqual(changing(clothod.calls), [["hooks", "install", "antigravity"], ["hooks", "uninstall", "gemini"]])
+        XCTAssertFalse(clothod.calls.contains { $0.contains("install") && $0.contains("gemini") }, "never `install gemini`")
     }
 
     /// A later clothod's fifth agent gets a row by its own name with the generic symbol, and an older
@@ -304,4 +445,23 @@ final class AgentStatusAppTests: XCTestCase {
         app.removeHooks(agent: "-rf", on: local, in: app.window)
         XCTAssertNil(app.window.attachedSheet)
     }
+}
+
+/// What the fake daemon's `hooks.status` says, shared with the fake clothod's thread.
+private final class UncheckedHooks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: [AgentHookStatus]
+    init(_ value: [AgentHookStatus]) { held = value }
+    var value: [AgentHookStatus] {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
+    }
+}
+
+/// One agent of the fake daemon's `hooks.status`.
+private func hook(_ agent: String, _ status: AgentHookStatus.Status, chained: Bool = false, error: String? = nil) -> AgentHookStatus {
+    let files = ["claude": "/home/me/.claude/settings.json", "codex": "/home/me/.codex/config.toml", "gemini": "/home/me/.gemini/settings.json",
+                 "antigravity": "/home/me/.gemini/config/hooks.json", "copilot": "/home/me/.copilot/hooks/clotho.json"]
+    return AgentHookStatus(agent: agent, status: status, chained: chained, installed: status == .installed || status == .outdated,
+                           upToDate: status == .installed, file: files[agent] ?? "", exists: status != .notInstalled, dirExists: true, error: error)
 }

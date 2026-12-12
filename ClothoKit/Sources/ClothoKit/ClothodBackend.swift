@@ -597,11 +597,16 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         return try Self.decode([AgentHookStatus].self, from: result?["agents"] ?? [Any]())
     }
 
+    /// `agents: nil` sends clothod 0.1.38's list (`AgentKind.hookable`, with `antigravity`). Against an
+    /// older daemon pass the agents its `hooks.status` named instead. Never pass `gemini`: it is retired
+    /// (`AgentKind.retiredHookable`).
     public func hooksInstall(agents: [String]? = nil) async throws -> HooksMutationResult {
         let targets = agents ?? AgentHookStatus.supportedAgents
         return try Self.decode(HooksMutationResult.self, from: try await request("hooks.install", ["agents": targets]))
     }
 
+    /// `agents: nil` sends clothod 0.1.38's list (`AgentKind.hookable`). Against an older daemon pass
+    /// the agents its `hooks.status` named instead; `gemini` may be among them, to remove an old hook.
     public func hooksUninstall(agents: [String]? = nil) async throws -> HooksMutationResult {
         let targets = agents ?? AgentHookStatus.supportedAgents
         return try Self.decode(HooksMutationResult.self, from: try await request("hooks.uninstall", ["agents": targets]))

@@ -253,6 +253,69 @@ final class ProtocolV2Tests: XCTestCase {
         let uninstallCall = try XCTUnwrap(daemon.calls.first { $0.method == "hooks.uninstall" })
         XCTAssertEqual(installCall.params?["agents"] as? [String], AgentHookStatus.supportedAgents)
         XCTAssertEqual(uninstallCall.params?["agents"] as? [String], AgentHookStatus.supportedAgents)
+        XCTAssertEqual(AgentHookStatus.supportedAgents, ["claude", "codex", "antigravity", "copilot"])
+        XCTAssertFalse(AgentHookStatus.supportedAgents.contains("gemini"), "gemini is retired: never installed")
+    }
+
+    /// `hooks.status` as clothod 0.1.38 sends it (antigravity, which can be `conflict` or `invalid`) and
+    /// as 0.1.37 did (gemini): what the apps list, and where they offer an install.
+    func testHookStatusListsAcrossDaemonVersions() throws {
+        func decode(_ json: String) throws -> [AgentHookStatus] {
+            try JSONDecoder().decode([AgentHookStatus].self, from: Data(json.utf8))
+        }
+        func line(_ agent: String, _ status: String, installed: Bool = false, extra: String = "") -> String {
+            #"{"agent": "\#(agent)", "status": "\#(status)", "chained": false, "installed": \#(installed), "#
+                + #""up_to_date": \#(installed), "file": "/h/\#(agent).json", "exists": true, "dir_exists": true\#(extra)}"#
+        }
+
+        // 0.1.38: antigravity's file holds someone else's hooks.
+        let new = try decode("[" + [
+            line("claude", "installed", installed: true), line("codex", "not_installed"),
+            line("antigravity", "conflict", extra: #", "error": "hooks.json has hooks Clotho didn't write""#),
+            line("copilot", "outdated", installed: true),
+        ].joined(separator: ",") + "]")
+        XCTAssertEqual(new.map(\.agent), AgentKind.hookable)
+        XCTAssertEqual(AgentHookStatus.listed(new), new, "nothing retired: every line stays, in order")
+        let conflict = try XCTUnwrap(new.first { $0.agent == "antigravity" })
+        XCTAssertEqual(conflict.status, .conflict)
+        XCTAssertEqual(conflict.error, "hooks.json has hooks Clotho didn't write")
+        XCTAssertFalse(conflict.isRetired)
+        XCTAssertFalse(conflict.isThere)
+        XCTAssertFalse(conflict.offersInstall)
+        XCTAssertEqual(new.map(\.offersInstall), [false, true, false, true])
+        XCTAssertEqual(new.map(\.isThere), [true, false, false, true])
+
+        let invalid = try XCTUnwrap(try decode("[" + line("antigravity", "invalid", extra: #", "error": "not JSON""#) + "]").first)
+        XCTAssertEqual(invalid.status, .invalid)
+        XCTAssertFalse(invalid.isThere)
+        XCTAssertFalse(invalid.offersInstall)
+
+        // 0.1.37: gemini, not installed. The line goes: there is nothing to remove and no install to offer.
+        let old = try decode("[" + [
+            line("claude", "installed", installed: true), line("codex", "not_installed"),
+            line("gemini", "not_installed"), line("copilot", "not_installed"),
+        ].joined(separator: ",") + "]")
+        XCTAssertEqual(AgentHookStatus.listed(old).map(\.agent), ["claude", "codex", "copilot"])
+
+        // 0.1.37 with the gemini hook installed: the line stays so it can be removed, with no install.
+        for status in ["installed", "outdated"] {
+            let kept = try decode("[" + [
+                line("claude", "installed", installed: true), line("codex", "not_installed"),
+                line("gemini", status, installed: true), line("copilot", "not_installed"),
+            ].joined(separator: ",") + "]")
+            XCTAssertEqual(AgentHookStatus.listed(kept).map(\.agent), ["claude", "codex", "gemini", "copilot"], status)
+            let gemini = try XCTUnwrap(AgentHookStatus.listed(kept).first { $0.agent == "gemini" })
+            XCTAssertTrue(gemini.isRetired)
+            XCTAssertTrue(gemini.isThere)
+            XCTAssertFalse(gemini.offersInstall, status)
+        }
+
+        // A status this client doesn't know: the `installed` flag says whether the hook is there.
+        let unknown = try decode("[" + line("gemini", "half", installed: true) + "," + line("gemini", "half") + "]")
+        XCTAssertEqual(unknown.map(\.status), [.unknown, .unknown])
+        XCTAssertEqual(unknown.map(\.isThere), [true, false])
+        XCTAssertEqual(AgentHookStatus.listed(unknown).count, 1)
+        XCTAssertFalse(AgentHookStatus(agent: "codex", status: .unknown, installed: false, upToDate: false, file: "").offersInstall)
     }
 
     @MainActor

@@ -1167,13 +1167,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     guard let host = focusedPaneHost else { return log("TypeText: no focused pane") }
                     return host.setCornerHover(step == "panehover:on")
                 }
-                // "restorednote:continued" (or ":claude", ":plain") shows the focused pane's restored note here
-                // only, as the daemon's mark would (a screenshot of a daemon that doesn't send it yet).
+                // "restorednote:continued" (or ":claude", ":codex", ":antigravity", ":plain") shows the focused
+                // pane's restored note here only, as the daemon's mark would (a screenshot of a daemon that
+                // doesn't send it yet). The three agents are the ones a daemon resumes by session.
                 if step.hasPrefix("restorednote:") {
                     guard let host = focusedPaneHost else { return log("TypeText: no focused pane") }
-                    let kind = step.dropFirst(13)
+                    let kind = String(step.dropFirst(13))
                     return host.showRestored(kind == "continued" ? PaneRestore(at: Date().timeIntervalSince1970, agent: "claude", continued: true)
-                                             : kind == "claude" ? PaneRestore(at: Date().timeIntervalSince1970, agent: "claude", session: "s")
+                                             : ["claude", "codex", "antigravity"].contains(kind) ? PaneRestore(at: Date().timeIntervalSince1970, agent: kind, session: "s")
                                              : PaneRestore(at: Date().timeIntervalSince1970))
                 }
                 if step.hasPrefix("wsname:"), let workspace = store.focusedWorkspace?.id {

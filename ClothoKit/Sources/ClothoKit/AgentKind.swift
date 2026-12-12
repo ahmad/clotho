@@ -29,15 +29,20 @@ public struct AgentKind: Equatable, Sendable {
     public static let genericName = "Agent"
     /// The longest kind name, in characters (the daemon's limit too).
     public static let nameLimit = 32
-    /// The kinds `clothod hooks` can install for (clothod 0.1.33), in the order the apps list them.
-    public static let hookable = ["claude", "codex", "gemini", "copilot"]
-    /// All 8 built-in coding agent kinds, in display order.
-    public static let allCodingAgents = ["claude", "codex", "opencode", "gemini", "copilot", "aider", "amp", "cursor"]
+    /// The kinds `clothod hooks` can install for, in the order the apps list them. This is clothod
+    /// 0.1.38's list: before that `gemini` stood where `antigravity` is.
+    public static let hookable = ["claude", "codex", "antigravity", "copilot"]
+    /// Kinds an older clothod had hooks for. The apps never install for them; a line for one shows only
+    /// while its hook is still there, so it can be removed (`AgentHookStatus.listed`).
+    public static let retiredHookable: Set<String> = ["gemini"]
+    /// All 9 built-in coding agent kinds, in display order.
+    public static let allCodingAgents = ["claude", "codex", "antigravity", "opencode", "gemini", "copilot", "aider", "amp", "cursor"]
 
     public static func of(_ kind: String) -> AgentKind {
         switch kind.lowercased() {
         case "claude": return coding("claude", "Claude Code", "Claude")
         case "codex": return coding("codex", "Codex", "Codex")
+        case "antigravity": return coding("antigravity", "Antigravity", "Antigravity")
         case "opencode": return coding("opencode", "OpenCode", "OpenCode")
         case "gemini": return coding("gemini", "Gemini CLI", "Gemini")
         case "copilot": return coding("copilot", "GitHub Copilot CLI", "Copilot")
@@ -62,6 +67,7 @@ public struct AgentKind: Equatable, Sendable {
         switch id {
         case "claude": return "sparkle"
         case "codex": return "chevron.left.forwardslash.chevron.right"
+        case "antigravity": return "atom"
         case "opencode": return "curlybraces"
         case "gemini": return "sparkles"
         case "copilot": return "eyeglasses"

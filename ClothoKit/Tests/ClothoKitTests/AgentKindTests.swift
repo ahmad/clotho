@@ -8,6 +8,7 @@ final class AgentKindTests: XCTestCase {
         let rows: [(id: String, name: String, short: String, symbol: String)] = [
             ("claude", "Claude Code", "Claude", "sparkle"),
             ("codex", "Codex", "Codex", "chevron.left.forwardslash.chevron.right"),
+            ("antigravity", "Antigravity", "Antigravity", "atom"),
             ("opencode", "OpenCode", "OpenCode", "curlybraces"),
             ("gemini", "Gemini CLI", "Gemini", "sparkles"),
             ("copilot", "GitHub Copilot CLI", "Copilot", "eyeglasses"),
@@ -25,7 +26,7 @@ final class AgentKindTests: XCTestCase {
             XCTAssertTrue(kind.isCodingAgent, row.id)
             XCTAssertEqual(AgentKind.of(row.id.uppercased()), kind, "the case of a kind doesn't matter")
         }
-        // The ninth row: "other", and no kind at all.
+        // The last row: "other", and no kind at all.
         for id in ["other", ""] {
             let kind = AgentKind.of(id)
             XCTAssertEqual(kind.id, "other")
@@ -36,7 +37,14 @@ final class AgentKindTests: XCTestCase {
             XCTAssertTrue(kind.isKnown)
             XCTAssertFalse(kind.isCodingAgent)
         }
-        XCTAssertEqual(AgentKind.hookable, ["claude", "codex", "gemini", "copilot"])
+        XCTAssertEqual(AgentKind.hookable, ["claude", "codex", "antigravity", "copilot"])
+        XCTAssertEqual(AgentHookStatus.supportedAgents, AgentKind.hookable)
+        // Gemini CLI is still a kind (a pane can run it), but clothod 0.1.38 has no hooks for it.
+        XCTAssertFalse(AgentKind.hookable.contains("gemini"))
+        XCTAssertEqual(AgentKind.retiredHookable, ["gemini"])
+        XCTAssertTrue(AgentKind.retiredHookable.isDisjoint(with: AgentKind.hookable))
+        XCTAssertEqual(AgentKind.allCodingAgents.count, 9)
+        XCTAssertEqual(Set(AgentKind.allCodingAgents), Set(rows.map(\.id)))
         XCTAssertTrue(AgentKind.hookable.allSatisfy { AgentKind.of($0).isCodingAgent })
     }
 

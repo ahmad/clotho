@@ -316,7 +316,7 @@ final class RewriteHealthTests: XCTestCase {
         }
         try await wait("the fake's hello") { app.store.hello?.features.contains(.alerts) == true }
         // A later clothod with six agents: the tab is no taller for them.
-        let status = "claude: installed\ncodex: outdated\ngemini: not installed\ncopilot: not installed\nopencode: not installed\namp: installed\n"
+        let status = "claude: installed\ncodex: outdated\nantigravity: not installed\ncopilot: not installed\nopencode: not installed\namp: installed\n"
         let answer = UncheckedBox(status)
         app.agentHooks.runner = { _, arguments in
             arguments == ["hooks", "status"] ? RemoteCommandResult(status: 0, stdout: answer.value, stderr: "")
@@ -351,15 +351,20 @@ final class RewriteHealthTests: XCTestCase {
         app.agentHooks.announce(AppDelegate.localKey)
         XCTAssertEqual(shown.captionLabel?.stringValue, "1 of 2 installed")
         XCTAssertTrue(hooks() === shown, "the same row")
+        // An older clothod still lists Gemini CLI, whose hooks are retired: not installed, it isn't counted.
+        answer.value = "claude: installed\ncodex: installed\ngemini: not installed\ncopilot: not installed\n"
+        app.refreshHookStatus(AppDelegate.localKey)
+        try await wait("the summary without the retired agent") { hooks()?.captionLabel?.stringValue == "2 of 3 installed" }
+        XCTAssertTrue(hooks() === shown, "the same row")
         // And clothod's next answer does too.
-        answer.value = "claude: installed\ncodex: installed\ngemini: installed\ncopilot: installed\n"
+        answer.value = "claude: installed\ncodex: installed\nantigravity: installed\ncopilot: installed\n"
         app.refreshHookStatus(AppDelegate.localKey)
         try await wait("the new summary") { hooks()?.captionLabel?.stringValue == "4 of 4 installed" }
 
         // The button opens the machine's sheet on the Settings window.
         try XCTUnwrap(hooks()?.control as? NSButton).performClick(nil)
         let sheet = try XCTUnwrap(settings.window?.attachedSheet as? AgentHooksSheet)
-        XCTAssertEqual(sheet.list.rows.map(\.titleLabel.stringValue), ["Claude Code", "Codex", "Gemini CLI", "GitHub Copilot CLI"])
+        XCTAssertEqual(sheet.list.rows.map(\.titleLabel.stringValue), ["Claude Code", "Codex", "Antigravity", "GitHub Copilot CLI"])
         XCTAssertNil(app.window.attachedSheet, "on Settings, not on the main window")
     }
 
@@ -374,6 +379,8 @@ final class RewriteHealthTests: XCTestCase {
         XCTAssertEqual(summary(lines([.installed, .outdated, .notInstalled, .notInstalled]), false), "2 of 4 installed, 1 update available")
         XCTAssertEqual(summary(lines([.outdated, .outdated]), false), "2 of 2 installed, 2 updates available")
         XCTAssertEqual(summary(lines([.installed]), true), "1 of 1 installed", "an answer it has outlives a later failure")
+        XCTAssertEqual(summary(lines([.installed, .conflict, .invalid, .outdated]), false), "2 of 4 installed, 1 update available",
+                       "a conflict or an invalid file isn\u{2019}t installed")
     }
 }
 

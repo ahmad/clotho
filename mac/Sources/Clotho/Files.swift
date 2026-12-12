@@ -114,8 +114,12 @@ enum ComputerName {
     nonisolated(unsafe) private static var cached: String?
     nonisolated(unsafe) private static var store: SCDynamicStore?
 
+    /// Testing aid: a name to show in place of this Mac's own (review images use a fixture's name).
+    nonisolated(unsafe) static var nameForTests: String?
+
     static var current: String {
         lock.withLock {
+            if let nameForTests { return nameForTests }
             if let cached { return cached }
             let name = read()
             cached = name

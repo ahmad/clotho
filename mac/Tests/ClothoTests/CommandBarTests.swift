@@ -1196,6 +1196,60 @@ final class CommandBarTests: XCTestCase {
         XCTAssertNotEqual(row.detail, "Run: ls")
     }
 
+    /// "> Antigravity Here" (ClothoKit's launch table, clothod 0.1.38): listed beside the other agents, and
+    /// running it opens a new Tab in the selected Tab's folder and types `agy` there. The new Tab's shell
+    /// here is a script that writes down its folder and what is typed, so no real `agy` ever starts.
+    func testAntigravityHereOpensATabInThePanesFolderAndTypesAgy() async throws {
+        let folder = "/tmp/cmac-agy-\(UUID().uuidString.prefix(8))"
+        // The folder's name matches neither query below: a Tab without a name shows its folder, and "Rename Tab" would match.
+        let work = "\(folder)/site-folder", shell = "\(folder)/shell"
+        try FileManager.default.createDirectory(atPath: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        try "#!/bin/sh\npwd > \"\(folder)/$CLOTHO_PANE.cwd\"\nexec cat > \"\(folder)/$CLOTHO_PANE.typed\"\n".write(toFile: shell, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shell)
+        let savedShell = ProcessInfo.processInfo.environment["SHELL"]
+        setenv("SHELL", shell, 1)
+        defer { if let savedShell { setenv("SHELL", savedShell, 1) } else { unsetenv("SHELL") } }
+        // The fake starts a Tab's shell from this: without it the line below would reach a real shell.
+        guard ProcessInfo.processInfo.environment["SHELL"] == shell else { return XCTFail("the test's shell isn't in place") }
+
+        let saved = ChangesFixture.prepare(features: "")
+        defer { ChangesFixture.restore(saved) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a workspace") { app.store.focusedWorkspace != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let created = try await fake.createWorkspace(name: "site", spawn: SpawnOptions(command: ["/bin/sleep", "30"], cwd: work))
+        try await fake.focus(.pane(created.pane))
+        try await ChangesFixture.wait("the pane in its folder, in front") {
+            app.store.focusedPane?.id == created.pane && app.store.state.pane(created.pane)?.cwd?.hasSuffix("/site-folder") == true
+        }
+
+        app.showQuickOpen(nil)
+        let bar = try XCTUnwrap(app.quickOpen)
+        bar.setQuery(">")
+        let listed = bar.rows.map(\.entry.item.title)
+        XCTAssertTrue(listed.contains("Antigravity Here"), "\(listed)")
+        XCTAssertTrue(listed.contains("Gemini Here"), "the gemini kind is still one to start: \(listed)")
+        XCTAssertEqual(listed.filter { $0.hasSuffix(" Here") }.count, CommandList.allAgentLaunches.count, "every agent once: \(listed)")
+        bar.setQuery(">agy")
+        XCTAssertEqual(bar.selectedEntry?.item.title, "Antigravity Here", "found by its command's name")
+        bar.setQuery(">antigravity")
+        XCTAssertEqual(bar.selectedEntry?.item.title, "Antigravity Here")
+        bar.open()
+
+        try await ChangesFixture.wait("the new tab") { app.store.state.workspaces.first { $0.id == created.workspace }?.tabs.count == 2 }
+        let tab = try XCTUnwrap(app.store.state.workspaces.first { $0.id == created.workspace }?.tabs.first { $0.id != created.tab })
+        let pane = try XCTUnwrap(app.store.state.pane(tab.activePane))
+        XCTAssertEqual(pane.command, [shell, "-l"], "a shell, which is then given the command")
+        XCTAssertEqual(pane.cwd?.hasSuffix("/site-folder"), true, "in the selected Tab's folder: \(pane.cwd ?? "none")")
+        func written(_ name: String) -> String? { try? String(contentsOfFile: "\(folder)/\(pane.id).\(name)", encoding: .utf8) }
+        try await ChangesFixture.wait("the typed command") { written("typed")?.contains("agy") == true && written("cwd")?.isEmpty == false }
+        XCTAssertEqual(written("typed")?.trimmingCharacters(in: .whitespacesAndNewlines), "agy", "`agy` and Return, nothing else")
+        XCTAssertNotEqual(written("typed"), "agy", "Return was pressed after it")
+        XCTAssertEqual(written("cwd")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/site-folder"), true, "the shell started there")
+    }
+
     /// Review images of the bar as the app draws it, with an agent in Needs you, light and dark. Runs
     /// only with CLOTHO_SNAPSHOT_DIR set (CLOTHO_SNAPSHOT_DIR=/tmp/orch-ui-shots swift test --filter …).
     func testSnapshotsForReview() throws {

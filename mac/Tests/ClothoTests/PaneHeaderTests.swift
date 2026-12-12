@@ -284,6 +284,109 @@ final class PaneHeaderTests: XCTestCase {
         XCTAssertTrue(host.outline.isHidden)
     }
 
+    // MARK: Antigravity (clothod 0.1.38): shown by where its status came from, like every other kind
+
+    static let antigravityAsk = "Approve Bash: touch x"
+
+    /// Without its hook the daemon reads Antigravity's terminal notifications (`source: "osc"`): the text
+    /// shows as it came, and nothing offers an answer. No ask bar, no Allow or Deny in the chip's menu, the
+    /// Overview's quick look or the triage popover, no quick replies, no "Reply…", no notification buttons.
+    func testAntigravityWithoutItsHookShowsItsTextAndOffersNoAnswer() async throws {
+        try await checkAntigravity(source: "osc", replies: false)
+    }
+
+    /// With its hook (`source: "hook"`) and no `requests`: still no ask bar and no Allow or Deny (the
+    /// daemon has no request to answer), but a reply reaches it: the quick-reply keys and "Reply…".
+    func testAntigravityWithItsHookTakesRepliesButHasNoAllowOrDeny() async throws {
+        try await checkAntigravity(source: "hook", replies: true)
+    }
+
+    /// The app's own window on a fake daemon that answers requests and takes keys, with one waiting
+    /// Antigravity agent whose message reads like a permission prompt but carries no request.
+    private func checkAntigravity(source: String, replies: Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let saved = ChangesFixture.prepare(features: "agent.decide,agent.mute,agent.history,peek")
+        defer { ChangesFixture.restore(saved) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        XCTAssertTrue(app.store.features.contains(.agentDecide), "the daemon would answer a request", file: file, line: line)
+        XCTAssertEqual(app.store.hello?.features.contains(.paneKeys), true, "and takes reply keys", file: file, line: line)
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        let key = PaneKey(machine: AppDelegate.localKey, pane: pane)
+        let text = Self.antigravityAsk
+        fake.setAgent(pane, AgentInfo(kind: "antigravity", state: .waiting, source: source, message: text, since: since, attention: true))
+        try await ChangesFixture.wait("the agent in the pane's header") {
+            app.store.state.pane(pane)?.agent?.kind == "antigravity" && app.paneHosts[key]?.chrome.agent?.kind == "antigravity"
+        }
+        let info = try XCTUnwrap(app.store.state.pane(pane)?.agent)
+        XCTAssertTrue(info.pendingRequests.isEmpty, file: file, line: line)
+        XCTAssertEqual(info.acceptsReplies, replies, file: file, line: line)
+        XCTAssertEqual(AppDelegate.noticeCategory(for: info, canReply: true, hasRequest: false), replies ? AppDelegate.waitingCategory : nil,
+                       "the notification's buttons", file: file, line: line)
+
+        // The pane: the chip names it, and there is no ask bar.
+        let host = try XCTUnwrap(app.paneHosts[key])
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Needs you", file: file, line: line)
+        XCTAssertEqual(host.header.chip.symbol, "atom", file: file, line: line)
+        XCTAssertTrue(host.chrome.asks.isEmpty, file: file, line: line)
+        XCTAssertNil(host.askBar, "no ask bar", file: file, line: line)
+        XCTAssertEqual(host.askBarHeight, 0, "and no room kept for one", file: file, line: line)
+
+        // The chip's menu (the header's only way to answer): no Allow or Deny; replies only with the hook.
+        func answers(_ title: String) -> Bool { title == "Allow" || title.hasPrefix("Allow ") || title.hasPrefix("Deny") || title.hasPrefix("Approve Plan") }
+        let titles = try XCTUnwrap(host.header.chip.onMenu?()).items.map(\.title)
+        XCTAssertFalse(titles.contains(where: answers), "\(titles)", file: file, line: line)
+        XCTAssertFalse(titles.contains(text), "the message is no menu item that allows: \(titles)", file: file, line: line)
+        XCTAssertEqual(titles.contains("Reply\u{2026}"), replies, "\(titles)", file: file, line: line)
+        for reply in AppDelegate.quickReplies {
+            XCTAssertEqual(titles.contains(reply.help), replies, "\(reply.help): \(titles)", file: file, line: line)
+        }
+
+        // The inbox row and the Overview card: the text as it came.
+        let entry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        XCTAssertEqual(entry.offersReplies, replies, file: file, line: line)
+        XCTAssertEqual(entry.info.inboxText, text, file: file, line: line)
+        XCTAssertEqual(AgentRow.description(entry), "Needs you: Antigravity, \(entry.place) on \(entry.machineName). \(text)", file: file, line: line)
+        try await ChangesFixture.wait("the inbox row") { app.sidebar.agentRows.count == 1 }
+        XCTAssertEqual(app.sidebar.agentRows.first?.summary.stringValue, text, file: file, line: line)
+        XCTAssertEqual(try XCTUnwrap(OverviewCard(entry)).message, text, file: file, line: line)
+
+        // The Overview's quick look: no request to allow or deny; the reply field only with the hook.
+        app.showOverview()
+        try await ChangesFixture.wait("the card") { app.overview.cardViews[key] != nil }
+        XCTAssertEqual(app.overview.cardViews[key]?.message.stringValue, text, file: file, line: line)
+        app.overview.select(key)
+        app.overview.openQuickLook(for: key)
+        let drawer: OverviewQuickLookDrawer = app.overview.quickLookDrawer
+        try await ChangesFixture.wait("the quick look") { drawer.currentDetail?.card.key == key }
+        XCTAssertEqual(drawer.currentDetail?.canDecide, true, "the daemon could decide, had there been a request", file: file, line: line)
+        XCTAssertTrue(drawer.askContainer.isHidden, "nothing to allow or deny", file: file, line: line)
+        XCTAssertTrue(drawer.allowButton.isHiddenOrHasHiddenAncestor, file: file, line: line)
+        XCTAssertTrue(drawer.denyButton.isHiddenOrHasHiddenAncestor, file: file, line: line)
+        XCTAssertTrue(drawer.denyReasonButton.isHiddenOrHasHiddenAncestor, file: file, line: line)
+        XCTAssertEqual(drawer.replyField.superview?.isHidden, !replies, "the quick reply", file: file, line: line)
+        app.overview.closeQuickLook()
+        app.closeOverview()
+
+        // The triage popover: Resolve alone without the hook; the reply field with it; never Allow or Deny.
+        let popover = TriagePopoverController(app: app)
+        let popoverWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        popoverWindow.isReleasedWhenClosed = false
+        defer { popoverWindow.close() }
+        popoverWindow.contentView = popover.view
+        popover.reload()
+        let buttons = popover.view.descendants(of: NSButton.self).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.title)
+        XCTAssertFalse(buttons.contains(where: answers), "\(buttons)", file: file, line: line)
+        XCTAssertEqual(buttons.contains("Reply"), replies, "\(buttons)", file: file, line: line)
+        XCTAssertEqual(buttons.contains("Resolve"), !replies, "\(buttons)", file: file, line: line)
+        let fields = popover.view.descendants(of: NSTextField.self).filter { $0.isEditable && !$0.isHiddenOrHasHiddenAncestor }
+        XCTAssertEqual(fields.count, replies ? 1 : 0, "the quick reply field", file: file, line: line)
+        let labels = popover.view.descendants(of: NSTextField.self).map(\.stringValue)
+        XCTAssertTrue(labels.contains { $0.contains(text) }, "the text shows there too: \(labels)", file: file, line: line)
+    }
+
     /// New panes start at the size they'll be shown at (`spawnOptions`): under a header.
     func testANewPanesSizeCountsTheHeader() async throws {
         let (host, _) = try await host()

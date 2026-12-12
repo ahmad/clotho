@@ -234,8 +234,34 @@ public struct PushDecisionLog: Codable, Equatable, Sendable {
 
 /// One agent's hook installation status (`hooks.status`, `hooks.install`, `hooks.uninstall`, clothod 0.1.34).
 public struct AgentHookStatus: Codable, Equatable, Sendable, Identifiable {
-    /// Canonical list of coding agents supported by `clothod hooks` (`hooks.install` / `hooks.uninstall`).
-    public static let supportedAgents: [String] = ["claude", "codex", "gemini", "copilot"]
+    /// The agents `clothod hooks` installs for (`hooks.install` / `hooks.uninstall`): clothod 0.1.38's
+    /// list, `AgentKind.hookable`. An older daemon has `gemini` where this has `antigravity`.
+    public static let supportedAgents: [String] = AgentKind.hookable
+
+    /// A kind an older clothod had hooks for (`gemini`): never installed, listed only while it is there.
+    public var isRetired: Bool { AgentKind.retiredHookable.contains(agent) }
+
+    /// Whether Clotho's hook is in the agent's file, current or not. A `conflict` or `invalid` file has
+    /// none; for a status this client doesn't know, the daemon's `installed` flag decides.
+    public var isThere: Bool {
+        switch status {
+        case .installed, .outdated: return true
+        case .unknown: return installed
+        case .notInstalled, .conflict, .invalid: return false
+        }
+    }
+
+    /// Whether to offer installing (or updating) this agent's hook: not for a retired kind, and not over
+    /// a `conflict` or `invalid` file, which the daemon refuses to write.
+    public var offersInstall: Bool {
+        !isRetired && (status == .notInstalled || status == .outdated)
+    }
+
+    /// The lines to show, in the daemon's order: a retired kind's line is dropped unless its hook is
+    /// still there (so it can be removed); everything else stays.
+    public static func listed(_ statuses: [AgentHookStatus]) -> [AgentHookStatus] {
+        statuses.filter { !$0.isRetired || $0.isThere }
+    }
 
     public enum Status: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
         case installed
@@ -1066,7 +1092,7 @@ public struct PaneRestore: Codable, Equatable, Sendable {
     /// "Restored after restart", plus "· resumed Claude session" when one was; "Continued the latest
     /// conversation in this folder" when the daemon continued one without a session to name.
     public var note: String {
-        let names = ["claude": "Claude", "codex": "Codex"]
+        let names = ["claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"]
         if continued { return "Continued the latest conversation in this folder" }
         guard let agent else { return "Restored after restart" }
         return "Restored after restart · resumed \(names[agent] ?? agent) session"

@@ -273,7 +273,7 @@ final class ClothodBackendTests: XCTestCase {
         XCTAssertGreaterThan(log.max, 0)
 
         let hooks = try await backend.hooksStatus()
-        XCTAssertEqual(Set(hooks.map(\.agent)), Set(AgentHookStatus.supportedAgents))
+        XCTAssertEqual(hooks.map(\.agent), AgentKind.hookable, "clothod 0.1.38's list, in its order")
 
         // Raise attention and ack -> verifies `agent.resolved` event arrives on the wire.
         _ = try await backend.request("agent.report", ["pane": created.pane, "state": "waiting", "kind": "claude", "message": "Need input"])
@@ -290,6 +290,48 @@ final class ClothodBackendTests: XCTestCase {
                 return false
             }
         }
+    }
+
+    /// Antigravity's hook against a real clothod (0.1.38), in a home of the test's own: the status names
+    /// its file, install writes it and uninstall takes it away. Nothing of the user's is read or written.
+    func testAntigravityHookInstallsAndUninstalls() async throws {
+        let home = runtimeDir + "/home"
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        daemonEnvironment["HOME"] = home
+        daemonEnvironment["CLOTHOD_HOOKS_HOME"] = home
+        let backend = makeBackend()
+        defer { backend.stop() }
+        try await backend.start()
+
+        let before = try await backend.hooksStatus()
+        guard let antigravity = before.first(where: { $0.agent == "antigravity" }) else {
+            throw XCTSkip("this clothod predates the antigravity hook (0.1.38)")
+        }
+        XCTAssertEqual(before.map(\.agent), ["claude", "codex", "antigravity", "copilot"])
+        let file = antigravity.file
+        XCTAssertTrue(file.hasSuffix("/.gemini/config/hooks.json"), file)
+        // The daemon may name the home by its real path (/tmp is /private/tmp on macOS).
+        let realHome = URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+        XCTAssertTrue(file.hasPrefix(home + "/") || file.hasPrefix(realHome + "/"), "\(file) is outside \(home)")
+        XCTAssertEqual(antigravity.status, .notInstalled)
+        XCTAssertTrue(antigravity.offersInstall)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file))
+
+        let installed = try await backend.hooksInstall(agents: ["antigravity"])
+        XCTAssertEqual(installed.results.map(\.agent), ["antigravity"])
+        let afterInstall = try XCTUnwrap(installed.agents.first { $0.agent == "antigravity" })
+        XCTAssertEqual(afterInstall.status, .installed)
+        XCTAssertTrue(afterInstall.isThere)
+        XCTAssertFalse(afterInstall.offersInstall)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file))
+        // Only antigravity was asked for: the other agents stay as they were.
+        XCTAssertEqual(installed.agents.filter { $0.agent != "antigravity" }.map(\.status),
+                       before.filter { $0.agent != "antigravity" }.map(\.status))
+
+        let removed = try await backend.hooksUninstall(agents: ["antigravity"])
+        let afterRemove = try XCTUnwrap(removed.agents.first { $0.agent == "antigravity" })
+        XCTAssertEqual(afterRemove.status, .notInstalled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file))
     }
 
     /// service.status on a test instance: it reports, but this test never installs (on macOS that loads a

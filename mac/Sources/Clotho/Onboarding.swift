@@ -656,14 +656,14 @@ final class OnboardingController: NSWindowController, NSWindowDelegate {
     func refreshHooks() {
         guard let app else { return }
         // The button opens the sheet with every agent, so it stays on: there is always more to look at.
-        let done = (app.agentHooks.lines[AppDelegate.localKey] ?? []).filter { $0.state != .notInstalled }.map { AgentKind.of($0.agent).name }
+        let done = (app.agentHooks.lines[AppDelegate.localKey] ?? []).filter(\.isThere).map { AgentKind.of($0.agent).name }
         hooksStatus.stringValue = Self.hooksLine(done)
         hooksStatus.textColor = done.isEmpty ? .secondaryLabelColor : .systemGreen
         setUpButton?.isEnabled = true
         log("onboarding: hooks: \(hooksStatus.stringValue)")
     }
 
-    /// "✓  Set up for Claude Code and Gemini CLI": the agents whose hooks are installed, by name.
+    /// "✓  Set up for Claude Code and Antigravity": the agents whose hooks are installed, by name.
     nonisolated static func hooksLine(_ names: [String]) -> String {
         guard let last = names.last else { return "" }
         let list = names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " and " + last

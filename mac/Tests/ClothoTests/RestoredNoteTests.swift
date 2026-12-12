@@ -49,7 +49,25 @@ final class RestoredNoteTests: XCTestCase {
         XCTAssertEqual(PaneRestore(at: 1).note, "Restored after restart")
         XCTAssertEqual(PaneRestore(at: 1, agent: "claude", session: "abc").note, "Restored after restart · resumed Claude session")
         XCTAssertEqual(PaneRestore(at: 1, agent: "codex", session: "x").note, "Restored after restart · resumed Codex session")
+        XCTAssertEqual(PaneRestore(at: 1, agent: "antigravity", session: "x").note, "Restored after restart · resumed Antigravity session")
         XCTAssertEqual(PaneRestore(at: 1, agent: "claude", continued: true).note, "Continued the latest conversation in this folder")
+    }
+
+    /// The longest of the three agents' notes shows whole, inside the pane.
+    func testTheAntigravityNoteFitsItsLabel() async throws {
+        let (host, pane) = try await host()
+        backend.setRestored(pane, PaneRestore(at: 1, agent: "antigravity", session: "s1"))
+        try await waitFor("the mark") { store.state.pane(pane)?.restored != nil }
+        host.restored = store.state.pane(pane)?.restored
+        host.layoutSubtreeIfNeeded()
+        let note = try XCTUnwrap(host.restoredNote)
+        XCTAssertEqual(note.label.stringValue, "Restored after restart · resumed Antigravity session")
+        let needs = note.label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 10_000)).width
+        XCTAssertGreaterThanOrEqual(note.label.frame.width, needs - 0.5, "nothing of it is cut")
+        XCTAssertTrue(note.bounds.contains(note.label.frame), "the words are inside the note")
+        XCTAssertTrue(note.bounds.contains(note.closeButton.frame), "and so is its ×")
+        XCTAssertGreaterThanOrEqual(note.closeButton.frame.minX, note.label.frame.maxX, "which follows the words")
+        XCTAssertTrue(host.bounds.contains(note.frame), "the note is inside the pane")
     }
 
     func testShowsWithoutResizingAndDismissesEverywhere() async throws {

@@ -16,5 +16,6 @@ final class PaneRestoreTests: XCTestCase {
     func testNote() {
         XCTAssertEqual(PaneRestore(at: 1, agent: "claude", continued: true).note, "Continued the latest conversation in this folder")
         XCTAssertEqual(PaneRestore(at: 1, agent: "claude", session: "abc").note, "Restored after restart · resumed Claude session")
+        XCTAssertEqual(PaneRestore(at: 1, agent: "antigravity", session: "c1").note, "Restored after restart · resumed Antigravity session")
     }
 }

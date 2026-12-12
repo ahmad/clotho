@@ -4,15 +4,16 @@ import ClothoKit
 import XCTest
 @testable import Clotho
 
-/// Every kind of agent (clothod 0.1.33: six more names, and any name a reporter gives) wherever an agent
+/// Every kind of agent (clothod 0.1.33: six more names, and any name a reporter gives; 0.1.38: Antigravity,
+/// which replaced Gemini CLI, whose kind is still named) wherever an agent
 /// shows: its name and symbol in the inbox row, the pane header's chip, a Tab's tooltip and an Overview
 /// card. And an agent from a terminal notification (`source: "osc"`): plain text, a notification each
 /// time, nobody to reply to.
 @MainActor
 final class AgentKindUITests: XCTestCase {
     static let named: [(kind: String, name: String, short: String)] = [
-        ("claude", "Claude Code", "Claude"), ("codex", "Codex", "Codex"), ("opencode", "OpenCode", "OpenCode"),
-        ("gemini", "Gemini CLI", "Gemini"), ("copilot", "GitHub Copilot CLI", "Copilot"), ("aider", "Aider", "Aider"),
+        ("claude", "Claude Code", "Claude"), ("codex", "Codex", "Codex"), ("antigravity", "Antigravity", "Antigravity"),
+        ("opencode", "OpenCode", "OpenCode"), ("gemini", "Gemini CLI", "Gemini"), ("copilot", "GitHub Copilot CLI", "Copilot"), ("aider", "Aider", "Aider"),
         ("amp", "Amp", "Amp"), ("cursor", "Cursor Agent", "Cursor"), ("other", "Agent", "Agent"), ("deploy", "deploy", "deploy"),
     ]
 
@@ -67,6 +68,10 @@ final class AgentKindUITests: XCTestCase {
         header.show(PaneChrome(agent: entry("gemini").info))
         XCTAssertEqual(header.chip.symbol, "sparkles")
         XCTAssertNotNil(header.chip.image)
+        header.show(PaneChrome(agent: entry("antigravity").info))
+        XCTAssertEqual(header.chip.symbol, "atom")
+        XCTAssertNotNil(header.chip.image)
+        XCTAssertEqual(header.chip.attributedTitle.string, "Antigravity \u{00B7} Needs you")
         header.show(PaneChrome(agent: entry("deploy").info))
         XCTAssertEqual(header.chip.symbol, AgentKind.genericSymbol)
         XCTAssertEqual(header.chip.attributedTitle.string, "deploy \u{00B7} Needs you")
@@ -119,6 +124,9 @@ final class AgentKindUITests: XCTestCase {
         XCTAssertFalse(script.offersReplies)
         XCTAssertTrue(claude.offersReplies)
         XCTAssertTrue(gemini.offersReplies)
+        // Antigravity is like any other kind: by where its status came from, not by its name.
+        XCTAssertTrue(entry("antigravity").offersReplies, "with its hook")
+        XCTAssertFalse(entry("antigravity", source: "osc").offersReplies, "from its terminal notifications")
         XCTAssertFalse(entry("claude", source: "detected").offersReplies, "as before")
 
         XCTAssertNil(AppDelegate.noticeCategory(for: osc.info, canReply: true, hasRequest: false))

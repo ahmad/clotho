@@ -525,10 +525,12 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
     }
 
     /// "2 of 4 installed", with ", 1 update available" when hooks come from an older clothod (they count as
-    /// installed: they are there). Before clothod answered, "Checking…"; when it couldn't, that.
+    /// installed: they are there). A conflict or an invalid file isn't installed. The lines are the ones
+    /// the app lists, so a retired agent that isn't installed isn't counted at all. Before clothod
+    /// answered, "Checking…"; when it couldn't, that.
     static func hooksSummary(lines: [HookLine]?, unanswered: Bool) -> String {
         guard let lines, !lines.isEmpty else { return unanswered ? AgentHookRow.unanswered : AgentHookRow.checking }
-        let installed = lines.filter { $0.state != .notInstalled }.count
+        let installed = lines.filter(\.isThere).count
         let outdated = lines.filter { $0.state == .outdated }.count
         var text = "\(installed) of \(lines.count) installed"
         if outdated > 0 { text += outdated == 1 ? ", 1 update available" : ", \(outdated) updates available" }

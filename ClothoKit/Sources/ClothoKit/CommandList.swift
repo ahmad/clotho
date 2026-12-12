@@ -169,7 +169,7 @@ public enum CommandList {
         return String(trimmed.dropFirst())
     }
 
-    // MARK: Phase 2 Extended Palette Commands (All 8 AgentKinds + Triage + Inspector)
+    // MARK: Phase 2 Extended Palette Commands (All 9 AgentKinds + Triage + Inspector)
 
     /// Launch specification for each of Clotho's 8 built-in coding agents.
     public struct AgentLaunch: Equatable, Hashable, Sendable, Identifiable {
@@ -189,12 +189,14 @@ public enum CommandList {
         }
     }
 
-    /// All 8 built-in coding agents supported by Clotho, ready for command palettes on Mac and iOS.
+    /// All 9 built-in coding agents supported by Clotho, ready for command palettes on Mac and iOS.
     public static let allAgentLaunches: [AgentLaunch] = [
         AgentLaunch(kind: "claude", title: "Claude Here", command: "claude",
                     keywords: ["agent", "claude code", "anthropic", "ai"], symbolName: AgentKind.of("claude").symbolName),
         AgentLaunch(kind: "codex", title: "Codex Here", command: "codex",
                     keywords: ["agent", "openai", "ai"], symbolName: AgentKind.of("codex").symbolName),
+        AgentLaunch(kind: "antigravity", title: "Antigravity Here", command: "agy",
+                    keywords: ["agent", "agy", "google", "ai"], symbolName: AgentKind.of("antigravity").symbolName),
         AgentLaunch(kind: "opencode", title: "OpenCode Here", command: "opencode",
                     keywords: ["agent", "open code", "ai"], symbolName: AgentKind.of("opencode").symbolName),
         AgentLaunch(kind: "gemini", title: "Gemini Here", command: "gemini",
@@ -280,7 +282,7 @@ public enum CommandList {
         let base = context.base
         let live = base.connected && base.enabled
 
-        // Legacy items (excluding claudeHere/codexHere which we replace with the unified 8-agent list).
+        // Legacy items (excluding claudeHere/codexHere which we replace with the unified 9-agent list).
         let legacySupported = supportedLegacy.subtracting([.claudeHere, .codexHere])
         for item in items(for: base, supported: legacySupported) {
             out.append(PaletteItem(id: "legacy.\(item.id.rawValue)", action: .legacy(item.id),
@@ -288,7 +290,7 @@ public enum CommandList {
                                    symbolName: defaultSymbol(for: item.id), target: item.target))
         }
 
-        // All 8 coding agents
+        // All 9 coding agents
         if live, base.workspace != nil {
             for launch in allAgentLaunches {
                 out.append(PaletteItem(id: "agent.\(launch.kind)",
