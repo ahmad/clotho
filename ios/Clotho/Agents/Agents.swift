@@ -210,7 +210,8 @@ extension MachineConnection {
         default: needsUser = nil
         }
         let made = FakeAgents.kinds ? FakeAgents.kind(for: pane.id) : nil
-        return AgentInfo(kind: made?.kind ?? (pane.id % 2 == 0 ? "codex" : "claude"), state: state, source: made?.source ?? "hook",
+        let kind = made?.kind ?? FakeAgents.onlyKind ?? (pane.id % 2 == 0 ? "codex" : "claude")
+        return AgentInfo(kind: kind, state: state, source: made?.source ?? "hook",
                          message: made?.message ?? messages[state],
                          since: Date().timeIntervalSince1970 - Double(pane.id) * 90,
                          attention: state != .running && state != .starting && !fakeAcked.contains(pane.id)
@@ -236,8 +237,20 @@ enum FakeAgents {
     /// progress, so screenshots need no typing. Off by default: the plain fakes stay Claude and Codex.
     static var kinds: Bool { enabled && UserDefaults.standard.bool(forKey: "FakeAgentKinds") }
 
+    /// With `-FakeAgentKind <kind>` (DEBUG builds), every made-up agent is that kind, reporting through its hook,
+    /// with the plain fakes' messages and no made-up progress: one kind's rows in every state. `kinds` stays
+    /// off, and wins when both are given.
+    static var onlyKind: String? {
+        #if DEBUG
+        guard enabled, let kind = UserDefaults.standard.string(forKey: "FakeAgentKind"), !kind.isEmpty else { return nil }
+        return kind
+        #else
+        return nil
+        #endif
+    }
+
     static let made: [(kind: String, source: String, message: String?)] = [
-        ("gemini", "hook", nil), ("opencode", "hook", nil), ("copilot", "hook", nil), ("aider", "hook", nil),
+        ("antigravity", "hook", nil), ("opencode", "hook", nil), ("copilot", "hook", nil), ("aider", "hook", nil),
         ("amp", "hook", nil), ("cursor", "hook", nil), ("deploy", "hook", nil),
         ("other", "osc", "**Build** finished: see [log](http://x)"),
     ]

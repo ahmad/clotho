@@ -67,6 +67,24 @@ final class Phase23Tests: XCTestCase {
         XCTAssertEqual(WorktreeLaunchOption.codex.command, "codex")
     }
 
+    /// The launch list is ClothoKit's: Antigravity where Gemini CLI was, and every command is the one the
+    /// command lists type (`CommandList.allAgentLaunches`).
+    func testWorktreeLaunchOptionsFollowClothoKit() {
+        XCTAssertEqual(WorktreeLaunchOption.antigravity.command, "agy")
+        XCTAssertEqual(WorktreeLaunchOption.antigravity.title, "Antigravity")
+        XCTAssertEqual(WorktreeLaunchOption.antigravity.symbolName, "atom")
+        XCTAssertEqual(WorktreeLaunchOption.copilot.command, "copilot")
+        XCTAssertNil(WorktreeLaunchOption(rawValue: "gemini"))
+        XCTAssertFalse(WorktreeLaunchOption.allCases.contains { $0.rawValue == "gemini" })
+        let agents = WorktreeLaunchOption.allCases.filter { $0 != .shell }
+        XCTAssertEqual(agents.map(\.rawValue), CommandList.allAgentLaunches.map(\.kind))
+        for option in agents {
+            let launch = CommandList.allAgentLaunches.first { $0.kind == option.rawValue }
+            XCTAssertNotNil(option.command, option.rawValue)
+            XCTAssertEqual(option.command, launch?.command, option.rawValue)
+        }
+    }
+
     // MARK: - Briefing Mode & SafeMarkdown
 
     func testSafeMarkdownLinksFilterUnsafeSchemes() {

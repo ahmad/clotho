@@ -90,6 +90,9 @@ final class AgentBannerTests: XCTestCase {
         let request = try XCTUnwrap(banner(nil, osc))
         XCTAssertEqual(request.content.body, "**Build** finished: see [log](http://x)", "stars and link syntax as typed, on one line")
         XCTAssertEqual(request.content.categoryIdentifier, "", "a program's notification takes no reply")
+        // By the source, not the kind: Antigravity's own osc notification shows as typed too.
+        let antigravity = try agent(#"{"kind":"antigravity","state":"waiting","source":"osc","attention":true,"needs_user":true,"message":"**stars** stay"}"#)
+        XCTAssertEqual(try XCTUnwrap(banner(nil, antigravity)).content.body, "**stars** stay")
         // The same text from a coding agent is Markdown, made plain as before.
         let claude = try agent(#"{"kind":"claude","state":"waiting","source":"hook","attention":true,"needs_user":true,"message":"**Build** finished: see [log](http://x)"}"#)
         XCTAssertEqual(try XCTUnwrap(banner(nil, claude)).content.body, "Build finished: see log")
@@ -103,6 +106,12 @@ final class AgentBannerTests: XCTestCase {
         XCTAssertEqual(try category(#"{"kind":"claude","state":"waiting","source":"hook","attention":true,"message":"Which database?"}"#),
                        AlertActions.questionCategory)
         XCTAssertEqual(try category(#"{"kind":"gemini","state":"waiting","source":"hook","attention":true}"#), AlertActions.questionCategory)
+        // Antigravity through its hook asks a question; it never has a request, so never the permission category.
+        let antigravity = try category(#"{"kind":"antigravity","state":"waiting","source":"hook","attention":true}"#)
+        XCTAssertEqual(antigravity, AlertActions.questionCategory)
+        XCTAssertNotEqual(antigravity, AlertActions.permissionCategory)
+        XCTAssertEqual(try category(#"{"kind":"antigravity","state":"waiting","source":"osc","attention":true}"#),
+                       "", "its terminal's notification takes no reply")
         XCTAssertEqual(try category(#"{"kind":"claude","state":"done","source":"hook","attention":true,"needs_user":false}"#),
                        AlertActions.reviewCategory)
         XCTAssertEqual(try category(#"{"kind":"claude","state":"done","source":"hook","attention":true,"needs_user":true}"#),

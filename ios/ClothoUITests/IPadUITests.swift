@@ -157,6 +157,49 @@ final class IPadUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    /// The sidebar's agents when they are Antigravity's (`-FakeAgentKind antigravity`): a row names it.
+    /// (Named to run after testSidebarShowsAgentGroups, which ends with no agents listed.)
+    func testSidebarShowsAntigravity() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("needs an iPad simulator") }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = XCUIApplication()
+        app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentKind", "antigravity"]
+        app.launch()
+
+        // Five fake agents in one tab: one in each state.
+        let overview = app.buttons.containing(.staticText, identifier: "Overview").firstMatch
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        let actions = app.buttons["Pane actions"].firstMatch
+        XCTAssertTrue(overview.waitForExistence(timeout: 30), "no Overview in the sidebar")
+        hideKeyboard(app)
+        scrollSidebar(app, to: overview)
+        overview.tap()
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 15), "Overview didn't show the machine")
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 15)
+        XCTAssertTrue(actions.waitForNonExistence(timeout: 10), "a pane is still showing beside the Overview")
+        newWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 30), "the new tab didn't open beside the sidebar")
+        for (index, direction) in ["Split right", "Split down", "Split right", "Split down"].enumerated() {
+            split(app, direction, panes: index + 2, note: "antigravity")
+        }
+        hideKeyboard(app)
+
+        let rows = app.buttons.matching(NSPredicate(format: "identifier IN {'needsYouAgent', 'doneAgent', 'quietAgent'}"))
+        let row = rows.matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        scrollSidebar(app, to: row, up: false)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Antigravity row in the sidebar")
+        attach(app, "ipad sidebar antigravity")
+
+        // The tab is still in the detail column: close it.
+        for attempt in 1...3 {
+            openMenu(app, item: "Close tab")
+            if actions.waitForNonExistence(timeout: 10) { break }
+            attach(app, "attempt \(attempt): tab still open")
+        }
+        XCTAssertFalse(actions.exists, "Close tab didn't close the tab")
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     /// Splits the pane on screen and waits for the tab's strip to count `panes`. A menu tap that didn't take (the
     /// menu was still opening, or closed again) is tried again; a split is only ever asked for while the strip is
     /// one short.

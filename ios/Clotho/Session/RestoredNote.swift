@@ -37,10 +37,11 @@ struct RestoredNote: View {
     }
 
     #if DEBUG
-    /// UI tests and screenshots (`-PreviewRestored resumed|continued|plain`): every pane shows that mark.
+    /// UI tests and screenshots (`-PreviewRestored resumed|antigravity|continued|plain`): every pane shows that mark.
     static var preview: PaneRestore? {
         switch UserDefaults.standard.string(forKey: "PreviewRestored") {
         case "resumed": return PaneRestore(at: Date().timeIntervalSince1970, agent: "claude", session: "0d6f2c1e")
+        case "antigravity": return PaneRestore(at: Date().timeIntervalSince1970, agent: "antigravity", session: "0d6f2c1e")
         case "continued": return PaneRestore(at: Date().timeIntervalSince1970, agent: "claude", continued: true)
         case "plain": return PaneRestore(at: Date().timeIntervalSince1970)
         default: return nil

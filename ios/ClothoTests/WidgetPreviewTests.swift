@@ -60,6 +60,8 @@ final class WidgetPreviewTests: XCTestCase {
         XCTAssertEqual(NeedsYouView.symbol(agent("waiting", true, kind: "copilot")), "eyeglasses")
         XCTAssertEqual(NeedsYouView.what(agent("done", false, kind: "gemini")), "Gemini is done")
         XCTAssertEqual(NeedsYouView.symbol(agent("done", false, kind: "gemini")), "sparkles")
+        XCTAssertEqual(NeedsYouView.what(agent("done", false, kind: "antigravity")), "Antigravity is done")
+        XCTAssertEqual(NeedsYouView.symbol(agent("done", false, kind: "antigravity")), "atom")
         XCTAssertEqual(NeedsYouView.symbol(agent("waiting", true)), "sparkle")
         XCTAssertEqual(NeedsYouView.what(agent("error", true, kind: "deploy")), "deploy needs you")
         XCTAssertEqual(NeedsYouView.symbol(agent("error", true, kind: "deploy")), AgentKind.genericSymbol)
@@ -70,7 +72,7 @@ final class WidgetPreviewTests: XCTestCase {
         XCTAssertEqual(NeedsYouView.symbol(agent("waiting", true, kind: "star.fill")), AgentKind.genericSymbol)
         XCTAssertEqual(NeedsYouView.what(agent("waiting", true, kind: "star.fill")), "star.fill needs you")
         // Every symbol a row can draw exists.
-        for kind in ["claude", "codex", "opencode", "gemini", "copilot", "aider", "amp", "cursor", "other", "deploy"] {
+        for kind in ["claude", "codex", "antigravity", "opencode", "gemini", "copilot", "aider", "amp", "cursor", "other", "deploy"] {
             XCTAssertNotNil(UIImage(systemName: AgentKind.of(kind).symbolName), kind)
         }
 

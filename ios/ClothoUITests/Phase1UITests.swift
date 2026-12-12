@@ -128,6 +128,22 @@ final class Phase1UITests: XCTestCase {
         sleep(1)
         attach(app, "remote hooks")
 
+        // The dev daemon's four agents, in its order, and no Gemini CLI row. The list builds rows as they come
+        // into view, so it is scrolled when the next one isn't there yet.
+        let agents = ["claude", "codex", "antigravity", "copilot"]
+        let rows = agents.map { app.descendants(matching: .any)["hookRow-\($0)"] }
+        XCTAssertTrue(rows[0].waitForExistence(timeout: 10), "no hookRow-claude")
+        XCTAssertFalse(app.descendants(matching: .any)["hookRow-gemini"].exists, "Gemini CLI has no row on a current daemon")
+        attach(app, "hooks four rows")
+        for i in 1..<rows.count {
+            if !rows[i].waitForExistence(timeout: 3) { app.swipeUp() }
+            XCTAssertTrue(rows[i].waitForExistence(timeout: 5), "no hookRow-\(agents[i])")
+            if rows[i - 1].exists {
+                XCTAssertLessThan(rows[i - 1].frame.minY, rows[i].frame.minY, "\(agents[i - 1]) must come before \(agents[i])")
+            }
+        }
+        XCTAssertFalse(app.descendants(matching: .any)["hookRow-gemini"].exists, "Gemini CLI has no row on a current daemon")
+
         // If any install/update/uninstall action is available, verify tapping opens the confirmation sheet and Cancel works.
         let installAll = app.buttons["installAllHooks"]
         let anyHookAction = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'hookInstall-' OR identifier BEGINSWITH 'hookUninstall-'")).firstMatch

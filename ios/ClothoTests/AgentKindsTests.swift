@@ -36,6 +36,22 @@ final class AgentKindsTests: XCTestCase {
         }
     }
 
+    /// Antigravity (clothod 0.1.38) by ClothoKit's table: its name, its own symbol, and a reply through its hook.
+    /// `gemini`, which it replaced, still shows above for an older daemon's agents.
+    func testAntigravityShowsItsNameAndSymbol() {
+        let row = row("antigravity")
+        XCTAssertEqual(AgentRowView.caption(row, now: now), "devbox · Antigravity · 4m")
+        XCTAssertEqual(AgentRowView.captionTail(row, now: now), "Antigravity · 4m")
+        XCTAssertEqual(AgentRowView.accessibilityText(row), "Platform › api-server, devbox · Antigravity · Needs you")
+        XCTAssertEqual(row.info.shortKindName, "Antigravity")
+        XCTAssertEqual(AgentKind.of("antigravity").symbolName, "atom")
+        XCTAssertEqual(row.info.kindSymbolName, "atom")
+        XCTAssertNotNil(UIImage(systemName: "atom"), "the symbol exists")
+        XCTAssertTrue(row.acceptsReply, "it reports through its hook and is waiting")
+        XCTAssertEqual(AgentHistoryRow.headline(entry("antigravity")), "Antigravity: Running → Done")
+        XCTAssertEqual(AgentHistoryRow.headline(AgentHistoryEntry(at: 1, event: "gone", kind: "antigravity")), "Antigravity exited")
+    }
+
     func testAnUnknownKindShowsAsItsOwnText() {
         for kind in ["deploy", "node.js"] {
             let row = row(kind)
@@ -124,7 +140,8 @@ final class AgentKindsTests: XCTestCase {
     /// `-FakeAgentKinds YES`: every other kind, a script's and an osc one, and the three progress shapes.
     func testMadeUpKindsAndProgress() {
         let made = (0..<8).map { FakeAgents.kind(for: PaneID($0)) }
-        XCTAssertEqual(Set(made.map(\.kind)), ["gemini", "opencode", "copilot", "aider", "amp", "cursor", "deploy", "other"])
+        XCTAssertEqual(Set(made.map(\.kind)), ["antigravity", "opencode", "copilot", "aider", "amp", "cursor", "deploy", "other"])
+        XCTAssertEqual(made[0].kind, "antigravity", "where gemini was, so no pane's kind moved")
         let osc = made.filter { $0.source == "osc" }
         XCTAssertEqual(osc.map(\.kind), ["other"])
         XCTAssertEqual(osc.first?.message, "**Build** finished: see [log](http://x)")

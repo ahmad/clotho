@@ -40,6 +40,12 @@ final class QuickOpenCommandsUITests: XCTestCase {
         XCTAssertTrue(renamed.waitForExistence(timeout: 10), "the rename didn't reach the tree")
         renamed.press(forDuration: 1.0)
         app.buttons["Commands…"].tapWhenSettled()
+        // The agents to start here are ClothoKit's: Antigravity is one (not run: agy isn't on the test path).
+        field.typeAtEnd("anti")
+        let antigravity = app.buttons.matching(NSPredicate(format: "identifier == 'command' AND label == 'Antigravity Here'")).firstMatch
+        XCTAssertTrue(antigravity.waitForExistence(timeout: 5), "no Antigravity Here command")
+        attach(app, "antigravity here")
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
         field.typeAtEnd("move")
         let move = app.buttons.matching(NSPredicate(format: "identifier == 'command' AND label BEGINSWITH 'Move Tab'")).firstMatch
         XCTAssertTrue(move.waitForExistence(timeout: 5), "no Move Tab command")

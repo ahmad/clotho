@@ -90,7 +90,7 @@ struct AgentsTab: View {
                         InboxPromptCard(
                             symbol: "bolt.badge.checkmark",
                             title: "Set up agent status on \(target.machine.displayName)",
-                            bodyText: "Install hooks so Claude Code, Codex, Gemini, and Copilot report permission prompts and turns live.",
+                            bodyText: "Install hooks so Claude Code, Codex, Antigravity and Copilot report their turns live, and Claude Code its permission prompts.",
                             actionTitle: "Review & Install…",
                             action: { hooksSetupMachine = target },
                             dismiss: { hooksCardDismissed = true }

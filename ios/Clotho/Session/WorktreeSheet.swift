@@ -6,8 +6,8 @@ enum WorktreeLaunchOption: String, CaseIterable, Identifiable {
     case shell = ""
     case claude
     case codex
+    case antigravity
     case opencode
-    case gemini
     case copilot
     case aider
     case amp
@@ -26,18 +26,11 @@ enum WorktreeLaunchOption: String, CaseIterable, Identifiable {
     }
 
     /// The CLI command typed into the new worktree's login shell after creation, or nil for plain shell.
+    /// It is ClothoKit's launch command for the kind (`CommandList.allAgentLaunches`), so this list and the
+    /// command lists start an agent the same way: Antigravity is `agy`, Copilot is `copilot`.
     var command: String? {
-        switch self {
-        case .shell: return nil
-        case .claude: return "claude"
-        case .codex: return "codex"
-        case .opencode: return "opencode"
-        case .gemini: return "gemini"
-        case .copilot: return "gh copilot"
-        case .aider: return "aider"
-        case .amp: return "amp"
-        case .cursor: return "cursor-agent"
-        }
+        if self == .shell { return nil }
+        return CommandList.allAgentLaunches.first { $0.kind == rawValue }?.command
     }
 
     /// Preview of the worktree folder name as clothod creates it: `<repo>-<name with / as ->`.

@@ -38,6 +38,21 @@ final class ClothoTests: XCTestCase {
         XCTAssertFalse(row(.done, "hook", true, kind: "deploy").acceptsReply, "scripts never take replies")
     }
 
+    /// Antigravity (clothod 0.1.38) takes a reply through its hook only, and never has a request to Allow or
+    /// Deny: its hook reports no permission requests, so the agent comes without `requests`.
+    func testAntigravityRepliesThroughItsHookAndHasNoRequests() throws {
+        func row(_ source: String) throws -> AgentRow {
+            let json = #"{"kind":"antigravity","state":"waiting","source":"\#(source)","attention":true,"needs_user":true}"#
+            let info = try JSONDecoder().decode(AgentInfo.self, from: Data(json.utf8))
+            XCTAssertNil(info.requests, source)
+            XCTAssertTrue(info.pendingRequests.isEmpty, "\(source): nothing for Allow or Deny to answer")
+            return AgentRow(machineID: UUID(), machineName: "m", pane: 1, tab: 1, workspace: "w", title: "t", info: info)
+        }
+        XCTAssertTrue(try row("hook").acceptsReply, "waiting, through its hook")
+        XCTAssertFalse(try row("osc").acceptsReply, "a notification from its terminal")
+        XCTAssertFalse(try row("detected").acceptsReply, "only seen running")
+    }
+
     /// Pane copies (OSC 52) reach the pasteboard only for the clipboard target, from a visible pane, with text.
     func testPaneClipboardRules() {
         var written: [String] = []

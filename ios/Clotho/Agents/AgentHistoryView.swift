@@ -104,7 +104,7 @@ struct AgentHistoryRow: View {
         return text.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// The kind shows by its name from ClothoKit's table (`AgentKind`): "Gemini", "Copilot"; a kind the table
+    /// The kind shows by its name from ClothoKit's table (`AgentKind`): "Antigravity", "Copilot"; a kind the table
     /// doesn't know as its own text, and none as "Agent".
     static func headline(_ entry: AgentHistoryEntry) -> String {
         let kind = entry.kind.map(AgentInfo.shortName(ofKind:)) ?? AgentKind.genericName

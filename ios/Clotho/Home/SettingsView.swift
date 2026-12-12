@@ -167,7 +167,7 @@ struct SettingsView: View {
         let live = connected
         return Section {
             if live.isEmpty {
-                Text("Connect to a machine to check or install Claude Code, Codex, Gemini CLI, and Copilot hooks.")
+                Text("Connect to a machine to check or install Claude Code, Codex, Antigravity, and Copilot hooks.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {

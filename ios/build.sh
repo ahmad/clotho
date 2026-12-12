@@ -67,7 +67,12 @@ if [ "$action" = test ]; then
   # wait for it. CLOTHOD_TEST_MIN_TURN_MS=0: fast done turns in UI tests still classify as review rather than
   # passive. CLOTHOD_TEST_AT_MAC_MS=0: no at-the-Mac hold before a push goes out in push tests.
   # Daemons the app installs over SSH don't get this environment and keep the real timings.
+  # CLOTHOD_HOOKS_HOME: the daemon reads and writes agent hooks under this empty folder, never the real
+  # ~/.claude, ~/.codex, ~/.gemini or ~/.copilot of whoever runs the tests. So hooks.status is the same on every
+  # run: each agent, not installed. scripts/cleanup-dev.sh removes it with the rest of /tmp/cki-ios.
+  mkdir -p /tmp/cki-ios/hooks-home
   CLOTHOD_SUMMARIZER=$PWD/scripts/fake-summarizer.sh CLOTHOD_CONFIG=/tmp/cki-ios/config.toml \
+    CLOTHOD_HOOKS_HOME=/tmp/cki-ios/hooks-home \
     CLOTHOD_TEST_SETTLE_MS=300 CLOTHOD_TEST_MIN_TURN_MS=0 CLOTHOD_TEST_AT_MAC_MS=0 \
     /tmp/cki-ios-bin/clothod start --runtime-dir /tmp/cki-ios --ephemeral
   scripts/ssh-test-server.sh

@@ -103,7 +103,7 @@ struct QuickOpenView: View {
     /// ">" typed: the commands for the row selected in the tree.
     @State private var commandSelected = 0
     /// Move Tab waits for a workspace picked in the tree.
-    @State private var picking: (item: CommandListItem, subject: CommandTree.Node)?
+    @State private var picking: (row: QuickOpenCommandRow, subject: CommandTree.Node)?
     @State private var renaming: Renaming?
     @State private var newName = ""
     @State private var files: FilesTarget?
@@ -119,7 +119,7 @@ struct QuickOpenView: View {
     private var commandText: String? { picking == nil ? CommandList.commandQuery(query) : nil }
 
     var body: some View {
-        let commands = commandText.map { CommandList.matching(commandItems, query: $0) } ?? []
+        let commands = commandText.map { CommandList.matching(commandItems, query: $0, title: \.title, keywords: \.keywords) } ?? []
         let results = query.isEmpty || commandText != nil ? [] : QuickOpenEntry.ranked(QuickOpenEntry.all(machines: machines.all, connections: connections, focused: focusedMachine), query: query)
         NavigationStack {
             ScrollViewReader { proxy in
@@ -348,16 +348,16 @@ struct QuickOpenView: View {
 
     // MARK: Commands
 
-    private var commandItems: [CommandListItem] {
+    private var commandItems: [QuickOpenCommandRow] {
         let context = QuickOpenCommands.context(for: tree?.selection, machines: machines.all, connections: connections, origin: origin)
-        return CommandList.items(for: context, supported: QuickOpenCommands.supported)
+        return QuickOpenCommands.rows(for: context)
     }
 
-    @ViewBuilder private func commandRows(_ commands: [CommandListItem]) -> some View {
+    @ViewBuilder private func commandRows(_ commands: [QuickOpenCommandRow]) -> some View {
         Section {
-            ForEach(Array(commands.enumerated()), id: \.element.id) { index, item in
-                Button { run(item) } label: {
-                    Label(item.title, systemImage: QuickOpenCommands.symbol(for: item.id))
+            ForEach(Array(commands.enumerated()), id: \.element.id) { index, row in
+                Button { run(row) } label: {
+                    Label(row.title, systemImage: row.symbol)
                 }
                 .tint(.primary)
                 .listRowBackground(index == commandSelected ? Color.selection.opacity(0.22) : nil)
@@ -371,7 +371,7 @@ struct QuickOpenView: View {
         }
     }
 
-    private func pickHeader(_ picking: (item: CommandListItem, subject: CommandTree.Node)) -> some View {
+    private func pickHeader(_ picking: (row: QuickOpenCommandRow, subject: CommandTree.Node)) -> some View {
         Section {
             HStack {
                 Label("Pick a workspace on the same machine", systemImage: "arrow.right.square").font(.callout)
@@ -379,7 +379,7 @@ struct QuickOpenView: View {
                 Button("Cancel") { self.picking = nil }.buttonStyle(.borderless).accessibilityIdentifier("cancelPick")
             }
         } header: {
-            Text(picking.item.title).textCase(nil)
+            Text(picking.row.title).textCase(nil)
         }
     }
 
@@ -402,16 +402,24 @@ struct QuickOpenView: View {
         query = ">"
     }
 
-    private func run(_ item: CommandListItem) {
+    private func run(_ row: QuickOpenCommandRow) {
         let subject = tree?.selection
-        switch QuickOpenCommands.run(item, subject: subject, machines: machines.all, connections: connections, origin: origin, open: open) {
+        let outcome: QuickOpenCommands.Outcome
+        switch row {
+        case .item(let item):
+            outcome = QuickOpenCommands.run(item, subject: subject, machines: machines.all, connections: connections, origin: origin, open: open)
+        case .launch(let launch):
+            // A launch never needs a second pick: it closes, or does nothing.
+            outcome = QuickOpenCommands.run(launch: launch, subject: subject, machines: machines.all, connections: connections, open: open)
+        }
+        switch outcome {
         case .open(let route): open(route)
         case .close: dismiss()
         case .home: home()
         case .pickWorkspace:
             guard let subject else { return }
             query = ""
-            picking = (item, subject)
+            picking = (row, subject)
         case .rename(let current, let apply):
             newName = current
             renaming = Renaming(current: current, apply: apply)
@@ -444,7 +452,7 @@ struct QuickOpenView: View {
 
     // MARK: Keys
 
-    private func key(key: QuickOpenKey, results: [(entry: QuickOpenEntry, indices: [Int])], commands: [CommandListItem]) {
+    private func key(key: QuickOpenKey, results: [(entry: QuickOpenEntry, indices: [Int])], commands: [QuickOpenCommandRow]) {
         if key == .escape {
             // Back out of a pick or the commands first.
             if picking != nil { picking = nil; return }
@@ -452,8 +460,8 @@ struct QuickOpenView: View {
             return dismiss()
         }
         if key == .openBeside {
-            guard let item = commandItems.first(where: { $0.id == .openBeside }) else { return }
-            return run(item)
+            guard let row = commandItems.first(where: { if case .item(let item) = $0 { return item.id == .openBeside }; return false }) else { return }
+            return run(row)
         }
         if commandText != nil {
             switch key {

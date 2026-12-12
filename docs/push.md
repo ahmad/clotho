@@ -77,10 +77,12 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
 - Plaintext, before encryption:
   `{"v":1, "m":<label>, "p":<pane>, "k":<kind>, "s":<state>, "msg":<message, at most 400 bytes>, "t":<since>}`.
   `msg` is the agent's own message (for example "Allow cargo test --release?"), never pane output.
-  `k` may be any kind name (clothod 0.1.33): a coding agent's ("claude", "codex", "gemini", "copilot", …), a
-  name a reporter gave (`clothod report --kind deploy`), or "other". The record doesn't say where the status
-  came from (hooks, a report, a program's notification, or detection), so the phone goes by the kind; see
-  "How the phone shows it".
+  `k` may be any kind name (clothod 0.1.33): a coding agent's ("claude", "codex", "antigravity", "copilot",
+  …; "gemini" is no longer offered or hooked, but the kind can still arrive), a name a reporter gave
+  (`clothod report --kind deploy`), or "other". Where the status came from (hooks, a report, a program's
+  notification, or detection) is the record's `src`, and whether a reply can reach the agent is its
+  `replyable` (both below, clothod 0.1.34 and later). The phone goes by those, and by the kind only for a
+  record without them; see "How the phone shows it".
 - Detail (clothod 0.1.13), every key optional:
   - `w`: the workspace name. `wid`: its id, stable per daemon.
   - `tb`: the Tab's title as the apps show it: the name the user gave it, else its pane's title or
@@ -149,19 +151,28 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     `tool` and `cmd`, not the summary. clothod sends `tool` only for permission waits, so "waiting with
     `tool`" is enough; the `msg` check is a guard. The app's own banner uses the agent's `summary` the same
     way. The subtitle and the body don't depend on `nu`.
-  - plain text: all of the above is for a coding agent's `k`, whose `msg` is Markdown. For any other `k`
-    (a reporter's own kind, "other", "") the text is some program's and is shown as typed: `msg` first,
-    else `sm`, on one line with control characters dropped, no Markdown read and nothing made a link, and
-    never as a permission ask. `msg` goes first because `sm` is then only a Markdown-stripped copy of it.
-    This is a fallback for the missing source: in the app, where the agent's `source` is known, only an
-    `osc` agent's text is plain. So a push differs from the app's own banner in three cases: an OSC
-    agent whose kind names a coding agent, and a detected coding agent holding a notification's text,
-    both read as Markdown; and a hook-reported script (kind "deploy") shows `msg` where the banner
-    shows the summary.
+  - plain text: all of the above is for text that is Markdown. The rule is the record's `src` (clothod
+    0.1.34 and later), the same rule as the app's own banner, which goes by the agent's `source`: with
+    `src: "osc"` the text is some program's and is shown as typed, on one line with control characters
+    dropped, no Markdown read and nothing made a link; with `"hook"` or `"detected"` it is cleaned as
+    Markdown, whatever the kind. The kind is the fallback only for a record without `src` (an older
+    clothod): a coding agent's `k` reads as Markdown, and any other `k` (a reporter's own kind, "other",
+    "") as typed, `msg` first, else `sm`, and never as a permission ask. `msg` goes first because `sm` is
+    then only a Markdown-stripped copy of it. Only under that fallback can a push differ from the app's
+    banner: an OSC agent whose kind names a coding agent, and a detected coding agent holding a
+    notification's text, both read as Markdown; and a hook-reported script (kind "deploy") shows `msg`
+    where the banner shows the summary.
   - actions: a permission wait (`rq`) has Allow, Deny and Deny with Reason, whatever the kind. Any other
-    waiting or done alert has Reply only when a reply can go somewhere: in the app, an agent that
-    reports through its hooks and is a coding agent; for a push, a coding agent's `k` (the same
-    fallback). A script's report or a program's notification has no actions.
+    waiting or done alert has Reply only when a reply can go somewhere: the record's `replyable`
+    (clothod 0.1.34 and later), which says what the app knows from the agent itself. The fallback, only
+    for a record without `replyable`: no Reply for `src: "osc"`, else Reply for a coding agent's `k`. A
+    script's report or a program's notification has no actions.
+  - Antigravity (`k: "antigravity"`, clothod 0.1.38): its `src` is `"osc"` without its hook (it reports
+    through its own notifications) and `"hook"` with it. It never has `rq`, so there is no Allow or Deny
+    on the alert, the app's banner or the Live Activity. Reply shows only with the hook, when the record
+    is `replyable`. A hooked Antigravity's wait text is plain text taken from its notification but
+    arrives as `src: "hook"`, so the phone cleans it as Markdown (stars and backticks in it are read as
+    formatting) until clothod marks that text as plain.
   - sound: the default sound, except none for a done with `nu` false (a plain finished turn). The
     relay already sends such a push without a sound (`silent`, below); the app's own banner and a push
     through an older relay drop it from `nu`.
@@ -463,8 +474,9 @@ tool?, detail?, msg?, src?, replyable?}, timestamp, stale?, dismiss?}`, authoris
   digit, "_" or "-" replaced by "-", cut at 32, and "other" if it then doesn't start with a letter
   ("Claude Code" is "claude-code", "9lives" is "other"). The phone fits the kind the same way for the
   content it starts the activity with, and shows it by the same table as an alert's `k` ("Copilot", an
-  unknown kind by its own text, "other" as "Agent"); a kind that isn't a coding agent's has its `msg`
-  shown as typed. `since`: unix seconds when the
+  unknown kind by its own text, "other" as "Agent"). Whether `msg` is shown as typed goes by `src`
+  (below): only `"osc"` is; without `src` (an older clothod), a kind that isn't a coding agent's is.
+  `since`: unix seconds when the
   current state began. `started`: unix seconds when the turn began, else `since`. That is the elapsed timer,
   so running → waiting → running doesn't reset it.
 - `tool` (at most 64, ASCII, `^[A-Za-z0-9_.:-]{1,64}$`, else left out) and `detail` (the tool input's

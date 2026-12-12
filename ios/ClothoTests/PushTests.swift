@@ -308,6 +308,48 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(try category("claude", "waiting", rq: "87b99bd3910be450"), AlertActions.permissionCategory)
     }
 
+    /// Antigravity (clothod 0.1.38): the record's `src` and `replyable` decide, as for any agent. Its osc
+    /// notification is plain text with nothing to answer; through its hook it takes a reply, and with no
+    /// request there is never Allow or Deny. An older record without `src` goes by the kind, a coding agent's.
+    func testAntigravityAlerts() throws {
+        func alert(_ state: String = "waiting", msg: String = "**stars** stay", src: String?, replyable: Bool?) -> PushAlert {
+            PushAlert(m: Self.vectorLabel, p: 7, k: "antigravity", s: state, msg: msg, w: "W", tb: "T", nu: true,
+                      src: src, replyable: replyable)
+        }
+        let osc = try delivered(alert(src: "osc", replyable: false))
+        XCTAssertEqual(osc.body, "**stars** stay", "as typed")
+        XCTAssertEqual(osc.categoryIdentifier, "", "no Reply, no Allow or Deny")
+        XCTAssertNil(osc.userInfo["request"])
+
+        let hook = try delivered(alert(src: "hook", replyable: true))
+        XCTAssertEqual(hook.categoryIdentifier, AlertActions.questionCategory)
+        XCTAssertNotEqual(hook.categoryIdentifier, AlertActions.permissionCategory)
+        XCTAssertNil(hook.userInfo["request"])
+        XCTAssertEqual(hook.body, "stars stay", "a coding agent's Markdown, made plain")
+        XCTAssertEqual(hook.title, "W › T")
+
+        // An older record: no `src`, no `replyable`.
+        let older = try delivered(alert(src: nil, replyable: nil))
+        XCTAssertEqual(older.categoryIdentifier, AlertActions.questionCategory)
+        XCTAssertEqual(older.body, "stars stay")
+        XCTAssertEqual(try delivered(alert("done", src: nil, replyable: nil)).categoryIdentifier, AlertActions.questionCategory)
+        XCTAssertEqual(PushAlert(m: "x", p: 1, k: "antigravity", s: "waiting").notice(machine: "devbox").title,
+                       "Antigravity is waiting on devbox")
+    }
+
+    /// The Live Activity for Antigravity: its name in the state line, and its message by `src` as above.
+    func testAntigravityLiveActivity() {
+        func state(_ state: String, msg: String? = nil, src: String? = nil) -> AgentActivityAttributes.ContentState {
+            .init(state: state, kind: AgentActivityAttributes.relayKind("antigravity"), since: 2, started: 1, msg: msg, src: src)
+        }
+        XCTAssertEqual(state("waiting").kind, "antigravity", "the relay takes the kind as it is")
+        XCTAssertEqual(state("waiting").name, "Antigravity")
+        XCTAssertEqual(state("waiting").headline, "Antigravity is waiting for you")
+        XCTAssertEqual(state("waiting", msg: "**stars** stay", src: "osc").messageLine, "**stars** stay", "as typed")
+        XCTAssertEqual(state("waiting", msg: "**stars** stay", src: "hook").messageLine, "stars stay")
+        XCTAssertEqual(state("waiting", msg: "**stars** stay").messageLine, "stars stay", "no src: by the kind, a coding agent")
+    }
+
     /// A record whose kind isn't a coding agent carries any program's text: it shows as typed (no Markdown is
     /// read) and `msg` goes before `sm`, which for such text is only a Markdown-stripped copy. A coding agent's
     /// record is Markdown, as before: `sm` first, else `msg` cleaned.

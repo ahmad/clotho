@@ -24,29 +24,89 @@ enum RemoteHooksHelper {
         }
     }
 
-    /// Agents that can be cleanly installed or updated (excluding conflict/invalid entries).
+    /// Agents whose hook can be installed or updated: never a retired kind (an older daemon's `gemini`), and
+    /// never a conflict or invalid file.
     static func installableTargets(from hooks: [AgentHookStatus]) -> [AgentHookStatus] {
-        hooks.filter { $0.status == .notInstalled || $0.status == .outdated || ($0.installed && !$0.upToDate) }
+        AgentHookStatus.listed(hooks).filter(\.offersInstall)
     }
 
-    /// Compact summary line for Settings rows ("2 of 4 installed", "All up to date", "Not set up").
+    /// Compact summary line for Settings rows ("2 of 4 installed", "All installed", "Not set up"). It counts the
+    /// listed rows only, so an older daemon's `gemini` that isn't installed is not one of them.
     static func summary(_ hooks: [AgentHookStatus]?) -> String {
-        guard let hooks, !hooks.isEmpty else { return "Check status" }
-        let installed = hooks.filter { $0.installed && $0.upToDate }.count
-        let outdated = hooks.filter { $0.status == .outdated || ($0.installed && !$0.upToDate) }.count
+        let listed = AgentHookStatus.listed(hooks ?? [])
+        guard !listed.isEmpty else { return "Check status" }
+        let installed = listed.filter { $0.isThere && $0.upToDate && $0.status != .outdated }.count
+        let outdated = listed.filter { !$0.isRetired && $0.isThere && ($0.status == .outdated || !$0.upToDate) }.count
         if outdated > 0 { return "\(outdated) update\(outdated == 1 ? "" : "s") available" }
         if installed == 0 { return "Not set up" }
-        if installed == hooks.count { return "All installed" }
-        return "\(installed) of \(hooks.count) installed"
+        if installed == listed.count { return "All installed" }
+        return "\(installed) of \(listed.count) installed"
     }
 
-    /// True when the machine supports hooks, status has loaded, and at least one detected/local agent directory
-    /// exists with zero hooks installed yet (used for the calm contextual Inbox card).
+    /// True when status has loaded, none of the current agents has Clotho's hook, and at least one of them is on
+    /// the machine and can take it (used for the calm contextual Inbox card). Retired kinds don't count either
+    /// way: a `gemini` an older daemon reports never raises the card.
     static func shouldSuggestSetup(_ hooks: [AgentHookStatus]?) -> Bool {
-        guard let hooks, !hooks.isEmpty else { return false }
-        let anyInstalled = hooks.contains { $0.installed }
-        let anyPresentDir = hooks.contains { $0.dirExists && $0.status == .notInstalled }
-        return !anyInstalled && anyPresentDir
+        let current = (hooks ?? []).filter { !$0.isRetired }
+        guard !current.isEmpty, !current.contains(where: \.isThere) else { return false }
+        return current.contains { $0.dirExists && $0.offersInstall }
+    }
+
+    /// A line under the agent's file: what its hook adds, or that the kind is retired.
+    static func note(for agent: String) -> String? {
+        switch agent {
+        case "antigravity":
+            return "Without the hook Clotho still shows running, waiting and done; the hook adds the prompt, the tool and the conversation to resume."
+        case "gemini":
+            return "Gemini CLI hooks are retired; Antigravity replaced it."
+        default:
+            return nil
+        }
+    }
+
+    /// Why a conflict or invalid file can't take the hook, in the Mac's words (mac/Sources/Clotho/AgentHooks.swift).
+    static func problem(for hook: AgentHookStatus) -> String? {
+        let file = hook.file.isEmpty ? "its settings file" : hook.file
+        switch hook.status {
+        case .conflict:
+            return "Can\u{2019}t install: another hook named \u{201C}clotho\u{201D} is already in \(file)"
+        case .invalid:
+            return "Can\u{2019}t install: \(file) isn\u{2019}t valid \(file.hasSuffix(".toml") ? "TOML" : "JSON")"
+        default:
+            return nil
+        }
+    }
+
+    /// Debug builds can show canned statuses in place of the machine's (`-PreviewHooks older|conflict|invalid`),
+    /// for UI tests and screenshots. Nothing is installed or removed while one is on.
+    static var preview: [AgentHookStatus]? {
+        #if DEBUG
+        func line(_ agent: String, _ status: AgentHookStatus.Status, _ file: String, error: String? = nil) -> AgentHookStatus {
+            let there = status == .installed || status == .outdated
+            return AgentHookStatus(agent: agent, status: status, installed: there, upToDate: status == .installed,
+                                   file: file, exists: status != .notInstalled, dirExists: true, error: error)
+        }
+        let claude = line("claude", .installed, "~/.claude/settings.json")
+        let copilot = line("copilot", .notInstalled, "~/.copilot/hooks/clotho.json")
+        let antigravityFile = "~/.gemini/config/hooks.json"
+        switch UserDefaults.standard.string(forKey: "PreviewHooks") {
+        case "older":
+            return [claude, line("codex", .outdated, "~/.codex/config.toml"),
+                    line("gemini", .installed, "~/.gemini/settings.json"), copilot]
+        case "conflict":
+            return [claude, line("codex", .installed, "~/.codex/config.toml"),
+                    line("antigravity", .conflict, antigravityFile, error: "hooks.json has a clotho key that isn't clotho's"),
+                    copilot]
+        case "invalid":
+            return [claude, line("codex", .installed, "~/.codex/config.toml"),
+                    line("antigravity", .invalid, antigravityFile, error: "expected value at line 1 column 1"),
+                    copilot]
+        default:
+            return nil
+        }
+        #else
+        return nil
+        #endif
     }
 }
 
@@ -62,13 +122,23 @@ struct HookConfirmAction: Identifiable, Equatable {
     let operation: Operation
     let targets: [AgentHookStatus]
 
-    var agents: [String] { targets.map(\.agent) }
-    var files: [String] { targets.map(\.file).filter { !$0.isEmpty } }
+    /// The targets the operation acts on. An install never takes a retired kind (`gemini`) or a conflict or
+    /// invalid file, whatever it was given; an uninstall takes them all.
+    var acted: [AgentHookStatus] {
+        switch operation {
+        case .install: return targets.filter(\.offersInstall)
+        case .uninstall: return targets
+        }
+    }
+
+    /// Always named one by one: `hooks.install` without agents would mean every agent the daemon knows.
+    var agents: [String] { acted.map(\.agent) }
+    var files: [String] { acted.map(\.file).filter { !$0.isEmpty } }
 
     var buttonTitle: String {
         switch operation {
         case .install:
-            let allUpdates = !targets.isEmpty && targets.allSatisfy { $0.installed }
+            let allUpdates = !acted.isEmpty && acted.allSatisfy(\.isThere)
             return allUpdates ? "Update Hooks" : "Install Hooks"
         case .uninstall:
             return "Uninstall Hooks"
@@ -93,7 +163,8 @@ struct RemoteHooksView: View {
 
     private var name: String { connection.machine.displayName }
     private var supported: Bool { store.features.contains(.hooks) }
-    private var hooks: [AgentHookStatus] { store.hooks ?? [] }
+    /// The lines to show: the machine's, without a retired kind that isn't there (or a debug preview's).
+    private var hooks: [AgentHookStatus] { AgentHookStatus.listed(RemoteHooksHelper.preview ?? store.hooks ?? []) }
 
     var body: some View {
         List {
@@ -122,7 +193,7 @@ struct RemoteHooksView: View {
                         Button {
                             confirming = HookConfirmAction(operation: .install, targets: installable)
                         } label: {
-                            Label(installable.allSatisfy(\.installed) ? "Update All Hooks…" : "Install Missing Hooks…",
+                            Label(installable.allSatisfy(\.isThere) ? "Update All Hooks…" : "Install Missing Hooks…",
                                   systemImage: "wrench.and.screwdriver")
                         }
                         .disabled(mutating)
@@ -139,7 +210,7 @@ struct RemoteHooksView: View {
                 } header: {
                     Text("Agents on \(name)")
                 } footer: {
-                    Text("Hooks report working, waiting, permission prompts, and finished turns directly from each coding agent. Clotho creates a backup before editing any config file.")
+                    Text("Hooks report working, waiting and finished turns from each coding agent, and Claude Code's permission prompts. Clotho creates a backup before editing any config file.")
                 }
 
                 if !lastResults.isEmpty {
@@ -191,50 +262,67 @@ struct RemoteHooksView: View {
     @ViewBuilder
     private func hookRow(_ hook: AgentHookStatus) -> some View {
         let badge = RemoteHooksHelper.statusLabel(for: hook)
+        // A conflict or invalid file gets Clotho's own sentence; any other status keeps what the daemon said.
+        let trouble = RemoteHooksHelper.problem(for: hook) ?? hook.error
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label(RemoteHooksHelper.displayName(for: hook.agent), systemImage: AgentKind.of(hook.agent).symbolName)
-                    .font(.body.weight(.medium))
-                Spacer()
-                Text(badge.text)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(badge.color)
-            }
-            if !hook.file.isEmpty {
-                Text(hook.file)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
-            if let hookError = hook.error, !hookError.isEmpty {
-                Text(hookError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-            HStack(spacing: 12) {
-                if hook.status == .notInstalled || hook.status == .outdated || (hook.installed && !hook.upToDate) {
-                    Button(hook.installed ? "Update…" : "Install…") {
-                        confirming = HookConfirmAction(operation: .install, targets: [hook])
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(mutating)
-                    .accessibilityIdentifier("hookInstall-\(hook.agent)")
+            // One VoiceOver element: the agent's name, its status, its file, the note and what's wrong.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label(RemoteHooksHelper.displayName(for: hook.agent), systemImage: AgentKind.of(hook.agent).symbolName)
+                        .font(.body.weight(.medium))
+                    Spacer()
+                    Text(badge.text)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(badge.color)
                 }
-                if hook.installed {
-                    Button("Uninstall…", role: .destructive) {
-                        confirming = HookConfirmAction(operation: .uninstall, targets: [hook])
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(mutating)
-                    .accessibilityIdentifier("hookUninstall-\(hook.agent)")
+                if !hook.file.isEmpty {
+                    Text(hook.file)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+                if let note = RemoteHooksHelper.note(for: hook.agent) {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let trouble, !trouble.isEmpty {
+                    Text(trouble)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.top, 2)
+            .accessibilityElement(children: .combine)
+            if hook.offersInstall || hook.isThere {
+                HStack(spacing: 12) {
+                    if hook.offersInstall {
+                        Button(hook.isThere ? "Update…" : "Install…") {
+                            confirming = HookConfirmAction(operation: .install, targets: [hook])
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(mutating)
+                        .accessibilityIdentifier("hookInstall-\(hook.agent)")
+                    }
+                    if hook.isThere {
+                        Button("Uninstall…", role: .destructive) {
+                            confirming = HookConfirmAction(operation: .uninstall, targets: [hook])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(mutating)
+                        .accessibilityIdentifier("hookUninstall-\(hook.agent)")
+                    }
+                }
+                .frame(minHeight: 44)
+            }
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("hookRow-\(hook.agent)")
     }
 
     private func refresh() async {
@@ -250,6 +338,12 @@ struct RemoteHooksView: View {
     }
 
     private func execute(_ action: HookConfirmAction) async {
+        // A preview's lines aren't the machine's: nothing is sent. Nor is an install with nothing left to install
+        // (an empty list must never reach the daemon, where no agents means all of them).
+        guard RemoteHooksHelper.preview == nil, !action.agents.isEmpty else {
+            confirming = nil
+            return
+        }
         mutating = true
         error = nil
         do {
@@ -291,7 +385,7 @@ struct HookConfirmSheet: View {
                 }
 
                 Section("Files on \(machineName)") {
-                    ForEach(action.targets) { hook in
+                    ForEach(action.acted) { hook in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(RemoteHooksHelper.displayName(for: hook.agent))
                                 .font(.subheadline.weight(.semibold))

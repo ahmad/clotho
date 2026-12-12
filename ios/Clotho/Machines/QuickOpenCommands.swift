@@ -1,6 +1,41 @@
 import ClothoKit
 import SwiftUI
 
+/// One row of quick open's commands: one of ClothoKit's commands, or one of its agent launches ("Claude Here",
+/// "Antigravity Here", …), which the phone lists where the Mac does.
+enum QuickOpenCommandRow: Identifiable {
+    case item(CommandListItem)
+    case launch(CommandList.AgentLaunch)
+
+    var id: String {
+        switch self {
+        case .item(let item): return "legacy.\(item.id.rawValue)"
+        case .launch(let launch): return "agent.\(launch.kind)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .item(let item): return item.title
+        case .launch(let launch): return launch.title
+        }
+    }
+
+    var keywords: [String] {
+        switch self {
+        case .item(let item): return item.keywords
+        case .launch(let launch): return launch.keywords
+        }
+    }
+
+    @MainActor var symbol: String {
+        switch self {
+        case .item(let item): return QuickOpenCommands.symbol(for: item.id)
+        case .launch(let launch): return launch.symbolName
+        }
+    }
+}
+
 /// Quick open's commands, typed after ">" (the Mac's ⌘P phase 2): ClothoKit's CommandList for the row
 /// selected in the tree, run here. The phone leaves out what it doesn't have: a Settings window, a sidebar
 /// to toggle, and (until the machine switch comes to iOS) turning machines on and off.
@@ -11,6 +46,19 @@ enum QuickOpenCommands {
         .claudeHere, .codexHere, .resumeClaude, .rename, .moveTab, .openBeside,
         .files, .machines, .appearanceSystem, .appearanceLight, .appearanceDark, .reconnect,
     ]
+
+    /// The rows for `context`: ClothoKit's commands the phone has, with every agent launch
+    /// (`CommandList.allAgentLaunches`) where Claude Here stands, in place of Claude Here and Codex Here. Without
+    /// a workspace there is no Claude Here, so no launches.
+    static func rows(for context: CommandContext) -> [QuickOpenCommandRow] {
+        CommandList.items(for: context, supported: supported).flatMap { item -> [QuickOpenCommandRow] in
+            switch item.id {
+            case .claudeHere: return CommandList.allAgentLaunches.map(QuickOpenCommandRow.launch)
+            case .codexHere: return []
+            default: return [.item(item)]
+            }
+        }
+    }
 
     /// Where Open Beside puts a tab: the pane on screen when quick open opened.
     struct Origin: Equatable {
@@ -148,18 +196,8 @@ enum QuickOpenCommands {
             }
             return .close
         case .claudeHere, .codexHere, .resumeClaude:
-            guard let workspace else { return .nothing }
             let command = item.id == .claudeHere ? "claude" : item.id == .codexHere ? "codex" : "claude --continue"
-            // In the row's folder: the selected tab's, else the workspace's last active tab's.
-            let shown = store.state.workspaces.first { $0.id == workspace }
-            let source = shown?.tabs.first { $0.id == tab } ?? shown?.tabs.first { $0.id == shown?.activeTab } ?? shown?.tabs.first
-            let cwd = source.flatMap { store.state.pane($0.activePane)?.cwd }
-            connection.run(command) { backend in
-                let created = try await backend.createTab(in: workspace, spawn: SpawnOptions(cwd: cwd))
-                backend.sendInput(created.pane, Data((command + "\r").utf8))
-                await MainActor.run { open(.pane(id, created.tab, created.pane)) }
-            }
-            return .close
+            return start(command, workspace: workspace, tab: tab, connection: connection, open: open)
         case .rename:
             if let tab, let shown = store.state.workspaces.flatMap(\.tabs).first(where: { $0.id == tab }) {
                 return .rename(current: store.displayTitle(of: shown)) { name in
@@ -204,6 +242,34 @@ enum QuickOpenCommands {
         case .settings, .toggleSidebar, .machineOn, .machineOff:
             return .nothing
         }
+    }
+
+    /// Starts an agent for the selected row: `launch.command` in a new tab in the row's folder, then goes there.
+    static func run(launch: CommandList.AgentLaunch, subject: CommandTree.Node?, machines: [Machine], connections: Connections,
+                    open: @escaping (Route) -> Void) -> Outcome {
+        guard let key = subject?.machine ?? machines.first.map({ QuickOpenTree.key($0.id) }),
+              let machine = machines.first(where: { QuickOpenTree.key($0.id) == key }) else { return .nothing }
+        let (workspace, tab) = place(subject, connections: connections)
+        log("quick open: run agent \(launch.kind) on \(subject.map { "\($0)" } ?? "nothing")")
+        return start(launch.command, workspace: workspace, tab: tab, connection: connections.connection(for: machine), open: open)
+    }
+
+    /// A new tab in the row's folder with `command` typed and a Return, then open it.
+    private static func start(_ command: String, workspace: WorkspaceID?, tab: TabID?, connection: MachineConnection,
+                              open: @escaping (Route) -> Void) -> Outcome {
+        guard let workspace else { return .nothing }
+        let store = connection.store
+        let id = connection.machine.id
+        // In the row's folder: the selected tab's, else the workspace's last active tab's.
+        let shown = store.state.workspaces.first { $0.id == workspace }
+        let source = shown?.tabs.first { $0.id == tab } ?? shown?.tabs.first { $0.id == shown?.activeTab } ?? shown?.tabs.first
+        let cwd = source.flatMap { store.state.pane($0.activePane)?.cwd }
+        connection.run(command) { backend in
+            let created = try await backend.createTab(in: workspace, spawn: SpawnOptions(cwd: cwd))
+            backend.sendInput(created.pane, Data((command + "\r").utf8))
+            await MainActor.run { open(.pane(id, created.tab, created.pane)) }
+        }
+        return .close
     }
 
     /// Move Tab, once a workspace is picked: to the end of that workspace (on the tab's own machine).

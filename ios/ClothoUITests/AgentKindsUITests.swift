@@ -6,7 +6,7 @@ import XCTest
 final class AgentKindsUITests: XCTestCase {
     /// What `-FakeAgentKinds YES` cycles through, as a row's caption names them: the other coding agents by their
     /// short names, and a reporter's own kind as it gave it.
-    private static let kindNames = ["Gemini", "OpenCode", "Copilot", "Aider", "Amp", "Cursor", "deploy"]
+    private static let kindNames = ["Antigravity", "OpenCode", "Copilot", "Aider", "Amp", "Cursor", "deploy"]
     /// The made-up notification's text. It reads as typed: no Markdown is taken out of it.
     private static let fakeNotification = "**Build** finished: see [log](http://x)"
     private static let rowIDs = "identifier IN {'needsYouAgent', 'doneAgent', 'quietAgent'}"
@@ -116,6 +116,82 @@ final class AgentKindsUITests: XCTestCase {
             XCTAssertTrue(app.navigationBars["Agents"].waitForExistence(timeout: 10))
         }
         app.setWorkingAgents(expanded: false)
+    }
+
+    /// Antigravity's rows (`-FakeAgentKind antigravity`: every made-up agent is one, through its hook): named
+    /// under Needs you, and with nothing to Allow or Deny, as its hook reports no permission requests.
+    /// Screenshots in light, in dark and at a large text size.
+    func testAntigravityRows() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone's Agents tab") }
+        let app = XCUIApplication()
+        let arguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentKind", "antigravity"]
+        app.launchArguments = arguments
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 30), "UI tests start on Machines")
+        // Three launches.
+        executionTimeAllowance = 360
+        // Five panes in a row, in one tab: one in each state, so a waiting and a failed one are under Needs you.
+        let actions = app.buttons["Pane actions"]
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 30))
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 30)
+        newWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 30))
+        sleep(2)
+        for direction in ["Split right", "Split down", "Split right", "Split down"] {
+            XCTAssertTrue(actions.waitForExistence(timeout: 10))
+            actions.tap()
+            app.buttons[direction].tapWhenSettled()
+            sleep(1)
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let newest = newestWorkspace(app)
+        XCTAssertTrue(app.navigationBars["Agents"].waitForExistence(timeout: 5))
+
+        let named = NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(named).firstMatch
+        let decide = app.buttons.matching(NSPredicate(format: "identifier IN {'allowRequest', 'denyRequest', 'denyWithReason'}"))
+        top(app)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Antigravity row under Needs you")
+        XCTAssertEqual(decide.count, 0, "Allow or Deny on an Antigravity row")
+        attach(app, "antigravity rows light")
+
+        // Dark from Settings (and back to the system's, for later tests).
+        app.showTab("Settings")
+        choose(app, "Dark")
+        app.showTab("Agents")
+        top(app)
+        XCTAssertTrue(row.exists, "no Antigravity row under Needs you in dark")
+        XCTAssertEqual(decide.count, 0, "Allow or Deny on an Antigravity row")
+        attach(app, "antigravity rows dark")
+        app.showTab("Settings")
+        choose(app, "System")
+
+        // At a large accessibility text size.
+        app.terminate()
+        app.launchArguments = arguments + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        app.showTab("Agents")
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "no Antigravity row at the large size")
+        XCTAssertEqual(decide.count, 0, "Allow or Deny on an Antigravity row")
+        sleep(1)
+        attach(app, "antigravity rows large")
+
+        // Clean up at the usual size: close the tab from one of its rows.
+        app.terminate()
+        app.launchArguments = arguments
+        app.launch()
+        app.showTab("Agents")
+        let mine = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label BEGINSWITH %@", newest + " ›")).firstMatch
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: Self.rowIDs)).firstMatch.waitForExistence(timeout: 30))
+        app.revealAgent(mine)
+        XCTAssertTrue(mine.exists, "no row of \(newest) to close its tab from")
+        XCTAssertTrue(mine.label.contains("· Antigravity ·"), mine.label)
+        mine.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 10))
+        actions.tap()
+        app.buttons["Close tab"].tapWhenSettled()
+        XCTAssertTrue(app.navigationBars["Agents"].waitForExistence(timeout: 10))
     }
 
     /// The iPad's sidebar in landscape: the Agents section with the made-up kinds, and a Tab row with the progress

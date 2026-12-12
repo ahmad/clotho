@@ -436,7 +436,7 @@ final class Phase1Tests: XCTestCase {
         [
             {"agent":"claude","status":"not_installed","installed":false,"up_to_date":false,"file":"~/.claude/settings.json","dir_exists":true},
             {"agent":"codex","status":"outdated","installed":true,"up_to_date":false,"file":"~/.codex/config.toml","dir_exists":true},
-            {"agent":"gemini","status":"conflict","installed":false,"up_to_date":false,"file":"~/.gemini/settings.json","dir_exists":true}
+            {"agent":"antigravity","status":"conflict","installed":false,"up_to_date":false,"file":"~/.gemini/config/hooks.json","dir_exists":true}
         ]
         """.utf8))
 
