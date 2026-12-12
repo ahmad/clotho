@@ -169,9 +169,9 @@ public enum CommandList {
         return String(trimmed.dropFirst())
     }
 
-    // MARK: Phase 2 Extended Palette Commands (All 9 AgentKinds + Triage + Inspector)
+    // MARK: Phase 2 Extended Palette Commands (Agent launches + Triage + Inspector)
 
-    /// Launch specification for each of Clotho's 8 built-in coding agents.
+    /// How to start one coding agent from a command list: its kind, its command's title and what is typed.
     public struct AgentLaunch: Equatable, Hashable, Sendable, Identifiable {
         public var id: String { kind }
         public var kind: String
@@ -189,7 +189,8 @@ public enum CommandList {
         }
     }
 
-    /// All 9 built-in coding agents supported by Clotho, ready for command palettes on Mac and iOS.
+    /// The 8 coding agents the command lists on Mac and iOS offer to start, in `AgentKind.allCodingAgents`'
+    /// order. Gemini CLI is not one (the user removed it, 1.0.29): its kind is still recognised, never started.
     public static let allAgentLaunches: [AgentLaunch] = [
         AgentLaunch(kind: "claude", title: "Claude Here", command: "claude",
                     keywords: ["agent", "claude code", "anthropic", "ai"], symbolName: AgentKind.of("claude").symbolName),
@@ -199,8 +200,6 @@ public enum CommandList {
                     keywords: ["agent", "agy", "google", "ai"], symbolName: AgentKind.of("antigravity").symbolName),
         AgentLaunch(kind: "opencode", title: "OpenCode Here", command: "opencode",
                     keywords: ["agent", "open code", "ai"], symbolName: AgentKind.of("opencode").symbolName),
-        AgentLaunch(kind: "gemini", title: "Gemini Here", command: "gemini",
-                    keywords: ["agent", "gemini cli", "google", "ai"], symbolName: AgentKind.of("gemini").symbolName),
         AgentLaunch(kind: "copilot", title: "Copilot Here", command: "copilot",
                     keywords: ["agent", "github copilot", "ai"], symbolName: AgentKind.of("copilot").symbolName),
         AgentLaunch(kind: "aider", title: "Aider Here", command: "aider",
@@ -290,7 +289,7 @@ public enum CommandList {
                                    symbolName: defaultSymbol(for: item.id), target: item.target))
         }
 
-        // All 9 coding agents
+        // Every coding agent that can be started
         if live, base.workspace != nil {
             for launch in allAgentLaunches {
                 out.append(PaletteItem(id: "agent.\(launch.kind)",

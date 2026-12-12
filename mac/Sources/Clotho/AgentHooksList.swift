@@ -147,6 +147,8 @@ final class AgentHooksListView: NSView {
     private(set) var rows: [AgentHookRow] = []
     private var group: NSView?
     private var observer: NSObjectProtocol?
+    /// Called after every rebuild: the rows, and so the list's height, may have changed.
+    var onRebuild: (() -> Void)?
 
     init(app: AppDelegate, key: MachineKey) {
         self.app = app
@@ -187,6 +189,7 @@ final class AgentHooksListView: NSView {
             group.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
         self.group = group
+        onRebuild?()
     }
 
     /// A button: the confirmation is a sheet on the window the list is in.
@@ -246,8 +249,20 @@ final class AgentHooksSheet: NSWindow {
         // Return is Done.
         defaultButtonCell = doneButton.cell as? NSButtonCell
         initialFirstResponder = doneButton
+        sizeToContent()
+        // The list changes while the sheet is open (a row goes when a retired agent's hooks are removed):
+        // the sheet follows, or the rows left would stretch to fill the old height.
+        list.onRebuild = { [weak self] in self?.sizeToContent() }
+    }
+
+    /// Makes the sheet as tall as its content needs, no more and no less. The top edge stays where it is.
+    func sizeToContent() {
+        guard let content = contentView else { return }
         content.layoutSubtreeIfNeeded()
-        setContentSize(content.fittingSize)
+        let size = content.fittingSize
+        guard abs(size.height - content.frame.height) > 0.5 || abs(size.width - content.frame.width) > 0.5 else { return }
+        setContentSize(size)
+        content.layoutSubtreeIfNeeded()
     }
 
     @objc private func done() {

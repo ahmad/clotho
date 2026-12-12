@@ -207,7 +207,8 @@ extension AppDelegate {
     func refreshHookStatus(_ key: MachineKey) {
         // Asked again: "couldn't say" was the last try's answer, not this one's.
         if agentHooks.unanswered.remove(key) != nil { agentHooks.announce(key) }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             var answer: [HookLine] = []
             if let store = connections[key]?.store, store.features.contains(.hooks) {
                 // Another client's install or removal (a `hooks` event) shows here too.

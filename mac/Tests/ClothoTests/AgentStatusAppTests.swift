@@ -213,6 +213,16 @@ final class AgentStatusAppTests: XCTestCase {
         }
     }
 
+    /// The sheet is as tall as its content, so no row is stretched to fill room a longer list left.
+    private func assertFitsItsContent(_ sheet: AgentHooksSheet, line: UInt = #line) {
+        let content = sheet.contentView!
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(content.frame.height, content.fittingSize.height, accuracy: 0.5, "the sheet is as tall as its content", line: line)
+        for row in sheet.list.rows {
+            XCTAssertEqual(row.frame.height, row.fittingSize.height, accuracy: 0.5, "\(row.titleLabel.stringValue) isn't stretched", line: line)
+        }
+    }
+
     /// A daemon without the `hooks` feature (before 0.1.34, or over a path with no RPC): the status comes
     /// from `clothod hooks status`.
     func testEveryAgentHasItsOwnInstallAndNothingRunsBeforeTheConfirmingClick() async throws {
@@ -320,6 +330,19 @@ final class AgentStatusAppTests: XCTestCase {
         XCTAssertNotNil(row("antigravity")?.icon.image)
         XCTAssertFalse(clothod.calls.contains(["hooks", "status"]), "the RPC answered: the CLI wasn't asked")
         assertNothingIsCut(rows(), in: sheet)
+        assertFitsItsContent(sheet)
+        let fourRows = sheet.contentView!.frame.height
+
+        // Another client's install (a `hooks` event) shows without anyone asking again.
+        let store = try XCTUnwrap(app.connections[local]?.store)
+        XCTAssertNotNil(store.onHooks, "the app listens for the machine's hooks events")
+        let elsewhere = at0138.map { $0.agent == "copilot" ? hook("copilot", .installed) : $0 }
+        answer.value = elsewhere
+        fake.setHooks(elsewhere)
+        store.onHooks?(HooksMutationResult(agents: elsewhere))
+        try await ChangesFixture.wait("the other client's install") { row("copilot")?.captionLabel.stringValue == "Installed" }
+        daemonSays(at0138)
+        try await ChangesFixture.wait("as before") { row("copilot")?.captionLabel.stringValue == "Not installed" }
 
         // Its file already has a hook named "clotho" that isn't Clotho's: said, with nothing to press.
         daemonSays(at0138.map { $0.agent == "antigravity" ? hook("antigravity", .conflict, error: "another hook is named clotho") : $0 })
@@ -372,6 +395,7 @@ final class AgentStatusAppTests: XCTestCase {
         XCTAssertEqual(gemini.accessibilityLabel(), "Gemini CLI, Installed, Gemini CLI hooks are retired; Antigravity replaced it.")
         XCTAssertEqual(MachinesSettingsController.hooksSummary(lines: app.agentHooks.lines[local], unanswered: false), "3 of 4 installed")
         assertNothingIsCut(rows(), in: sheet)
+        assertFitsItsContent(sheet)
         // Outdated ones can't be updated either.
         daemonSays([hook("claude", .installed), hook("codex", .installed), hook("gemini", .outdated), hook("copilot", .notInstalled)])
         try await ChangesFixture.wait("outdated") { row("gemini")?.captionLabel.stringValue == "Update available" }
@@ -396,6 +420,9 @@ final class AgentStatusAppTests: XCTestCase {
         XCTAssertEqual(MachinesSettingsController.hooksSummary(lines: app.agentHooks.lines[local], unanswered: false), "2 of 3 installed")
         XCTAssertEqual(app.hooksMenuTitle(local), "Agent Status\u{2026}")
         assertNothingIsCut(rows(), in: sheet)
+        // The list got shorter while the sheet was open: the sheet shrank with it, and no row stretched.
+        assertFitsItsContent(sheet)
+        XCTAssertLessThan(sheet.contentView!.frame.height, fourRows - 20, "a row shorter than with four")
 
         XCTAssertEqual(changing(clothod.calls), [["hooks", "install", "antigravity"], ["hooks", "uninstall", "gemini"]])
         XCTAssertFalse(clothod.calls.contains { $0.contains("install") && $0.contains("gemini") }, "never `install gemini`")

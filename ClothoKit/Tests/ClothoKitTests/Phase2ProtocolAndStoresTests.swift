@@ -299,9 +299,14 @@ final class Phase2ProtocolAndStoresTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(hcRatio, 15.0)
     }
 
-    func testCommandListExpandedCoversAllNineAgentsAndTriageCommands() {
+    func testCommandListExpandedCoversEveryLaunchableAgentAndTriageCommands() {
         XCTAssertEqual(AgentKind.allCodingAgents.count, 9)
-        XCTAssertEqual(CommandList.allAgentLaunches.map(\.kind), AgentKind.allCodingAgents)
+        // Gemini CLI is gone from the launches (Antigravity replaced it); its kind is still recognised.
+        XCTAssertEqual(CommandList.allAgentLaunches.map(\.kind), AgentKind.allCodingAgents.filter { $0 != "gemini" })
+        XCTAssertEqual(CommandList.allAgentLaunches.count, 8)
+        XCTAssertFalse(CommandList.allAgentLaunches.contains { $0.command == "gemini" || $0.title.contains("Gemini") })
+        XCTAssertTrue(AgentKind.of("gemini").isCodingAgent)
+        XCTAssertEqual(AgentKind.of("gemini").name, "Gemini CLI")
 
         let base = CommandContext(machine: "local", machineName: "Mac", workspace: 1, workspaceName: "Core",
                                   tab: 2, tabName: "zsh", connected: true, enabled: true, isLocal: true)
@@ -313,6 +318,8 @@ final class Phase2ProtocolAndStoresTests: XCTestCase {
         for launch in CommandList.allAgentLaunches {
             XCTAssertTrue(actions.contains(.launchAgent(kind: launch.kind, command: launch.command)), "missing \(launch.kind)")
         }
+        XCTAssertFalse(items.contains { $0.title == "Gemini Here" }, "no Gemini CLI to start")
+        XCTAssertFalse(actions.contains(.launchAgent(kind: "gemini", command: "gemini")))
         XCTAssertTrue(actions.contains(.inspectorChanges))
         XCTAssertTrue(actions.contains(.inspectorFiles))
         XCTAssertTrue(actions.contains(.inspectorActivity))

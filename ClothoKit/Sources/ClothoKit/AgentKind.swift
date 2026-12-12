@@ -35,7 +35,9 @@ public struct AgentKind: Equatable, Sendable {
     /// Kinds an older clothod had hooks for. The apps never install for them; a line for one shows only
     /// while its hook is still there, so it can be removed (`AgentHookStatus.listed`).
     public static let retiredHookable: Set<String> = ["gemini"]
-    /// All 9 built-in coding agent kinds, in display order.
+    /// All 9 built-in coding agent kinds, in display order. `gemini` (Gemini CLI, which Antigravity
+    /// replaced) is still one, so an agent reporting it shows by name; the apps no longer offer to start
+    /// it (`CommandList.allAgentLaunches`).
     public static let allCodingAgents = ["claude", "codex", "antigravity", "opencode", "gemini", "copilot", "aider", "amp", "cursor"]
 
     public static func of(_ kind: String) -> AgentKind {
