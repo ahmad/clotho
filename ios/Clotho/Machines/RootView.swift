@@ -358,9 +358,10 @@ struct RootView: View {
             let title = place.isEmpty ? "\(agent.shortKindName) on \(conn.machine.displayName)" : place
             let head = agent.pendingRequests.first
             let body = head?.question ?? agent.headline ?? ""
-            // An idle agent has nothing to resolve: no state, so the staging sheet offers no Resolve.
+            // An idle agent (the daemon's `idle`) has nothing to resolve: no state, so the staging sheet offers
+            // no Resolve. A muted or resolved wait keeps its state: its prompt is still there to resolve.
             return AlertPreview(title: title, subtitle: conn.machine.displayName, body: body,
-                                kind: agent.kind, state: agent.readsAsIdle ? nil : agent.state.rawValue,
+                                kind: agent.kind, state: agent.isIdle ? nil : agent.state.rawValue,
                                 machineName: conn.machine.displayName,
                                 requestID: head?.id, reqKind: head?.reqKind,
                                 questions: agent.pendingQuestions, choices: agent.pendingChoices)

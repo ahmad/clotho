@@ -140,6 +140,20 @@ final class AgentBannerTests: XCTestCase {
         XCTAssertNil(banner(nil, osc))
     }
 
+    /// An idle agent's notice (what a banner would say, were there one) says "is idle": never the place title's
+    /// "Done · Workspace › Tab", though the agent's state is done and it has a Workspace and Tab.
+    func testAnIdleAgentsNoticeSaysIdle() throws {
+        let place = AgentNotifier.Place(workspace: "Platform", workspaceID: 3, tab: "cargo test")
+        let idle = try agent(#"{"kind":"antigravity","state":"done","source":"hook","attention":false,"needs_user":false,"idle":true}"#)
+        let title = AgentNotifier.notice(machine: machine, place: place, agent: idle).title
+        XCTAssertTrue(title.contains("is idle"), title)
+        XCTAssertFalse(title.hasPrefix("Done · "), title)
+        XCTAssertFalse(title.contains("finished"), title)
+        // The same agent after a finished turn takes the place title.
+        let done = try agent(#"{"kind":"antigravity","state":"done","source":"hook","attention":true,"needs_user":false,"message":"All set"}"#)
+        XCTAssertEqual(AgentNotifier.notice(machine: machine, place: place, agent: done).title, "Done · Platform › cargo test")
+    }
+
     /// Reply is on the banner only for an agent that takes one (AgentInfo.acceptsReplies), as on its row.
     func testReplyCategoryOnlyForAnAgentThatTakesReplies() throws {
         func category(_ json: String) throws -> String {

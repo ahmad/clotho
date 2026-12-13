@@ -69,9 +69,19 @@ struct PaneBriefingView: View {
     /// Cards from `AgentBriefingStore`, with a graceful single-card fallback for daemons older than `0.1.35`
     /// that do not advertise `agent.turns`.
     private var displayCards: [BriefingTurnCard] {
-        let cards = briefing.cards(newestFirst: true, plainTextOnly: plainTextOnly)
+        let cards = Self.cardsWithContent(briefing.cards(newestFirst: true, plainTextOnly: plainTextOnly))
         if !cards.isEmpty { return cards }
         return Self.fallbackCards(for: agent, plainTextOnly: plainTextOnly)
+    }
+
+    /// The cards that have something to show. A finished turn with no prompt, no reply or summary, no tools and
+    /// no changes (a wait that ended in idle is one: nothing was asked of the agent and it said nothing) would be
+    /// a card with only "Turn 1" and a duration: it is left out. The turn in progress always shows.
+    static func cardsWithContent(_ cards: [BriefingTurnCard]) -> [BriefingTurnCard] {
+        cards.filter { card in
+            card.isActive || card.promptText != nil || !card.replyBlocks.isEmpty || !card.toolPills.isEmpty
+                || card.diffBadge != nil
+        }
     }
 
     static func fallbackCards(for agent: AgentInfo?, plainTextOnly: Bool) -> [BriefingTurnCard] {

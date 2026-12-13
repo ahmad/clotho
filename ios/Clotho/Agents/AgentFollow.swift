@@ -18,11 +18,16 @@ extension MachineConnection {
         Activity<AgentActivityAttributes>.activities.contains { $0.attributes.machine == machine.id && $0.attributes.pane == pane }
     }
 
+    /// Whether an agent can be followed at all: an idle agent (the daemon's `idle`) has no turn to follow, and
+    /// its first content would read "finished". The one rule for "Follow on Lock Screen" in Pane actions and for
+    /// `follow`. Not `readsAsIdle`: a muted or resolved agent that still waits on a permission prompt reads
+    /// "Idle" too, and that wait can be followed.
+    static func offersFollow(_ agent: AgentInfo) -> Bool { !agent.isIdle }
+
     /// Starts following the pane's agent.
     func follow(_ pane: PaneID) {
         guard canFollow, !isFollowing(pane), let agent = store.state.pane(pane)?.agent else { return }
-        // An idle agent has no turn to follow, and its first content would read "finished".
-        guard !agent.readsAsIdle else { return }
+        guard Self.offersFollow(agent) else { return }
         let state = Self.activityState(agent)
         do {
             let location = store.state.location(of: pane)

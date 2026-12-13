@@ -133,9 +133,11 @@ final class SplitPaneHostView: UIView {
         // `canBecomeFirstResponder`, which starts a second view-graph update inside the one in progress and
         // crashes in SwiftUI's layout (iPad, 2026-12-12). `engageInteractive` takes first responder too and
         // reports the mode change back into SwiftUI state. They are collected here and run on the next
-        // main-queue turn, each re-checking what it checked when it was queued.
+        // main-queue turn, each re-checking what it checked when it was queued. Whether the engage also brings
+        // up the keyboard is decided here, as it was before the deferral: a host with no window yet (the first
+        // call, from `makeUIView`) engages without it, so opening a Tab of split panes doesn't raise the keyboard.
         var resigns: [PaneID] = []
-        var engage: PaneID?
+        var engage: (pane: PaneID, showKeyboard: Bool)?
         var become: PaneID?
 
         let livePaneIDs = Set(layout.panes)
@@ -170,7 +172,7 @@ final class SplitPaneHostView: UIView {
                 }
                 if isFocused {
                     if interactivePanes.contains(id) && host.glanceMode && !host.readOnly {
-                        engage = id
+                        engage = (id, host.window != nil)
                     } else if focusChanged && !host.glanceMode && !host.readOnly && host.window != nil && !host.terminal.isFirstResponder {
                         become = id
                     }
@@ -188,9 +190,9 @@ final class SplitPaneHostView: UIView {
                           host.terminal.isFirstResponder else { continue }
                     _ = host.terminal.resignFirstResponder()
                 }
-                if let id = engage, let host = self.hosts[id], self.focusedPane == id,
+                if let engage, let host = self.hosts[engage.pane], self.focusedPane == engage.pane,
                    host.glanceMode, !host.readOnly {
-                    host.engageInteractive(showKeyboard: host.window != nil)
+                    host.engageInteractive(showKeyboard: engage.showKeyboard && host.window != nil)
                 }
                 if let id = become, let host = self.hosts[id], self.focusedPane == id,
                    !host.glanceMode, !host.readOnly, host.window != nil {

@@ -199,6 +199,10 @@ final class IdleAgentUITests: XCTestCase {
         let briefing = app.descendants(matching: .any)["paneBriefingView"]
         XCTAssertTrue(briefing.waitForExistence(timeout: 5), "no briefing for the idle agent")
         XCTAssertTrue(briefing.staticTexts["Idle"].waitForExistence(timeout: 5), "the pane's header doesn't say Idle after the wait ended")
+        // The turn the wait was in has nothing to show (no prompt, no reply): no card reading only "Turn 1" and a duration.
+        sleep(2)
+        let emptyCard = briefing.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Turn '")).firstMatch
+        XCTAssertFalse(emptyCard.exists, "a turn card with nothing in it under the Idle header: \(emptyCard.exists ? emptyCard.label : "")")
         XCTAssertFalse(app.buttons["briefingResolve"].exists, "Resolve in the composer after the wait ended")
         XCTAssertFalse(app.buttons["paneBarResolve"].exists, "Resolve under the briefing after the wait ended")
         attachScreen("wait ended in idle, pane")

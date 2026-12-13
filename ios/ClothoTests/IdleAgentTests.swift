@@ -127,7 +127,73 @@ final class IdleAgentTests: XCTestCase {
         }
     }
 
+    /// The pane's briefing leaves out a finished turn that has nothing to show (a wait that ended in idle: no
+    /// prompt, no reply, no tools, no changes), which was a card reading only "Turn 1" and its duration.
+    func testBriefingLeavesOutATurnWithNothingToShow() {
+        func card(_ id: UInt64, prompt: String? = nil, summary: String? = nil, reply: String? = nil,
+                  tools: [AgentTurnTool] = [], active: Bool = false) -> BriefingTurnCard {
+            BriefingTurnCard(turn: AgentTurn(turnId: id, prompt: prompt, startedAt: 100, endedAt: active ? nil : 151,
+                                             state: active ? "running" : "done", summary: summary, fullReply: reply,
+                                             tools: tools), isActive: active)
+        }
+        let empty = card(1)
+        XCTAssertNotNil(empty.durationText, "the empty turn still has a duration: that alone is no content")
+        let cards = [empty, card(2, prompt: "  "), card(3, prompt: "Fix it"), card(4, summary: "Fixed"), card(5, reply: "Done."),
+                     card(6, tools: [AgentTurnTool(name: "Bash", ok: true)]), card(7, active: true)]
+        XCTAssertEqual(PaneBriefingView.cardsWithContent(cards).map(\.id), [3, 4, 5, 6, 7])
+        XCTAssertTrue(PaneBriefingView.cardsWithContent([empty]).isEmpty)
+    }
+
+    /// Opened from the widget or a link, an idle agent's preview carries no state, so the staging sheet offers no
+    /// Resolve; a finished turn's keeps "done", and a quiet wait's "waiting".
+    func testCachedPreviewOfAnIdleAgentHasNoState() throws {
+        let host = Machine(name: "devbox", host: "devbox", user: "user")
+        let connection = MachineConnection(machine: host, transport: SSHTransport(machine: host))
+        let done = AgentInfo(kind: "antigravity", state: .done, source: "hook", message: "All set", since: 1, attention: true)
+        let quiet = AgentInfo(kind: "claude", state: .waiting, source: "hook", since: 1, attention: true, muted: true)
+        XCTAssertTrue(quiet.readsAsIdle)
+        var state = ModelState()
+        state.workspaces = [Workspace(id: 1, name: "Platform", tabs: [
+            ClothoKit.Tab(id: 10, activePane: 100,
+                          layout: .split(id: 1, axis: .horizontal, ratio: 0.5, a: .pane(100),
+                                         b: .split(id: 2, axis: .horizontal, ratio: 0.5, a: .pane(101), b: .pane(102)))),
+        ])]
+        state.panes = [Pane(id: 100, cols: 80, rows: 24, agent: idle), Pane(id: 101, cols: 80, rows: 24, agent: done),
+                       Pane(id: 102, cols: 80, rows: 24, agent: quiet), Pane(id: 103, cols: 80, rows: 24)]
+        connection.store.restore(CachedMachineState(state: state, lastSeen: now, daemonVersion: "0.1.39", instance: "abc",
+                                                    featureNames: []))
+
+        let resting = try XCTUnwrap(RootView.cachedPreview(machine: host.id, pane: 100, connection: connection))
+        XCTAssertNil(resting.state, "nothing to resolve")
+        XCTAssertEqual(resting.kind, "antigravity")
+        XCTAssertEqual(resting.body, "")
+        XCTAssertTrue(resting.title.hasPrefix("Platform"), resting.title)
+        let finished = try XCTUnwrap(RootView.cachedPreview(machine: host.id, pane: 101, connection: connection))
+        XCTAssertEqual(finished.state, "done")
+        XCTAssertEqual(finished.body, "All set")
+        // A wait that is quiet (detected, muted or resolved) reads Idle in its row, but its prompt may still be
+        // there: it keeps its state, and with it the sheet's Resolve.
+        XCTAssertEqual(try XCTUnwrap(RootView.cachedPreview(machine: host.id, pane: 102, connection: connection)).state, "waiting")
+    }
+
     #if LIVE_ACTIVITIES
+    /// An idle agent (the daemon's `idle`) has no turn to follow: Pane actions offers no "Follow on Lock Screen"
+    /// for it and `follow` starts nothing (both ask `offersFollow`). Every other agent can be followed.
+    func testAnIdleAgentIsNotOfferedFollow() {
+        XCTAssertFalse(MachineConnection.offersFollow(idle))
+        XCTAssertFalse(MachineConnection.offersFollow(AgentInfo(kind: "mytool", state: .done, source: "osc", idle: true)))
+        // A quiet wait reads "Idle" too (`readsAsIdle`), but it may sit on a real permission prompt: it can be followed.
+        let muted = AgentInfo(kind: "claude", state: .waiting, source: "hook", since: 1, attention: true, muted: true)
+        XCTAssertTrue(muted.readsAsIdle)
+        XCTAssertTrue(MachineConnection.offersFollow(muted), "a muted wait")
+        XCTAssertTrue(MachineConnection.offersFollow(AgentInfo(kind: "claude", state: .waiting, since: 1)), "a wait, resolved or detected")
+        XCTAssertTrue(MachineConnection.offersFollow(AgentInfo(kind: "antigravity", state: .running, source: "hook", since: 1)))
+        XCTAssertTrue(MachineConnection.offersFollow(AgentInfo(kind: "antigravity", state: .waiting, source: "hook", since: 1,
+                                                               attention: true, needsUser: true)))
+        XCTAssertTrue(MachineConnection.offersFollow(AgentInfo(kind: "antigravity", state: .done, source: "hook", since: 1,
+                                                               attention: false)), "a finished turn, resolved")
+    }
+
     /// The Live Activity's first content for a hook-reported agent whose text is flagged `plain_text`: `pt` goes
     /// with it, so the activity's message line keeps the stars and backticks (a hook's `src` alone would read
     /// it as Markdown). Who can reply stays on the source.

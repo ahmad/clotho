@@ -665,8 +665,8 @@ struct PaneScreen: View {
             if let pane, let agent = pane.agent, connection.canFollow || connection.isFollowing(pane.id) {
                 if connection.isFollowing(pane.id) {
                     Button { connection.unfollow(pane.id) } label: { Label("Stop Following", systemImage: "pin.slash") }
-                } else if !agent.readsAsIdle {
-                    // An idle agent has no turn to follow.
+                } else if MachineConnection.offersFollow(agent) {
+                    // Not for an idle agent: it has no turn to follow.
                     Button { connection.follow(pane.id) } label: { Label("Follow on Lock Screen", systemImage: "pin") }
                 }
             }

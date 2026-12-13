@@ -185,8 +185,6 @@ private struct TriageDeckCardView: View {
         if let summary = row.summary, !summary.isEmpty {
             return DiffText.display(summary)
         }
-        // An idle agent "is idle" (the wording `AgentNotice` uses), never "finished" or "is waiting".
-        if row.info.readsAsIdle { return "\(row.info.shortKindName) is idle" }
         return "\(row.info.shortKindName) \(row.info.state.alertVerb(needsUser: row.info.needsUser))"
     }
 
