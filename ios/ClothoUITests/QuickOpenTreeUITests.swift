@@ -155,6 +155,11 @@ final class QuickOpenTreeUITests: XCTestCase {
             for header in headers { assertInside(app, header, "a header, large text, \(appearance)") }
             // The field grows with the text: taller than at the default size (22 pt), not clipped to it.
             XCTAssertGreaterThan(field.frame.height, 30, "the field didn't grow with the text size (\(appearance))")
+            // The two machines' symbols differ in width (a laptop, a server rack): their titles still line up.
+            let title = assertTitlesLineUp(app, ["Local Mac (dev)", "Away (test)"], "large text, \(appearance)")
+            // And the title wraps rather than truncating to "Local…": it is taller than one line (the field's height).
+            XCTAssertGreaterThan(title.height, 1.5 * field.frame.height,
+                                 "the title is one line at the largest text size (\(appearance)): \(title)")
             attach(app, "quick open large text \(appearance)")
             app.terminate()
         }
@@ -164,6 +169,10 @@ final class QuickOpenTreeUITests: XCTestCase {
         app.launch()
         let field = openQuickOpen(app)
         assertInside(app, field, "the field, empty")
+        XCTAssertTrue(app.buttons.matching(identifier: "treeRow").firstMatch.waitForExistence(timeout: 10), "no rows")
+        let title = assertTitlesLineUp(app, ["Local Mac (dev)", "Away (test)"], "the default size")
+        XCTAssertLessThan(title.height, 30, "the title is more than one line at the default size: \(title)")
+        attach(app, "quick open default size")
         let width = field.frame.width
         field.typeText(String(repeating: "abcdefghij", count: 7))
         XCTAssertEqual((field.value as? String)?.count, 70, "the query didn't arrive")
@@ -181,6 +190,25 @@ final class QuickOpenTreeUITests: XCTestCase {
         let field = app.textFields["quickOpenField"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), "quick open didn't open")
         return field
+    }
+
+    /// The tree rows' titles (the text inside each row's button) start at the same x. Returns the first one's frame.
+    @discardableResult
+    private func assertTitlesLineUp(_ app: XCUIApplication, _ names: [String], _ what: String,
+                                    file: StaticString = #filePath, line: UInt = #line) -> CGRect {
+        let rows = app.buttons.matching(identifier: "treeRow")
+        let frames: [CGRect] = names.map { name in
+            let title = rows.staticTexts.matching(NSPredicate(format: "label == %@", name)).firstMatch
+            XCTAssertTrue(title.waitForExistence(timeout: 5), "no title \(name) in a tree row (\(what)): \(rows.firstMatch.debugDescription)",
+                          file: file, line: line)
+            return title.frame
+        }
+        for (name, frame) in zip(names, frames) {
+            XCTAssertFalse(frame.isEmpty, "\(name): no frame (\(what))", file: file, line: line)
+            XCTAssertEqual(frame.minX, frames[0].minX, accuracy: 0.5,
+                           "\(name)'s title doesn't line up with \(names[0])'s (\(what)): \(frame) and \(frames[0])", file: file, line: line)
+        }
+        return frames[0]
     }
 
     /// `element` lies between the left and right edges of quick open (its navigation bar, which on the iPhone

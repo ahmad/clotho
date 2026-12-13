@@ -129,6 +129,52 @@ enum QuickOpenTree {
     }
 }
 
+/// A quick open row's symbol, centred in a column that is the same width in every row, so the titles after it
+/// share a left edge whatever the symbol. The column grows with Dynamic Type as the symbols do.
+struct QuickOpenSymbol: View {
+    /// The column's width at the default text size: wider than the widest symbol a row shows at every text
+    /// size (`symbols`; "laptopcomputer" is 88 pt at the largest, where 30 scales to under 85).
+    /// QuickOpenTreeTests measures them, and that every row's title starts at the same place.
+    static let columnWidth: CGFloat = 32
+    /// Every symbol a tree or search row can show.
+    static let symbols = ["laptopcomputer", "server.rack", "folder", "terminal", "rectangle.split.2x1", "sparkles"]
+
+    let name: String
+    var tint: Color = .selection
+    @ScaledMetric(relativeTo: .body) private var width: CGFloat = QuickOpenSymbol.columnWidth
+
+    var body: some View {
+        Image(systemName: name).foregroundStyle(tint).frame(width: width)
+    }
+}
+
+/// What a quick open row shows, in the tree and in the search: its symbol in the shared column, then the title
+/// over the subtitle. One view for both, so every row's title starts at the same place.
+/// At the usual text sizes each is one line. At the accessibility sizes the symbol column takes much of the
+/// row and one line held only a few letters ("Local…"), so the title wraps to as many as three lines and the
+/// subtitle to two.
+struct QuickOpenRowLabel: View {
+    let symbol: String
+    var tint: Color = .selection
+    let title: Text
+    var subtitle: String?
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        HStack(spacing: 12) {
+            QuickOpenSymbol(name: symbol, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                title.lineLimit(textSize.isAccessibilitySize ? 3 : 1)
+                if let subtitle {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? 2 : 1)
+                }
+            }
+            // Inside a button, wrapped lines are centred unless told otherwise.
+            .multilineTextAlignment(.leading)
+        }
+    }
+}
+
 /// One row of the tree: indented by depth, the row's icon and name, and a chevron on rows that open.
 struct QuickOpenTreeRow: View {
     let row: CommandTree.Row
@@ -140,17 +186,9 @@ struct QuickOpenTreeRow: View {
     var body: some View {
         HStack(spacing: 0) {
             Button(action: activate) {
-                HStack(spacing: 12) {
-                    Image(systemName: display.symbol)
-                        .foregroundStyle(display.tint)
-                        // 24 pt at the usual sizes, so titles line up; wider when a large symbol needs it.
-                        .frame(minWidth: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(display.title).lineLimit(1)
-                        if let subtitle = display.subtitle {
-                            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
+                HStack(spacing: 0) {
+                    QuickOpenRowLabel(symbol: display.symbol, tint: display.tint, title: Text(display.title),
+                                      subtitle: display.subtitle)
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, CGFloat(row.depth) * 22)

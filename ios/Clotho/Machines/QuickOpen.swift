@@ -439,15 +439,8 @@ struct QuickOpenView: View {
         ForEach(Array(results.enumerated()), id: \.element.entry.id) { index, result in
             let entry = result.entry
             Button { open(entry.route) } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: entry.symbol)
-                        .foregroundStyle(Color.selection)
-                        .frame(minWidth: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(QuickOpenEntry.highlighted(entry.item.title, result.indices)).lineLimit(1)
-                        Text(entry.item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
+                QuickOpenRowLabel(symbol: entry.symbol, title: Text(QuickOpenEntry.highlighted(entry.item.title, result.indices)),
+                                  subtitle: entry.item.subtitle)
             }
             .tint(.primary)
             .listRowBackground(index == highlighted ? Color.selection.opacity(0.22) : nil)
