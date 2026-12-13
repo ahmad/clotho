@@ -1,9 +1,11 @@
-# Status and handoff (2026-12-12, after clothod 0.1.39, relay 03349ad4, Mac 1.0.30, iOS 202612130109)
+# Status and handoff (2026-12-12, after clothod 0.1.39, relay 03349ad4, Mac 1.0.30, iOS 202612132326)
 
 CLAUDE.md has the rules, including Shipping (ship verified work without asking) and the Mac's disk
 rule. This file has where things stand. The main session keeps it current.
 
 ## Where things stand
+
+- **iOS 202612132326** is on TestFlight (main at d45c8b5, clothod 0.1.39 bundled): the phone reads 0.1.39's `idle` and `plain_text` and the push record's `pt` through ClothoKit: an idle agent reads Idle (row, caption, VoiceOver, pane header) with no Resolve, badge, banner or Follow (guards on `isIdle`; a muted waiting agent reads Idle but keeps Follow and Resolve); the current waiting message is drawn as typed in rows, banners, pushes and the pane's in-progress card, finished replies stay Markdown (by `isOscSourced`, as on the Mac); a waiting agent whose turns are all empty shows its message; Quick Open rows share one scaled symbol column and wrap at accessibility sizes; the iPad split-pane crash (a first-responder change inside a SwiftUI update) is fixed; `build.sh test` runs its daemon with a fixed PATH and a no-rc /bin/sh and fails if agy, claude, codex or copilot resolve. Gate at d45c8b5: full iPhone suite 317 passed / 0 failed / 12 skipped, iPad 5 passed. Later: refetch the briefing's turns when the agent changes (the in-progress card is a snapshot); the iPad sidebar caption wraps with "· Idle"; AgentKindsUITests.testKindsAndProgressScreenshots flaked once ("no row says Amp"). For clothod next: `idle` and `pt` in Live Activity content (then the relay), `idle`/`plain_text` on agent.history entries.
 
 - **Mac 1.0.30**, build 202612130447 (fec8370, clothod 0.1.39 bundled), is public: ClothoKit decodes `idle` and `plain_text` (AgentInfo.isIdle, drawsPlainText, readsAsIdle, AgentStatusGroup.idleTitle, PushPayload `pt`); an idle agent reads "Antigravity · Idle" with no inbox row, card, Resolve, notification or badge; a flagged wait's text is drawn as typed; a wait ending in idle takes its alert down. Dev builds' daemons under /tmp/cmac-* run with a fixed PATH and a no-rc shell so tests can't start real agent CLIs (never in the release app). Published to clotho.app (feed and zip checked live, sha256 da85012d…). The last commit (0b59330, LocalDaemon dev-only shell) passed the mac and ClothoKit suites but not the gate. For clothod next: `idle` and `plain_text` on `agent.history` entries. iOS for 0.1.39 is in progress.
 
