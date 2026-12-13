@@ -15,6 +15,10 @@ import XCTest
 /// Overview; the sheet from `hooks.status` with Antigravity not installed, installed and in conflict;
 /// Settings > Machines' Agent status row; and the note on a pane restored into an Antigravity session.
 ///
+/// The daemon's `idle` and `plain_text` flags (`testIdleAndPlainTextSnapshotsForReview`): an idle
+/// Antigravity's pane header, the sidebar without a row for it and its Tab without a mark; and a waiting
+/// Antigravity with its hook whose plain-text message shows as typed on its row, header and card.
+///
 /// Runs only with CLOTHO_SNAPSHOT_DIR set. The window is drawn from its layers, never the screen.
 @MainActor
 final class AgentStatusRenderTests: XCTestCase {
@@ -343,6 +347,128 @@ final class AgentStatusRenderTests: XCTestCase {
             XCTAssertTrue(row.bounds.contains(button.convert(button.bounds, to: row)), "the button is inside its row")
             saveSnapshot(of: row, to: "\(folder)/agent-status-settings-row-\(mode.rawValue).png")
             saveSnapshot(of: tab, to: "\(folder)/agent-status-settings-machines-\(mode.rawValue).png")
+        }
+    }
+
+    static let plainAsk = "Approve Bash: touch `x_y` *now*"
+
+    /// The daemon's `idle` and `plain_text` flags, close up, light and dark:
+    /// - an idle Antigravity (its program runs with nothing going on): its pane's header ("Antigravity ·
+    ///   Idle"), the sidebar with no inbox row for it, and its Tab with no mark;
+    /// - a waiting Antigravity with its hook whose message is plain text: its inbox row, its pane's header
+    ///   and its Overview card, the text as typed (the backticks and asterisks stay).
+    func testIdleAndPlainTextSnapshotsForReview() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
+        saved = ChangesFixture.prepare(features: "git.changes,agent.decide,agent.mute,peek")
+        let savedAppearance = NSApp.appearance
+        let savedMotion = AgentMarkView.reducesMotion
+        AgentMarkView.reducesMotion = { true }
+        // The images name a fixture's machine, not the Mac the test runs on.
+        ComputerName.nameForTests = "macbook"
+        let app = ChangesFixture.launch()
+        defer {
+            AgentMarkView.reducesMotion = savedMotion
+            ChangesFixture.quit(app)
+            ComputerName.nameForTests = nil
+            NSApp.appearance = savedAppearance
+            Theme.followAppAppearance()
+        }
+        try await ChangesFixture.wait("a workspace") { app.store.focusedWorkspace != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let first = app.store.state.workspaces.map(\.id)
+        let now = Date().timeIntervalSince1970
+        let local = AppDelegate.localKey
+        let created = try await fake.createWorkspace(name: "agents", spawn: SpawnOptions(command: ["/bin/zsh", "-f"], cwd: "/tmp"))
+        for id in first { try await fake.closeWorkspace(id) }
+        let second = try await fake.createTab(in: created.workspace, spawn: SpawnOptions(command: ["/bin/sleep", "600"], cwd: "/tmp"))
+        try await fake.renameTab(created.tab, title: "agy")
+        try await fake.renameTab(second.tab, title: "approve")
+        let idlePane = created.pane, waitPane = second.pane
+        let idleKey = PaneKey(machine: local, pane: idlePane), waitKey = PaneKey(machine: local, pane: waitPane)
+        app.window.setContentSize(NSSize(width: 1280, height: 800))
+        app.sidebarWidth.constant = 260
+        func settle() async throws {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            app.window.contentView?.layoutSubtreeIfNeeded()
+            app.window.displayIfNeeded()
+        }
+        func look(_ mode: Theme.Mode) async throws {
+            app.setAppearance(mode)
+            try await settle()
+            app.appearanceChanged()
+            try await settle()
+        }
+
+        // The idle Antigravity alone: a done the daemon marks idle, with no attention.
+        var idle = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: now - 240, attention: false)
+        idle.idle = true
+        fake.setAgent(idlePane, idle)
+        try await fake.focus(.pane(idlePane))
+        try await ChangesFixture.wait("the idle agent in its pane's header") {
+            app.store.focusedPane?.id == idlePane && app.paneHosts[idleKey]?.chrome.agent?.isIdle == true
+        }
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            let host = try XCTUnwrap(app.paneHosts[idleKey])
+            XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Idle")
+            XCTAssertEqual(host.header.chip.symbol, "atom")
+            XCTAssertNil(host.header.chip.mark)
+            XCTAssertEqual(host.header.chip.accessibilityLabel(), "Antigravity: Idle")
+            XCTAssertTrue(host.header.bounds.contains(host.header.chip.frame))
+            XCTAssertTrue(host.outline.isHidden, "no amber outline")
+            XCTAssertNil(host.askBar)
+            saveCloseUp(of: host.header, in: app.container, to: "\(folder)/antigravity-idle-header-\(mode.rawValue).png")
+
+            XCTAssertTrue(app.sidebar.agentRows.isEmpty, "no inbox row for an idle agent")
+            XCTAssertNil(app.agentMark(machine: local, panes: [idlePane, waitPane]), "and no mark on its Workspace")
+            saveCloseUp(of: app.sidebar, in: app.container, to: "\(folder)/antigravity-idle-sidebar-\(mode.rawValue).png")
+
+            let tab = try XCTUnwrap(app.tabBar.tabItems.first { $0.label.stringValue == "agy" }, "its Tab")
+            XCTAssertTrue(tab.descendants(of: AgentMarkView.self).isEmpty, "no mark on its Tab")
+            XCTAssertNil(app.agentMark(machine: local, panes: [idlePane]))
+            saveCloseUp(of: tab, in: app.container, to: "\(folder)/antigravity-idle-tab-\(mode.rawValue).png")
+        }
+
+        // A waiting Antigravity with its hook, whose message the daemon marks plain text.
+        var wait = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: Self.plainAsk, since: now - 95, attention: true)
+        wait.plainText = true
+        fake.setAgent(waitPane, wait)
+        try await fake.focus(.pane(waitPane))
+        try await ChangesFixture.wait("the waiting agent in its pane's header") {
+            app.store.focusedPane?.id == waitPane && app.paneHosts[waitKey]?.chrome.agent?.drawsPlainText == true
+                && app.sidebar.agentRows.count == 1
+        }
+        XCTAssertEqual(app.store.state.pane(waitPane)?.agent?.inboxText, Self.plainAsk)
+        XCTAssertEqual(app.store.state.pane(waitPane)?.agent?.plainMessage, Self.plainAsk)
+        let overview: OverviewView = app.overview
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            XCTAssertEqual(app.sidebar.agentRows.count, 1, "the waiting one's row alone")
+            let row = try XCTUnwrap(app.sidebar.agentRows.first)
+            XCTAssertEqual(row.summary.stringValue, Self.plainAsk, "the row shows the text as typed")
+            XCTAssertNotNil(row.kindGlyph.image)
+            saveCloseUp(of: row, in: app.container, to: "\(folder)/antigravity-plain-wait-inbox-row-\(mode.rawValue).png")
+
+            let host = try XCTUnwrap(app.paneHosts[waitKey])
+            XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Needs you")
+            XCTAssertEqual(host.header.chip.mark, .needsYou)
+            XCTAssertTrue(host.header.bounds.contains(host.header.chip.frame))
+            XCTAssertNil(host.askBar, "no request, no ask bar")
+            saveCloseUp(of: host.header, in: app.container, to: "\(folder)/antigravity-plain-wait-header-\(mode.rawValue).png")
+
+            app.showOverview()
+            try await ChangesFixture.wait("the card, \(mode.rawValue)") { overview.cardViews[waitKey] != nil }
+            try await settle()
+            XCTAssertNil(overview.cardViews[idleKey], "no card for the idle agent")
+            XCTAssertEqual(overview.cardViews.count, 1)
+            let card = try XCTUnwrap(overview.cardViews[waitKey])
+            XCTAssertEqual(card.message.stringValue, Self.plainAsk, "the card shows the text as typed")
+            XCTAssertTrue(card.sub.stringValue.contains("Antigravity"), card.sub.stringValue)
+            XCTAssertTrue(card.sub.stringValue.contains("macbook"), card.sub.stringValue)
+            XCTAssertNotNil(card.kindGlyph.image)
+            saveCloseUp(of: card, in: app.container, to: "\(folder)/antigravity-plain-wait-overview-card-\(mode.rawValue).png")
+            app.closeOverview()
+            try await settle()
         }
     }
 

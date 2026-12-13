@@ -52,6 +52,47 @@ final class AgentMarkTests: XCTestCase {
         XCTAssertEqual(agent(.unknown).mark, .needsYou)
     }
 
+    /// An agent the daemon reports idle (clothod's `idle`: its program runs with nothing going on) rests:
+    /// the moon and "Idle", no mark, last in urgency, in no inbox section. Its state is whatever the
+    /// daemon last had (a done here), and no `attention` changes that.
+    func testAnIdleAgentRestsWithNoMark() {
+        var idle = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: 100, attention: false)
+        idle.idle = true
+        XCTAssertTrue(idle.isIdle)
+        XCTAssertNil(idle.mark)
+        XCTAssertEqual(idle.shownState.label, "Idle")
+        XCTAssertEqual(idle.shownState.label, AgentStatusGroup.idleTitle)
+        XCTAssertEqual(idle.shownState.symbol, "moon.zzz")
+        XCTAssertEqual(idle.shownState.color, Theme.dimText)
+        XCTAssertEqual(idle.urgency, 5)
+        XCTAssertFalse(idle.asksUser)
+        XCTAssertFalse(AppDelegate.needsYou(idle))
+        XCTAssertNil(idle.inboxText.flatMap { $0.isEmpty ? nil : $0 }, "nothing to say")
+
+        // Defence only: the daemon never raises attention on an idle agent, and it wouldn't count if it did.
+        var raised = idle
+        raised.attention = true
+        raised.needsUser = true
+        XCTAssertFalse(raised.needsAttention)
+        XCTAssertNil(raised.mark, "no mark, whatever attention says")
+        XCTAssertEqual(raised.shownState.label, "Idle")
+        XCTAssertEqual(raised.urgency, 5)
+        XCTAssertFalse(raised.asksUser)
+        XCTAssertFalse(AppDelegate.needsYou(raised))
+
+        XCTAssertNil(AgentMark.summary(of: [idle, raised]), "a place with only idle agents has no mark")
+        XCTAssertEqual(AgentMark.summary(of: [idle, agent(.running, attention: nil)]), AgentMarkCount(mark: .working, count: 1))
+        let sections = AgentInbox.sections([entry(1, idle), entry(2, raised)])
+        XCTAssertTrue(sections.needsYou.isEmpty && sections.done.isEmpty && sections.working.isEmpty, "in no section")
+
+        // The same agent without the flag is a plain done, as before.
+        var plain = idle
+        plain.idle = nil
+        XCTAssertEqual(plain.shownState.label, "Done")
+        plain.attention = true
+        XCTAssertEqual(plain.mark, .done)
+    }
+
     func testLabels() {
         XCTAssertEqual(AgentMark.allCases.map(\.label), ["Needs you", "Error", "Done", "Working"])
     }
@@ -124,6 +165,32 @@ final class AgentMarkTests: XCTestCase {
         XCTAssertEqual(said?.contains("\n"), false, "one line")
         XCTAssertEqual(said?.hasPrefix("Fixed the build."), true, "what it last said")
         XCTAssertNil(agent(.running, attention: nil).inboxText)
+    }
+
+    /// A message the daemon marks plain text (`plain_text`) shows as typed wherever it is drawn, though
+    /// the agent reports through its hook: no Markdown is read out of it.
+    func testAPlainTextMessageShowsAsTyped() {
+        let typed = "Approve Bash: touch `x_y` *now*"
+        var wait = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 100, attention: true)
+        wait.plainText = true
+        XCTAssertTrue(wait.drawsPlainText)
+        XCTAssertFalse(wait.isOscSourced, "plain by the daemon's flag, not by where it came from")
+        XCTAssertEqual(wait.inboxText, typed)
+        XCTAssertEqual(wait.plainMessage, typed)
+        XCTAssertEqual(wait.mark, .needsYou)
+
+        // Without the flag a hooked agent's message is Markdown, as before.
+        var markdown = wait
+        markdown.plainText = nil
+        XCTAssertFalse(markdown.drawsPlainText)
+        XCTAssertNotEqual(markdown.plainMessage, typed)
+        XCTAssertEqual(markdown.plainMessage?.contains("`"), false)
+
+        // An older daemon's osc agent is still plain with no flag.
+        let osc = AgentInfo(kind: "antigravity", state: .waiting, source: "osc", message: typed, since: 100, attention: true)
+        XCTAssertTrue(osc.drawsPlainText)
+        XCTAssertEqual(osc.plainMessage, typed)
+        XCTAssertEqual(osc.inboxText, typed)
     }
 
     func testElapsedText() {

@@ -349,6 +349,65 @@ final class CommandBarTests: XCTestCase {
         XCTAssertEqual(AppDelegate.mostUrgent([running, AgentInfo(kind: "codex", state: .waiting, attention: false)]), running, "else the first")
     }
 
+    /// An agent the daemon reports idle: ⌘P's detail reads "idle", it isn't among "Needs you", and no
+    /// state word lists it.
+    func testAnIdleAgentReadsIdle() {
+        var idle = AgentInfo(kind: "antigravity", state: .done, source: "osc", attention: false)
+        idle.idle = true
+        XCTAssertEqual(AppDelegate.agentDetail(idle), "idle")
+        XCTAssertFalse(AppDelegate.needsYou(idle))
+        var raised = idle
+        raised.attention = true
+        raised.needsUser = true
+        XCTAssertEqual(AppDelegate.agentDetail(raised), "idle")
+        XCTAssertFalse(AppDelegate.needsYou(raised), "whatever attention says")
+        let finished = AgentInfo(kind: "claude", state: .done, attention: true, needsUser: false)
+        XCTAssertEqual(AppDelegate.mostUrgent([raised, finished]), finished, "it never outranks an agent that has something")
+    }
+
+    /// The app's own rows for an idle agent: no mark, "idle", not listed by "done" or "needs you", and no
+    /// Resolve command for it.
+    func testTheAppsRowForAnIdleAgentHasNoMarkAndNoResolve() async throws {
+        let app = AppDelegate()
+        let fake = FakeBackend(extraFeatures: ["agent.mute"])
+        let connection = MachineConnection(machine: .local, backend: fake)
+        let key = AppDelegate.localKey
+        app.connections[key] = connection
+        let store = connection.store
+        try await store.start()
+        defer { store.stop() }
+        let idlePane = try await fake.createWorkspace(name: "agy", spawn: SpawnOptions(command: ["/bin/sleep", "30"])).pane
+        let waitPane = try await fake.createWorkspace(name: "relay", spawn: SpawnOptions(command: ["/bin/sleep", "30"])).pane
+        try await waitFor("the panes") { store.state.pane(idlePane) != nil && store.state.pane(waitPane) != nil }
+        var idle = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: 100, attention: false)
+        idle.idle = true
+        fake.setAgent(idlePane, idle)
+        fake.setAgent(waitPane, AgentInfo(kind: "claude", state: .waiting, source: "hook", since: 200, attention: true))
+        try await waitFor("the agents") { store.state.pane(idlePane)?.agent?.isIdle == true && store.state.pane(waitPane)?.agent != nil }
+
+        let model = app.commandBarModel()
+        let idleID = "agent|\(key)|\(idlePane)", waitID = "agent|\(key)|\(waitPane)"
+        let row = try XCTUnwrap(model.all.first { $0.item.id == idleID })
+        XCTAssertNil(row.mark)
+        XCTAssertEqual(row.detail, "idle")
+        XCTAssertNotEqual(row.tier, 0, "it doesn't lead a search")
+        XCTAssertNil(row.request)
+        XCTAssertEqual(model.outline.needsYou.map(\.pane), [waitPane], "only the waiting one is under Needs you")
+        for word in ["done", "needs", "needs you", "working"] {
+            let found = CommandBar.search(all: model.all, current: [], query: word)
+            XCTAssertFalse(found.rows.contains { $0.entry.item.id == idleID }, "\u{201C}\(word)\u{201D} doesn't list an idle agent")
+        }
+        XCTAssertTrue(CommandBar.search(all: model.all, current: [], query: "needs").rows.contains { $0.entry.item.id == waitID })
+
+        // "> Resolve Agent" follows attention: there for the waiting agent's row, not for the idle one's.
+        let origin: (machine: MachineKey, pane: PaneID?, tab: TabID?) = (key, nil, nil)
+        let idleContext = app.commandBarPaletteContext(.agent(machine: key, pane: idlePane), origin: origin)
+        XCTAssertFalse(idleContext.hasAttention)
+        XCTAssertTrue(idleContext.hasAgent)
+        XCTAssertFalse(CommandList.paletteItems(for: idleContext, supportedLegacy: []).contains { $0.id == "agent.resolve" })
+        XCTAssertTrue(app.commandBarPaletteContext(.agent(machine: key, pane: waitPane), origin: origin).hasAttention)
+    }
+
     func testNodeIDsRoundTrip() {
         for node: CommandTree.Node in [.agent(machine: "bb", pane: 7), .machine("local"), .workspace(machine: "x-y", 3), .tab(machine: "bb", 31)] {
             XCTAssertEqual(CommandTree.Node(entryID: node.entryID), node)

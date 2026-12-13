@@ -177,6 +177,91 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertTrue(all(DisclosureRow.self).isEmpty)
     }
 
+    private func idleInfo(attention: Bool? = false) -> AgentInfo {
+        var info = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: 100, attention: attention)
+        info.idle = true
+        return info
+    }
+
+    private func entry(_ pane: PaneID, _ info: AgentInfo) -> AgentEntry {
+        var entry = AgentEntry(machine: "local", machineName: "devbox", pane: pane, workspace: Workspace(id: 1, name: "clotho", tabs: []),
+                               tab: nil, paneTitle: nil, tabTitle: "agy", info: info, canReply: false)
+        entry.canMute = true
+        return entry
+    }
+
+    /// An agent the daemon reports idle has no row, and its Workspace no mark.
+    func testAnIdleAgentIsInNoSection() {
+        let idle = entry(1, idleInfo()), raised = entry(2, idleInfo(attention: true))
+        let marks = AgentMark.summary(of: [idle.info, raised.info]).map { [WorkspaceID(1): $0] } ?? [:]
+        XCTAssertTrue(marks.isEmpty, "no mark for the Workspace")
+        update([idle, raised], group: group(marks: marks))
+        XCTAssertTrue(headers.isEmpty, "no inbox at all")
+        XCTAssertTrue(agentRows.isEmpty)
+        XCTAssertTrue(all(DisclosureRow.self).isEmpty)
+        XCTAssertTrue(all(SidebarRow.self).allSatisfy { $0.mark == nil }, "no chip on a Workspace")
+        XCTAssertEqual(all(SidebarRow.self).map(\.label.stringValue), ["clotho", "docs"], "the Workspace list alone")
+
+        // Beside a waiting one, only that one shows.
+        update([idle, entry(3, .waiting, needsUser: true)])
+        XCTAssertEqual(headers, ["NEEDS YOU 1", "WORKSPACES"])
+        XCTAssertEqual(sidebar.order.first, .agent("local", 3))
+    }
+
+    /// In the app: a waiting agent with a request, then the daemon's idle (the fake sends `agent` and then
+    /// `agent.resolved`, as clothod does). The row, the ask bar, the amber outline and the marks go, with
+    /// no `running` in between; a fresh idle agent raises none of them.
+    func testAWaitThenIdleClearsTheRowTheAskBarAndTheOutline() async throws {
+        let saved = ChangesFixture.prepare(features: "agent.decide,agent.mute,agent.history,peek")
+        defer { ChangesFixture.restore(saved) }
+        let app = ChangesFixture.launch()
+        defer { ChangesFixture.quit(app) }
+        try await ChangesFixture.wait("a pane") { app.store.focusedPane != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let local = AppDelegate.localKey
+        let pane = try XCTUnwrap(app.store.focusedPane?.id)
+        let panes = try XCTUnwrap(app.store.focusedWorkspace?.tabs.flatMap(\.layout.panes))
+        let key = PaneKey(machine: local, pane: pane)
+        func agent() -> AgentInfo? { app.store.state.pane(pane)?.agent }
+
+        // A fresh idle agent: its chip, and nothing else.
+        fake.setAgent(pane, idleInfo())
+        try await ChangesFixture.wait("the idle agent in the header") { app.paneHosts[key]?.chrome.agent?.isIdle == true }
+        let host = try XCTUnwrap(app.paneHosts[key])
+        XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Idle")
+        XCTAssertTrue(app.sidebar.agentRows.isEmpty, "no row")
+        XCTAssertNil(app.agentMark(machine: local, panes: [pane]), "no mark on its Tab")
+        XCTAssertNil(app.agentMark(machine: local, panes: panes), "nor on its Workspace")
+        XCTAssertTrue(host.outline.isHidden)
+        XCTAssertNil(host.askBar)
+
+        // It asks.
+        fake.setAgent(pane, AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: "Approve Bash: touch x", since: 100,
+                                      attention: true, requests: [PermissionRequest(id: "r1", tool: "Bash", summary: "touch x")]))
+        try await ChangesFixture.wait("the row, the ask bar and the outline") {
+            app.sidebar.agentRows.count == 1 && host.askBar != nil && !host.outline.isHidden
+        }
+        XCTAssertEqual(app.agentMark(machine: local, panes: [pane])?.mark, .needsYou)
+
+        // Answered in its own terminal: the daemon says idle, never running.
+        var states: [AgentInfo.State] = []
+        fake.setAgent(pane, idleInfo())
+        try await ChangesFixture.wait("the row, the ask bar and the outline gone") {
+            if let state = agent()?.state, states.last != state { states.append(state) }
+            return app.sidebar.agentRows.isEmpty && host.askBar == nil && host.outline.isHidden
+        }
+        XCTAssertFalse(states.contains(.running), "\(states)")
+        XCTAssertEqual(agent()?.state, .done)
+        XCTAssertEqual(agent()?.isIdle, true)
+        XCTAssertEqual(host.askBarHeight, 0, "no room kept for the bar")
+        XCTAssertFalse(host.showsNeedsYouOutline)
+        XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Idle")
+        XCTAssertNil(host.header.chip.mark)
+        XCTAssertNil(app.agentMark(machine: local, panes: [pane]))
+        XCTAssertNil(app.agentMark(machine: local, panes: panes))
+        XCTAssertFalse(app.agentMenu(machine: local, pane: pane, canReply: false).items.contains { $0.title == "Resolve" })
+    }
+
     func testInboxTitlesHaveTheNotificationSwitches() throws {
         let menu = NSMenu()
         menu.addItem(withTitle: "Notify When Done", action: nil, keyEquivalent: "")

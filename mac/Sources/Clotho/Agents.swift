@@ -88,10 +88,11 @@ extension AgentInfo {
         return image?.withSymbolConfiguration(.init(pointSize: pointSize, weight: weight))
     }
 
-    /// The agent's last message for a sheet or a window: Markdown made plain, except an osc agent's, which
-    /// is a program's output and stays as it was sent (no Markdown, no links).
+    /// The agent's last message for a sheet or a window: Markdown made plain, except one the daemon marks
+    /// plain text (`plain_text`, or an osc agent's on an older daemon), which is a program's output and
+    /// stays as it was sent (no Markdown, no links).
     var plainMessage: String? {
-        let text = message.map { isOscSourced ? AgentNotice.plainLine($0) : PlainText.fromMarkdown($0) }
+        let text = message.map { drawsPlainText ? AgentNotice.plainLine($0) : PlainText.fromMarkdown($0) }
         return text.flatMap { $0.isEmpty ? nil : $0 }
     }
 
@@ -99,11 +100,12 @@ extension AgentInfo {
     /// reads "Needs you", where a turn that only finished reads "Done".
     var asksUser: Bool { state == .done && needsUser == true && needsAttention }
 
-    /// The state as shown: a quiet "waiting" reads as idle, and a finished turn that asks something as
-    /// "Needs you", with the waiting hand, so the icon alone tells it from a plain Done. A settling agent
-    /// shows as done.
+    /// The state as shown: an agent that reads as idle (a quiet "waiting", or one the daemon reports idle:
+    /// its program runs with nothing going on) shows the moon and "Idle", and a finished turn that asks
+    /// something reads "Needs you", with the waiting hand, so the icon alone tells it from a plain Done. A
+    /// settling agent shows as done.
     var shownState: (symbol: String, color: NSColor, label: String) {
-        if isQuiet { return ("moon.zzz", Theme.dimText, "Idle") }
+        if readsAsIdle { return ("moon.zzz", Theme.dimText, AgentStatusGroup.idleTitle) }
         if asksUser { return (State.waiting.symbol, State.waiting.color, AgentStatusGroup.needsYou.title) }
         return (state.symbol, state.color, state.label)
     }

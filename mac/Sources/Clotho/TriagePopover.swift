@@ -364,7 +364,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         if let req = headReq {
             rawFullText = req.question
         } else {
-            rawFullText = entry.info.headline ?? entry.info.message ?? entry.info.state.label
+            rawFullText = entry.info.headline ?? entry.info.message ?? entry.info.shownState.label
         }
         let fullText = DiffText.display(rawFullText)
 

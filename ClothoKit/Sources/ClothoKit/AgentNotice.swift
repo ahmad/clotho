@@ -37,18 +37,24 @@ public struct AgentNotice: Equatable, Sendable {
     /// With a `tab` (the tab's display name) the title is the place's, when `placeTitle` has one:
     /// `"Platform › cargo test"` for needs-you alerts and `"Done · Platform › cargo test"` for plain Done.
     ///
-    /// `plainText` is for an agent with `source: "osc"` (clothod 0.1.33): its text is any program's
-    /// output, plain by contract. Then `result`, `summary` and `fallback` go through `plainLine`, never
-    /// through Markdown, the result is preferred to the summary, and nothing reads as a permission ask.
+    /// `plainText` is for an agent whose text is plain by contract (`AgentInfo.drawsPlainText`): the
+    /// daemon flagged it `plain_text`, or it has `source: "osc"` (clothod 0.1.33, any program's output).
+    /// Then `result`, `summary` and `fallback` go through `plainLine`, never through Markdown, the result
+    /// is preferred to the summary, and nothing reads as a permission ask (a hooked agent's `tool` and
+    /// `tool_input` can be set during such a wait).
+    ///
+    /// `idle` is for an agent that rests with nothing for the user (`AgentInfo.isIdle`): the title says
+    /// "is idle", never "is done" or "finished", and takes no place title (no "Done · " prefix).
     public init(kind: String, state: String, machine: String, workspace: String?, project: String?, duration: TimeInterval?,
                 result: String?, tool: String?, toolInput: String?, fallback: String? = nil, summary: String? = nil,
                 needsUser: Bool? = nil, tab: String? = nil, plainText: Bool = false,
                 gitChanges: String? = nil, includeAgentInSubtitle: Bool = false,
-                reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil, choices: [String]? = nil) {
+                reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil, choices: [String]? = nil,
+                idle: Bool = false) {
         let rawState = state
         let state = AgentInfo.State(rawValue: state) ?? .unknown
         let shortName = AgentInfo.shortName(ofKind: kind)
-        let what = "\(shortName) \(state.alertVerb(needsUser: needsUser))"
+        let what = "\(shortName) \(idle ? "is idle" : state.alertVerb(needsUser: needsUser))"
         let machine = machine.nonEmpty
         let agentPart = includeAgentInSubtitle ? shortName.nonEmpty : nil
         let gitPart = gitChanges?.nonEmpty
@@ -61,7 +67,7 @@ public struct AgentNotice: Equatable, Sendable {
             subtitle = [agentPart, project?.nonEmpty, duration.flatMap(Self.duration), gitPart]
                 .compactMap { $0 }.joined(separator: " · ")
         }
-        if let tab, let placed = Self.placeTitle(state: rawState, needsUser: needsUser, workspace: workspace, tab: tab) {
+        if !idle, let tab, let placed = Self.placeTitle(state: rawState, needsUser: needsUser, workspace: workspace, tab: tab) {
             title = placed
         }
         if plainText {
@@ -126,12 +132,13 @@ public struct AgentNotice: Equatable, Sendable {
             summary: info.summary,
             needsUser: info.needsUser,
             tab: tab,
-            plainText: info.isOscSourced,
+            plainText: info.drawsPlainText,
             gitChanges: ChangeCountText.compact(gitChanges),
             includeAgentInSubtitle: includeAgentInSubtitle,
             reqKind: reqKind,
             questions: questions.isEmpty ? nil : questions,
-            choices: choices.isEmpty ? nil : choices
+            choices: choices.isEmpty ? nil : choices,
+            idle: info.isIdle
         )
     }
 
@@ -438,6 +445,11 @@ extension AgentInfo {
     /// 0.1.33, feature `agent.osc`). Its text is that program's output: plain, never Markdown.
     public var isOscSourced: Bool { source == "osc" }
 
+    /// Whether `message` and `summary` are plain text, never Markdown: the daemon says so (`plainText`,
+    /// the wire's `plain_text`), or the agent is osc-sourced (older daemons send no flag for those).
+    /// Only those two fields: turn text and "who can answer" checks stay on `source`.
+    public var drawsPlainText: Bool { plainText == true || isOscSourced }
+
     /// Inferred from the pane's processes and output (`source: "detected"`, or no source at all).
     public var isDetected: Bool { source == nil || source == "detected" }
 
@@ -446,9 +458,10 @@ extension AgentInfo {
     public var acceptsReplies: Bool { isHookSourced && AgentKind.of(kind).isCodingAgent }
 
     /// What the agent came to (see `AgentNotice.result`): tool-aware ask for a waiting permission/question/plan,
-    /// else its cleaned message. An osc agent's message stays plain text (`AgentNotice.plainLine`).
+    /// else its cleaned message. A plain-text agent's message (`drawsPlainText`) stays plain text
+    /// (`AgentNotice.plainLine`) and never reads as a permission ask.
     public var result: String? {
-        if isOscSourced { return message.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 } }
+        if drawsPlainText { return message.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 } }
         let head = pendingRequests.first
         let qs = pendingQuestions
         let ch = pendingChoices
@@ -472,10 +485,11 @@ extension AgentInfo {
     /// ("Run: npm test", "Plan ready to review", question + options), else the daemon's summary, else
     /// the message as plain text (with redundant boilerplate stripped). Nil when there's none.
     ///
-    /// An osc agent's is its message, else its summary, through `AgentNotice.plainLine` only. The
-    /// message goes first: clothod 0.1.33 strips Markdown from an osc summary, which the text isn't.
+    /// A plain-text agent's (`drawsPlainText`) is its message, else its summary, through
+    /// `AgentNotice.plainLine` only. The message goes first: clothod 0.1.33 strips Markdown from an osc
+    /// summary, which the text isn't.
     public var headline: String? {
-        if isOscSourced {
+        if drawsPlainText {
             return message.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 }
                 ?? summary.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 }
         }

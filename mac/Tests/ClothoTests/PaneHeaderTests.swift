@@ -246,6 +246,48 @@ final class PaneHeaderTests: XCTestCase {
         XCTAssertTrue(titles.contains("History…"), "\(titles)")
     }
 
+    /// An agent the daemon reports idle: "Antigravity · Idle" on a plain chip, spoken the same, no time,
+    /// no amber outline, and nothing to resolve in the chip's menu.
+    func testAnIdleAgentReadsIdleAndOffersNoResolve() async throws {
+        store.stop()
+        backend = FakeBackend(extraFeatures: ["agent.mute", "agent.history"])
+        let app = AppDelegate()
+        let connection = MachineConnection(machine: .local, backend: backend)
+        app.connections[AppDelegate.localKey] = connection
+        store = connection.store
+        try await store.start()
+        let (host, pane) = try await host()
+        host.agentMenu = { app.agentMenu(machine: AppDelegate.localKey, pane: pane, canReply: false) }
+        let chip = host.header.chip
+
+        // A wait first, so the menu's Resolve is seen to go.
+        try await show(AgentInfo(kind: "antigravity", state: .waiting, source: "osc", message: Self.antigravityAsk, since: since - 150, attention: true),
+                       in: host, pane)
+        XCTAssertEqual(chip.text, "Antigravity \u{00B7} Needs you")
+        XCTAssertTrue(try XCTUnwrap(chip.onMenu?()).items.map(\.title).contains("Resolve"))
+        XCTAssertFalse(host.outline.isHidden)
+
+        var idle = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: since - 30, attention: false)
+        idle.idle = true
+        try await show(idle, in: host, pane)
+        XCTAssertEqual(store.state.pane(pane)?.agent?.isIdle, true)
+        XCTAssertEqual(host.chrome.chipTitle, "Antigravity \u{00B7} Idle")
+        XCTAssertEqual(chip.text, "Antigravity \u{00B7} Idle")
+        XCTAssertEqual(chip.symbol, "atom")
+        XCTAssertNil(chip.mark)
+        assertSame(chip.layer?.backgroundColor, resolved(Theme.pill, in: chip), "a plain chip")
+        XCTAssertEqual(host.chrome.spokenAgent(now: now), "Antigravity: Idle")
+        XCTAssertEqual(chip.accessibilityLabel(), "Antigravity: Idle")
+        XCTAssertEqual(host.header.elapsed.stringValue, "", "no time for an idle agent")
+        XCTAssertFalse(host.showsNeedsYouOutline)
+        XCTAssertTrue(host.outline.isHidden)
+        XCTAssertNil(host.askBar)
+        let titles = try XCTUnwrap(chip.onMenu?()).items.map(\.title)
+        XCTAssertFalse(titles.contains("Resolve"), "nothing to resolve: \(titles)")
+        XCTAssertTrue(titles.contains("Open Pane"), "\(titles)")
+        XCTAssertTrue(titles.contains("Mute"), "\(titles)")
+    }
+
     func testTheAmberOutlineShowsOnlyForNeedsYou() async throws {
         let (host, pane) = try await host()
         try await show(AgentInfo(kind: "claude", state: .running, since: since), in: host, pane)

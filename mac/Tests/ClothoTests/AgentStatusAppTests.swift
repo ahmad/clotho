@@ -1,6 +1,7 @@
 import AppKit
 import ClothoFake
 import ClothoKit
+import UserNotifications
 import XCTest
 @testable import Clotho
 
@@ -82,6 +83,60 @@ final class AgentStatusAppTests: XCTestCase {
         XCTAssertNotNil(agent(third))
         app.closeOverview()
         try await ChangesFixture.wait("an empty inbox") { rows().isEmpty }
+    }
+
+    /// An agent the daemon reports idle arrives with no notification, no badge and no dock count; a wait's
+    /// delivered notification is taken back when the daemon's `agent.resolved` and the idle state follow it.
+    func testAnIdleAgentNeverAlertsAndClearsItsWaitsNotification() async throws {
+        let (app, fake) = try await launch(features: "agent.mute,agent.decide,peek")
+        defer { ChangesFixture.quit(app) }
+        let local = AppDelegate.localKey
+        let workspace = try XCTUnwrap(app.store.focusedWorkspace?.id)
+        let first = try XCTUnwrap(app.store.focusedPane?.id)
+        // Its own Tab, not the one in front: a notification is never for the pane being looked at.
+        let pane = try await fake.createTab(in: workspace, spawn: SpawnOptions(command: ["/bin/sleep", "600"], cwd: "/tmp")).pane
+        try await fake.focus(.pane(first))
+        try await ChangesFixture.wait("the first Tab in front") { app.store.focusedPane?.id == first && app.store.state.pane(pane) != nil }
+        var posted: [UNNotificationRequest] = []
+        var cleared: [String] = []
+        app.postUserNotification = { posted.append($0) }
+        app.removeDeliveredNotifications = { cleared += $0 }
+        let id = AlertCoordinator.notificationIdentifier(machine: local, pane: pane)
+        func agent() -> AgentInfo? { app.store.state.pane(pane)?.agent }
+        func idle() -> AgentInfo {
+            var info = AgentInfo(kind: "antigravity", state: .done, source: "osc", since: Date().timeIntervalSince1970, attention: false)
+            info.idle = true
+            return info
+        }
+
+        // It arrives idle (a fresh `agy` at its prompt).
+        fake.setAgent(pane, idle())
+        try await ChangesFixture.wait("the idle agent") { agent()?.isIdle == true }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(posted.isEmpty, "no notification: \(posted.map(\.content.title))")
+        XCTAssertNil(NSApp.dockTile.badgeLabel, "no dock count")
+        XCTAssertEqual(AlertCoordinator.badgeCount(of: app.agentEntries().map(\.info)), 0)
+        XCTAssertTrue(app.sidebar.agentRows.isEmpty, "no row")
+        XCTAssertFalse(idle().notifiesRise(from: nil))
+
+        // It asks: one notification, and the dock counts it.
+        fake.setAgent(pane, AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: "Approve Bash: touch x",
+                                      since: Date().timeIntervalSince1970, attention: true, needsUser: true, tier: .action))
+        try await ChangesFixture.wait("the wait's notification") { posted.contains { $0.identifier == id } }
+        XCTAssertEqual(AlertCoordinator.badgeCount(of: app.agentEntries().map(\.info)), 1, "the dock counts it")
+        XCTAssertEqual(posted.count, 1)
+        cleared.removeAll()
+
+        // Answered in its terminal: `agent` (idle) and then `agent.resolved`. The notification is taken
+        // back, the count goes, and nothing new is posted.
+        fake.setAgent(pane, idle())
+        try await ChangesFixture.wait("the notification removed") { cleared.contains(id) && agent()?.isIdle == true }
+        try await ChangesFixture.wait("no dock count") {
+            NSApp.dockTile.badgeLabel == nil && AlertCoordinator.badgeCount(of: app.agentEntries().map(\.info)) == 0
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(posted.count, 1, "nothing posted for the idle state: \(posted.map(\.content.title))")
+        XCTAssertTrue(app.sidebar.agentRows.isEmpty)
     }
 
     /// Progress reaches the Tab, the pane header, the row and the card from the model, and only on a

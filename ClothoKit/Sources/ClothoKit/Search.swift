@@ -128,10 +128,21 @@ public struct AgentHistoryEntry: Codable, Equatable, Sendable {
     public var guess: Bool?
     public var attention: Bool?
     public var muted: Bool?
+    /// The agent's `idle` at this entry: a done that is a rest, not a finished turn. Absent (older
+    /// daemons) means false.
+    public var idle: Bool?
+    /// The agent's `plain_text` at this entry: `message` is plain text, not Markdown. Absent means false.
+    public var plainText: Bool?
 
     enum CodingKeys: String, CodingKey {
         case at, eventName = "event", kind, stateName = "state", fromName = "from", message, session, pid, source, guess, attention, muted
+        case idle
+        case plainText = "plain_text"
     }
+
+    /// Whether `message` is plain text, never Markdown: flagged `plain_text`, or from an osc source (the
+    /// same rule as `AgentInfo.drawsPlainText`).
+    public var drawsPlainText: Bool { plainText == true || source == "osc" }
 
     public var event: Event { Event(rawValue: eventName) ?? .unknown }
     /// The state after this entry (nil when the agent is gone).
@@ -142,7 +153,7 @@ public struct AgentHistoryEntry: Codable, Equatable, Sendable {
 
     public init(at: Double, event: String, kind: String? = nil, state: String? = nil, from: String? = nil, message: String? = nil,
                 session: String? = nil, pid: Int32? = nil, source: String? = nil, guess: Bool? = nil, attention: Bool? = nil,
-                muted: Bool? = nil) {
+                muted: Bool? = nil, idle: Bool? = nil, plainText: Bool? = nil) {
         self.at = at
         eventName = event
         self.kind = kind
@@ -155,6 +166,8 @@ public struct AgentHistoryEntry: Codable, Equatable, Sendable {
         self.guess = guess
         self.attention = attention
         self.muted = muted
+        self.idle = idle
+        self.plainText = plainText
     }
 }
 

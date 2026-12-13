@@ -33,6 +33,30 @@ final class AgentStatusGroupTests: XCTestCase {
         XCTAssertNil(agent(.done, needsUser: false, muted: true).attentionGroup, "muted")
     }
 
+    /// An idle agent (`idle: true`) rests: in no attention group, in the list's catch-all, and not among
+    /// the active ones, whatever its attention or `needsUser` say.
+    func testIdleAgents() {
+        XCTAssertEqual(AgentStatusGroup.idleTitle, "Idle")
+        XCTAssertFalse(AgentStatusGroup.allCases.map(\.title).contains(AgentStatusGroup.idleTitle), "a wording, not a group")
+        for attention in [true, false, nil] as [Bool?] {
+            for needsUser in [true, false, nil] as [Bool?] {
+                var info = agent(.done, attention: attention, needsUser: needsUser)
+                info.idle = true
+                let name = "attention \(String(describing: attention)) needsUser \(String(describing: needsUser))"
+                XCTAssertNil(info.attentionGroup, name)
+                XCTAssertEqual(info.statusGroup, .working, name)
+                XCTAssertNil(info.activeStatusGroup, name)
+                XCTAssertTrue(info.readsAsIdle, name)
+            }
+        }
+        // `idle: false` is the same as no flag.
+        var done = agent(.done, needsUser: false)
+        done.idle = false
+        XCTAssertEqual(done.attentionGroup, .done)
+        XCTAssertEqual(done.statusGroup, .done)
+        XCTAssertEqual(done.activeStatusGroup, .done)
+    }
+
     /// Over every state, `needsUser`, attention, mute and settle: the list rule puts everything outside
     /// the attention groups in Working, the active rule only what runs or starts.
     func testTheThreeRulesOverTheTable() {

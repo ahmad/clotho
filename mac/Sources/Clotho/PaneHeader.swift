@@ -40,7 +40,8 @@ struct PaneChrome: Equatable {
     }
 
     /// "Claude · Needs you": the agent's short name and its mark, or its state when it has no mark
-    /// ("Claude · Idle", "Claude · Done").
+    /// ("Claude · Idle", "Claude · Done"). An agent the daemon reports idle reads Idle too
+    /// ("Antigravity · Idle"), whatever state it carries.
     var chipTitle: String? {
         agent.map { "\($0.shortKindName) · \($0.mark?.label ?? $0.shownState.label)" }
     }

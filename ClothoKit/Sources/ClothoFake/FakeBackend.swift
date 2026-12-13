@@ -1022,8 +1022,11 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     }
 
     /// Puts a fake agent in a pane (nil removes it), for building the UI without clothod. A waiting,
-    /// done or error state starts out needing attention, as clothod's do, unless the agent is muted or
-    /// settling. An `attention` the caller gives (true or false) is kept.
+    /// done or error state starts out needing attention, as clothod's do, unless the agent is muted,
+    /// settling or idle (`idle: true`: it rests, and its attention stays down). An `attention` the caller
+    /// gives (true or false) is kept.
+    /// When attention drops (a wait that goes idle, say) the `.agent` event goes first and
+    /// `.agentResolved` with the old rise's id after it: the daemon's real order.
     /// The same kind of agent keeps its mute; a different one (a new session) starts unmuted.
     public func setAgent(_ pane: PaneID, _ agent: AgentInfo?) {
         locked {
@@ -1034,7 +1037,8 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             }
             if agent?.isMuted == true {
                 agent?.attention = false
-            } else if let state = agent?.state, [.waiting, .done, .error].contains(state), agent?.attention == nil, agent?.isSettling != true {
+            } else if let state = agent?.state, [.waiting, .done, .error].contains(state), agent?.attention == nil, agent?.isSettling != true,
+                      agent?.isIdle != true {
                 agent?.attention = true
             }
             let wasAttention = state.panes[p].agent?.needsAttention == true

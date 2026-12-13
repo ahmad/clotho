@@ -6,9 +6,17 @@ import XCTest
 /// notification from any program (`source: "osc"`), a script's report under a kind of its own, what an
 /// ack does to each, and a pane's progress. Skipped when clothod isn't built, and each test when hello
 /// lacks its feature. (The change token's test is at the end, with GitChangesDaemonTests' repository.)
+///
+/// clothod 0.1.39's `idle` and `plain_text` are here too, with a stand-in for Antigravity: a `/bin/sh`
+/// file named `agy` in a directory of the test's own, started by its absolute path, that prints the
+/// bytes agy 1.5.27 prints. No real agent CLI runs (TestClothod's PATH and shell see to that), and no
+/// hook is installed anywhere: the stand-in calls `clothod report --antigravity-hook` itself.
 final class AgentStatusDaemonTests: XCTestCase {
     var clothod: String!
     var runtimeDir: String!
+    /// The stand-in's directory, beside the runtime dir (so under the same `/tmp/cmac-*` prefix), once
+    /// a test has made one.
+    var standInDir: String?
 
     override func setUpWithError() throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -27,6 +35,8 @@ final class AgentStatusDaemonTests: XCTestCase {
             TestClothod.shutdown(clothod, runtimeDir: runtimeDir)
             try? FileManager.default.removeItem(atPath: runtimeDir)
         }
+        if let standInDir { try? FileManager.default.removeItem(atPath: standInDir) }
+        standInDir = nil
     }
 
     // MARK: Helpers
@@ -69,8 +79,10 @@ final class AgentStatusDaemonTests: XCTestCase {
     /// A backend on the test's own ephemeral daemon, connected, with a Workspace whose pane is an
     /// interactive `/bin/sh`, subscribed (so its output can be read). Skips when this clothod's hello
     /// lacks `feature`. The rise bucket refills fast and the settle window is short, as in
-    /// ClothodBackendTests.
-    func connect(needing feature: Hello.Feature) async throws -> (backend: ClothodBackend, collector: Collector, reader: Task<Void, Never>, pane: PaneID) {
+    /// ClothodBackendTests. `command` nil is the daemon's default shell (TestClothod's safe one);
+    /// `environment` is added to the daemon's.
+    func connect(needing feature: Hello.Feature, command: [String]? = ["/bin/sh"], environment: [String: String] = [:]) async throws
+        -> (backend: ClothodBackend, collector: Collector, reader: Task<Void, Never>, pane: PaneID) {
         let clothod = clothod!, dir = runtimeDir!
         let backend = ClothodBackend(configuration: .init(
             socketPath: ClothodBackend.defaultSocketPath(runtimeDir: dir), clientName: "clothokit-agent-status-tests",
@@ -79,7 +91,7 @@ final class AgentStatusDaemonTests: XCTestCase {
                 _ = try TestClothod.run(clothod, ["start"], runtimeDir: dir, environment: [
                     "CLOTHOD_EPHEMERAL": "60", "CLOTHOD_CONFIG": dir + "/config.toml",
                     "CLOTHOD_TEST_SETTLE_MS": "300", "CLOTHOD_TEST_OSC_REFILL_MS": "200",
-                ])
+                ].merging(environment) { $1 })
             }))
         let collector = Collector()
         let reader = Task { for await event in backend.events { collector.add(event) } }
@@ -88,7 +100,7 @@ final class AgentStatusDaemonTests: XCTestCase {
             guard let hello = backend.locked({ backend.lastHello }), hello.features.contains(feature) else {
                 throw XCTSkip("this clothod predates \(feature.rawValue)")
             }
-            let created = try await backend.createWorkspace(name: "status", spawn: SpawnOptions(command: ["/bin/sh"], cwd: "/tmp"))
+            let created = try await backend.createWorkspace(name: "status", spawn: SpawnOptions(command: command, cwd: "/tmp"))
             _ = try await backend.subscribe(created.pane, haveSeq: nil, scrollback: 100, viewport: Size(cols: 100, rows: 24))
             return (backend, collector, reader, created.pane)
         } catch {
@@ -103,7 +115,235 @@ final class AgentStatusDaemonTests: XCTestCase {
         backend.sendInput(pane, Data((line + "\n").utf8))
     }
 
+    // MARK: The Antigravity stand-in (clothod 0.1.39)
+
+    /// Whether a daemon version (hello's `version`, "0.1.39") is at least `minimum`, number by number.
+    /// `idle` and `plain_text` have no feature name, so the version is all there is to go by.
+    static func version(_ version: String, isAtLeast minimum: [Int]) -> Bool {
+        let parts = version.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        for (index, wanted) in minimum.enumerated() {
+            let have = index < parts.count ? parts[index] : 0
+            if have != wanted { return have > wanted }
+        }
+        return true
+    }
+
+    /// Skips unless the connected daemon is 0.1.39 or newer.
+    func skipUnlessTheDaemonSendsIdle(_ backend: ClothodBackend) throws {
+        let version = backend.locked({ backend.lastHello })?.version ?? ""
+        try XCTSkipUnless(Self.version(version, isAtLeast: [0, 1, 39]), "this clothod (\(version)) predates idle and plain_text (0.1.39)")
+    }
+
+    /// What the daemon is started with for these tests (as in clothod's own tests of the same flow).
+    static let antigravityEnvironment = ["CLOTHOD_TEST_SETTLE_MS": "300", "CLOTHOD_TEST_OSC_REFILL_MS": "50", "CLOTHOD_TEST_MIN_TURN_MS": "0"]
+
+    static let agyIdle = "7501;state=idle:app=antigravity"
+
+    /// agy's `blocked` report with `text` as its message (base64, as agy sends it).
+    static func agyBlocked(_ text: String) -> String {
+        "7501;state=blocked:kind=permission:app=antigravity:msg=" + Data(text.utf8).base64EncodedString()
+    }
+
+    /// An executable `/bin/sh` file. Written under another name first, so the name that gets run was
+    /// never open for writing.
+    static func writeScript(_ path: String, _ body: String) throws {
+        let draft = path + ".draft"
+        XCTAssertTrue(FileManager.default.createFile(atPath: draft, contents: Data(body.utf8), attributes: [.posixPermissions: 0o755]), draft)
+        try FileManager.default.moveItem(atPath: draft, toPath: path)
+    }
+
+    /// Makes the stand-in: `<runtime dir>-agy/agy`, a `/bin/sh` file under the name clothod reads as
+    /// Antigravity. It asks as agy 1.5.27 does at its start (`OSC 7501 ; ?` between two colour queries,
+    /// BEL-terminated), reads what the terminal answers into `agy.reply` (for up to 1.5 s after the
+    /// last byte), says `agy-ready`, then takes lines until Ctrl-D: `!name` runs the hook script `name`
+    /// from its directory (as agy runs its hooks, from its own process), any other line is printed as a
+    /// BEL-terminated OSC sequence. Returns its path.
+    func makeStandIn() throws -> String {
+        let dir = runtimeDir! + "-agy"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        standInDir = dir
+        let agy = dir + "/agy"
+        try Self.writeScript(agy, """
+            #!/bin/sh
+            saved=$(stty -g)
+            stty -icanon -echo min 0 time 15
+            printf '\\033]11;?\\007\\033]7501;?\\007\\033]11;?\\007'
+            dd bs=1 count=200 2>/dev/null > '\(dir)/agy.reply'
+            stty "$saved"
+            echo agy-ready
+            while IFS= read -r s; do case "$s" in '!'*) /bin/sh '\(dir)'/"${s#!}";; *) printf '\\033]%s\\007' "$s";; esac; done
+            echo agy-ended
+
+            """)
+        return agy
+    }
+
+    /// A hook script for the stand-in's `!name`: an Antigravity hook event handed to
+    /// `clothod report --antigravity-hook` directly, as agy's installed hook would. The test's runtime
+    /// dir is named both ways, so the report can only ever reach the test's daemon. Nothing is
+    /// installed into `~/.gemini`, `~/.claude` or `~/.codex`.
+    func makeHook(_ name: String, event: String, more: [String: Any] = [:]) throws {
+        let dir = try XCTUnwrap(standInDir)
+        var payload: [String: Any] = ["hookEventName": event, "conversationId": "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b", "lastUserInput": "install the deps"]
+        payload.merge(more) { $1 }
+        try JSONSerialization.data(withJSONObject: payload).write(to: URL(fileURLWithPath: "\(dir)/\(name).json"))
+        try Self.writeScript("\(dir)/\(name)", """
+            #!/bin/sh
+            CLOTHOD_RUNTIME_DIR='\(runtimeDir!)' '\(clothod!)' report --antigravity-hook --runtime-dir '\(runtimeDir!)' < '\(dir)/\(name).json'
+
+            """)
+    }
+
+    /// Starts the stand-in in the pane by its absolute path and waits until it has asked, been
+    /// answered, and takes lines.
+    func startStandIn(_ agy: String, in pane: PaneID, of backend: ClothodBackend, collector: Collector) async throws {
+        typeLine(agy, into: pane, of: backend)
+        try await waitFor("the stand-in to be ready") { collector.output(of: pane).contains("agy-ready") }
+        let reply = (try? Data(contentsOf: URL(fileURLWithPath: standInDir! + "/agy.reply"))) ?? Data()
+        XCTAssertTrue(String(decoding: reply, as: UTF8.self).contains("]7501;?:states="),
+                      "clothod answers Antigravity's query; the stand-in read \(String(decoding: reply, as: UTF8.self).debugDescription)")
+    }
+
+    /// The pane's agent as each `agent` and `pane` event had it, in order, with the event's index.
+    static func agents(of pane: PaneID, in collector: Collector) -> [(index: Int, agent: AgentInfo?)] {
+        collector.all.enumerated().compactMap { index, event -> (index: Int, agent: AgentInfo?)? in
+            if case let .agent(id, info) = event, id == pane { return (index, info) }
+            if case let .pane(found, _) = event, found.id == pane { return (index, found.agent) }
+            return nil
+        }
+    }
+
+    /// Whether an `agent.resolved` for this attention id was collected.
+    static func resolved(_ attentionId: UInt64, of pane: PaneID, in collector: Collector) -> Bool {
+        collector.all.contains { event in
+            if case let .agentResolved(id, resolvedId) = event { return id == pane && resolvedId == attentionId }
+            return false
+        }
+    }
+
     // MARK: Tests
+
+    /// (0) The harness itself: a pane with no command (the daemon's default shell, run as a login
+    /// shell) finds no agent CLI, and its PATH is TestClothod's fixed one.
+    func testATestDaemonsDefaultShellFindsNoAgentCLI() async throws {
+        let (backend, collector, reader, pane) = try await connect(needing: .agents, command: nil)
+        defer { backend.stop(); reader.cancel() }
+
+        // What is typed is echoed, so each expected line differs from the text that asks for it.
+        typeLine(#"echo "found=[$(for c in agy claude codex; do command -v $c; done)]""#, into: pane, of: backend)
+        typeLine(#"echo "path=[$PATH]""#, into: pane, of: backend)
+        typeLine("echo harness-done-$((3+4))", into: pane, of: backend)
+        try await waitFor("the shell's answers") { collector.output(of: pane).contains("harness-done-7") }
+        let output = collector.output(of: pane)
+        XCTAssertTrue(output.contains("found=[]"), "an agent CLI is on a test daemon's PATH: \(output.debugDescription)")
+        XCTAssertTrue(output.contains("path=[\(TestClothod.safePath)]"), "the pane's PATH isn't the fixed one: \(output.debugDescription)")
+    }
+
+    /// (6) A fresh Antigravity (clothod 0.1.39): "Trust this folder?" is a real wait, up at once;
+    /// answered, agy says `idle`, and that is an agent at rest: done with `idle`, no attention, in no
+    /// group that shows, its text plain, the wait resolved by its id, and nothing raised afterwards.
+    func testAntigravitysStartupPromptThenIdleIsARestingAgent() async throws {
+        let (backend, collector, reader, pane) = try await connect(needing: .agentOsc, environment: Self.antigravityEnvironment)
+        defer { backend.stop(); reader.cancel() }
+        try skipUnlessTheDaemonSendsIdle(backend)
+        let current = { Self.agent(pane, in: collector).flatMap { $0 } }
+
+        let agy = try makeStandIn()
+        try await startStandIn(agy, in: pane, of: backend, collector: collector)
+        typeLine(Self.agyBlocked("Trust this folder?"), into: pane, of: backend)
+        try await waitFor("the trust prompt's wait") { current()?.needsAttention == true }
+        let waiting = try XCTUnwrap(current())
+        XCTAssertEqual(waiting.kind, "antigravity")
+        XCTAssertEqual(waiting.source, "osc")
+        XCTAssertEqual(waiting.state, .waiting)
+        XCTAssertEqual(waiting.message, "Trust this folder?")
+        XCTAssertFalse(waiting.isIdle)
+        XCTAssertEqual(waiting.attentionGroup, .needsYou)
+        let attentionId = try XCTUnwrap(waiting.attentionId, "the wait has an attention id")
+
+        // Answered: agy is at its prompt. Not the first agent event (those are `starting` / `detected`):
+        // the one that says idle.
+        typeLine(Self.agyIdle, into: pane, of: backend)
+        try await waitFor("idle") { current()?.isIdle == true }
+        let idle = try XCTUnwrap(current())
+        XCTAssertEqual(idle.kind, "antigravity")
+        XCTAssertEqual(idle.state, .done)
+        XCTAssertNotEqual(idle.attention, true)
+        XCTAssertFalse(idle.needsAttention)
+        XCTAssertNil(idle.attentionGroup, "an idle agent is in no attention group")
+        XCTAssertNil(idle.activeStatusGroup, "nor in the Mac's inbox, tab marks or Overview")
+        XCTAssertEqual(idle.statusGroup, .working, "the iOS list's catch-all")
+        XCTAssertTrue(idle.drawsPlainText)
+        try await waitFor("agent.resolved for the wait") { Self.resolved(attentionId, of: pane, in: collector) }
+
+        // Past the settle time (300 ms here): no later event raises attention, and it is still idle.
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        let history = Self.agents(of: pane, in: collector)
+        let firstIdle = try XCTUnwrap(history.first { $0.agent?.isIdle == true }?.index)
+        for entry in history where entry.index > firstIdle {
+            XCTAssertNotEqual(entry.agent?.attention, true, "attention after idle: \(String(describing: entry.agent))")
+            XCTAssertNotEqual(entry.agent?.needsAttention, true)
+        }
+        let state = try await backend.getState()
+        XCTAssertEqual(state.pane(pane)?.agent?.isIdle, true, "state.get has it too")
+        XCTAssertNotEqual(state.pane(pane)?.agent?.attention, true)
+        // Ctrl-D ends the stand-in.
+        backend.sendInput(pane, Data([0x04]))
+    }
+
+    /// (7) A hooked Antigravity (clothod 0.1.39): the agent is the hooks' (`source: "hook"`), but the
+    /// wait its `blocked` report begins carries the terminal's text, flagged `plain_text`: shown as
+    /// typed, Markdown characters and all. agy's `idle` ends that wait: idle, no flag, the turn's
+    /// prompt and tool gone, the wait resolved.
+    func testAHookedAntigravitysWaitIsPlainTextAndIdleEndsIt() async throws {
+        let (backend, collector, reader, pane) = try await connect(needing: .agentOsc, environment: Self.antigravityEnvironment)
+        defer { backend.stop(); reader.cancel() }
+        try skipUnlessTheDaemonSendsIdle(backend)
+        let current = { Self.agent(pane, in: collector).flatMap { $0 } }
+
+        let agy = try makeStandIn()
+        try makeHook("prompt", event: "PreInvocation")
+        try makeHook("pre", event: "PreToolUse", more: ["toolCall": ["name": "run_command", "args": ["CommandLine": "touch x", "Cwd": "/p"]] as [String: Any]])
+        try await startStandIn(agy, in: pane, of: backend, collector: collector)
+        typeLine("!prompt", into: pane, of: backend)
+        typeLine("!pre", into: pane, of: backend)
+        try await waitFor("the tool, from the hook") { current()?.tool == "run_command" }
+        let running = try XCTUnwrap(current())
+        XCTAssertEqual(running.kind, "antigravity")
+        XCTAssertEqual(running.source, "hook")
+        XCTAssertEqual(running.state, .running)
+        XCTAssertNotEqual(running.plainText, true)
+
+        let text = "Approve Bash: touch `x_y` *now*"
+        typeLine(Self.agyBlocked(text), into: pane, of: backend)
+        try await waitFor("waiting, from its blocked report") { current()?.state == .waiting && current()?.needsAttention == true }
+        let waiting = try XCTUnwrap(current())
+        XCTAssertEqual(waiting.kind, "antigravity")
+        XCTAssertEqual(waiting.source, "hook", "the agent stays the hooks'")
+        XCTAssertFalse(waiting.isOscSourced)
+        XCTAssertEqual(waiting.plainText, true)
+        XCTAssertTrue(waiting.drawsPlainText)
+        XCTAssertEqual(waiting.message, text)
+        XCTAssertEqual(waiting.headline, text, "shown as typed: no Markdown reading of the terminal's text")
+        XCTAssertFalse(waiting.isIdle)
+        let attentionId = try XCTUnwrap(waiting.attentionId, "the wait has an attention id")
+
+        // Cancelled: agy is back at its prompt.
+        typeLine(Self.agyIdle, into: pane, of: backend)
+        try await waitFor("idle") { current()?.isIdle == true }
+        let idle = try XCTUnwrap(current())
+        XCTAssertEqual(idle.source, "hook")
+        XCTAssertEqual(idle.state, .done)
+        XCTAssertFalse(idle.needsAttention)
+        XCTAssertNil(idle.activeStatusGroup)
+        XCTAssertNotEqual(idle.plainText, true, "the wait's text went with the wait")
+        XCTAssertNil(idle.prompt, "so did the turn")
+        XCTAssertNil(idle.tool)
+        XCTAssertNil(idle.toolInput)
+        try await waitFor("agent.resolved for the wait") { Self.resolved(attentionId, of: pane, in: collector) }
+        // Ctrl-D ends the stand-in.
+        backend.sendInput(pane, Data([0x04]))
+    }
 
     /// (1) `printf '\033]9;Build finished\007'`: a notification from any program is an agent of kind
     /// `other`, source `osc`, waiting, with attention, that needs the user. Its text is plain.

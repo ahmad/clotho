@@ -103,11 +103,14 @@ public struct AgentHistoryStore: Equatable, Sendable {
     }
 
     /// Formats one `AgentHistoryEntry` into plain, safe human text for Activity / History views.
-    /// OSC entries stay strictly plain text (`AgentNotice.plainLine`) without Markdown parsing.
+    /// Plain-text entries (`drawsPlainText`: flagged `plain_text`, or osc) stay strictly plain text
+    /// (`AgentNotice.plainLine`) without Markdown parsing. A state entry flagged `idle` reads "Idle" with
+    /// a neutral symbol, never Done's check.
     public static func describe(_ entry: AgentHistoryEntry) -> Presentation {
         let state = entry.state ?? .unknown
         let isOsc = entry.source == "osc"
-        var detail = entry.message.map { isOsc ? AgentNotice.plainLine($0) : PlainText.oneLine($0) } ?? ""
+        let isPlain = entry.drawsPlainText
+        var detail = entry.message.map { isPlain ? AgentNotice.plainLine($0) : PlainText.oneLine($0) } ?? ""
         let origin: String?
         if entry.guess == true {
             origin = "detected from output"
@@ -128,11 +131,16 @@ public struct AgentHistoryStore: Equatable, Sendable {
 
         switch entry.event {
         case .state:
+            let isIdle = entry.idle == true
+            let now = isIdle ? AgentStatusGroup.idleTitle : label(for: state)
             let what: String
             if let from = entry.from, from != state {
-                what = "\(label(for: from)) → \(label(for: state))"
+                what = "\(label(for: from)) → \(now)"
             } else {
-                what = label(for: state)
+                what = now
+            }
+            if isIdle {
+                return Presentation(symbol: "moon.zzz", tone: .secondary, what: what, detail: detail)
             }
             return Presentation(symbol: symbol(for: state), tone: tone(for: state), what: what, detail: detail)
         case .attention:
@@ -198,6 +206,8 @@ public struct AgentHistoryStore: Equatable, Sendable {
         var guess: Bool?
         var attention: Bool?
         var muted: Bool?
+        var idle: Bool?
+        var plainText: Bool?
 
         init(_ e: AgentHistoryEntry) {
             atBits = e.at.bitPattern
@@ -212,6 +222,8 @@ public struct AgentHistoryStore: Equatable, Sendable {
             guess = e.guess
             attention = e.attention
             muted = e.muted
+            idle = e.idle
+            plainText = e.plainText
         }
     }
 }

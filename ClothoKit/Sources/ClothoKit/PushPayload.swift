@@ -76,6 +76,9 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
     public var source: String?
     /// Whether this agent accepts replies from the phone.
     public var replyable: Bool?
+    /// The wire's `pt`: `msg` and `sm` are plain text, not Markdown, whatever `src` says (the agent's
+    /// `plain_text`). Absent means false. See `drawsPlainText`.
+    public var plainText: Bool?
     /// Compact git change delta (e.g. `"+128 −32 · 6f"`, <= 32 chars).
     public var gitChanges: String?
     /// Structured options for interactive questions (`AskUserQuestion`).
@@ -125,6 +128,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         case tierCode = "tr"
         case source = "src"
         case replyable
+        case plainText = "pt"
         case gitChanges = "gc"
         case choices
         case reqKind = "rk"
@@ -142,7 +146,8 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
                 needsUser: Bool? = nil, tierCode: String? = nil, source: String? = nil,
                 replyable: Bool? = nil, gitChanges: String? = nil, choices: [String]? = nil,
                 reqKind: PermissionRequestKind? = nil, questions: [AskQuestion]? = nil,
-                needsYouPanes: [PaneID]? = nil, batch: [PushBatchItem]? = nil, pad: String? = nil) {
+                needsYouPanes: [PaneID]? = nil, batch: [PushBatchItem]? = nil, pad: String? = nil,
+                plainText: Bool? = nil) {
         self.version = version
         self.machine = machine
         self.pane = pane
@@ -164,6 +169,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         self.tierCode = tierCode
         self.source = source
         self.replyable = replyable
+        self.plainText = plainText
         self.gitChanges = gitChanges
         self.choices = choices
         self.reqKind = reqKind
@@ -196,6 +202,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         tierCode = try c.decodeIfPresent(String.self, forKey: .tierCode)
         source = try c.decodeIfPresent(String.self, forKey: .source)
         replyable = try c.decodeIfPresent(Bool.self, forKey: .replyable)
+        plainText = try c.decodeIfPresent(Bool.self, forKey: .plainText)
         gitChanges = try c.decodeIfPresent(String.self, forKey: .gitChanges)
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
         let rawRK = try? c.decodeIfPresent(String.self, forKey: .reqKind)
@@ -240,6 +247,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
         try c.encodeIfPresent(tierCode, forKey: .tierCode)
         try c.encodeIfPresent(source, forKey: .source)
         try c.encodeIfPresent(replyable, forKey: .replyable)
+        try c.encodeIfPresent(plainText, forKey: .plainText)
         try c.encodeIfPresent(gitChanges, forKey: .gitChanges)
         try c.encodeIfPresent(choices, forKey: .choices)
         try c.encodeIfPresent(reqKind?.pushCode, forKey: .reqKind)
@@ -273,6 +281,10 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
     }
 
     public var isOscSourced: Bool { source == "osc" }
+
+    /// Whether the message and summary are plain text, never Markdown: `pt` says so, or the agent is
+    /// osc-sourced (see `AgentInfo.drawsPlainText`). Who can answer (`canReply`) stays on the source.
+    public var drawsPlainText: Bool { plainText == true || isOscSourced }
 
     public var canReply: Bool {
         if let replyable { return replyable }
@@ -344,7 +356,7 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
             summary: summary,
             needsUser: needsUser,
             tab: tab,
-            plainText: isOscSourced,
+            plainText: drawsPlainText,
             gitChanges: gitChanges,
             includeAgentInSubtitle: usedPlaceTitle,
             reqKind: reqKind,

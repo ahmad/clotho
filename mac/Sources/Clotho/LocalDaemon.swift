@@ -112,7 +112,8 @@ struct LocalDaemon: Sendable {
     /// Only for the dev build's private daemon, when it quits.
     func shutdownAndRemove() {
         if let path = try? currentPath() { _ = try? Self.run(path, ["shutdown"], runtimeDir: runtimeDir, installDir: installDir) }
-        for dir in [runtimeDir, installDir].compactMap({ $0 }) { try? FileManager.default.removeItem(atPath: dir) }
+        let safeShell = runtimeDir.flatMap(Self.safeShellPath(runtimeDir:))
+        for path in [runtimeDir, installDir, safeShell].compactMap({ $0 }) { try? FileManager.default.removeItem(atPath: path) }
     }
 
     /// Ends every workspace (the holder and its shells), then starts the current version.
@@ -122,11 +123,45 @@ struct LocalDaemon: Sendable {
         try start()
     }
 
-    static func run(_ executable: String, _ args: [String], runtimeDir: String?, installDir: String? = nil) throws -> (status: Int32, stdout: String, stderr: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = args
-        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("HERDR_") && !$0.key.hasPrefix("CLOTHO_") }
+    /// The PATH a test daemon and its shells get: the system's own directories and nothing of the user's.
+    static let safePath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+    /// The shell a test daemon starts in its panes. It ignores its arguments (clothod asks for a login
+    /// shell, and a login shell reads the user's profile, which puts their PATH and tools back), sets the
+    /// fixed PATH again, and drops `ENV` / `BASH_ENV` so `/bin/sh` reads no startup file either.
+    /// The same few lines are in ClothoKit's test helper (TestClothod) on purpose: that one is test-only
+    /// code in the kit's test target, this one is app code, and a shared public API isn't worth adding.
+    static let safeShellScript = """
+        #!/bin/sh
+        # Clotho test shell: no arguments, a fixed PATH, no startup files.
+        PATH=\(safePath)
+        export PATH
+        unset ENV BASH_ENV
+        exec /bin/sh
+
+        """
+
+    /// Where the safe shell goes for a mac test runtime dir (`/tmp/cmac-…` or `/private/tmp/cmac-…`):
+    /// `<runtimeDir>.sh`, beside the dir, so the daemon removing its own dir doesn't take the shell from
+    /// under a running pane. Nil for every other dir.
+    static func safeShellPath(runtimeDir: String) -> String? {
+        var dir = runtimeDir
+        while dir.count > 1, dir.hasSuffix("/") { dir.removeLast() }
+        guard dir.hasPrefix("/tmp/cmac-") || dir.hasPrefix("/private/tmp/cmac-"),
+              !dir.split(separator: "/").contains("..") else { return nil }
+        return dir + ".sh"
+    }
+
+    /// The environment clothod runs with. Pure, so tests can check it without starting anything.
+    ///
+    /// Only the mac role's test dirs (a runtime dir under `/tmp/cmac-` or `/private/tmp/cmac-`, which is
+    /// what a dev app started with `-ClothodRuntimeDir /tmp/cmac-…` uses) get the safe environment: the
+    /// fixed PATH and the safe shell, so a test pane never runs the user's own tools or startup files
+    /// (their agents and hooks among them). Every other runtime dir keeps the app's environment as it is:
+    /// the user's default instance (nil), the dev build's own `clotho-dev` dir, and any
+    /// `-ClothodRuntimeDir` the user chooses.
+    static func environment(base: [String: String], runtimeDir: String?, installDir: String?) -> [String: String] {
+        var environment = base.filter { !$0.key.hasPrefix("HERDR_") && !$0.key.hasPrefix("CLOTHO_") }
         if let runtimeDir { environment["CLOTHOD_RUNTIME_DIR"] = runtimeDir }
         if let installDir { environment["CLOTHOD_INSTALL_DIR"] = installDir }
         // A private runtime dir is a temporary instance: it ends itself, and removes its dir, once unused.
@@ -135,6 +170,27 @@ struct LocalDaemon: Sendable {
             environment["CLOTHOD_EPHEMERAL"] = "exit"
             environment["CLOTHOD_CONFIG"] = filePath(runtimeDir, "config.toml")
         }
+        if let safeShell = runtimeDir.flatMap(safeShellPath(runtimeDir:)) {
+            environment["PATH"] = safePath
+            environment["SHELL"] = safeShell
+        }
+        return environment
+    }
+
+    /// Writes the safe shell (executable) unless it's already there with the same content.
+    private static func writeSafeShell(at path: String) {
+        let data = Data(safeShellScript.utf8)
+        if FileManager.default.contents(atPath: path) == data, FileManager.default.isExecutableFile(atPath: path) { return }
+        FileManager.default.createFile(atPath: path, contents: data, attributes: [.posixPermissions: 0o755])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    }
+
+    static func run(_ executable: String, _ args: [String], runtimeDir: String?, installDir: String? = nil) throws -> (status: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        let environment = Self.environment(base: ProcessInfo.processInfo.environment, runtimeDir: runtimeDir, installDir: installDir)
+        if let safeShell = runtimeDir.flatMap(Self.safeShellPath(runtimeDir:)) { writeSafeShell(at: safeShell) }
         process.environment = environment
         // Files, not pipes: `start` forks the daemon, which must not hold a pipe we wait on.
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("clothod-\(UUID().uuidString).out")

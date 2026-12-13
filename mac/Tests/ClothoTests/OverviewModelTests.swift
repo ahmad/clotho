@@ -74,6 +74,43 @@ final class OverviewModelTests: XCTestCase {
         for entry in quiet { XCTAssertNil(OverviewCard(entry, now: now), "pane \(entry.pane)") }
     }
 
+    /// `entry` with the daemon's newer flags (`idle`, `plain_text`) set on its agent.
+    private func flagged(_ entry: AgentEntry, _ change: (inout AgentInfo) -> Void) -> AgentEntry {
+        var info = entry.info
+        change(&info)
+        var copy = AgentEntry(machine: entry.machine, machineName: entry.machineName, pane: entry.pane, workspace: entry.workspace,
+                              tab: entry.tab, paneTitle: entry.paneTitle, tabTitle: entry.tabTitle, info: info, canReply: entry.canReply)
+        copy.canMute = entry.canMute
+        return copy
+    }
+
+    /// An agent the daemon reports idle has no card, whatever its attention says, so there is nothing to
+    /// resolve (a card's `canResolve` is the agent's `needsAttention`).
+    func testAnIdleAgentHasNoCardAndNothingToResolve() {
+        let idle = flagged(entry(1, .done, attention: false, kind: "antigravity")) { $0.idle = true }
+        let raised = flagged(entry(2, .done, attention: true, needsUser: true, kind: "antigravity")) { $0.idle = true }
+        for entry in [idle, raised] {
+            XCTAssertNil(OverviewCard(entry, now: now), "pane \(entry.pane)")
+            XCTAssertFalse(entry.info.needsAttention, "pane \(entry.pane)")
+            XCTAssertNil(entry.info.activeStatusGroup, "pane \(entry.pane)")
+        }
+        XCTAssertTrue(OverviewModel.lanes([idle, raised], now: now).isEmpty)
+        // Beside others it changes nothing of theirs.
+        let lanes = OverviewModel.lanes([idle, entry(3, .done, needsUser: false), raised], now: now)
+        XCTAssertEqual(lanes.map(\.lane), [.done])
+        XCTAssertEqual(lanes[0].cards.map(\.key.pane), [3])
+        XCTAssertEqual(lanes[0].cards.map(\.canResolve), [true])
+        XCTAssertTrue(OverviewModel.filter(OverviewModel.cards(lanes), query: "idle").isEmpty, "\"idle\" is no state word here")
+    }
+
+    /// A waiting agent's plain-text message (the daemon's `plain_text`) is the card's message as typed.
+    func testAPlainTextAskIsTheMessageAsTyped() {
+        let typed = "Approve Bash: touch `x_y` *now*"
+        let wait = flagged(entry(1, .waiting, message: typed, kind: "antigravity")) { $0.plainText = true }
+        XCTAssertEqual(card(wait).message, typed)
+        XCTAssertTrue(card(wait).canResolve)
+    }
+
     func testEmptyLanesAreLeftOut() {
         let lanes = OverviewModel.lanes([entry(1, .done, needsUser: false), entry(2, .waiting, attention: false)], now: now)
         XCTAssertEqual(lanes.map(\.lane), [.done])

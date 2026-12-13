@@ -744,7 +744,8 @@ extension AppDelegate {
         info.needsAttention && ([.waiting, .error].contains(info.state) || info.asksUser)
     }
 
-    /// "waiting for you: Allow Bash?", "running", "needs you: Should I push?", "done: Tests pass".
+    /// "waiting for you: Allow Bash?", "running", "needs you: Should I push?", "done: Tests pass", and
+    /// "idle" for an agent that reads as idle.
     static func agentDetail(_ info: AgentInfo) -> String {
         let state = info.shownState.label.lowercased()
         // What it asks, for a finished turn with a question; else what it was asked to do.

@@ -448,6 +448,14 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var questions: [AskQuestion]?
     /// True when a hooked running agent stayed silent beyond `stall_timeout_secs` (`agent.turns`, clothod 0.1.35).
     public var stalled: Bool?
+    /// The wire's `idle`: the agent rests at its prompt with nothing for the user (a `done` that isn't a
+    /// finished turn to review: a fresh agent's first done, or a wait that was dropped). The daemon sends
+    /// it with `attention` false. Absent (older daemons) means false. See `isIdle`.
+    public var idle: Bool?
+    /// The wire's `plain_text`: `message` and `summary` are plain text, not Markdown, whatever `source`
+    /// says (a hooked agent whose wait text comes from the terminal). Absent means false. See
+    /// `drawsPlainText`.
+    public var plainText: Bool?
 
     /// Whether a better summary is still coming.
     public var isSummaryPending: Bool { summaryPending == true }
@@ -467,6 +475,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         case choices
         case questions
         case stalled
+        case idle
+        case plainText = "plain_text"
     }
 
     public init(kind: String, state: State, source: String? = nil, message: String? = nil, since: Double? = nil,
@@ -475,7 +485,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
                 requests: [PermissionRequest]? = nil, summary: String? = nil, summaryPending: Bool? = nil,
                 needsUser: Bool? = nil, settling: Bool? = nil, tier: AlertTier? = nil,
                 attentionId: UInt64? = nil, choices: [String]? = nil, questions: [AskQuestion]? = nil,
-                stalled: Bool? = nil) {
+                stalled: Bool? = nil, idle: Bool? = nil, plainText: Bool? = nil) {
         self.kind = kind
         self.state = state
         self.source = source
@@ -499,6 +509,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         self.choices = choices
         self.questions = questions
         self.stalled = stalled
+        self.idle = idle
+        self.plainText = plainText
     }
 
     /// Tolerates unknown future `tier` strings without failing to decode the pane/state event.
@@ -527,6 +539,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
         questions = try? c.decodeIfPresent([AskQuestion].self, forKey: .questions)
         stalled = try c.decodeIfPresent(Bool.self, forKey: .stalled)
+        idle = try c.decodeIfPresent(Bool.self, forKey: .idle)
+        plainText = try c.decodeIfPresent(Bool.self, forKey: .plainText)
     }
 
     /// The permission requests waiting for an answer; empty when none.
@@ -557,9 +571,10 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         return state == .done && needsUser != true ? .review : .action
     }
 
-    /// How long the turn took, once it ended (done or error): `since` minus `turnStarted`.
+    /// How long the turn took, once it ended (done or error): `since` minus `turnStarted`. Nil for an
+    /// idle agent: its done is not the end of a turn, and `turnStarted` may be a stale one.
     public var turnDuration: TimeInterval? {
-        guard state == .done || state == .error, let since, let turnStarted, since >= turnStarted else { return nil }
+        guard !isIdle, state == .done || state == .error, let since, let turnStarted, since >= turnStarted else { return nil }
         return since - turnStarted
     }
 
@@ -568,6 +583,8 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var isQuietRise: Bool { quietRise == true }
     /// Whether a done turn is still in its settle window (see `settling`).
     public var isSettling: Bool { settling == true }
+    /// Whether the agent rests with nothing for the user (see `idle`).
+    public var isIdle: Bool { idle == true }
 
     /// Whether going from `before` to this calls for a notification: attention rose (false to true) into
     /// waiting, done or error, the agent isn't muted, and the rise wasn't quiet. Banners, pushes and the
@@ -583,7 +600,9 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     /// quiet can be "waiting" without it, and doesn't need the user.
     /// A muted agent never needs the user, whatever its attention says. Nor does a settling one: the
     /// daemon keeps `attention` false until the settle window ends, so that check is defence only.
-    public var needsAttention: Bool { attention == true && !isMuted && !isSettling }
+    /// The same goes for an idle one: the daemon never sends `idle` together with `attention`, so that
+    /// check is defence only too. Badges, counts, notifications, marks and Resolve all follow from here.
+    public var needsAttention: Bool { attention == true && !isMuted && !isSettling && !isIdle }
 
     /// Waiting without attention: detected as quiet, which may only be a slow reply or a long build.
     public var isQuiet: Bool { state == .waiting && !needsAttention }
