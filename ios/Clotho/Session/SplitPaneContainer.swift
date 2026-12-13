@@ -128,6 +128,16 @@ final class SplitPaneHostView: UIView {
         self.hosts = hosts
         backgroundColor = Theme.background
 
+        // First responder changes never run inside this call. It runs from SwiftUI's `makeUIView` and
+        // `updateUIView`, and a resign or become there makes UIKit ask the hosting view
+        // `canBecomeFirstResponder`, which starts a second view-graph update inside the one in progress and
+        // crashes in SwiftUI's layout (iPad, 2026-12-12). `engageInteractive` takes first responder too and
+        // reports the mode change back into SwiftUI state. They are collected here and run on the next
+        // main-queue turn, each re-checking what it checked when it was queued.
+        var resigns: [PaneID] = []
+        var engage: PaneID?
+        var become: PaneID?
+
         let livePaneIDs = Set(layout.panes)
         // Drop stale leaf wrappers.
         for (id, wrapper) in wrappers where !livePaneIDs.contains(id) {
@@ -156,18 +166,35 @@ final class SplitPaneHostView: UIView {
                 }
                 bindCallbacks(for: host, paneID: id, isFocused: isFocused)
                 if !isFocused && focusChanged && host.terminal.isFirstResponder {
-                    _ = host.terminal.resignFirstResponder()
+                    resigns.append(id)
                 }
                 if isFocused {
                     if interactivePanes.contains(id) && host.glanceMode && !host.readOnly {
-                        host.engageInteractive(showKeyboard: host.window != nil)
+                        engage = id
                     } else if focusChanged && !host.glanceMode && !host.readOnly && host.window != nil && !host.terminal.isFirstResponder {
-                        DispatchQueue.main.async { [weak self, weak host] in
-                            guard let self, let host, self.focusedPane == id,
-                                  !host.glanceMode, !host.readOnly, host.window != nil else { return }
-                            _ = host.terminal.becomeFirstResponder()
-                        }
+                        become = id
                     }
+                }
+            }
+        }
+
+        // One block, so the order doesn't depend on where the panes sit in the layout: when focus moves
+        // between two panes in one update, the old pane resigns before the new one becomes first responder.
+        if !resigns.isEmpty || engage != nil || become != nil {
+            DispatchQueue.main.async { [weak self, resigns, engage, become] in
+                guard let self else { return }
+                for id in resigns {
+                    guard let host = self.hosts[id], self.focusedPane != id,
+                          host.terminal.isFirstResponder else { continue }
+                    _ = host.terminal.resignFirstResponder()
+                }
+                if let id = engage, let host = self.hosts[id], self.focusedPane == id,
+                   host.glanceMode, !host.readOnly {
+                    host.engageInteractive(showKeyboard: host.window != nil)
+                }
+                if let id = become, let host = self.hosts[id], self.focusedPane == id,
+                   !host.glanceMode, !host.readOnly, host.window != nil {
+                    _ = host.terminal.becomeFirstResponder()
                 }
             }
         }
