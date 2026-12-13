@@ -40,7 +40,8 @@ final class QuickOpenCommandsUITests: XCTestCase {
         XCTAssertTrue(renamed.waitForExistence(timeout: 10), "the rename didn't reach the tree")
         renamed.press(forDuration: 1.0)
         app.buttons["Commands…"].tapWhenSettled()
-        // The agents to start here are ClothoKit's: Antigravity is one (not run: agy isn't on the test path).
+        // The agents to start here are ClothoKit's: Antigravity is one. This only checks that the command is listed
+        // and never runs it; the test daemon's shell has a fixed PATH with no agent programs (build.sh checks it).
         field.typeAtEnd("anti")
         let antigravity = app.buttons.matching(NSPredicate(format: "identifier == 'command' AND label == 'Antigravity Here'")).firstMatch
         XCTAssertTrue(antigravity.waitForExistence(timeout: 5), "no Antigravity Here command")

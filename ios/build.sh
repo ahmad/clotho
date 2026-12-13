@@ -2,7 +2,8 @@
 # Builds Clotho for the simulator. Usage: ./build.sh [build|test] [simulator id] [xcodebuild args...]
 # (e.g. ./build.sh test "" -only-testing:ClothoTests/SSHIntegrationTests).
 # `test` starts the "Local Mac (dev)" clothod first and always runs scripts/cleanup-dev.sh afterwards, so no
-# test daemon outlives the run.
+# test daemon outlives the run. Test daemons get a fixed PATH and a SHELL with no rc files, and the run stops
+# before any test if agy, claude, codex or copilot resolves in their shell.
 # CLOTHO_TAILNET=1 also links Clotho's own tailnet node (tailnet.yml) and its debug-only Tailnet Test screen; it
 # needs ../ClothoKit/Tailnet/build/ClothoTailnet.xcframework (ClothoKit/scripts/build-tailnet.sh). With `test` it
 # also starts the offline test tailnet (scripts/tailnet-test-net.sh). Every other build checks that the app
@@ -66,16 +67,72 @@ if [ "$action" = test ]; then
   # CLOTHOD_TEST_SETTLE_MS=300: a done report raises attention after about 0.4 s instead of 30 s, so tests can
   # wait for it. CLOTHOD_TEST_MIN_TURN_MS=0: fast done turns in UI tests still classify as review rather than
   # passive. CLOTHOD_TEST_AT_MAC_MS=0: no at-the-Mac hold before a push goes out in push tests.
-  # Daemons the app installs over SSH don't get this environment and keep the real timings.
+  # Daemons the app installs over SSH don't get these settings and keep the real timings.
   # CLOTHOD_HOOKS_HOME: the daemon reads and writes agent hooks under this empty folder, never the real
   # ~/.claude, ~/.codex, ~/.gemini or ~/.copilot of whoever runs the tests. So hooks.status is the same on every
   # run: each agent, not installed. scripts/cleanup-dev.sh removes it with the rest of /tmp/cki-ios.
   mkdir -p /tmp/cki-ios/hooks-home
-  CLOTHOD_SUMMARIZER=$PWD/scripts/fake-summarizer.sh CLOTHOD_CONFIG=/tmp/cki-ios/config.toml \
+  # A test daemon must never be able to start a real agent CLI (agy, claude, codex, copilot), in a pane or from
+  # the daemon itself. So it gets a fixed PATH, the system's own directories only (no ~/.local/bin, no Homebrew),
+  # and a SHELL that reads no rc files. PATH alone is undone by a pane's default shell: clothod runs it as a login
+  # shell ($SHELL -l), and a login shell's profile puts ~/.local/bin and Homebrew back. The SHELL file ignores its
+  # arguments, sets that PATH and becomes a /bin/sh that is not a login shell and has no ENV file. It lives beside
+  # the runtime dir, not in it (the dir is the daemon's), and is written under another name first, so nothing ever
+  # runs a file that is open for writing. scripts/cleanup-dev.sh removes it. The rest of the environment stays
+  # (HOME too), as in the mac harness (ClothoKit/Tests/ClothoKitTests/TestClothod.swift).
+  # The daemons the app installs over the test sshd get the same PATH and such a SHELL from its SetEnv
+  # (scripts/ssh-test-server.sh). Both are checked below, before any test runs.
+  daemon_path=/usr/bin:/bin:/usr/sbin:/sbin
+  daemon_shell=/tmp/cki-ios.sh
+  agents='agy claude codex copilot'
+  printf '#!/bin/sh\n# Clotho test shell: a fixed PATH, no rc files.\nPATH=%s\nexport PATH\nunset ENV BASH_ENV\nexec /bin/sh\n' \
+    $daemon_path > $daemon_shell.$$ && chmod 755 $daemon_shell.$$ && mv -f $daemon_shell.$$ $daemon_shell
+  if [ ! -f $daemon_shell ] || [ ! -x $daemon_shell ]; then
+    rm -f $daemon_shell.$$
+    echo "error: the test daemon's SHELL ($daemon_shell) is missing or not executable" >&2
+    exit 1
+  fi
+  PATH=$daemon_path SHELL=$daemon_shell \
+    CLOTHOD_SUMMARIZER=$PWD/scripts/fake-summarizer.sh CLOTHOD_CONFIG=/tmp/cki-ios/config.toml \
     CLOTHOD_HOOKS_HOME=/tmp/cki-ios/hooks-home \
     CLOTHOD_TEST_SETTLE_MS=300 CLOTHOD_TEST_MIN_TURN_MS=0 CLOTHOD_TEST_AT_MAC_MS=0 \
     /tmp/cki-ios-bin/clothod start --runtime-dir /tmp/cki-ios --ephemeral
-  scripts/ssh-test-server.sh
+  # The check. What the daemon's own lookups find (its PATH), and what a pane's shell finds: the line goes on
+  # stdin to the same file with the same PATH and SHELL the daemon got, run the way clothod runs it. Any output
+  # is an agent program a test could start.
+  found=$(env PATH=$daemon_path /bin/sh -c "command -v $agents" 2>/dev/null
+    print -r -- "command -v $agents" | env PATH=$daemon_path SHELL=$daemon_shell $daemon_shell -l 2>/dev/null)
+  if [ -n "$found" ]; then
+    echo "error: an agent program resolves in the test daemon's shell (PATH $daemon_path, SHELL $daemon_shell):" \
+      ${(f)found} >&2
+    exit 1
+  fi
+  echo "test daemon: none of $agents resolve in its shell (PATH $daemon_path, SHELL $daemon_shell)"
+  # Tools the UI tests type in panes; said, not checked.
+  echo "test daemon: its shell finds" \
+    ${(f)"$(print -r -- 'command -v python3 git' | env PATH=$daemon_path SHELL=$daemon_shell $daemon_shell -l 2>&1)"}
+  # The sshd sets SHELL and PATH for everything run over it, and checks that SHELL arrives (it exits 1 if not).
+  scripts/ssh-test-server.sh || exit 1
+  # The same check over that sshd: what a daemon started over it finds on its PATH (the command runs in the
+  # account's own shell, which may read an rc file), and what its panes' shell finds.
+  S=/tmp/clotho-ios-sshtest
+  over_sshd() {
+    ssh -F /dev/null -p 2222 -i $S/client -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 "$(<$S/user)@127.0.0.1" "$@"
+  }
+  # ssh exits 255 when it could not connect or log in; any other status is the remote command's (`command -v`
+  # fails when nothing resolves, which is the good case), so only the output and 255 count.
+  found=$(over_sshd "command -v $agents" 2>&1 </dev/null); rc1=$?
+  found+=$(print -r -- "command -v $agents" | over_sshd '"$SHELL" -l' 2>&1); rc2=$?
+  if [ $rc1 = 255 ] || [ $rc2 = 255 ]; then
+    echo "error: could not check the shell of a daemon started over the test sshd (ssh failed):" ${(f)found} >&2
+    exit 1
+  fi
+  if [ -n "$found" ]; then
+    echo "error: an agent program resolves in the shell of a daemon started over the test sshd:" ${(f)found} >&2
+    exit 1
+  fi
+  echo "test sshd: none of $agents resolve for a daemon started over it ($(over_sshd 'echo PATH $PATH, SHELL $SHELL' </dev/null))"
   # The peer forwards its tailnet port 22 to that sshd.
   if [ $tailnet = YES ]; then scripts/tailnet-test-net.sh start || exit 1; fi
 fi

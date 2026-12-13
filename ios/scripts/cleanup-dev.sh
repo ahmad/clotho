@@ -2,8 +2,8 @@
 # Shuts down and deletes every clothod this repo's tests start, then shows what clothod still runs on each
 # machine. Run after any test session, pass or fail (build.sh test runs it). Touches only the iOS test
 # instances:
-#   Mac: the "Local Mac (dev)" daemon (/tmp/cki-ios, binary /tmp/cki-ios-bin), the dev install dirs the
-#        SSH tests use against the local test sshd, that sshd, and the offline test tailnet
+#   Mac: the "Local Mac (dev)" daemon (/tmp/cki-ios, binary /tmp/cki-ios-bin, its shell /tmp/cki-ios.sh), the
+#        dev install dirs the SSH tests use against the local test sshd, that sshd, and the offline test tailnet
 #        (scripts/tailnet-test-net.sh: testctl and the test peer in /tmp/cki-tailnet)
 #   remote machines named in /tmp/clotho-ios-sshtest/{host,ui-host}: the dev install dirs only
 set -u
@@ -32,7 +32,7 @@ ps -eo pid,args | grep 'clothod-install' | grep 'clotho-ios-dev/bin' | grep -v -
 i=0
 while [ $i -lt 20 ] && mine >/dev/null; do sleep 0.5; i=$((i + 1)); done
 rm -rf "$HOME/.local/share/clotho-ios-dev" "$rt" "$old"
-[ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin
+[ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin /tmp/cki-ios.sh /tmp/cki-ios.sh.*
 if mine; then echo "!! iOS test daemons still running"; else echo "no iOS test daemons"; fi
 echo "all clothod:"
 all

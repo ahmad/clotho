@@ -145,9 +145,17 @@ ssh <host> 'CLOTHOD_RUNTIME_DIR=/tmp/clothod-ios-dev-$(id -u) ~/.local/share/clo
 **SSH integration tests** (`ClothoTests/SSHIntegrationTests`, `ClothoUITests/RemoteUITests`) read their
 target from `/tmp/clotho-ios-sshtest` and skip without it. `scripts/ssh-test-server.sh` starts a
 throwaway sshd on 127.0.0.1:2222. It runs as you, uses only files in that directory, and changes
-nothing on the system; `scripts/ssh-test-server.sh stop` ends it. To aim the tests at another machine,
-write its host and port to `/tmp/clotho-ios-sshtest/host` and `port`, and `user@host` to `ui-host`
-for the UI test.
+nothing on the system; `scripts/ssh-test-server.sh stop` ends it.
+
+**Test daemons can't start real agent CLIs.** `build.sh test` starts its daemon with a fixed `PATH`
+(`/usr/bin:/bin:/usr/sbin:/sbin`) and `SHELL=/tmp/cki-ios.sh`, a file that sets that `PATH` and becomes a
+`/bin/sh` that reads no rc files; the test sshd sets the same pair (`SetEnv`, with
+`/tmp/clotho-ios-sshtest/safe-shell`) for the daemons the app installs over it. Before any test runs,
+`build.sh` asks both shells for `agy`, `claude`, `codex` and `copilot` and stops the run if one resolves.
+A machine named in `host` or `ui-host` is not covered: its daemon runs with that account's own shell.
+
+To aim the tests at another machine, write its host and port to `/tmp/clotho-ios-sshtest/host` and
+`port`, and `user@host` to `ui-host` for the UI test.
 
 ### The test key on the dev box
 
