@@ -74,13 +74,16 @@ final class Phase23UITests: XCTestCase {
         sleep(2)
 
         // Create a temporary git repo with an uncommitted change AND report a Claude agent in this pane.
+        // The report's job is a command of its own, after a `;`: in a POSIX shell (the test daemon's /bin/sh)
+        // `a && cd repo && job &` runs the whole list, `cd` included, in a background subshell, so the pane's
+        // shell would never enter the repo and no git strip would show. (zsh backgrounds only the last command.)
         let repo = "/tmp/cki-ios-p2-diff"
         defer { try? FileManager.default.removeItem(atPath: repo) }
         app.typeText("rm -rf \(repo) && git init -q -b main \(repo) && cd \(repo)"
                      + " && printf 'let x = 1\\n' > app.swift"
                      + " && git add app.swift && git -c user.name=t -c user.email=t@t commit -q -m init"
                      + " && printf 'let x = 2\\nlet y = 3\\n' > app.swift"
-                     + " && sh -c '/tmp/cki-ios-bin/clothod report done --agent claude --session ios-p2-test --message \"Updated **app.swift** cleanly.\"; sleep 120' &\n")
+                     + "; sh -c '/tmp/cki-ios-bin/clothod report done --agent claude --session ios-p2-test --message \"Updated **app.swift** cleanly.\"; sleep 120' &\n")
 
         let strip = app.descendants(matching: .any)["gitStrip"]
         XCTAssertTrue(strip.waitForExistence(timeout: 30), "git strip did not appear")

@@ -213,7 +213,7 @@ extension MachineConnection {
         let kind = made?.kind ?? FakeAgents.onlyKind ?? (pane.id % 2 == 0 ? "codex" : "claude")
         return AgentInfo(kind: kind, state: state, source: made?.source ?? "hook",
                          message: made?.message ?? messages[state],
-                         since: Date().timeIntervalSince1970 - Double(pane.id) * 90,
+                         since: FakeAgents.started - Double(pane.id) * 90,
                          attention: state != .running && state != .starting && !fakeAcked.contains(pane.id)
                             && !fakeMuted.contains(pane.id),
                          muted: fakeMuted.contains(pane.id), needsUser: needsUser)
@@ -232,6 +232,10 @@ extension MachineConnection {
 enum FakeAgents {
     /// Off unless asked for (`-FakeAgents YES` as a launch argument), so made-up agents never sit next to real ones.
     static var enabled: Bool { UserDefaults.standard.bool(forKey: "FakeAgents") }
+    /// What the made-up agents' `since` counts back from: fixed once, as a real agent's is. Counted from "now"
+    /// on every look, each row changed each time the list was built, and a List closes a row's open swipe
+    /// actions when the row changes (a UI test's Resolve then had nothing to tap, or tapped nothing).
+    static let started = Date().timeIntervalSince1970
 
     /// With `-FakeAgentKinds YES` as well, the made-up agents are of every kind and the running ones show a
     /// progress, so screenshots need no typing. Off by default: the plain fakes stay Claude and Codex.

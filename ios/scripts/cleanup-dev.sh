@@ -32,7 +32,10 @@ ps -eo pid,args | grep 'clothod-install' | grep 'clotho-ios-dev/bin' | grep -v -
 i=0
 while [ $i -lt 20 ] && mine >/dev/null; do sleep 0.5; i=$((i + 1)); done
 rm -rf "$HOME/.local/share/clotho-ios-dev" "$rt" "$old"
-[ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin /tmp/cki-ios.sh /tmp/cki-ios.sh.*
+# With them, what UI tests leave in /tmp when they fail before their own cleanup: the git repo of
+# Phase23UITests.testBriefingModeAndGitChange and the go files of IdleAgentUITests.
+[ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin /tmp/cki-ios.sh /tmp/cki-ios.sh.* \
+  /tmp/cki-ios-p2-diff /tmp/cki-ios-idle-go-*
 if mine; then echo "!! iOS test daemons still running"; else echo "no iOS test daemons"; fi
 echo "all clothod:"
 all

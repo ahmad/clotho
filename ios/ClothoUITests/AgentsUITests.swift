@@ -8,6 +8,8 @@ final class AgentsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES"]
         app.launch()
+        // About two and a half minutes alone, more in the full suite: the default allowance is three.
+        executionTimeAllowance = 360
         app.staticTexts["Local Mac (dev)"].firstMatch.tap()
         let newWorkspace = app.buttons["New Workspace"].firstMatch
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 10)
@@ -60,11 +62,30 @@ final class AgentsUITests: XCTestCase {
         XCTAssertTrue(finished.exists, "no finished agent under Needs you or Done")
         let finishedLabel = finished.label
         XCTAssertTrue(finishedLabel.contains(finished.identifier == "doneAgent" ? "· Done" : "· Needs you"), finishedLabel)
-        finished.swipeLeft()
         let swipeResolve = app.buttons.matching(NSPredicate(format: "label == 'Resolve' AND identifier != 'resolveAgent'")).firstMatch
-        swipeResolve.tapWhenSettled()
+        // The same row by its whole label: `finished` would find the next finished agent once this one is resolved.
         let resolved = attention.matching(NSPredicate(format: "label == %@", finishedLabel)).firstMatch
-        XCTAssertTrue(resolved.waitForNonExistence(timeout: 5), "the resolved agent still asks for attention")
+        // The swipe's actions close again when the list rebuilds under them (another agent changed), so the
+        // swipe is made again, at most twice, when Resolve wasn't there or its tap found the actions closing.
+        // What each try saw, for the failure message.
+        var tries: [String] = []
+        for _ in 0..<3 {
+            app.revealAgent(resolved)
+            // Under its group's pinned header the row's swipe actions can't be tapped: the taps go to the header
+            // (in the full suite the row sat there, and Resolve was tapped three times and resolved nothing).
+            app.clearOfGroupHeaders(resolved)
+            guard resolved.exists else { break }
+            let row = resolved.frame
+            resolved.swipeLeft()
+            if swipeResolve.waitForExistence(timeout: 3) {
+                tries.append("row \(row), Resolve \(swipeResolve.identifier) at \(swipeResolve.frame)")
+                swipeResolve.tapWhenSettled()
+            } else {
+                tries.append("row \(row), no Resolve after the swipe")
+            }
+            if resolved.waitForNonExistence(timeout: 5) { break }
+        }
+        XCTAssertTrue(resolved.waitForNonExistence(timeout: 5), "the resolved agent still asks for attention: \(finishedLabel); \(tries)")
         XCTAssertEqual(app.workingAgentCount(), workingBefore + 1, "the resolved agent isn't under Working")
         attach(app, "resolved")
 
@@ -115,6 +136,9 @@ final class AgentsUITests: XCTestCase {
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: 30), "UI tests start on Machines")
+        // Three launches, ten panes and two trips to Settings take about three minutes, the default allowance
+        // (the test was stopped at its last tap, 180 s in).
+        executionTimeAllowance = 360
         // Ten fake agents in two tabs: every state twice, and the two finished ones on an even and an odd pane, so
         // one is under Done and one (whose turn ended in a question) under Needs you.
         let actions = app.buttons["Pane actions"]
@@ -263,8 +287,49 @@ final class AgentsUITests: XCTestCase {
 extension XCUIApplication {
     /// Scrolls the list down, then back up, until `element` is on screen (a List builds rows only once shown).
     func revealAgent(_ element: XCUIElement, swipes: Int = 10) {
-        for _ in 0..<swipes where !(element.exists && element.isHittable) { swipeUp() }
-        for _ in 0..<(2 * swipes) where !(element.exists && element.isHittable) { swipeDown() }
+        for _ in 0..<swipes where !isOnScreen(element) { swipeUp() }
+        for _ in 0..<(2 * swipes) where !isOnScreen(element) { swipeDown() }
+    }
+
+    /// Whether `element` exists, its middle is on screen clear of the navigation bar and the tab bar, and it can
+    /// be tapped. A row scrolled under a bar still reports hittable, but a tap on its middle goes to the bar and
+    /// is lost (the row then never opens its pane). `isHittable` is asked last: on a row that exists while the
+    /// list still scrolls it (no frame yet, or one off screen) XCTest records a failure ("Failed to determine
+    /// hittability ... Activation point invalid") instead of answering false.
+    func isOnScreen(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        let window = windows.firstMatch.frame
+        guard !frame.isEmpty, window.intersects(frame) else { return false }
+        let bar = navigationBars.firstMatch, tabs = tabBars.firstMatch
+        let top = bar.exists ? bar.frame.maxY : window.minY
+        let bottom = tabs.exists && tabs.frame.minY > window.midY ? tabs.frame.minY : window.maxY
+        guard frame.midY > top, frame.midY < bottom else { return false }
+        return element.isHittable
+    }
+
+    /// Whether a group's header lies over `element`. A header stays pinned under the navigation bar while its
+    /// rows scroll beneath it: a row there reports hittable, but a tap on it, or on the swipe actions over it,
+    /// goes to the header. Asked only where a tap has to land (each look costs several snapshots).
+    func isUnderGroupHeader(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let frame = element.frame
+        let working = buttons["workingGroup"]
+        if working.exists, working.frame.insetBy(dx: 0, dy: 2).intersects(frame) { return true }
+        for title in ["Needs you", "Done"] {
+            let header = staticTexts.matching(NSPredicate(format: "label == %@", title)).firstMatch
+            // The header's text sits in the middle of a taller cell: most of that cell, not only the text.
+            if header.exists, header.frame.insetBy(dx: 0, dy: -10).intersects(frame) { return true }
+        }
+        return false
+    }
+
+    /// Scrolls the list a little (about a row) so that `element` comes out from under a pinned group header.
+    func clearOfGroupHeaders(_ element: XCUIElement) {
+        for _ in 0..<5 where isUnderGroupHeader(element) {
+            let from = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            from.press(forDuration: 0.05, thenDragTo: coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62)))
+        }
     }
 
     /// Opens or folds the Working group from its header. Does nothing when no agent is in it.

@@ -153,6 +153,9 @@ nothing on the system; `scripts/ssh-test-server.sh stop` ends it.
 `/tmp/clotho-ios-sshtest/safe-shell`) for the daemons the app installs over it. Before any test runs,
 `build.sh` asks both shells for `agy`, `claude`, `codex` and `copilot` and stops the run if one resolves.
 A machine named in `host` or `ui-host` is not covered: its daemon runs with that account's own shell.
+So what a UI test types in a pane runs in `/bin/sh`, not zsh: write it for a POSIX shell. One difference
+that bit: `a && cd dir && job &` puts the whole list in a background subshell, `cd` included, so the pane's
+shell never changes directory (zsh backgrounds only `job`). Put the job after a `;`.
 
 To aim the tests at another machine, write its host and port to `/tmp/clotho-ios-sshtest/host` and
 `port`, and `user@host` to `ui-host` for the UI test.
