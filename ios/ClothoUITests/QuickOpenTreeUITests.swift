@@ -157,9 +157,12 @@ final class QuickOpenTreeUITests: XCTestCase {
             XCTAssertGreaterThan(field.frame.height, 30, "the field didn't grow with the text size (\(appearance))")
             // The two machines' symbols differ in width (a laptop, a server rack): their titles still line up.
             let title = assertTitlesLineUp(app, ["Local Mac (dev)", "Away (test)"], "large text, \(appearance)")
-            // And the title wraps rather than truncating to "Local…": it is taller than one line (the field's height).
-            XCTAssertGreaterThan(title.height, 1.5 * field.frame.height,
-                                 "the title is one line at the largest text size (\(appearance)): \(title)")
+            // And on the iPhone, where it doesn't fit one line, the title wraps rather than truncating to "Local…":
+            // it is taller than one line (the field's height). The iPad's sheet has room for it on one.
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                XCTAssertGreaterThan(title.height, 1.5 * field.frame.height,
+                                     "the title is one line at the largest text size (\(appearance)): \(title)")
+            }
             attach(app, "quick open large text \(appearance)")
             app.terminate()
         }
