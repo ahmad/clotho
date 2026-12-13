@@ -67,18 +67,33 @@ struct PaneBriefingView: View {
 
     private var displayCards: [BriefingTurnCard] { Self.displayCards(briefing: briefing, agent: agent) }
 
-    /// Cards from `AgentBriefingStore`, with a single-card fallback made from the agent's own message when the
-    /// store has no turns at all (a daemon older than `0.1.35`, which has no `agent.turns`, or nothing loaded
-    /// yet). Turns that are all left out as empty (`cardsWithContent`) do not bring the fallback back: that
-    /// would be a made-up "Turn 0" card beside real turns.
-    /// What is drawn as typed differs: a turn's reply comes from the agent's hooks and is Markdown unless the
-    /// agent is osc-sourced; the daemon's `plain_text` flag covers only the agent's current message and
-    /// summary, which is what the fallback card draws.
+    /// The pane's turn cards, newest first, and when there is none to show, one made from the agent's own
+    /// message (`fallbackCards`).
+    ///
+    /// What is drawn as typed, card by card:
+    /// - A finished turn's reply comes from the agent's hooks and is Markdown, unless the agent is osc-sourced.
+    /// - The turn in progress has no reply of its own yet: the daemon fills its `summary` with the agent's
+    ///   current summary, which is exactly what `plain_text` covers. So that card is as typed when the agent
+    ///   is flagged (a wait on what its program printed), as its row and Copy Text show the same words.
+    /// - The fallback card draws the agent's message or summary: as typed when flagged.
+    ///
+    /// The fallback shows when the store has no turns at all (a daemon older than `0.1.35`, which has no
+    /// `agent.turns`, or nothing loaded yet), and when every turn was left out as empty while the agent waits
+    /// with a message (a wait that starts no turn: without the card nothing would say what it waits for). It
+    /// does not come back for an agent that is idle, done or at work beside empty turns: that would be a
+    /// made-up "Turn 0" card.
     static func displayCards(briefing: AgentBriefingStore, agent: AgentInfo?) -> [BriefingTurnCard] {
-        guard briefing.turns.isEmpty, briefing.activeTurn == nil else {
-            return cardsWithContent(briefing.cards(newestFirst: true, plainTextOnly: agent?.isOscSourced == true))
+        let fallback = { fallbackCards(for: agent, plainTextOnly: agent?.drawsPlainText == true) }
+        guard !briefing.turns.isEmpty || briefing.activeTurn != nil else { return fallback() }
+        var cards = briefing.turns.map { BriefingTurnCard(turn: $0, isActive: false, plainTextOnly: agent?.isOscSourced == true) }
+        if let active = briefing.activeTurn {
+            cards.append(BriefingTurnCard(turn: active, isActive: true, plainTextOnly: agent?.drawsPlainText == true))
         }
-        return fallbackCards(for: agent, plainTextOnly: agent?.drawsPlainText == true)
+        let shown = cardsWithContent(cards.reversed())
+        if shown.isEmpty, let agent, agent.state == .waiting, !agent.isIdle, (agent.message ?? agent.summary)?.isEmpty == false {
+            return fallback()
+        }
+        return shown
     }
 
     /// The cards that have something to show. A finished turn with no prompt, no reply or summary, no tools and

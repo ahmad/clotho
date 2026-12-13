@@ -144,6 +144,21 @@ final class IdleAgentUITests: XCTestCase {
         XCTAssertTrue(app.buttons["paneBarResolve"].exists, "no Resolve in the wait's agent bar")
         // The app's own banner covers the navigation bar for a moment: let it go.
         if banner.waitForExistence(timeout: 4) { _ = banner.waitForNonExistence(timeout: 15) }
+        // The briefing during the wait: the turn in progress shows the ask as typed, stars and backticks
+        // included (drawn as Markdown it read "Run cargo test in tests?").
+        let waitModes = app.segmentedControls["paneModeToggle"]
+        XCTAssertTrue(waitModes.waitForExistence(timeout: 5), "no Briefing and Terminal choice on the waiting agent's pane")
+        waitModes.buttons["Briefing"].tap()
+        let cards = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'briefingTurnCard-'"))
+        let askAsTyped = cards.staticTexts.matching(NSPredicate(format: "label == %@", Self.ask)).firstMatch
+        XCTAssertTrue(askAsTyped.waitForExistence(timeout: 10),
+                      "the briefing's turn card doesn't show the wait's text as typed: \(cards.firstMatch.exists ? cards.firstMatch.debugDescription : "no turn card")")
+        appearance(app, "Light")
+        XCTAssertTrue(askAsTyped.waitForExistence(timeout: 5), "the ask left the briefing in light")
+        attachScreen("flagged wait pane light")
+        appearance(app, "Dark")
+        attachScreen("flagged wait pane dark")
+        waitModes.buttons["Terminal"].tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.showTab("Agents")
         XCTAssertTrue(app.navigationBars["Agents"].waitForExistence(timeout: 5))

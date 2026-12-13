@@ -169,18 +169,19 @@ struct CopyTextSheet: View {
         return Self.cleanLastReply(rawLastReply, plain: lastReplyIsPlain)
     }
 
-    /// The Last Reply and whether it is copied as typed. From `agent.turns`, the newest turn with a reply
-    /// (else the turn in progress): a turn's reply comes from the agent's hooks, so it is plain only for an
-    /// osc-sourced agent. Without one, the agent's own message or summary, which is plain when the daemon
-    /// flags it (`plain_text` covers exactly those two) or the agent is osc-sourced.
+    /// The Last Reply and whether it is copied as typed. From `agent.turns`, the newest finished turn with a
+    /// reply (its full reply, or its summary when that is empty): it comes from the agent's hooks, so it is
+    /// plain only for an osc-sourced agent. Else the turn in progress, whose summary the daemon fills with the
+    /// agent's current summary, or with no turns the agent's own message or summary: those are plain when the
+    /// daemon flags them (`plain_text` covers exactly the agent's message and summary) or the agent is osc-sourced.
     static func lastReply(turns: AgentTurnsResult?, agent: AgentInfo?) -> (text: String?, plain: Bool) {
-        if let turns {
-            let candidate = turns.turns.reversed().first {
-                ($0.fullReply?.isEmpty == false) || ($0.summary?.isEmpty == false)
-            } ?? turns.active
-            if let text = candidate?.fullReply ?? candidate?.summary { return (text, agent?.isOscSourced == true) }
+        func text(_ turn: AgentTurn?) -> String? {
+            [turn?.fullReply, turn?.summary].compactMap { $0 }.first { !$0.isEmpty }
         }
-        return (agent?.message ?? agent?.summary, agent?.drawsPlainText == true)
+        if let reply = turns?.turns.reversed().lazy.compactMap(text).first { return (reply, agent?.isOscSourced == true) }
+        let current = agent?.drawsPlainText == true
+        if let now = text(turns?.active) { return (now, current) }
+        return (agent?.message ?? agent?.summary, current)
     }
 
     /// The reply as it is shown and copied: as typed (control characters made safe, line by line) when plain,

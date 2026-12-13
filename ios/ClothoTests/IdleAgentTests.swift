@@ -149,6 +149,62 @@ final class IdleAgentTests: XCTestCase {
         XCTAssertEqual(PaneBriefingView.displayCards(briefing: AgentBriefingStore(pane: 1), agent: resting).map(\.id), [0])
     }
 
+    /// During a flagged wait the turn in progress shows the agent's current summary (the daemon fills it in),
+    /// which `plain_text` covers: that card is as typed, stars and backticks kept, as the agent's row shows the
+    /// same words. A finished turn beside it is still Markdown. Copy Summary on the card copies it as typed.
+    func testTheTurnInProgressOfAFlaggedAgentIsAsTyped() {
+        let flagged = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 1,
+                                attention: true, needsUser: true, plainText: true)
+        let markdown = "Fixed **two** bugs in `parser.rs`."
+        var store = AgentBriefingStore(pane: 1)
+        store.merge(AgentTurnsResult(pane: 1, turns: [
+            AgentTurn(turnId: 1, prompt: "Fix it", startedAt: 100, endedAt: 151, state: "done", fullReply: markdown),
+        ], active: AgentTurn(turnId: 2, startedAt: 160, state: "waiting", summary: typed)))
+        let cards = PaneBriefingView.displayCards(briefing: store, agent: flagged)
+        XCTAssertEqual(cards.map(\.id), [2, 1], "newest first")
+        XCTAssertTrue(cards[0].isActive)
+        XCTAssertEqual(cards[0].replyBlocks, SafeMarkdown.plainTextBlocks(typed))
+        XCTAssertNotEqual(cards[0].replyBlocks, SafeMarkdown.parse(typed), "the wait's text was drawn as Markdown")
+        XCTAssertEqual(cards[1].replyBlocks, SafeMarkdown.parse(markdown), "a finished turn's reply is Markdown")
+        XCTAssertEqual(AgentBriefingStore.copyableSummary(for: cards[0].turn), typed, "Copy Summary keeps it as typed")
+        // Unflagged, the turn in progress is Markdown as before.
+        let plainHook = AgentInfo(kind: "claude", state: .running, source: "hook", message: typed, since: 1)
+        XCTAssertEqual(PaneBriefingView.displayCards(briefing: store, agent: plainHook)[0].replyBlocks, SafeMarkdown.parse(typed))
+    }
+
+    /// A wait that starts no turn, beside turns that are all empty: the card made from the waiting message
+    /// shows what the agent waits for, as typed when flagged. Not for an agent that is done or idle.
+    func testAWaitingAgentsMessageShowsWhenTheTurnsAreAllEmpty() {
+        var store = AgentBriefingStore(pane: 1)
+        store.merge(AgentTurnsResult(pane: 1, turns: [AgentTurn(turnId: 1, startedAt: 100, endedAt: 151, state: "done")]))
+        let waiting = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 1,
+                                attention: true, needsUser: true, plainText: true)
+        let cards = PaneBriefingView.displayCards(briefing: store, agent: waiting)
+        XCTAssertEqual(cards.map(\.id), [0])
+        XCTAssertEqual(cards.first?.replyBlocks, SafeMarkdown.plainTextBlocks(typed))
+        let done = AgentInfo(kind: "antigravity", state: .done, source: "hook", message: "All set", since: 1, attention: true)
+        XCTAssertTrue(PaneBriefingView.displayCards(briefing: store, agent: done).isEmpty)
+        let silent = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", since: 1, attention: true)
+        XCTAssertTrue(PaneBriefingView.displayCards(briefing: store, agent: silent).isEmpty, "nothing to show")
+    }
+
+    /// Copy Text's Last Reply takes a turn's full reply when it has one, else its summary (an empty full reply
+    /// is none); and the turn in progress, whose summary is the agent's current one, is as typed when flagged.
+    func testCopyTextLastReplyPrefersANonEmptyReply() {
+        let hook = AgentInfo(kind: "claude", state: .done, source: "hook", since: 1)
+        let turns = AgentTurnsResult(pane: 1, turns: [
+            AgentTurn(turnId: 1, startedAt: 100, endedAt: 151, state: "done", summary: "Fixed the parser", fullReply: ""),
+        ])
+        XCTAssertEqual(CopyTextSheet.lastReply(turns: turns, agent: hook).text, "Fixed the parser")
+        let flagged = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 1,
+                                attention: true, needsUser: true, plainText: true)
+        let waitingNow = AgentTurnsResult(pane: 1, turns: [], active: AgentTurn(turnId: 2, startedAt: 160, state: "waiting", summary: typed))
+        let now = CopyTextSheet.lastReply(turns: waitingNow, agent: flagged)
+        XCTAssertEqual(now.text, typed)
+        XCTAssertTrue(now.plain, "the turn in progress carries the agent's flagged summary")
+        XCTAssertFalse(CopyTextSheet.lastReply(turns: waitingNow, agent: hook).plain)
+    }
+
     /// Copy Text's Last Reply: a turn's reply is cleaned as usual though the agent is flagged; the flagged
     /// message (no turn has a reply) is copied as typed.
     func testCopyTextLastReplyIsPlainOnlyFromTheFlaggedMessage() {
