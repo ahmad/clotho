@@ -350,6 +350,75 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(state("waiting", msg: "**stars** stay").messageLine, "stars stay", "no src: by the kind, a coding agent")
     }
 
+    /// A record flagged `pt` (the agent's `plain_text`, clothod 0.1.39) carries text that is plain by contract,
+    /// whatever its `src`: a hooked Antigravity's wait. The notification shows `msg` as typed, before `sm`;
+    /// who can answer stays on `src` and `replyable`.
+    func testFlaggedPlainTextShowsAsTyped() throws {
+        let typed = "Approve **Bash**:\ttouch `x_y` *now*"
+        let shown = "Approve **Bash**: touch `x_y` *now*"
+        func open(_ payload: PushAlertPayload) throws -> (content: UNMutableNotificationContent, payload: PushAlertPayload) {
+            let key = Curve25519.KeyAgreement.PrivateKey()
+            let collapse = PushLabel.collapseID(label: payload.machine, pane: payload.pane)
+            let content = UNMutableNotificationContent()
+            content.threadIdentifier = collapse
+            content.userInfo = ["e": try PushCrypto.seal(payload, collapseID: collapse, to: key.publicKey)]
+            let out = try XCTUnwrap(PushAlert.decryptWithPayload(content, key: key))
+            return (out.content, out.payload)
+        }
+        func payload(pt: Bool?, msg: String = typed, sm: String? = "Approve **Bash**: touch `x_y`", tab: String? = "T") -> PushAlertPayload {
+            PushAlertPayload(machine: Self.vectorLabel, pane: 7, kind: "antigravity", state: "waiting", message: msg, timestamp: 1,
+                             workspace: "W", tab: tab, summary: sm, needsUser: true, source: "hook", replyable: true, plainText: pt)
+        }
+        // The record as the machine seals it: `pt` is the key.
+        let json = String(decoding: try JSONEncoder().encode(payload(pt: true)), as: UTF8.self)
+        XCTAssertTrue(json.contains("\"pt\":true"), json)
+
+        let flagged = try open(payload(pt: true))
+        XCTAssertEqual(flagged.payload.plainText, true, "the flag survives the record")
+        XCTAssertTrue(flagged.payload.drawsPlainText)
+        XCTAssertFalse(flagged.payload.isOscSourced)
+        XCTAssertEqual(flagged.content.body, shown, "stars and backticks as typed, the message before the summary")
+        XCTAssertEqual(flagged.payload.renderedNotice(machineName: "devbox").body, shown)
+        XCTAssertEqual(flagged.content.categoryIdentifier, AlertActions.questionCategory, "it still takes a reply through its hook")
+        // Only a summary: as typed too.
+        XCTAssertEqual(try open(payload(pt: true, msg: "")).content.body, "Approve **Bash**: touch `x_y`")
+
+        // Without the flag (or with it false) the same record is a coding agent's Markdown.
+        for pt in [nil, false] as [Bool?] {
+            let body = try open(payload(pt: pt, sm: nil)).content.body
+            for raw in ["**", "`"] { XCTAssertFalse(body.contains(raw), "raw Markdown \(raw) in \(body)") }
+            XCTAssertTrue(body.contains("Bash"), body)
+        }
+
+        // The same through `PushAlert`, the record's other form: `pt` round-trips and decides the same way.
+        let alert = PushAlert(payload: payload(pt: true))
+        XCTAssertEqual(alert.pt, true)
+        XCTAssertEqual(alert.payload.plainText, true)
+        XCTAssertEqual(alert.payload, payload(pt: true))
+        XCTAssertEqual(try delivered(alert).body, shown)
+        XCTAssertEqual(alert.notice(machine: "devbox").body, shown)
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let sealed = try PushAlert.seal(alert, collapseID: "abc", to: key.publicKey)
+        XCTAssertEqual(try PushAlert.open(sealed, collapseID: "abc", key: key).pt, true)
+        var built = PushAlert(m: Self.vectorLabel, p: 7, k: "antigravity", s: "waiting", msg: typed, w: "W", tb: "T", nu: true,
+                              src: "hook", replyable: true, pt: true)
+        XCTAssertEqual(try delivered(built).body, shown)
+        built.pt = nil
+        XCTAssertFalse(try delivered(built).body.contains("**"))
+        // A record without it encodes no key: what an older daemon sends.
+        let old = try JSONEncoder().encode(PushAlert(m: "label", p: 3, k: "claude", s: "done"))
+        XCTAssertFalse(String(decoding: old, as: UTF8.self).contains("\"pt\""))
+        XCTAssertNil(try JSONDecoder().decode(PushAlert.self, from: old).pt)
+        XCTAssertNil(PushAlert(payload: payload(pt: nil)).pt)
+
+        // With no message, summary or prompt the body falls back to the Tab's title: as typed when flagged.
+        let tabOnly = payload(pt: true, msg: "", sm: nil, tab: "run **all** `tests`")
+        XCTAssertEqual(tabOnly.renderedNotice(machineName: "devbox").body, "run **all** `tests`")
+        XCTAssertEqual(try open(tabOnly).content.body, "run **all** `tests`")
+        let unflaggedTab = payload(pt: nil, msg: "", sm: nil, tab: "run **all** `tests`").renderedNotice(machineName: "devbox").body
+        XCTAssertFalse(unflaggedTab.contains("**"), unflaggedTab)
+    }
+
     /// A record whose kind isn't a coding agent carries any program's text: it shows as typed (no Markdown is
     /// read) and `msg` goes before `sm`, which for such text is only a Markdown-stripped copy. A coding agent's
     /// record is Markdown, as before: `sm` first, else `msg` cleaned.

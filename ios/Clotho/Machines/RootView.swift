@@ -358,8 +358,10 @@ struct RootView: View {
             let title = place.isEmpty ? "\(agent.shortKindName) on \(conn.machine.displayName)" : place
             let head = agent.pendingRequests.first
             let body = head?.question ?? agent.headline ?? ""
+            // An idle agent has nothing to resolve: no state, so the staging sheet offers no Resolve.
             return AlertPreview(title: title, subtitle: conn.machine.displayName, body: body,
-                                kind: agent.kind, state: agent.state.rawValue, machineName: conn.machine.displayName,
+                                kind: agent.kind, state: agent.readsAsIdle ? nil : agent.state.rawValue,
+                                machineName: conn.machine.displayName,
                                 requestID: head?.id, reqKind: head?.reqKind,
                                 questions: agent.pendingQuestions, choices: agent.pendingChoices)
         }

@@ -16,7 +16,8 @@ extension AgentRow {
     /// The rows of each group, in canonical order shared with macOS (`ClothoKit.AgentDirectory`):
     /// - Needs you: oldest `since` first (`nil` `since` ALWAYS last), tie-broken deterministically by `(machineID, paneID)`
     /// - Done: newest `since` first (`nil` `since` ALWAYS last)
-    /// - Working: newest `since` first (`nil` `since` ALWAYS last)
+    /// - Working: agents at work before idle ones (`AgentInfo.readsAsIdle`), each newest `since` first (`nil`
+    ///   `since` ALWAYS last)
     static func groups(_ rows: [AgentRow]) -> (needsYou: [AgentRow], done: [AgentRow], working: [AgentRow]) {
         let by = Dictionary(grouping: rows, by: \.group)
         return (
@@ -27,10 +28,12 @@ extension AgentRow {
     }
 
     /// Canonical ordering delegated to `ClothoKit.AgentDirectory.comesBeforeWithinGroup` (fixes Mac vs iOS
-    /// `nil` `since` drift: `nil` `since` ALWAYS sorts last in every group).
+    /// `nil` `since` drift: `nil` `since` ALWAYS sorts last in every group). Within Working, an idle agent
+    /// (`AgentInfo.readsAsIdle`) sorts after one that is at work, then the shared order.
     static func groupOrder(_ a: AgentRow, _ b: AgentRow) -> Bool {
         let (groupA, groupB) = (a.group, b.group)
         if groupA != groupB { return groupA.rawValue < groupB.rawValue }
+        if groupA == .working, a.info.readsAsIdle != b.info.readsAsIdle { return b.info.readsAsIdle }
         return AgentDirectory.comesBeforeWithinGroup(
             group: groupA,
             aSince: a.info.since, aKey: a.alertKey,

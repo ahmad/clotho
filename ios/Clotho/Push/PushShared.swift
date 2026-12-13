@@ -232,7 +232,7 @@ extension PushAlertPayload {
         } else {
             rendered = notice(machineName: name)
             if rendered.body.isEmpty, let tab, !tab.isEmpty {
-                let text = isOscSourced ? AgentNotice.plainLine(tab) : PlainText.oneLine(tab)
+                let text = drawsPlainText ? AgentNotice.plainLine(tab) : PlainText.oneLine(tab)
                 rendered.body = AgentNotice.clip(text, to: AgentNotice.bodyLimit)
             }
         }
@@ -274,6 +274,8 @@ struct PushAlert: Codable, Equatable, Sendable {
     var tr: String?
     var src: String?
     var replyable: Bool?
+    /// The text is plain by contract (the payload's `plainText`, clothod 0.1.39): shown as typed.
+    var pt: Bool?
     var gc: String?
     var choices: [String]?
     var rk: String?
@@ -298,11 +300,11 @@ struct PushAlert: Codable, Equatable, Sendable {
          tool: String? = nil, cmd: String? = nil, d: Double? = nil, rq: String? = nil, sm: String? = nil,
          nu: Bool? = nil, tr: String? = nil, src: String? = nil, replyable: Bool? = nil, gc: String? = nil,
          choices: [String]? = nil, rk: String? = nil, questions: [AskQuestion]? = nil, ny: [UInt64]? = nil,
-         batch: [PushBatchItem]? = nil) {
+         batch: [PushBatchItem]? = nil, pt: Bool? = nil) {
         self.v = v; self.m = m; self.p = p; self.k = k; self.s = s; self.msg = msg; self.t = t
         self.w = w; self.wid = wid; self.tb = tb; self.pj = pj; self.q = q; self.tool = tool; self.cmd = cmd
         self.d = d; self.rq = rq; self.sm = sm; self.nu = nu
-        self.tr = tr; self.src = src; self.replyable = replyable; self.gc = gc
+        self.tr = tr; self.src = src; self.replyable = replyable; self.pt = pt; self.gc = gc
         self.choices = choices; self.rk = rk
         if let questions, !questions.isEmpty {
             self.qs = questions.map { item in
@@ -328,7 +330,7 @@ struct PushAlert: Codable, Equatable, Sendable {
             rq: payload.requestID, sm: payload.summary, nu: payload.needsUser, tr: payload.tierCode,
             src: payload.source, replyable: payload.replyable, gc: payload.gitChanges,
             choices: payload.choices, rk: payload.reqKind?.pushCode, questions: payload.questions,
-            ny: payload.needsYouPanes, batch: payload.batch
+            ny: payload.needsYouPanes, batch: payload.batch, pt: payload.plainText
         )
     }
 
@@ -349,7 +351,7 @@ struct PushAlert: Codable, Equatable, Sendable {
             requestID: rq, duration: d, summary: sm, needsUser: nu, tierCode: tr, source: src,
             replyable: replyable, gitChanges: gc, choices: choices,
             reqKind: PermissionRequestKind.fromPushCode(rk), questions: decodedQuestions,
-            needsYouPanes: ny, batch: batch
+            needsYouPanes: ny, batch: batch, plainText: pt
         )
     }
 

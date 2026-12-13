@@ -562,6 +562,8 @@ struct AgentRowView: View {
 
     static func captionTail(_ row: AgentRow, now: Date = Date(), includeChanges: Bool = true) -> String {
         var parts = [row.info.shortKindName]
+        // An idle agent says so in words ("devbox · Antigravity · Idle · 4m"), not only to VoiceOver.
+        if row.info.readsAsIdle { parts.append(AgentStatusGroup.idleTitle) }
         if let since = row.info.sinceDate { parts.append(age(since, now: now)) }
         if includeChanges, let changes = ChangeCountText.strip(row.changes) { parts.append(changes) }
         return parts.joined(separator: " · ")
@@ -654,11 +656,12 @@ extension AgentRow {
     var status: String {
         switch group {
         case .needsYou, .done: return group.title
-        case .working: return info.state.label
+        case .working: return info.stateLabel
         }
     }
 
     var statusColor: Color {
+        if info.readsAsIdle { return .secondary }
         switch info.state {
         case .waiting: return wantsAttention ? .orange : .secondary
         case .done: return .green
@@ -701,6 +704,15 @@ extension AgentInfo.State {
         case .error: return .red
         }
     }
+}
+
+extension AgentInfo {
+    /// The state as the row, the pane header and the triage card word it: "Idle" for an agent that rests and asks
+    /// nothing (`readsAsIdle`, the rule the Mac shares), so a resting agent never reads "Done" or "Waiting".
+    var stateLabel: String { readsAsIdle ? AgentStatusGroup.idleTitle : state.label }
+
+    /// The state's colour, neutral for an idle agent.
+    var stateColor: Color { readsAsIdle ? .secondary : state.color }
 }
 
 extension AgentRowView {

@@ -662,10 +662,11 @@ struct PaneScreen: View {
                 Button { showingHistory = pane.id } label: { Label("Agent History", systemImage: "clock.arrow.circlepath") }
             }
             #if LIVE_ACTIVITIES
-            if let pane, pane.agent != nil, connection.canFollow || connection.isFollowing(pane.id) {
+            if let pane, let agent = pane.agent, connection.canFollow || connection.isFollowing(pane.id) {
                 if connection.isFollowing(pane.id) {
                     Button { connection.unfollow(pane.id) } label: { Label("Stop Following", systemImage: "pin.slash") }
-                } else {
+                } else if !agent.readsAsIdle {
+                    // An idle agent has no turn to follow.
                     Button { connection.follow(pane.id) } label: { Label("Follow on Lock Screen", systemImage: "pin") }
                 }
             }

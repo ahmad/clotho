@@ -113,6 +113,8 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     - `tr`: compact alert tier (`"a"` for `action`, `"r"` for `review`).
     - `src`: agent source (`"hook"`, `"detected"`, or `"osc"`), so the phone no longer guesses plain-text
       rendering from `k`.
+    - `pt` (since clothod 0.1.39): bool, `true` when `msg` and `sm` are the pane's output and are drawn
+      as typed, whatever `src` and `k` are. Left out when false.
     - `replyable`: bool saying whether a reply can be delivered to this agent, replacing the `k`-based
       coding-agent fallback for Reply actions.
     - `gc`: compact git change delta for the pane (for example `"+128 -32 · 6f"`, at most 32 characters),
@@ -151,13 +153,16 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     `tool` and `cmd`, not the summary. clothod sends `tool` only for permission waits, so "waiting with
     `tool`" is enough; the `msg` check is a guard. The app's own banner uses the agent's `summary` the same
     way. The subtitle and the body don't depend on `nu`.
-  - plain text: all of the above is for text that is Markdown. The rule is the record's `src` (clothod
-    0.1.34 and later), the same rule as the app's own banner, which goes by the agent's `source`: with
-    `src: "osc"` the text is some program's and is shown as typed, on one line with control characters
-    dropped, no Markdown read and nothing made a link; with `"hook"` or `"detected"` it is cleaned as
-    Markdown, whatever the kind. The kind is the fallback only for a record without `src` (an older
-    clothod): a coding agent's `k` reads as Markdown, and any other `k` (a reporter's own kind, "other",
-    "") as typed, `msg` first, else `sm`, and never as a permission ask. `msg` goes first because `sm` is
+  - plain text: all of the above is for text that is Markdown. The rule is `pt == true || src == "osc"`,
+    the same rule as the app's own banner, which goes by the agent's `plain_text == true || source ==
+    "osc"`. `pt` is from clothod 0.1.39; the second half is for daemons before 0.1.39, which have no
+    `pt` (`src` is from 0.1.34). When the rule holds, the text is the pane's output (some program's, or
+    what an agent took from it) and is shown as typed, on one line with control characters dropped, no
+    Markdown read and nothing made a link, whatever `src` and `k` are; otherwise (`"hook"` or
+    `"detected"` without `pt`) it is cleaned as Markdown, whatever the kind. The kind is the fallback
+    only for a record without `src` (an older clothod): a coding agent's `k` reads as Markdown, and any
+    other `k` (a reporter's own kind, "other", "") as typed, `msg` first, else `sm`, and never as a
+    permission ask. `msg` goes first because `sm` is
     then only a Markdown-stripped copy of it. Only under that fallback can a push differ from the app's
     banner: an OSC agent whose kind names a coding agent, and a detected coding agent holding a
     notification's text, both read as Markdown; and a hook-reported script (kind "deploy") shows `msg`
@@ -171,8 +176,9 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     through its own notifications) and `"hook"` with it. It never has `rq`, so there is no Allow or Deny
     on the alert, the app's banner or the Live Activity. Reply shows only with the hook, when the record
     is `replyable`. A hooked Antigravity's wait text is plain text taken from its notification but
-    arrives as `src: "hook"`, so the phone cleans it as Markdown (stars and backticks in it are read as
-    formatting) until clothod marks that text as plain.
+    arrives as `src: "hook"`. Since clothod 0.1.39 that wait arrives with `pt: true` and is drawn as
+    typed; from 0.1.38 it is still cleaned as Markdown (stars and backticks in it are read as
+    formatting).
   - sound: the default sound, except none for a done with `nu` false (a plain finished turn). The
     relay already sends such a push without a sound (`silent`, below); the app's own banner and a push
     through an older relay drop it from `nu`.
@@ -487,6 +493,10 @@ tool?, detail?, msg?, src?, replyable?}, timestamp, stale?, dismiss?}`, authoris
   a rewrite that lands late updates the activity. The app shows it as plain text either way.
 - `src` (`"hook"`, `"detected"`, or `"osc"`) and `replyable` (bool): optional metadata so iOS knows the
   agent's source and reply capability without inferring from `kind`.
+- The content has no idle or plain flag yet (clothod 0.1.39 left Live Activity content unchanged: no
+  `idle`, no `pt`). So an idle agent's update reads as done, and the `msg` of a wait flagged `pt` in
+  its alert is cleaned as Markdown here, until clothod and then the relay carry the flags. The content
+  the phone builds itself at Follow uses the agent's own `idle` and `plain_text`.
 - Each is left out when it doesn't apply, never `""` or null. The caps count UTF-8 bytes of the
   JSON-escaped string, which is never less than the relay's count; a cut string ends with "…", counted
   inside the cap. Control characters, U+2028 and U+2029 become spaces, runs of spaces fold to one, and

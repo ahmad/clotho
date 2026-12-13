@@ -21,6 +21,8 @@ extension MachineConnection {
     /// Starts following the pane's agent.
     func follow(_ pane: PaneID) {
         guard canFollow, !isFollowing(pane), let agent = store.state.pane(pane)?.agent else { return }
+        // An idle agent has no turn to follow, and its first content would read "finished".
+        guard !agent.readsAsIdle else { return }
         let state = Self.activityState(agent)
         do {
             let location = store.state.location(of: pane)
@@ -73,8 +75,9 @@ extension MachineConnection {
         let message: String?
         if state == "running" {
             message = nil
-        } else if agent.isOscSourced {
-            // Any program's text, plain by contract: as typed, the message before the daemon's summary of it.
+        } else if agent.drawsPlainText {
+            // Text that is plain by contract (flagged `plain_text`, or any program's osc text): as typed, the
+            // message before the daemon's summary of it.
             let plain = { (text: String?) -> String? in text.map(AgentNotice.plainLine).flatMap { $0.isEmpty ? nil : $0 } }
             message = plain(agent.message) ?? plain(agent.summary)
         } else {
@@ -89,7 +92,8 @@ extension MachineConnection {
             detail: tool == nil ? nil : (request.map { $0.summary } ?? agent.toolInput).flatMap { AgentActivityAttributes.line($0, max: 200) },
             msg: message.flatMap { AgentActivityAttributes.line($0, max: 300) },
             src: agent.source,
-            replyable: agent.source == nil ? nil : agent.acceptsReplies)
+            replyable: agent.source == nil ? nil : agent.acceptsReplies,
+            pt: agent.plainText == true ? true : nil)
     }
 }
 #endif

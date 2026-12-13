@@ -9,10 +9,11 @@ final class AgentGroupsTests: XCTestCase {
     private let machine = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private func row(_ pane: PaneID, _ state: AgentInfo.State, attention: Bool? = true, needsUser: Bool? = nil, muted: Bool? = nil,
-                     settling: Bool? = nil, since: Double? = nil, message: String? = nil, changes: PaneGit.Changes? = nil) -> AgentRow {
+                     settling: Bool? = nil, idle: Bool? = nil, since: Double? = nil, message: String? = nil,
+                     changes: PaneGit.Changes? = nil) -> AgentRow {
         AgentRow(machineID: machine, machineName: "devbox", pane: pane, tab: 1, workspace: "Platform", title: "api-server",
                  info: AgentInfo(kind: "claude", state: state, source: "hook", message: message, since: since, attention: attention,
-                                 muted: muted, needsUser: needsUser, settling: settling),
+                                 muted: muted, needsUser: needsUser, settling: settling, idle: idle),
                  changes: changes)
     }
 
@@ -52,7 +53,40 @@ final class AgentGroupsTests: XCTestCase {
             let muted = row(1, state, needsUser: true, muted: true)
             XCTAssertEqual(muted.group, .working, "a muted \(state) agent")
         }
-        XCTAssertEqual(row(1, .waiting, needsUser: true, muted: true).status, "Waiting")
+        // A muted wait asks nothing: it reads Idle (`AgentInfo.readsAsIdle`, the rule the Mac shares), not Waiting.
+        XCTAssertEqual(row(1, .waiting, needsUser: true, muted: true).status, "Idle")
+        XCTAssertEqual(row(1, .done, needsUser: true, muted: true).status, "Done", "a muted finished turn still finished")
+    }
+
+    /// An idle agent (clothod 0.1.39's `idle`: done, and nothing finished) is in Working, reads "Idle", never
+    /// "Done", counts for no badge, and sorts below the agents at work, however recent it is.
+    func testAnIdleAgentIsWorkingAndReadsIdle() {
+        let idle = row(1, .done, attention: nil, needsUser: false, idle: true, since: 900)
+        XCTAssertEqual(idle.group, .working)
+        XCTAssertEqual(idle.status, "Idle")
+        XCTAssertFalse(idle.wantsAttention)
+        XCTAssertEqual(AgentRow.needsYouCount([idle]), 0)
+        // Defence: `idle` wins over an `attention` the daemon never sends with it.
+        let odd = row(2, .done, attention: true, needsUser: true, idle: true, since: 950)
+        XCTAssertEqual(odd.group, .working)
+        XCTAssertEqual(odd.status, "Idle")
+        XCTAssertEqual(AgentRow.needsYouCount([idle, odd]), 0)
+        // A detected agent gone quiet reads the same.
+        let quiet = row(3, .waiting, attention: nil, since: 800)
+        XCTAssertEqual(quiet.status, "Idle")
+
+        let running = row(4, .running, attention: nil, since: 100)
+        let starting = row(5, .starting, attention: nil, since: nil)
+        let resolved = row(6, .done, attention: false, since: 50)
+        let groups = AgentRow.groups([idle, odd, quiet, running, starting, resolved].shuffled())
+        XCTAssertTrue(groups.needsYou.isEmpty)
+        XCTAssertTrue(groups.done.isEmpty, "an idle agent is never under Done")
+        XCTAssertEqual(groups.working.map(\.pane), [4, 6, 5, 2, 1, 3], "at work first (no `since` last), then the idle ones, newest first")
+        XCTAssertTrue(AgentRow.groupOrder(running, idle))
+        XCTAssertFalse(AgentRow.groupOrder(idle, running))
+        // A wait still sorts ahead of both: the groups come first.
+        let asking = row(7, .waiting, needsUser: true, since: 10)
+        XCTAssertEqual([idle, running, asking].sorted(by: AgentRow.groupOrder).map(\.pane), [7, 4, 1])
     }
 
     func testStatusNamesTheGroup() {
@@ -78,7 +112,8 @@ final class AgentGroupsTests: XCTestCase {
         let groups = AgentRow.groups(rows.shuffled())
         XCTAssertEqual(groups.needsYou.map(\.pane), [2, 3, 1], "the longest wait first, whatever the state")
         XCTAssertEqual(groups.done.map(\.pane), [5, 6, 4], "the newest first")
-        XCTAssertEqual(groups.working.map(\.pane), [10, 8, 7, 9, 11], "canonical AgentDirectory order: newest since first")
+        XCTAssertEqual(groups.working.map(\.pane), [10, 8, 7, 11, 9],
+                       "canonical AgentDirectory order: newest since first; the quiet wait (9) reads Idle and goes last")
         XCTAssertEqual(groups.needsYou.count + groups.done.count + groups.working.count, rows.count, "every agent is in one group")
         // nil `since` always sorts last in every group (shared with macOS via ClothoKit.AgentDirectory).
         let withNils = [

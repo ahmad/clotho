@@ -97,10 +97,11 @@ struct AgentHistoryRow: View {
     }
 
     /// The entry's message as it is drawn, nil when there's nothing to draw. An agent's reply is Markdown, made
-    /// plain; an osc entry's is a program's output, plain by contract, so it stays as typed
-    /// (`AgentNotice.plainLine`: "**bold**" keeps its stars and nothing becomes a link).
+    /// plain; a plain-text entry's (`drawsPlainText`: flagged `plain_text` by the daemon, or osc) is plain by
+    /// contract, so it stays as typed (`AgentNotice.plainLine`: "**bold**" keeps its stars and nothing becomes a
+    /// link).
     static func message(_ entry: AgentHistoryEntry) -> String? {
-        let text = entry.message.map { entry.source == "osc" ? AgentNotice.plainLine($0) : PlainText.fromMarkdown($0) }
+        let text = entry.message.map { entry.drawsPlainText ? AgentNotice.plainLine($0) : PlainText.fromMarkdown($0) }
         return text.flatMap { $0.isEmpty ? nil : $0 }
     }
 

@@ -520,7 +520,8 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// As the push for the same rise reads; includes agent short name in subtitle when using `placeTitle`,
     /// compact git delta, and Phase 4 structured question / plan metadata when available.
     static func notice(machine: Machine, place: Place, agent: AgentInfo) -> AgentNotice {
-        let usedPlaceTitle = !place.tab.isEmpty
+        // An idle agent's notice (never shown as a banner: it has no attention) says "is idle" and takes no place title.
+        let usedPlaceTitle = !agent.isIdle && !place.tab.isEmpty
             && AgentNotice.placeTitle(state: agent.state.rawValue, needsUser: agent.needsUser,
                                       workspace: place.workspace, tab: place.tab) != nil
         let head = agent.pendingRequests.first
@@ -541,12 +542,13 @@ final class AgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             summary: agent.summary,
             needsUser: agent.needsUser,
             tab: place.tab,
-            plainText: agent.isOscSourced,
+            plainText: agent.drawsPlainText,
             gitChanges: ChangeCountText.compact(place.gitChanges),
             includeAgentInSubtitle: usedPlaceTitle,
             reqKind: reqKind,
             questions: questions.isEmpty ? nil : questions,
-            choices: choices.isEmpty ? nil : choices
+            choices: choices.isEmpty ? nil : choices,
+            idle: agent.isIdle
         )
     }
 

@@ -164,7 +164,7 @@ struct CopyTextSheet: View {
 
     private var cleanedLastReply: String {
         guard let rawLastReply, !rawLastReply.isEmpty else { return "" }
-        if pane?.agent?.isOscSourced == true {
+        if pane?.agent?.drawsPlainText == true {
             return rawLastReply
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")

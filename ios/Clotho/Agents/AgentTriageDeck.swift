@@ -170,7 +170,7 @@ private struct TriageDeckCardView: View {
     }
 
     private var requestSectionTitle: String {
-        guard let req = activeRequest else { return row.info.state.label }
+        guard let req = activeRequest else { return row.info.stateLabel }
         switch req.reqKind {
         case .question: return "Question"
         case .plan: return "Plan Review"
@@ -185,6 +185,8 @@ private struct TriageDeckCardView: View {
         if let summary = row.summary, !summary.isEmpty {
             return DiffText.display(summary)
         }
+        // An idle agent "is idle" (the wording `AgentNotice` uses), never "finished" or "is waiting".
+        if row.info.readsAsIdle { return "\(row.info.shortKindName) is idle" }
         return "\(row.info.shortKindName) \(row.info.state.alertVerb(needsUser: row.info.needsUser))"
     }
 

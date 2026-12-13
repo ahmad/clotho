@@ -29,6 +29,9 @@ struct AgentActivityAttributes: ActivityAttributes {
         var src: String? = nil
         /// Optional replyability flag (clothod 0.1.34).
         var replyable: Bool? = nil
+        /// The text is plain by contract (the agent's `plain_text`, clothod 0.1.39), whatever its source: shown
+        /// as typed. Named as in the push record (`pt`). Only the phone's first content sets it so far.
+        var pt: Bool? = nil
     }
 
     /// The app's id for the machine and the pane, to open it from the activity. Set on this phone when the
@@ -89,8 +92,9 @@ extension AgentActivityAttributes.ContentState {
     var name: String { AgentInfo.shortName(ofKind: kind) }
 
     /// Whether `msg` is a coding agent's (Markdown) or any other program's (plain text, shown as typed).
-    /// Prefers explicit `src` (clothod 0.1.34), falling back to `kind` on older daemons.
+    /// `pt` says plain outright; else explicit `src` (clothod 0.1.34), falling back to `kind` on older daemons.
     private var isPlainText: Bool {
+        if pt == true { return true }
         if let src { return src == "osc" }
         return !AgentKind.of(kind).isCodingAgent
     }
@@ -124,7 +128,7 @@ extension AgentActivityAttributes.ContentState {
     var detailLine: String? { isOver ? nil : detail.flatMap { AgentActivityAttributes.line($0, max: 200) } }
 
     /// The last message or the question, on one line; not while running. A coding agent's is cleaned of
-    /// Markdown (a machine's push may carry it); any other kind's stays as typed.
+    /// Markdown (a machine's push may carry it); plain text (`pt`, osc, any other kind) stays as typed.
     var messageLine: String? {
         guard state != "running" else { return nil }
         return msg.flatMap { AgentActivityAttributes.line(isPlainText ? AgentNotice.plainLine($0) : PlainText.oneLine($0), max: 300) }

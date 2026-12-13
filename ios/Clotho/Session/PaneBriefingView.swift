@@ -52,7 +52,7 @@ struct PaneBriefingView: View {
 
     private var pane: Pane? { store.state.pane(paneID) }
     private var agent: AgentInfo? { pane?.agent }
-    private var plainTextOnly: Bool { agent?.isOscSourced == true }
+    private var plainTextOnly: Bool { agent?.drawsPlainText == true }
 
     private var changesTarget: ChangesStore.Target {
         ChangesStore.Target(
@@ -228,18 +228,18 @@ struct PaneBriefingView: View {
         HStack(spacing: 10) {
             Image(systemName: agent.kindSymbolName)
                 .font(.title3)
-                .foregroundStyle(agent.state.color)
+                .foregroundStyle(agent.stateColor)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(agent.kindName)
                         .font(.subheadline.weight(.semibold))
-                    Text(agent.state.label)
+                    Text(agent.stateLabel)
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(agent.state.color.opacity(0.16), in: Capsule())
-                        .foregroundStyle(agent.state.color)
+                        .background(agent.stateColor.opacity(0.16), in: Capsule())
+                        .foregroundStyle(agent.stateColor)
                 }
                 if let since = agent.sinceDate {
                     TimelineView(.everyMinute) { ctx in

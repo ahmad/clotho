@@ -1,6 +1,7 @@
 import ClothoKit
 @testable import Clotho
 import CryptoKit
+import UserNotifications
 import XCTest
 
 /// NIO SSH against a real sshd. Set up with ios/scripts/ssh-test-server.sh, which writes
@@ -425,6 +426,94 @@ final class SSHIntegrationTests: XCTestCase {
         try await probe.close()
     }
 
+    // MARK: idle and plain_text, clothod 0.1.39
+
+    /// A wait that ends in idle, with no `running` in between (OSC 7501 `blocked`, then `idle`, from one program
+    /// that keeps running): attention rises, the daemon resolves the wait (`agent.resolved`), and the app follows
+    /// without waiting for a `running`: the row is under Working and reads Idle, the phone's "Allowed"/"Denied"
+    /// note for the pane is gone, and no delivered alert for the pane is left.
+    @MainActor
+    func testAWaitThatEndsInIdleIsResolvedWithoutARunning() async throws {
+        let probe = try await AckProbe(machine: machine, workspace: "ios-idle-wait", keepAgentChange: true)
+        defer { probe.stop() }
+        try probe.skipUnlessTheDaemonSendsIdle()
+        let message = Data("Deploy to prod?".utf8).base64EncodedString()
+        probe.type(#"sh -c 'printf "\033]7501;state=blocked:kind=permission:app=mytool:msg=\#(message)\007"; sleep 4; printf "\033]7501;state=idle:app=mytool\007"; sleep 30'"#)
+        try await probe.waitUntil("the wait raises attention") { probe.agent?.needsAttention == true }
+        XCTAssertEqual(probe.agent?.kind, "mytool")
+        XCTAssertEqual(probe.agent?.state, .waiting)
+        XCTAssertEqual(probe.agent?.message, "Deploy to prod?")
+        XCTAssertEqual(probe.row?.group, .needsYou)
+        XCTAssertTrue(probe.resolved.isEmpty, "resolved before the wait ended")
+        // As if the user had answered it from this phone: the note that shows until the agent moves on.
+        probe.connection.answered[probe.pane] = .allow
+
+        try await probe.waitUntil("agent.resolved for the wait") { probe.resolved.contains(probe.pane) }
+        try await probe.waitUntil("idle") { probe.agent?.isIdle == true }
+        let idle = try XCTUnwrap(probe.agent)
+        XCTAssertEqual(idle.state, .done)
+        XCTAssertFalse(idle.needsAttention)
+        XCTAssertTrue(idle.readsAsIdle)
+        let row = try XCTUnwrap(probe.row, "the idle agent left the list while its program runs")
+        XCTAssertEqual(row.group, .working)
+        XCTAssertEqual(row.status, "Idle")
+        XCTAssertFalse(AgentRowView.accessibilityText(row).contains("Done"), AgentRowView.accessibilityText(row))
+        XCTAssertEqual(AgentRow.needsYouCount(probe.connection.agentRows), 0)
+        XCTAssertNil(probe.connection.answered[probe.pane], "the answered note outlived the wait")
+        XCTAssertFalse(probe.changes.contains { $0.agent?.state == .running || $0.agent?.state == .starting },
+                       "the agent ran in between: this test is about a wait that ends with no running")
+        // The app's own `agent.resolved` handler ran (the probe calls through to it): no delivered notification
+        // is one it would clear for the pane. (`clearIdentifiers` also names the ids the pane's alerts would
+        // have, delivered or not, so the delivered ones are picked out of it.) This only bites where the test
+        // host may post notifications; without that permission nothing is ever delivered.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+        let items = delivered.map { ($0.request.identifier, $0.request.content.userInfo) }
+        let label = PushLabel.make(machine: machine.id, name: machine.displayName)
+        let forPane = Set(DeliveredAlertMatcher.clearIdentifiers(delivered: items, machine: machine.id, machineLabel: label,
+                                                                 cleared: [probe.pane]))
+        XCTAssertEqual(delivered.map(\.request.identifier).filter(forPane.contains), [],
+                       "a delivered alert for the pane is still there")
+        probe.assertRowsFollowedTheModel()
+        try await probe.close()
+    }
+
+    /// A hook-reported Antigravity whose terminal says `blocked` (OSC 7501): the agent stays the hooks', its
+    /// wait's text is flagged `plain_text`, and the row shows it as typed, stars and backticks and all. The
+    /// reports come from `sh`: `agy` itself is never started.
+    @MainActor
+    func testAHookedAgentsFlaggedWaitIsShownAsTyped() async throws {
+        let probe = try await AckProbe(machine: machine, workspace: "ios-plain-text")
+        defer { probe.stop() }
+        try probe.skipUnlessTheDaemonSendsIdle()
+        let typed = "Approve **Bash**: touch `x_y` *now*"
+        let message = Data(typed.utf8).base64EncodedString()
+        // The hook's report is a child of a process that keeps running, as with the agent's own hooks.
+        probe.type(#"sh -c 'b=$(ls "$HOME"/.local/share/clotho-ios-dev/bin/*/clothod | head -1); "$b" report running --agent antigravity --session ios-plain-text-test; sleep 2; printf "\033]7501;state=blocked:app=antigravity:msg=\#(message)\007"; sleep 30'"#)
+        try await probe.waitUntil("the hook's running report") { probe.agent?.state == .running }
+        XCTAssertEqual(probe.agent?.kind, "antigravity")
+        XCTAssertEqual(probe.agent?.source, "hook")
+        XCTAssertNotEqual(probe.agent?.plainText, true)
+        try await probe.waitUntil("waiting, from its blocked report") { probe.agent?.state == .waiting && probe.agent?.needsAttention == true }
+        let waiting = try XCTUnwrap(probe.agent)
+        XCTAssertEqual(waiting.kind, "antigravity")
+        XCTAssertEqual(waiting.source, "hook", "the agent stays the hooks'")
+        XCTAssertEqual(waiting.plainText, true)
+        XCTAssertTrue(waiting.drawsPlainText)
+        XCTAssertEqual(waiting.message, typed)
+        let row = try XCTUnwrap(probe.row, "no row for the waiting agent")
+        XCTAssertEqual(row.group, .needsYou)
+        XCTAssertEqual(row.summary, typed, "flagged plain text: no Markdown reading of the terminal's text")
+        XCTAssertTrue(AgentRowView.accessibilityText(row).contains(typed), AgentRowView.accessibilityText(row))
+        #if LIVE_ACTIVITIES
+        let first = MachineConnection.activityState(waiting)
+        XCTAssertEqual(first.pt, true)
+        XCTAssertEqual(first.messageLine, typed, "the Live Activity's first content shows it as typed too")
+        #endif
+        probe.assertRowsFollowedTheModel()
+        try await probe.close()
+    }
+
     /// A program's progress (OSC 9;4) is the pane's: `progress` 40 with no agent and no attention, and
     /// OSC 9;4;0 clears it while the program still runs.
     @MainActor
@@ -490,12 +579,16 @@ private final class AckProbe {
     /// The pane had an agent and then, at some change, none.
     private(set) var sawNoAgent = false
     private var hadAgent = false
+    /// The panes the daemon said were resolved (`agent.resolved`), in order.
+    private(set) var resolved: [PaneID] = []
 
-    init(machine: Machine, workspace name: String) async throws {
+    /// `keepAgentChange` leaves the connection's own agent-change handler in place (it resets the answered note;
+    /// its banners need a notification permission the test host doesn't have).
+    init(machine: Machine, workspace name: String, keepAgentChange: Bool = false) async throws {
         let connection = MachineConnection(machine: machine, transport: SSHTransport(machine: machine))
         let store = connection.store
         store.onChange = nil
-        store.onAgentChange = nil
+        if !keepAgentChange { store.onAgentChange = nil }
         try await store.start()
         var deadline = Date().addingTimeInterval(15)
         while store.hello == nil, Date() < deadline { try await Task.sleep(nanoseconds: 100_000_000) }
@@ -510,6 +603,25 @@ private final class AckProbe {
         pane = created.pane
         workspace = created.workspace
         store.onChange = { [weak self] in self?.record() }
+        // Noted here, then on to the connection's own handler, which removes the pane's delivered alerts.
+        let appResolved = store.onAgentResolved
+        store.onAgentResolved = { [weak self] pane, attentionId in
+            self?.resolved.append(pane)
+            appResolved?(pane, attentionId)
+        }
+    }
+
+    /// Skips unless the daemon is 0.1.39 or newer: `idle` and `plain_text` have no feature name.
+    func skipUnlessTheDaemonSendsIdle() throws {
+        let version = connection.store.hello?.version ?? ""
+        let parts = version.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
+        let minimum = [0, 1, 39]
+        var enough = true
+        for (index, wanted) in minimum.enumerated() {
+            let have = index < parts.count ? parts[index] : 0
+            if have != wanted { enough = have > wanted; break }
+        }
+        try XCTSkipUnless(enough, "this clothod (\(version)) predates idle and plain_text (0.1.39)")
     }
 
     var agent: AgentInfo? { connection.store.state.pane(pane)?.agent }

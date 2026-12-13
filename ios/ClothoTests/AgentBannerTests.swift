@@ -98,6 +98,48 @@ final class AgentBannerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(banner(nil, claude)).content.body, "Build finished: see log")
     }
 
+    /// A hook-reported agent whose text the daemon flags `plain_text` (clothod 0.1.39: a hooked Antigravity's
+    /// wait carries its terminal's text): the banner shows it as typed. Who can reply stays on the source.
+    func testFlaggedPlainTextBannerIsAsTyped() throws {
+        let flagged = try agent(#"{"kind":"antigravity","state":"waiting","source":"hook","attention":true,"needs_user":true,"plain_text":true,"message":"Approve **Bash**:  touch `x_y` *now*","summary":"Approve Bash: touch x_y now"}"#)
+        XCTAssertTrue(flagged.drawsPlainText)
+        XCTAssertFalse(flagged.isOscSourced)
+        let request = try XCTUnwrap(banner(nil, flagged))
+        XCTAssertEqual(request.content.body, "Approve **Bash**: touch `x_y` *now*", "stars and backticks as typed, on one line")
+        XCTAssertEqual(request.content.categoryIdentifier, AlertActions.questionCategory, "it still takes a reply through its hook")
+        // The same agent without the flag is a coding agent's Markdown.
+        let unflagged = try agent(#"{"kind":"antigravity","state":"waiting","source":"hook","attention":true,"needs_user":true,"message":"Approve **Bash**: touch it *now*"}"#)
+        let plain = try XCTUnwrap(banner(nil, unflagged)).content.body
+        XCTAssertFalse(plain.contains("*"), plain)
+        XCTAssertTrue(plain.contains("Bash"), plain)
+        // `plain_text: false` is the same as none.
+        let off = try agent(#"{"kind":"antigravity","state":"waiting","source":"hook","attention":true,"needs_user":true,"plain_text":false,"message":"**stars** go"}"#)
+        XCTAssertFalse(try XCTUnwrap(banner(nil, off)).content.body.contains("*"))
+    }
+
+    /// An idle agent (clothod 0.1.39's `idle`) is no news: no banner when it first shows, none when a wait ends
+    /// in idle, none after a finished turn went idle, and none whatever else came with the flag.
+    func testAnIdleAgentShowsNoBanner() throws {
+        let idle = try agent(#"{"kind":"antigravity","state":"done","source":"hook","attention":false,"needs_user":false,"idle":true}"#)
+        XCTAssertTrue(idle.isIdle)
+        XCTAssertNil(banner(nil, idle), "a fresh agent at its prompt, before it ever waited")
+        let running = try agent(#"{"kind":"antigravity","state":"running","source":"hook","attention":false}"#)
+        XCTAssertNil(banner(running, idle))
+        let waiting = try agent(#"{"kind":"antigravity","state":"waiting","source":"hook","attention":true,"needs_user":true,"plain_text":true,"message":"Approve?"}"#)
+        XCTAssertNotNil(banner(idle, waiting), "the wait itself is news")
+        XCTAssertNil(banner(waiting, idle), "the wait ended in idle")
+        let done = try agent(#"{"kind":"antigravity","state":"done","source":"hook","attention":true,"needs_user":false,"message":"All set"}"#)
+        XCTAssertNotNil(banner(running, done))
+        XCTAssertNil(banner(done, idle), "done, then idle")
+        // Defence: the daemon never sends `idle` with `attention`; if it did, idle wins.
+        let odd = try agent(#"{"kind":"antigravity","state":"done","source":"hook","attention":true,"needs_user":true,"idle":true,"message":"x"}"#)
+        XCTAssertNil(banner(nil, odd))
+        XCTAssertNil(banner(running, odd))
+        // An osc program's idle (OSC 7501 `state=idle`) too.
+        let osc = try agent(#"{"kind":"mytool","state":"done","source":"osc","idle":true}"#)
+        XCTAssertNil(banner(nil, osc))
+    }
+
     /// Reply is on the banner only for an agent that takes one (AgentInfo.acceptsReplies), as on its row.
     func testReplyCategoryOnlyForAnAgentThatTakesReplies() throws {
         func category(_ json: String) throws -> String {
