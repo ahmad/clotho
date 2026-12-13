@@ -76,14 +76,14 @@ final class AgentKindsUITests: XCTestCase {
 
         // Dark from Settings (and back to the system's, for later tests).
         app.showTab("Settings")
-        choose(app, "Dark")
+        chooseAppearance(app, "Dark")
         app.showTab("Agents")
         top(app)
         attach(app, "kinds dark")
         app.revealAgent(progress)
         attach(app, "kinds working dark")
         app.showTab("Settings")
-        choose(app, "System")
+        chooseAppearance(app, "System")
 
         // At a large accessibility text size: the caption, with the kind's symbol in it, wraps.
         app.terminate()
@@ -110,6 +110,8 @@ final class AgentKindsUITests: XCTestCase {
             app.revealAgent(row)
             guard row.exists else { continue }
             row.tap()
+            // A tap while the list is still settling after the last Tab closed can be lost.
+            if !actions.waitForExistence(timeout: 10), row.exists { row.tap() }
             XCTAssertTrue(actions.waitForExistence(timeout: 10))
             actions.tap()
             app.buttons["Close tab"].tapWhenSettled()
@@ -158,14 +160,14 @@ final class AgentKindsUITests: XCTestCase {
 
         // Dark from Settings (and back to the system's, for later tests).
         app.showTab("Settings")
-        choose(app, "Dark")
+        chooseAppearance(app, "Dark")
         app.showTab("Agents")
         top(app)
         XCTAssertTrue(row.exists, "no Antigravity row under Needs you in dark")
         XCTAssertEqual(decide.count, 0, "Allow or Deny on an Antigravity row")
         attach(app, "antigravity rows dark")
         app.showTab("Settings")
-        choose(app, "System")
+        chooseAppearance(app, "System")
 
         // At a large accessibility text size.
         app.terminate()
@@ -387,12 +389,6 @@ final class AgentKindsUITests: XCTestCase {
     /// Back to the top of the list, for a screenshot.
     private func top(_ app: XCUIApplication) {
         for _ in 0..<6 { app.swipeDown() }
-        sleep(1)
-    }
-
-    private func choose(_ app: XCUIApplication, _ appearance: String) {
-        app.buttons["appearancePicker"].tap()
-        app.buttons[appearance].tapWhenSettled()
         sleep(1)
     }
 

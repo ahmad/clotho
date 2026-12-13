@@ -193,12 +193,12 @@ final class AgentsUITests: XCTestCase {
         let pinnedOnTop = app.buttons.matching(NSPredicate(format: "identifier == 'needsYouAgent' AND label CONTAINS 'Pinned'")).count
         XCTAssertEqual(badged, needing + pinnedOnTop, "the badge counts more than Needs you (Done?): \(badge)")
         app.showTab("Settings")
-        choose(app, "Dark")
+        chooseAppearance(app, "Dark")
         app.showTab("Agents")
         top(app)
         attach(app, "groups dark")
         app.showTab("Settings")
-        choose(app, "System")
+        chooseAppearance(app, "System")
 
         // At a large accessibility text size: the caption wraps instead of losing its end.
         app.terminate()
@@ -246,12 +246,6 @@ final class AgentsUITests: XCTestCase {
     /// Back to the top of the list, for a screenshot.
     private func top(_ app: XCUIApplication) {
         for _ in 0..<4 { app.swipeDown() }
-        sleep(1)
-    }
-
-    private func choose(_ app: XCUIApplication, _ appearance: String) {
-        app.buttons["appearancePicker"].tap()
-        app.buttons[appearance].tapWhenSettled()
         sleep(1)
     }
 

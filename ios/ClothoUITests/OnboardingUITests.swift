@@ -28,6 +28,13 @@ final class OnboardingUITests: XCTestCase {
     func testGuideSetsUpAMachineFromCleanState() throws {
         guard let user = read("user"), let hostKey = read("host_ed25519.pub") else { throw XCTSkip("no SSH test server") }
         let app = XCUIApplication()
+        // A run that failed before its cleanup left "Guide test" in the simulator, with its test clothod on this
+        // Mac and its row in every later test's Settings: remove both first. (The clean start below forgets the
+        // machine, but not its clothod.)
+        app.launchArguments = ["-UITesting"]
+        app.launch()
+        if app.navigationBars["Machines"].waitForExistence(timeout: launch) { _ = removeGuideMachine(app) }
+        app.terminate()
         app.launchArguments = ["-UITesting", "-CleanState", "YES"]
         app.launch()
 
@@ -84,7 +91,10 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["-UITesting", "-CleanState", "NO"]
         app.launch()
         XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: launch))
-        XCTAssertTrue(app.staticTexts["Guide test"].waitForExistence(timeout: launch), "the machine wasn't saved")
+        // Its section is below Local Mac (dev)'s Workspaces, and the list builds rows only once shown.
+        let saved = app.staticTexts["Guide test"]
+        scrollMachines(app) { saved.exists }
+        XCTAssertTrue(saved.waitForExistence(timeout: launch), "the machine wasn't saved")
         XCTAssertFalse(app.staticTexts["Welcome to Clotho"].exists)
         // The guide again, from Settings.
         app.showTab("Settings")
@@ -96,12 +106,30 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: launch))
         app.showTab("Machines")
 
-        // Remove the test clothod from this Mac (cleanup-dev.sh would too).
-        // On Home, the machine's header menu has Disconnect.
-        app.buttons["Guide test menu"].tap()
+        // Remove the test clothod from this Mac (cleanup-dev.sh would too), and the machine from the app.
+        XCTAssertTrue(removeGuideMachine(app), "no Guide test machine on Machines to remove")
+    }
+
+    /// Removes the "Guide test" machine, if Machines (which must be showing) lists it: its header's menu has
+    /// Disconnect, which removes the test clothod from this Mac, and Delete, which forgets the machine. The list
+    /// builds rows only once shown, so it is scrolled to the machine first. Returns whether it was there.
+    private func removeGuideMachine(_ app: XCUIApplication) -> Bool {
+        let menu = app.buttons["Guide test menu"]
+        let onScreen = { menu.exists && menu.isHittable }
+        _ = menu.waitForExistence(timeout: 3)
+        scrollMachines(app, until: onScreen)
+        guard onScreen() else { return false }
+        menu.tap()
         app.buttons["Disconnect and remove test clothod"].tapWhenSettled()
-        // The removal runs on after the connection closes; give it time before the next test's clean start.
+        // The removal runs on after the connection closes; give it time before the machine is forgotten, and
+        // before the next clean start.
         sleep(3)
+        scrollMachines(app, until: onScreen)
+        guard onScreen() else { return true }
+        menu.tap()
+        app.buttons["Delete"].tapWhenSettled()
+        XCTAssertTrue(menu.waitForNonExistence(timeout: 10), "Delete left the Guide test machine on Machines")
+        return true
     }
 
     func testSkipLeavesTheMachinesList() throws {
@@ -117,6 +145,20 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Machines"].waitForExistence(timeout: launch))
         // The guide would show as the app comes up; give it the moment it would take.
         XCTAssertFalse(app.staticTexts["Welcome to Clotho"].waitForExistence(timeout: 3), "the skipped guide came back")
+    }
+
+    /// Scrolls Machines' list down and then back up until `found`, each way until the screen stops changing (the
+    /// list's end) or 20 swipes, so a machine that isn't listed costs a few swipes and not forty.
+    private func scrollMachines(_ app: XCUIApplication, until found: () -> Bool) {
+        for up in [true, false] {
+            var last = Data()
+            for _ in 0..<20 where !found() {
+                if up { app.swipeUp() } else { app.swipeDown() }
+                let now = app.screenshot().pngRepresentation
+                if now == last { break }
+                last = now
+            }
+        }
     }
 
     /// As ssh-keygen -l prints it.

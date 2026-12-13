@@ -9,8 +9,7 @@ final class AppearanceUITests: XCTestCase {
         app.launch()
         // Through Settings, as the user would (a launch argument would pin the value for the whole run).
         app.showTab("Settings")
-        app.buttons["appearancePicker"].tap()
-        app.buttons["Light"].tapWhenSettled()
+        chooseAppearance(app, "Light")
         attach(app, "settings light")
         app.showTab("Machines")
         attach(app, "machines light")

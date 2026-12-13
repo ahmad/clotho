@@ -88,7 +88,7 @@ final class TabsUITests: XCTestCase {
         XCTAssertTrue(summarizeHeader.exists)
         for _ in 0..<3 where !app.buttons["appearancePicker"].isHittable { app.swipeDown() }
         attach(app, "settings light")
-        choose(app, "Dark")
+        chooseAppearance(app, "Dark")
         attach(app, "settings dark")
         app.showTab("Agents")
         sleep(1)
@@ -96,7 +96,7 @@ final class TabsUITests: XCTestCase {
         app.showTab("Machines")
         attach(app, "machines dark")
         app.showTab("Settings")
-        choose(app, "System")
+        chooseAppearance(app, "System")
         app.showTab("Machines")
         sleep(1)
         attach(app, "machines light")
@@ -156,12 +156,6 @@ final class TabsUITests: XCTestCase {
         newWorkspace.tap()
         XCTAssertTrue(app.buttons["Pane actions"].waitForExistence(timeout: 30))
         sleep(2)
-    }
-
-    private func choose(_ app: XCUIApplication, _ appearance: String) {
-        app.buttons["appearancePicker"].tap()
-        app.buttons[appearance].tapWhenSettled()
-        sleep(1)
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) {
