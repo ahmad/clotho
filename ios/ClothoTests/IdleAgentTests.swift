@@ -110,6 +110,72 @@ final class IdleAgentTests: XCTestCase {
         XCTAssertEqual(PaneBriefingView.fallbackCards(for: done, plainTextOnly: false).count, 1)
     }
 
+    /// The daemon's `plain_text` covers the agent's current message and summary, not its turns: a hook-reported
+    /// agent waiting on what its program printed (flagged) still has its earlier turns' replies drawn as
+    /// Markdown. Only the fallback card, made from that message, is drawn as typed.
+    func testAFlaggedAgentsTurnsStayMarkdown() {
+        let flagged = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 1,
+                                attention: true, needsUser: true, plainText: true)
+        XCTAssertTrue(flagged.drawsPlainText)
+        XCTAssertFalse(flagged.isOscSourced)
+        let markdown = "Fixed **two** bugs in `parser.rs`."
+        var store = AgentBriefingStore(pane: 1)
+        store.merge(AgentTurnsResult(pane: 1, turns: [
+            AgentTurn(turnId: 1, prompt: "Fix it", startedAt: 100, endedAt: 151, state: "done", fullReply: markdown),
+        ]))
+        let cards = PaneBriefingView.displayCards(briefing: store, agent: flagged)
+        XCTAssertEqual(cards.map(\.id), [1])
+        XCTAssertEqual(cards[0].replyBlocks, SafeMarkdown.parse(markdown))
+        XCTAssertNotEqual(cards[0].replyBlocks, SafeMarkdown.plainTextBlocks(markdown), "the turn's reply was drawn as typed")
+        // An osc-sourced agent's turns are as typed, as before.
+        let osc = AgentInfo(kind: "mytool", state: .done, source: "osc", since: 1)
+        XCTAssertEqual(PaneBriefingView.displayCards(briefing: store, agent: osc)[0].replyBlocks, SafeMarkdown.plainTextBlocks(markdown))
+
+        // No turns at all: the fallback card, from the flagged message, as typed.
+        let fallback = PaneBriefingView.displayCards(briefing: AgentBriefingStore(pane: 1), agent: flagged)
+        XCTAssertEqual(fallback.map(\.id), [0])
+        XCTAssertEqual(fallback[0].replyBlocks, SafeMarkdown.plainTextBlocks(typed))
+        XCTAssertNotEqual(fallback[0].replyBlocks, SafeMarkdown.parse(typed))
+    }
+
+    /// When every real turn is left out as empty, the fallback card does not come back: an idle agent that
+    /// keeps a message gets no made-up "Turn 0" card. With no turns at all it does (an older daemon).
+    func testNoFallbackCardWhenTheTurnsAreAllEmpty() {
+        let resting = AgentInfo(kind: "antigravity", state: .done, source: "hook", message: "Allow it?", since: 1,
+                                needsUser: false, idle: true)
+        var store = AgentBriefingStore(pane: 1)
+        store.merge(AgentTurnsResult(pane: 1, turns: [AgentTurn(turnId: 1, startedAt: 100, endedAt: 151, state: "done")]))
+        XCTAssertTrue(PaneBriefingView.displayCards(briefing: store, agent: resting).isEmpty)
+        XCTAssertEqual(PaneBriefingView.displayCards(briefing: AgentBriefingStore(pane: 1), agent: resting).map(\.id), [0])
+    }
+
+    /// Copy Text's Last Reply: a turn's reply is cleaned as usual though the agent is flagged; the flagged
+    /// message (no turn has a reply) is copied as typed.
+    func testCopyTextLastReplyIsPlainOnlyFromTheFlaggedMessage() {
+        let flagged = AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: typed, since: 1,
+                                attention: true, needsUser: true, plainText: true)
+        let reply = "Done.   \nSee `x`.  "
+        let turns = AgentTurnsResult(pane: 1, turns: [
+            AgentTurn(turnId: 1, startedAt: 100, endedAt: 151, state: "done", fullReply: reply),
+            AgentTurn(turnId: 2, startedAt: 160, endedAt: 170, state: "done"),
+        ])
+        let fromTurn = CopyTextSheet.lastReply(turns: turns, agent: flagged)
+        XCTAssertEqual(fromTurn.text, reply)
+        XCTAssertFalse(fromTurn.plain, "a turn's reply is not covered by plain_text")
+        XCTAssertEqual(CopyTextSheet.cleanLastReply(reply, plain: fromTurn.plain), TerminalCopy.smartClean(reply))
+        XCTAssertNotEqual(TerminalCopy.smartClean(reply), CopyTextSheet.cleanLastReply(reply, plain: true), "the two ways must differ for this text")
+        XCTAssertTrue(CopyTextSheet.lastReply(turns: turns, agent: AgentInfo(kind: "mytool", state: .done, source: "osc", since: 1)).plain)
+
+        for none in [nil, AgentTurnsResult(pane: 1, turns: [AgentTurn(turnId: 2, startedAt: 160, endedAt: 170, state: "done")])] {
+            let fromMessage = CopyTextSheet.lastReply(turns: none, agent: flagged)
+            XCTAssertEqual(fromMessage.text, typed)
+            XCTAssertTrue(fromMessage.plain)
+            XCTAssertEqual(CopyTextSheet.cleanLastReply(typed, plain: true), typed)
+        }
+        let unflagged = AgentInfo(kind: "antigravity", state: .done, source: "hook", message: "All set", since: 1)
+        XCTAssertFalse(CopyTextSheet.lastReply(turns: nil, agent: unflagged).plain)
+    }
+
     /// A history entry the daemon flags `plain_text` is drawn as typed, whatever its source; an unflagged one
     /// from the same agent is Markdown, made plain.
     func testAFlaggedHistoryEntryIsPlainText() {

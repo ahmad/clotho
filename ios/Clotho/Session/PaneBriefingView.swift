@@ -52,7 +52,6 @@ struct PaneBriefingView: View {
 
     private var pane: Pane? { store.state.pane(paneID) }
     private var agent: AgentInfo? { pane?.agent }
-    private var plainTextOnly: Bool { agent?.drawsPlainText == true }
 
     private var changesTarget: ChangesStore.Target {
         ChangesStore.Target(
@@ -66,12 +65,20 @@ struct PaneBriefingView: View {
         )
     }
 
-    /// Cards from `AgentBriefingStore`, with a graceful single-card fallback for daemons older than `0.1.35`
-    /// that do not advertise `agent.turns`.
-    private var displayCards: [BriefingTurnCard] {
-        let cards = Self.cardsWithContent(briefing.cards(newestFirst: true, plainTextOnly: plainTextOnly))
-        if !cards.isEmpty { return cards }
-        return Self.fallbackCards(for: agent, plainTextOnly: plainTextOnly)
+    private var displayCards: [BriefingTurnCard] { Self.displayCards(briefing: briefing, agent: agent) }
+
+    /// Cards from `AgentBriefingStore`, with a single-card fallback made from the agent's own message when the
+    /// store has no turns at all (a daemon older than `0.1.35`, which has no `agent.turns`, or nothing loaded
+    /// yet). Turns that are all left out as empty (`cardsWithContent`) do not bring the fallback back: that
+    /// would be a made-up "Turn 0" card beside real turns.
+    /// What is drawn as typed differs: a turn's reply comes from the agent's hooks and is Markdown unless the
+    /// agent is osc-sourced; the daemon's `plain_text` flag covers only the agent's current message and
+    /// summary, which is what the fallback card draws.
+    static func displayCards(briefing: AgentBriefingStore, agent: AgentInfo?) -> [BriefingTurnCard] {
+        guard briefing.turns.isEmpty, briefing.activeTurn == nil else {
+            return cardsWithContent(briefing.cards(newestFirst: true, plainTextOnly: agent?.isOscSourced == true))
+        }
+        return fallbackCards(for: agent, plainTextOnly: agent?.drawsPlainText == true)
     }
 
     /// The cards that have something to show. A finished turn with no prompt, no reply or summary, no tools and

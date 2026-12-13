@@ -141,6 +141,8 @@ struct CopyTextSheet: View {
     @State private var cleanTUI = false
     @State private var rawScreenText: String
     @State private var rawLastReply: String?
+    /// Whether `rawLastReply` is copied as typed (see `lastReply(turns:agent:)`).
+    @State private var lastReplyIsPlain = false
     @State private var loadingReply = false
     @State private var rawLastOutput: String?
     @State private var lastOutputCommand: String?
@@ -164,15 +166,33 @@ struct CopyTextSheet: View {
 
     private var cleanedLastReply: String {
         guard let rawLastReply, !rawLastReply.isEmpty else { return "" }
-        if pane?.agent?.drawsPlainText == true {
-            return rawLastReply
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map { DiffText.display(String($0)) }
-                .joined(separator: "\n")
+        return Self.cleanLastReply(rawLastReply, plain: lastReplyIsPlain)
+    }
+
+    /// The Last Reply and whether it is copied as typed. From `agent.turns`, the newest turn with a reply
+    /// (else the turn in progress): a turn's reply comes from the agent's hooks, so it is plain only for an
+    /// osc-sourced agent. Without one, the agent's own message or summary, which is plain when the daemon
+    /// flags it (`plain_text` covers exactly those two) or the agent is osc-sourced.
+    static func lastReply(turns: AgentTurnsResult?, agent: AgentInfo?) -> (text: String?, plain: Bool) {
+        if let turns {
+            let candidate = turns.turns.reversed().first {
+                ($0.fullReply?.isEmpty == false) || ($0.summary?.isEmpty == false)
+            } ?? turns.active
+            if let text = candidate?.fullReply ?? candidate?.summary { return (text, agent?.isOscSourced == true) }
         }
-        return TerminalCopy.smartClean(rawLastReply)
+        return (agent?.message ?? agent?.summary, agent?.drawsPlainText == true)
+    }
+
+    /// The reply as it is shown and copied: as typed (control characters made safe, line by line) when plain,
+    /// else cleaned as terminal text.
+    static func cleanLastReply(_ raw: String, plain: Bool) -> String {
+        guard plain else { return TerminalCopy.smartClean(raw) }
+        return raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { DiffText.display(String($0)) }
+            .joined(separator: "\n")
     }
 
     private var cleanedLastOutput: String {
@@ -448,7 +468,7 @@ struct CopyTextSheet: View {
     private func loadRemoteSources() async {
         guard store.isConnected, !store.isSaved else {
             if rawLastReply == nil {
-                rawLastReply = pane?.agent?.message ?? pane?.agent?.summary
+                (rawLastReply, lastReplyIsPlain) = Self.lastReply(turns: nil, agent: pane?.agent)
             }
             return
         }
@@ -461,15 +481,9 @@ struct CopyTextSheet: View {
 
         // Last Reply (`agent.turns` with fallback to `pane.agent.message`/`summary`).
         loadingReply = true
-        var fetchedReply: String?
-        if store.features.contains(.agentTurns),
-           let result = try? await store.agentTurns(paneID, limit: 10) {
-            let candidate = result.turns.reversed().first {
-                ($0.fullReply?.isEmpty == false) || ($0.summary?.isEmpty == false)
-            } ?? result.active
-            fetchedReply = candidate?.fullReply ?? candidate?.summary
-        }
-        rawLastReply = fetchedReply ?? pane?.agent?.message ?? pane?.agent?.summary
+        var fetched: AgentTurnsResult?
+        if store.features.contains(.agentTurns) { fetched = try? await store.agentTurns(paneID, limit: 10) }
+        (rawLastReply, lastReplyIsPlain) = Self.lastReply(turns: fetched, agent: pane?.agent)
         loadingReply = false
 
         // Last Output (`pane.command_output`).
