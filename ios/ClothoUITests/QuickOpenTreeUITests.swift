@@ -133,6 +133,69 @@ final class QuickOpenTreeUITests: XCTestCase {
         app.buttons["Close tab"].tapWhenSettled()
     }
 
+    /// At the largest text size, and with a query longer than the field, quick open stays inside its window:
+    /// the search field used to take the width of its placeholder or text, which widened the list with it
+    /// (and the list is centred, so both edges went off screen). Light and dark.
+    func testStaysInsideTheWindowAtLargeTextAndWithALongQuery() throws {
+        let app = XCUIApplication()
+        for appearance in ["light", "dark"] {
+            app.launchArguments = ["-UITesting", "-UnreachableMachine", "YES", "-Appearance", appearance,
+                                   "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+            app.launch()
+            let field = openQuickOpen(app)
+            let first = app.buttons.matching(identifier: "treeRow").firstMatch
+            XCTAssertTrue(first.waitForExistence(timeout: 10), "no rows (\(appearance))")
+            // From Home with two machines the header is "Machines"; on a machine, it starts with "All machines".
+            // "Machines" can be on screen more than once (the header, and a title): each is checked.
+            let machines = app.staticTexts.matching(identifier: "Machines")
+            let headers = machines.firstMatch.exists ? machines.allElementsBoundByIndex : [app.buttons["allMachines"].firstMatch]
+            XCTAssertTrue(headers.first?.waitForExistence(timeout: 5) ?? false, "no section header (\(appearance))")
+            assertInside(app, field, "the field, large text, \(appearance)")
+            assertInside(app, first, "the first row, large text, \(appearance)")
+            for header in headers { assertInside(app, header, "a header, large text, \(appearance)") }
+            // The field grows with the text: taller than at the default size (22 pt), not clipped to it.
+            XCTAssertGreaterThan(field.frame.height, 30, "the field didn't grow with the text size (\(appearance))")
+            attach(app, "quick open large text \(appearance)")
+            app.terminate()
+        }
+
+        // At the default size, a query longer than the field scrolls inside it.
+        app.launchArguments = ["-UITesting", "-UnreachableMachine", "YES"]
+        app.launch()
+        let field = openQuickOpen(app)
+        assertInside(app, field, "the field, empty")
+        let width = field.frame.width
+        field.typeText(String(repeating: "abcdefghij", count: 7))
+        XCTAssertEqual((field.value as? String)?.count, 70, "the query didn't arrive")
+        assertInside(app, field, "the field, 70 characters")
+        XCTAssertEqual(field.frame.width, width, accuracy: 1, "typing changed the field's width")
+        attach(app, "quick open long query")
+        app.buttons["Cancel"].tap()
+    }
+
+    /// Opens quick open from where the app starts and returns its search field.
+    private func openQuickOpen(_ app: XCUIApplication) -> XCUIElement {
+        let button = app.buttons["Quick Open"].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 15), "no Quick Open button")
+        button.tap()
+        let field = app.textFields["quickOpenField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "quick open didn't open")
+        return field
+    }
+
+    /// `element` lies between the left and right edges of quick open (its navigation bar, which on the iPhone
+    /// is the window's width and on the iPad the sheet's), and of the window.
+    private func assertInside(_ app: XCUIApplication, _ element: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        let window = app.windows.firstMatch.frame
+        let bar = app.navigationBars["Quick Open"].frame
+        let frame = element.frame
+        XCTAssertFalse(frame.isEmpty, "\(what): no frame", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(bar.minX, 0, "quick open starts left of the window", file: file, line: line)
+        XCTAssertLessThanOrEqual(bar.maxX, window.width + 0.5, "quick open ends right of the window", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(frame.minX, bar.minX - 0.5, "\(what) starts off the left edge: \(frame) in \(bar)", file: file, line: line)
+        XCTAssertLessThanOrEqual(frame.maxX, bar.maxX + 0.5, "\(what) ends off the right edge: \(frame) in \(bar)", file: file, line: line)
+    }
+
     /// Scrolls the list (not the keyboard) up until `element` is on screen, above the keyboard.
     private func scroll(_ app: XCUIApplication, to element: XCUIElement) {
         let list = app.collectionViews.firstMatch

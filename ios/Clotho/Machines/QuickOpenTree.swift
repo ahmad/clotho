@@ -141,7 +141,10 @@ struct QuickOpenTreeRow: View {
         HStack(spacing: 0) {
             Button(action: activate) {
                 HStack(spacing: 12) {
-                    Image(systemName: display.symbol).foregroundStyle(display.tint).frame(width: 24)
+                    Image(systemName: display.symbol)
+                        .foregroundStyle(display.tint)
+                        // 24 pt at the usual sizes, so titles line up; wider when a large symbol needs it.
+                        .frame(minWidth: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(display.title).lineLimit(1)
                         if let subtitle = display.subtitle {
@@ -211,6 +214,9 @@ struct QuickOpenField: UIViewRepresentable {
         field.delegate = context.coordinator
         field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // The field takes the width it's given: a long query or a large placeholder scrolls inside it and
+        // never widens the bar (which would widen the list under it).
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         // Focus as the sheet opens.
         DispatchQueue.main.async { field.becomeFirstResponder() }
         return field
@@ -220,6 +226,17 @@ struct QuickOpenField: UIViewRepresentable {
         context.coordinator.parent = self
         if field.text != text { field.text = text }
         field.onKey = onKey
+    }
+
+    /// The width offered, at the field's own height (which follows Dynamic Type): the field never asks for
+    /// more than it's given, whatever its text.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView field: KeyField, context: Context) -> CGSize? {
+        let intrinsic = field.intrinsicContentSize
+        let lineHeight = (field.font ?? .preferredFont(forTextStyle: .body)).lineHeight
+        let height = intrinsic.height > 0 ? intrinsic.height : ceil(lineHeight)
+        // No width offered (the ideal size): the field's own, as before.
+        guard let width = proposal.width else { return CGSize(width: max(intrinsic.width, 0), height: height) }
+        return CGSize(width: max(width, 0), height: height)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

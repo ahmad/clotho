@@ -150,8 +150,11 @@ struct QuickOpenView: View {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     QuickOpenField(text: $query) { key(key: $0, results: results, commands: commands) }
-                        .frame(height: 22)
+                        // At least a line of body text; taller with Dynamic Type.
+                        .frame(minHeight: 22)
                 }
+                // With the padding, a bar at least 44 pt tall.
+                .frame(minHeight: 24)
                 .padding(10)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
                 .padding(.horizontal)
@@ -437,7 +440,9 @@ struct QuickOpenView: View {
             let entry = result.entry
             Button { open(entry.route) } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: entry.symbol).foregroundStyle(Color.selection).frame(width: 24)
+                    Image(systemName: entry.symbol)
+                        .foregroundStyle(Color.selection)
+                        .frame(minWidth: 24)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(QuickOpenEntry.highlighted(entry.item.title, result.indices)).lineLimit(1)
                         Text(entry.item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
