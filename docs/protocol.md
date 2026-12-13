@@ -1520,7 +1520,8 @@ stray sequence, and they are read as that:
   follows that `blocked` puts it back to `running` and clears `attention`. Since 0.1.39 the
   `idle` that follows that `blocked` ends the wait too (the user answered and no turn
   started, as with a trust or sign-in prompt): `attention` clears with `agent.resolved` and
-  the agent is idle (`state: "done"`, `idle: true`). The wait's
+  the agent is idle (`state: "done"`, `idle: true`). A later `blocked` is a wait again: it
+  rises as any other, with a new `attention_id`, and `idle` is gone. The wait's
   `message` is the report's text, which is the pane's output: plain text
   (`plain_text: true`), never sent to a model, as for any `osc` text. Everything else (`done`,
   `error`, `clear`, a `working` or `idle` at any other time) comes from the hooks alone, which

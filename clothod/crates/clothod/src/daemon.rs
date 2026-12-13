@@ -745,7 +745,7 @@ impl Agent {
         // Both left out when false. `idle`: the state is `done` but nothing ended: the program
         // is at rest (an OSC 7501 `idle`), with nothing to resolve. `plain_text`: `message` and
         // `summary` came from the pane's output and are shown as they came, never as markup.
-        if self.silent && !self.attention {
+        if self.silent && !self.attention && self.state == "done" {
             v["idle"] = json!(true);
         }
         if self.untrusted_text() {
@@ -3397,6 +3397,10 @@ impl Daemon {
                 a.message_from_output = true;
                 a.osc_blocked = true;
                 a.stalled = false;
+                // It may rest after an earlier wait of its own (`idle`): this one is a real
+                // wait again, and rises as one.
+                a.silent = false;
+                a.needs_user_fixed = None;
                 if a.state != "waiting" {
                     a.state = "waiting".into();
                     a.message = r.message.clone();
@@ -7600,6 +7604,17 @@ mod tests {
             // A second idle, and one while it does not wait on its own `blocked`, change nothing.
             d.osc_state(&mut p, idle("antigravity"));
             assert!(p.agent.as_ref() == Some(&a));
+            // Another prompt of its own before any hook fires ("Sign in required"): a real wait
+            // again, which rises anew and is no longer idle. Its idle then rests it once more.
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Sign in required")));
+            let b = p.agent.clone().unwrap();
+            assert_eq!((b.source, b.state.as_str(), b.silent, b.osc_blocked, b.message.as_deref()), ("hook", "waiting", false, true, Some("Sign in required")));
+            assert!(b.attention && b.attention_id.is_some() && b.tier != AlertTier::Passive);
+            assert_eq!((b.json().get("idle"), b.saved().get("silent"), b.session.as_deref()), (None, None, Some("abc")));
+            d.osc_state(&mut p, idle("antigravity"));
+            let c = p.agent.clone().unwrap();
+            assert_eq!((c.state.as_str(), c.silent, c.attention, c.attention_id), ("done", true, false, None));
+            assert_eq!(c.json()["idle"], true);
             let mut waiting = Agent::blank("antigravity", "waiting", "hook");
             waiting.attention = true;
             let mut p = test_pane();
