@@ -1269,6 +1269,8 @@ otherwise:
 | `kind` | which agent it is: `"claude"`, `"codex"`, `"antigravity"` (since 0.1.38), `"opencode"`, `"gemini"`, `"copilot"`, `"aider"`, `"amp"`, `"cursor"`, `"other"`, **or any name a reporter gave** (`clothod report --kind deploy`, OSC 7501's `app`): lowercase, 1 to 32 of `a-z 0-9 . _ -`, anything else becomes `"other"`. `"other"` is also a program that only sent a notification. **Clients show a kind they don't know by its name** (as text, with a generic icon), never hide it or fail on it. Before the `agent.kinds` feature (since 0.1.33) only `claude`, `codex` and `other` occur |
 | `state` | `"starting"`, `"running"`, `"waiting"` (needs the user: a permission prompt, a question, idle after being asked something), `"done"` (the turn finished), `"error"`. Clients treat unknown values as unknown |
 | `source` | `"hook"` (the agent reports through `clothod report`), `"detected"` (inferred from the pane's processes and output) or `"osc"` (a program in the pane sent a terminal notification or status sequence: OSC 9, 99, 777 or 7501; since 0.1.33, feature `agent.osc`, see [Notifications from any program](#notifications-from-any-program)). Since 0.1.22 a hook-reported agent, with its session, state and turn, is kept across serve restarts and upgrades while its process lives, without new events; before, it reappeared only with its next hook report. Its `requests` are not kept: their hooks were connected to the previous process |
+| `idle` | `true` when the agent is idle: its program runs, has nothing going on and has nothing to tell (an OSC 7501 `idle`, or a `done` read as one; see [OSC 7501](#osc-7501)). `state` is `"done"` and `attention` is false then. **Left out when false.** Clients draw such an agent as idle: never as "is done", no Resolve, no badge. Without the key (and on older daemons) a `done` is a finished turn, as before. Since 0.1.39 |
+| `plain_text` | `true` when `message` and `summary` are the pane's output and are drawn as typed: no Markdown, no links, whatever `source` and `kind` are (every `osc` agent's text, and text a hook-reported or detected agent took from the pane's output: the wait of a hook-reported Antigravity that came from OSC 7501, a detected agent's notification). **Left out when false.** Clients draw the text plain when `plain_text == true || source == "osc"`; the second half is for daemons before 0.1.39, which have no key. Since 0.1.39 |
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
 | `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command; for `Edit` `<path> +N -M` when both `old_string` and `new_string` are given; for `Write` `<path> (N lines)`; for `MultiEdit` `<path> (N edits)`; for `AskUserQuestion` the question text; for `ExitPlanMode` the plan summary/title; the file of Read, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. While `waiting` with queued `requests`, reflects the oldest queued request (`requests[0]`, FIFO). Cleared by a new turn and by a wait that isn't a permission prompt |
@@ -1277,7 +1279,7 @@ otherwise:
 | `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "req_kind", "choices"?, "questions"?}]` (`"Bash"`, `"npm test"` or `null`). `req_kind` is `"question"` (`AskUserQuestion`), `"plan"` (`ExitPlanMode` / `EnterPlanMode`), or `"permission"` (all other tools). A client can answer one with `agent.decide` (Allow/Deny, or `answers` for `AskUserQuestion`). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. While `requests` is non-empty, redundant `"Claude needs your permission..."` boilerplate from `Notification` hooks is suppressed from `message`, `summary`, and push alerts. See [Permission requests](#permission-requests). Feature flags: `agent.decide`, `agent.questions` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
-| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
+| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, by an OSC 7501 `idle` that follows the program's own `blocked` (since 0.1.39: the user answered at the program, so the wait is over; it comes with `agent.resolved`), or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. That `idle` is the program's own report that its wait ended, not the typing, and it ends only that wait: neither it nor typing ever clears a raised `done` or `error`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
 | `tier` | canonical 3-tier classification (feature `alerts.v2`): `"action"` (permission ask, `AskUserQuestion`, `waiting`/blocking question, `error`, or `done` with `needs_user: true`), `"review"` (`done` with `needs_user: false` passing the significance gate: turn duration `>= min_turn_secs`, or git `changes.token` delta `> 0`, or pane/workspace/machine in `notify_done` or `watch_once` mode), or `"passive"` (trivial `< min_turn_secs` `done` with 0 git delta and `needs_user: false`, `running`/`starting`, `settling`, `muted`, `snoozed`, `silent`, or `action_only` panes on plain `done` — skips Haiku rewrite and skips push/banner). See [3-tier alerts and policy](#3-tier-alerts-and-policy) |
 | `attention_id` | monotonic unsigned integer stamped on each `attention` rise (and when a queued FIFO permission request becomes head after `agent.decide`); `null` when `attention` is false. Referenced by `agent.resolved` events. Persisted across daemon restarts. Feature flag: `alerts.v2` |
 | `needs_user` | whether the user has to do something (`true`) or the agent only finished (`false`); `null` when not known: while the agent works, and possibly while a finished turn is still `settling`. Always `true` for `waiting` and `error`. For `done` it is decided from how the reply ends: a question to the user or a blocked turn is `true`, a plain finished turn `false`. The small model that writes `summary` decides it in the same call; until it answers, and when it can't, a text heuristic does. **Never `null` while `attention` is true on a hook-reported agent.** It may change together with `summary` while `summary_pending` is true (a `pane` event brings both) and is final after. Clients word the notification by it ("Needs you" or "Done") and play no sound for `false`; see [Fewer, clearer alerts](#fewer-clearer-alerts). Absent (older daemons) means not known: word the notification by `state`, with its sound, as before. Feature flag: `alerts` |
@@ -1499,9 +1501,9 @@ Claude.
 | the pane's agent | a notification (9, 99, 777) | OSC 7501 state |
 |---|---|---|
 | none | a new agent: `kind: "other"`, `source: "osc"`, `state: "waiting"`, `needs_user: true`, the message; `attention` rises at once | a new `osc` agent in that state, `kind` from `app` |
-| `source: "osc"` | its state becomes `waiting` with the new message; `attention` rises if it was down. **Ignored whole** for an agent that reports through OSC 7501 as a kind clothod answers (below) | applied |
+| `source: "osc"` | its state becomes `waiting` with the new message; `attention` rises if it was down. **Ignored whole** for an agent that reports through OSC 7501 as a kind clothod answers (below), while the program that reported runs | applied |
 | `source: "detected"` | as a BEL, with words: `state: "waiting"`, the message, `attention` raised, no longer a guess. `kind` and `source` stay | only `blocked` is taken, like a notification (its `msg`, or the wording for its `kind`); every other state is ignored, and detection goes on guessing. **A kind clothod answers** (since 0.1.38): a report whose `app` is the agent's own kind is applied whole, and the agent becomes `source: "osc"` with that kind |
-| `source: "hook"` | **ignored whole**: no state, no message, no event, no push | **ignored whole**. **A kind clothod answers** (since 0.1.38): from a report whose `app` is the agent's own kind, `blocked` is taken, and so is the `working` that ends it; every other report is ignored. `source` stays `"hook"` |
+| `source: "hook"` | **ignored whole**: no state, no message, no event, no push | **ignored whole**. **A kind clothod answers** (since 0.1.38): from a report whose `app` is the agent's own kind, `blocked` is taken, and so is the `working` or (since 0.1.39) the `idle` that ends it; every other report is ignored. `source` stays `"hook"` |
 
 **A kind clothod answers** is one whose `OSC 7501 ; ?` query the daemon answers (see
 [OSC 7501](#osc-7501), "The query"): today only `antigravity`. Such an agent has been told
@@ -1515,13 +1517,20 @@ stray sequence, and they are read as that:
 - **Hook-reported.** Antigravity's hooks have no event for "waiting for the user's
   permission", and 7501 has: so a `blocked` that names itself (`app=antigravity`) raises
   `waiting` on the hook-reported agent, within the rate limits below, and the `working` that
-  follows that `blocked` puts it back to `running` and clears `attention`. The wait's
-  `message` is the report's text, which is the pane's output: plain text, never sent to a
-  model, as for any `osc` text. Everything else (`done`,
-  `idle`, `error`, `clear`, a `working` at any other time) comes from the hooks alone, which
+  follows that `blocked` puts it back to `running` and clears `attention`. Since 0.1.39 the
+  `idle` that follows that `blocked` ends the wait too (the user answered and no turn
+  started, as with a trust or sign-in prompt): `attention` clears with `agent.resolved` and
+  the agent is idle (`state: "done"`, `idle: true`). The wait's
+  `message` is the report's text, which is the pane's output: plain text
+  (`plain_text: true`), never sent to a model, as for any `osc` text. Everything else (`done`,
+  `error`, `clear`, a `working` or `idle` at any other time) comes from the hooks alone, which
   have the prompt, the tool and the full reply.
 - **Its notifications are ignored.** Whatever OSC 9, 99 or 777 such an agent prints for the
   same moment is dropped, as for a hooked agent: the 7501 report has the state and the text.
+  That holds only while the program that reported runs (since 0.1.39). Once it has exited,
+  a notification in the pane comes from another program: whatever the exited one left (a
+  `done` or `error`, acknowledged or not) is removed, and the notification makes a new agent
+  of `kind: "other"`, as in a pane with none.
 
 `progress` (OSC 9;4, OSC 7501 `progress`) is not in this table: it is taken in every pane and
 sets the pane's `progress`, never an agent (see the pane fields under
@@ -1604,9 +1613,9 @@ What a report becomes:
 |---|---|---|
 | `working` | `running` | clears `attention`, like any agent working again |
 | `blocked` | `waiting` | `message` is `msg`; without one it is worded from `kind`: `permission`, `question` or `auth` ("Needs your permission", "Has a question for you", "Needs you to sign in"; no message when there is neither). Unlike a notification's alert it ends when the program that reported it exits, as the protocol asks. `attention` rises at once |
-| `done` | `done` | settles like a hook's `done` (the settle window, then the rise). `needs_user` comes from the text heuristic on `msg`; no model is asked |
+| `done` | `done` | settles like a hook's `done` (the settle window, then the rise). `needs_user` comes from the text heuristic on `msg`; no model is asked. **Only after a `working` in that agent's life** (since 0.1.39): a `done` from a program that has not reported `working` since its agent appeared finished nothing, and is read as `idle` |
 | `error` | `error` | `message` is `msg`. `attention` rises at once |
-| `idle` | `done` | `needs_user: false` and **no rise**: the program has nothing going on, which is not news. It ends when the program that reported it exits (there is no alert to acknowledge it away with) |
+| `idle` | `done`, with `idle: true` | `needs_user: false` and **no rise**: the program has nothing going on, which is not news. It ends when the program that reported it exits (there is no alert to acknowledge it away with). Since 0.1.39: after the program's own `blocked` it ends that wait, and `attention` clears with `agent.resolved`; it is **ignored while a `done` or `error` has `attention`** (what the user has not seen stays); and it cancels a `done` that is still `settling`, which then never rises |
 | `clear` | – | removes the pane's `osc` agent. It never removes a detected or hook-reported one |
 | `progress=<n>` | – | only with `working` or `blocked`: sets the pane's `progress` to `{"state": "running", "percent": <n>}`. A `working` or `blocked` report without it leaves the progress as it is (OSC 9;4 may be setting it); a report of any other state clears it, and so does the reporting program's exit |
 
@@ -1619,7 +1628,7 @@ What a report becomes:
   report is dropped (the pane's agent is left as it is then).
 - The table under "What happens" applies: for a pane whose agent is hook-reported only
   `progress` is taken (it is the pane's), and for a hook-reported Antigravity also `blocked`
-  and the `working` that ends it.
+  and the `working` or `idle` that ends it.
 - **The query is answered only when the pane's foreground program is Antigravity** (`agy` /
   `antigravity`, kind `antigravity` by the names detection uses; since 0.1.38). A program asks
   `OSC 7501 ; ?` to learn whether the terminal speaks the protocol, and starts reporting when
@@ -2825,6 +2834,34 @@ that knows none of it shows these agents by the kind's name, as for any kind it 
 - **Held, not dropped.** An OSC 7501 state whose rise the per-pane limit refuses is applied
   when the limit refills (latest only), so its `agent` event can arrive up to 20 s after the
   program printed it. Nothing for a client to do.
+
+### What changes for clients in 0.1.39
+
+An idle agent is told apart from a finished one, and plain text is flagged. No new feature flag
+and no `protocol` change: both keys are additive and left out when false. What was wrong in
+0.1.38: Antigravity's `blocked` then `idle` at startup (a trust or sign-in prompt, answered)
+left `attention` up on a `done`, so clients showed "Antigravity is done" with Resolve for an
+agent that had done nothing.
+
+- **`idle: true` on an agent.** Draw the agent as idle: never "is done", no Resolve, no badge,
+  no notification. `state` is still `"done"`, so a client that doesn't read the key shows a
+  done without `attention`. Without the key, behave as before.
+- **`plain_text: true` on an agent.** `message` and `summary` are drawn as typed, with no
+  Markdown and no links, whatever `source` or `kind` say. The rule is `plain_text == true ||
+  source == "osc"`, so an older daemon, which has no key, still works. This replaces going by
+  `source` alone, which got the wait of a hook-reported Antigravity wrong.
+- **Push record `pt: true`.** The same rule for the record's text (`msg`, `sm`): drawn as
+  typed. Left out when false. Live Activity content is unchanged.
+- **A wait can end without `running`.** Until now a wait ended with the agent working again.
+  It can now end with `agent.resolved` followed by an idle agent (`state: "done"`, `idle:
+  true`, `attention` false): take down the wait's alert on `agent.resolved`, as for any
+  resolve, and don't expect a `running` after it.
+- **A first `done` no longer alerts.** A program whose first OSC 7501 report is `done`, with
+  no `working` before it in that agent's life, shows as idle and never raises `attention`.
+  Hook-reported agents are not affected: their `done` settles and rises as before.
+- **`idle` leaves a raised `done` or `error` alone.** An `idle` that arrives while one of
+  them has `attention` changes nothing, so the alert stays until the user resolves it or the
+  agent works again. Nothing for a client to do.
 
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 

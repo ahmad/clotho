@@ -8244,9 +8244,11 @@ async fn osc_7501_states_drive_the_panes_agent() {
     // Idle raises nothing; error does at once; clear removes it.
     send("state=idle:app=mytool");
     let a = wait_agent(&c, p, "idle", |a| a["state"] == "done" && a["message"].is_null()).await;
+    assert_eq!(a["idle"], true, "{a}");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let b = pane_agent(&c, p).await;
     assert_eq!((b["attention"].clone(), b["settling"].clone(), b["needs_user"].clone(), b["since"].clone()), (json!(false), json!(false), json!(false), a["since"].clone()), "{b}");
+    assert_eq!(b["idle"], true, "{b}");
     send("state=error:app=mytool:msg=SXQgYnJva2Uu");
     let a = wait_agent(&c, p, "error", |a| a["state"] == "error").await;
     assert_eq!((a["attention"].clone(), a["needs_user"].clone(), a["message"].clone()), (json!(true), json!(true), json!("It broke.")), "{a}");
@@ -8271,7 +8273,7 @@ async fn osc_7501_states_drive_the_panes_agent() {
     // So does idle: it raised nothing, so there is nothing to acknowledge it away with.
     run_script(&env, &c, p, "idle", r"printf '\033]7501;state=idle:app=mytool\033\\'; sleep 2");
     let a = wait_agent(&c, p, "idle", |a| a["state"] == "done").await;
-    assert_eq!((a["attention"].clone(), a["settling"].clone()), (json!(false), json!(false)), "{a}");
+    assert_eq!((a["attention"].clone(), a["settling"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
     wait_agent(&c, p, "gone with the program", |a| a.is_null()).await;
     // What needs the user stays after its program, as a notification's alert does.
     run_script(&env, &c, p, "failed", r"printf '\033]7501;state=error:app=mytool\033\\'");
@@ -8352,11 +8354,16 @@ const PSP_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error:ki
 /// terminal (for up to 1.5 s after the last byte) into `<name>.reply`, and says so in
 /// `<name>.asked`. `then` runs after that.
 fn psp_asker(env: &Env, name: &str, then: &str) -> PathBuf {
+    psp_asker_with(env, name, r"\033]7501;?\033\\", then)
+}
+
+/// `psp_asker` with the bytes it asks with (a `printf` format).
+fn psp_asker_with(env: &Env, name: &str, query: &str, then: &str) -> PathBuf {
     let dir = env.dir.path();
     let file = dir.join("scripts").join(name);
     let (reply, asked) = (dir.join(format!("{name}.reply")), dir.join(format!("{name}.asked")));
     let body = format!(
-        "#!/bin/sh\nsaved=$(stty -g)\nstty -icanon -echo min 0 time 15\nprintf '\\033]7501;?\\033\\\\'\ndd bs=1 count=200 2>/dev/null > '{}'\nstty \"$saved\"\necho asked > '{}'\n{then}\n",
+        "#!/bin/sh\nsaved=$(stty -g)\nstty -icanon -echo min 0 time 15\nprintf '{query}'\ndd bs=1 count=200 2>/dev/null > '{}'\nstty \"$saved\"\necho asked > '{}'\n{then}\n",
         reply.display(),
         asked.display()
     );
@@ -8389,11 +8396,12 @@ async fn antigravity_psp_query_is_answered_and_drives_the_agent() {
     send("7501;state=idle:app=antigravity");
     let a = wait_agent(&c, p, "idle, from agy itself", |a| a["source"] == "osc" && a["state"] == "done").await;
     is_agy(&a, "idle");
-    assert_eq!((a["attention"].clone(), a["settling"].clone(), a["message"].clone()), (json!(false), json!(false), Value::Null), "{a}");
+    assert_eq!((a["attention"].clone(), a["settling"].clone(), a["message"].clone(), a["idle"].clone()), (json!(false), json!(false), Value::Null, json!(true)), "{a}");
     send("7501;state=working:app=antigravity");
     let a = wait_agent(&c, p, "working", |a| a["state"] == "running").await;
     is_agy(&a, "working");
     assert_eq!(a["attention"], false, "{a}");
+    assert!(a.get("idle").is_none(), "only an idle agent says so: {a}");
     // A notification beside its own reports says nothing more: ignored.
     send("9;Antigravity needs your attention");
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -8424,7 +8432,7 @@ async fn antigravity_psp_query_is_answered_and_drives_the_agent() {
     send("7501;state=idle:app=antigravity");
     let a = wait_agent(&c, p, "idle again", |a| a["state"] == "done" && a["message"].is_null()).await;
     is_agy(&a, "idle again");
-    assert_eq!(a["attention"], false, "{a}");
+    assert_eq!((a["attention"].clone(), a["idle"].clone()), (json!(false), json!(true)), "{a}");
     end_osc_printer(&c, p).await;
     wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
 
@@ -8536,6 +8544,576 @@ async fn antigravity_hooks_and_psp_together() {
     ack(&c, p).await;
     step();
     wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
+}
+
+// ---- Antigravity as agy 1.5.27 prints it: idle is not a finished turn ------------------------
+//
+// The reports below are the bytes observed from agy 1.5.27: BEL-terminated, and the query sits
+// between two colour queries. The stand-in (`Agy::start`) replays them.
+
+/// What agy prints at its start (a `printf` format).
+const AGY_QUERY: &str = r"\033]11;?\007\033]7501;?\007\033]11;?\007";
+const AGY_IDLE: &str = "7501;state=idle:app=antigravity";
+const AGY_WORKING: &str = "7501;state=working:app=antigravity";
+/// "Trust this folder?"
+const AGY_TRUST: &str = "7501;state=blocked:kind=permission:app=antigravity:msg=VHJ1c3QgdGhpcyBmb2xkZXI/";
+/// "Finish setup"
+const AGY_ONBOARDING: &str = "7501;state=blocked:kind=question:app=antigravity:msg=RmluaXNoIHNldHVw";
+/// "Sign in required"
+const AGY_SIGN_IN: &str = "7501;state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==";
+/// "Approve Bash: touch x"
+const AGY_PERMISSION: &str = "7501;state=blocked:kind=permission:app=antigravity:msg=QXBwcm92ZSBCYXNoOiB0b3VjaCB4";
+/// A turn's end: "Installed 3 packages."
+const AGY_DONE: &str = "7501;state=done:app=antigravity:msg=SW5zdGFsbGVkIDMgcGFja2FnZXMu";
+const AGY_DONE_TEXT: &str = "Installed 3 packages.";
+const AGY_CONVERSATION: &str = "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b";
+
+/// A daemon with a phone registered for pushes, a pane, and a client that reads events.
+struct Agy {
+    relay: FakeRelay,
+    env: Env,
+    c: Client,
+    ev: Client,
+    p: u64,
+}
+
+impl Agy {
+    async fn new(vars: &[(&str, &str)]) -> Agy {
+        let relay = FakeRelay::start();
+        let env = alerts_env(vars);
+        let c = env.client().await;
+        register(&c, "phone", &relay.url).await;
+        let ev = watching(&env).await;
+        let p = new_pane(&c, sh()).await;
+        Agy { relay, env, c, ev, p }
+    }
+
+    /// Starts the stand-in in the pane, under the name detection reads as Antigravity (`agy`).
+    /// It asks as agy does and reads the answer, then takes lines typed to it until Ctrl-D:
+    /// `!name` runs the hook line `hook` saved under that name (from inside its own process
+    /// group, as agy runs its hooks), any other line is printed as a BEL-terminated OSC.
+    async fn start(&self, tag: &str) {
+        let dir = self.env.dir.path();
+        for f in ["agy.asked", "agy.reply"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let then = format!(
+            "echo agy-ready-$1; while IFS= read -r s; do case \"$s\" in '!'*) sh '{}'/\"${{s#!}}\";; *) printf '\\033]%s\\007' \"$s\";; esac; done; echo agy-ended-$1",
+            dir.join("scripts").display()
+        );
+        let agy = psp_asker_with(&self.env, "agy", AGY_QUERY, &then);
+        self.c.input(self.p, format!("{} {tag}\r", agy.display()).as_bytes());
+        wait_file(&dir.join("agy.asked")).await;
+        let reply = std::fs::read(dir.join("agy.reply")).unwrap();
+        assert!(reply.windows(PSP_REPLY.len()).any(|w| w == PSP_REPLY), "the reply agy read: {:?}", String::from_utf8_lossy(&reply));
+        let ready = format!("agy-ready-{tag}");
+        wait_for_text(&self.c, self.p, T, |l| has_line(l, &ready)).await.unwrap();
+    }
+
+    /// agy exits.
+    async fn end(&self, tag: &str) {
+        self.c.input(self.p, b"\x04");
+        let ended = format!("agy-ended-{tag}");
+        wait_for_text(&self.c, self.p, T, |l| has_line(l, &ended)).await.unwrap();
+    }
+
+    fn send(&self, line: &str) {
+        self.c.input(self.p, format!("{line}\r").as_bytes());
+    }
+
+    /// An Antigravity hook event, as agy's hooks send it, for the stand-in's `!name`.
+    fn hook(&self, name: &str, event: &str, more: Value) {
+        let dir = self.env.dir.path();
+        let common = json!({"hookEventName": event, "conversationId": AGY_CONVERSATION, "lastUserInput": "install the deps"});
+        let line = hook_line(dir, name, "--antigravity-hook", &with(common, more).to_string(), None);
+        script_file(&dir.join("scripts").join(name), &format!("#!/bin/sh\n{line}\n"));
+    }
+
+    /// The hooks of one turn: `!prompt`, `!pre` (a tool) and `!stop` (the reply asks something).
+    fn turn_hooks(&self) {
+        let transcript = self.env.dir.path().join("transcript.jsonl");
+        let steps = [json!({"type": "USER_INPUT", "content": "install the deps"}), json!({"type": "PLANNER_RESPONSE", "content": "Installed the dependencies. Should I also update the lockfile?"})];
+        std::fs::write(&transcript, steps.iter().map(|s| format!("{s}\n")).collect::<String>()).unwrap();
+        self.hook("prompt", "PreInvocation", json!({}));
+        self.hook("pre", "PreToolUse", json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "touch x", "Cwd": "/p"}}}));
+        self.hook("stop", "Stop", json!({"fullyIdle": true, "transcriptPath": transcript.display().to_string()}));
+    }
+
+    async fn agent(&self) -> Value {
+        pane_agent(&self.c, self.p).await
+    }
+
+    async fn wait(&self, what: &str, cond: impl Fn(&Value) -> bool) -> Value {
+        wait_agent(&self.c, self.p, what, cond).await
+    }
+
+    /// The events since the last call.
+    fn events(&mut self) -> Vec<(String, Value)> {
+        events(&mut self.ev)
+    }
+}
+
+/// `agent` events for the pane with attention up.
+fn rises(ev: &[(String, Value)], pane: u64) -> Vec<&Value> {
+    named(ev, "agent", pane).into_iter().filter(|e| e["agent"]["attention"] == true).collect()
+}
+
+/// The `attention_id`s of the pane's `agent.resolved` events.
+fn resolved(ev: &[(String, Value)], pane: u64) -> Vec<Value> {
+    named(ev, "agent.resolved", pane).into_iter().map(|d| d["attention_id"].clone()).collect()
+}
+
+/// serve.log's push decisions of every kind.
+fn push_lines(env: &Env) -> Vec<String> {
+    ["sent", "held", "dropped"].iter().flat_map(|d| push_log(env, d)).collect()
+}
+
+fn agy_osc(a: &Value, what: &str) {
+    assert_eq!((a["kind"].clone(), a["source"].clone()), (json!("antigravity"), json!("osc")), "{what}: {a}");
+}
+
+fn agy_hooked(a: &Value, what: &str) {
+    assert_eq!((a["kind"].clone(), a["source"].clone(), a["session"].clone()), (json!("antigravity"), json!("hook"), json!(AGY_CONVERSATION)), "{what}: {a}");
+}
+
+/// Only an idle agent carries `idle`.
+fn not_idle(a: &Value, what: &str) {
+    assert!(a.get("idle").is_none(), "{what}: {a}");
+}
+
+/// A fresh `agy`: the query, then `idle`. That is an agent at its prompt, not a finished turn:
+/// `done` with `idle: true`, no attention, no event that raises any, no push decision at all.
+/// The first turn then ends as any turn does: one rise after the settle, without `idle`.
+#[tokio::test]
+async fn antigravity_fresh_start_is_idle_and_silent() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    let p = t.p;
+    t.start("1").await;
+    t.send(AGY_IDLE);
+    t.wait("idle, from agy itself", |a| a["source"] == "osc" && a["idle"] == true).await;
+    // Well past the settle time: nothing was waiting for it.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let a = t.agent().await;
+    agy_osc(&a, "idle");
+    assert_eq!(
+        (a["state"].clone(), a["idle"].clone(), a["attention"].clone(), a["tier"].clone(), a["settling"].clone(), a["message"].clone()),
+        (json!("done"), json!(true), json!(false), json!("passive"), json!(false), Value::Null),
+        "{a}"
+    );
+    let seen = t.events();
+    assert!(rises(&seen, p).is_empty(), "a fresh start raised attention: {seen:?}");
+    assert!(resolved(&seen, p).is_empty(), "nothing was raised, nothing is resolved: {seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+
+    // The first turn.
+    t.send(AGY_WORKING);
+    let a = t.wait("working", |a| a["state"] == "running").await;
+    agy_osc(&a, "working");
+    not_idle(&a, "working");
+    assert_eq!(a["attention"], false, "{a}");
+    let at = Instant::now();
+    t.send(AGY_DONE);
+    let a = t.wait("done", |a| a["state"] == "done" && a["message"] == AGY_DONE_TEXT).await;
+    not_idle(&a, "a finished turn");
+    assert_eq!((a["settling"].clone(), a["attention"].clone()), (json!(true), json!(false)), "{a}");
+    let a = t.wait("the rise", |a| a["attention"] == true).await;
+    assert!(at.elapsed() >= Duration::from_millis(700), "raised early: {:?}", at.elapsed());
+    agy_osc(&a, "the rise");
+    not_idle(&a, "the rise");
+    assert_eq!((a["state"].clone(), a["needs_user"].clone(), a["message"].clone()), (json!("done"), json!(false), json!(AGY_DONE_TEXT)), "{a}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let seen = t.events();
+    assert_eq!(rises(&seen, p).len(), 1, "one rise for the turn's end: {seen:?}");
+    assert_eq!(opened(&t.relay.next().1)["s"], "done");
+    assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
+    // Seen, and back at its prompt: idle again, and nothing is left when agy exits.
+    ack(&t.c, p).await;
+    t.send(AGY_IDLE);
+    let a = t.wait("idle again", |a| a["idle"] == true).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["message"].clone()), (json!("done"), json!(false), Value::Null), "{a}");
+    t.end("1").await;
+    t.wait("cleared when agy exits", |a| a.is_null()).await;
+}
+
+/// `agy` started and quit without a prompt: idle, idle, exit. The agent goes with it, and
+/// attention was never up.
+#[tokio::test]
+async fn antigravity_started_and_quit_never_raises() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    let p = t.p;
+    t.start("1").await;
+    t.send(AGY_IDLE);
+    let a = t.wait("idle", |a| a["source"] == "osc" && a["idle"] == true).await;
+    agy_osc(&a, "idle");
+    t.send(AGY_IDLE);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(t.agent().await["since"], a["since"], "the same idle again is no news");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+    // Past where a settle window would have ended.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let seen = t.events();
+    assert!(rises(&seen, p).is_empty() && resolved(&seen, p).is_empty(), "{seen:?}");
+    assert!(named(&seen, "agent", p).last().is_some_and(|e| e["agent"].is_null()), "an agent event says it went: {seen:?}");
+    assert!(t.agent().await.is_null());
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+}
+
+/// One run of the stand-in: `reports` (each with the text it shows, none for `working`), the
+/// last one a `blocked`, then `idle`. Each `blocked` is up at once; `idle` ends the wait: the
+/// attention is cleared with an `agent.resolved` for its `attention_id`, and the agent is idle.
+async fn blocked_then_idle(t: &mut Agy, tag: &str, reports: &[(&str, Option<&str>)]) {
+    let p = t.p;
+    t.start(tag).await;
+    t.events();
+    let mut last = Value::Null;
+    for (report, text) in reports {
+        t.send(report);
+        last = match text {
+            Some(text) => {
+                let a = t.wait(text, |a| a["message"] == *text && a["attention"] == true).await;
+                agy_osc(&a, text);
+                not_idle(&a, text);
+                assert_eq!((a["state"].clone(), a["needs_user"].clone(), a["settling"].clone()), (json!("waiting"), json!(true), json!(false)), "{tag}: {a}");
+                a
+            }
+            None => {
+                let a = t.wait("working", |a| a["state"] == "running").await;
+                assert_eq!(a["attention"], false, "{tag}: {a}");
+                a
+            }
+        };
+    }
+    let aid = last["attention_id"].clone();
+    assert!(aid.is_u64(), "{tag}: {last}");
+    t.send(AGY_IDLE);
+    let a = t.wait("idle", |a| a["idle"] == true).await;
+    agy_osc(&a, "idle");
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["settling"].clone(), a["message"].clone()), (json!("done"), json!(false), json!(false), Value::Null), "{tag}: {a}");
+    // Past the settle time: it stays down.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let a = t.agent().await;
+    assert_eq!((a["attention"].clone(), a["idle"].clone()), (json!(false), json!(true)), "{tag}: {a}");
+    let seen = t.events();
+    assert!(resolved(&seen, p).contains(&aid), "{tag}: no agent.resolved for {aid}: {seen:?}");
+    assert!(named(&seen, "agent", p).last().is_some_and(|e| e["agent"]["attention"] == false && e["agent"]["idle"] == true), "{tag}: {seen:?}");
+    t.end(tag).await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// The prompts agy shows before its first turn (trust this folder, finish setup, sign in) are
+/// real waits: up at once. Answered, agy says `idle`, and that ends them.
+#[tokio::test]
+async fn antigravity_startup_prompts_rise_and_idle_resolves_them() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    blocked_then_idle(&mut t, "trust", &[(AGY_TRUST, Some("Trust this folder?"))]).await;
+    blocked_then_idle(&mut t, "onboarding", &[(AGY_ONBOARDING, Some("Finish setup")), (AGY_TRUST, Some("Trust this folder?"))]).await;
+    blocked_then_idle(&mut t, "sign-in", &[(AGY_SIGN_IN, Some("Sign in required"))]).await;
+    // The first of them was pushed at once, as a wait.
+    assert_eq!(opened(&t.relay.next().1)["s"], "waiting");
+}
+
+/// A permission prompt the user cancels (Esc), with no hooks installed: working, blocked, idle.
+#[tokio::test]
+async fn antigravity_cancelled_permission_ends_with_idle() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    blocked_then_idle(&mut t, "cancel", &[(AGY_WORKING, None), (AGY_PERMISSION, Some("Approve Bash: touch x"))]).await;
+}
+
+/// The same with the hooks installed: the agent stays the hooks' (`source: "hook"`), and agy's
+/// `idle` ends the wait its `blocked` began. The text of that wait is the pane's output
+/// (`plain_text`) while it shows, and no longer after. The next prompt starts a turn as ever.
+#[tokio::test]
+async fn antigravity_hooked_cancelled_permission_ends_with_idle() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    let p = t.p;
+    t.turn_hooks();
+    t.start("1").await;
+    t.send("!prompt");
+    t.send("!pre");
+    let a = t.wait("the tool, from the hook", |a| a["tool"] == "run_command").await;
+    agy_hooked(&a, "PreToolUse");
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("running"), json!(false)), "{a}");
+    assert!(a.get("plain_text").is_none(), "{a}");
+    t.events();
+    t.send(AGY_PERMISSION);
+    let a = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting").await;
+    agy_hooked(&a, "blocked");
+    assert_eq!((a["attention"].clone(), a["message"].clone(), a["plain_text"].clone()), (json!(true), json!("Approve Bash: touch x"), json!(true)), "{a}");
+    let aid = a["attention_id"].clone();
+    assert!(aid.is_u64(), "{a}");
+    // Cancelled: agy is back at its prompt.
+    t.send(AGY_IDLE);
+    let a = t.wait("idle", |a| a["idle"] == true).await;
+    agy_hooked(&a, "idle");
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("done"), json!(false), json!(false)), "{a}");
+    assert!(a.get("plain_text").is_none(), "the wait's text went with the wait: {a}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let a = t.agent().await;
+    agy_hooked(&a, "idle, past the settle time");
+    assert_eq!((a["attention"].clone(), a["idle"].clone()), (json!(false), json!(true)), "{a}");
+    let seen = t.events();
+    assert!(resolved(&seen, p).contains(&aid), "no agent.resolved for {aid}: {seen:?}");
+    assert_eq!(rises(&seen, p).iter().filter(|e| e["agent"]["state"] != "waiting").count(), 0, "only the wait raised: {seen:?}");
+
+    // The next prompt: a turn like any other, through to its end.
+    t.send("!prompt");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    agy_hooked(&a, "PreInvocation");
+    not_idle(&a, "PreInvocation");
+    assert_eq!((a["attention"].clone(), a["prompt"].clone()), (json!(false), json!("install the deps")), "{a}");
+    t.send("!stop");
+    let a = t.wait("done, from the hook", |a| a["state"] == "done").await;
+    agy_hooked(&a, "Stop");
+    not_idle(&a, "Stop");
+    let a = t.wait("the rise", |a| a["attention"] == true && a["summary_pending"] == false).await;
+    agy_hooked(&a, "the rise");
+    not_idle(&a, "the rise");
+    assert!(a["message"].as_str().is_some_and(|m| m.starts_with("Installed the dependencies.")), "{a}");
+    assert!(a.get("plain_text").is_none(), "a hook's text is not the pane's output: {a}");
+    ack(&t.c, p).await;
+    t.end("1").await;
+    t.wait("cleared when agy exits", |a| a.is_null()).await;
+}
+
+/// The user types at agy's prompt while a finished turn is still raised: agy says `idle`, and
+/// that is not the user having seen it. Attention, the message and the summary stay as they
+/// were. The next `working` clears it.
+#[tokio::test]
+async fn antigravity_idle_leaves_a_raised_done_alone() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let p = t.p;
+    t.start("1").await;
+    t.send(AGY_WORKING);
+    t.wait("working", |a| a["state"] == "running").await;
+    t.send(AGY_DONE);
+    let before = t.wait("the rise", |a| a["state"] == "done" && a["attention"] == true).await;
+    let aid = before["attention_id"].clone();
+    assert!(aid.is_u64(), "{before}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.events();
+    t.send(AGY_IDLE);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let a = t.agent().await;
+    let kept = |a: &Value| (a["state"].clone(), a["attention"].clone(), a["message"].clone(), a["summary"].clone(), a["attention_id"].clone(), a["since"].clone(), a["needs_user"].clone());
+    assert_eq!(kept(&a), kept(&before), "{a}");
+    assert_eq!(a["message"], AGY_DONE_TEXT, "{a}");
+    not_idle(&a, "a raised done");
+    let seen = t.events();
+    assert!(resolved(&seen, p).is_empty(), "idle resolved a finished turn: {seen:?}");
+    // It works again: that clears it.
+    t.send(AGY_WORKING);
+    let a = t.wait("working again", |a| a["state"] == "running").await;
+    assert_eq!(a["attention"], false, "{a}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = t.events();
+    assert!(resolved(&seen, p).contains(&aid), "no agent.resolved for {aid}: {seen:?}");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// A `done` that no `working` came before, in that agent's life, ends no turn: it is read as
+/// idle. No settle, no rise, no push decision. From the agy stand-in and from any program.
+#[tokio::test]
+async fn a_first_done_without_working_is_idle() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
+    let p = t.p;
+    t.start("1").await;
+    t.send(AGY_DONE);
+    let a = t.wait("done, read as idle", |a| a["source"] == "osc" && a["state"] == "done").await;
+    agy_osc(&a, "the first done");
+    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let a = t.agent().await;
+    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+
+    // A program of another name, in another pane. "All done." in base64.
+    let q = new_pane(&t.c, sh()).await;
+    osc_printer(&t.env, &t.c, q).await;
+    t.c.input(q, b"7501;state=done:app=mytool:msg=QWxsIGRvbmUu\r");
+    let a = wait_agent(&t.c, q, "done, read as idle", |a| a["state"] == "done").await;
+    assert_eq!((a["kind"].clone(), a["source"].clone()), (json!("mytool"), json!("osc")), "{a}");
+    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let a = pane_agent(&t.c, q).await;
+    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
+    // After a `working` the same report is a turn's end.
+    t.c.input(q, b"7501;state=working:app=mytool\r");
+    wait_agent(&t.c, q, "working", |a| a["state"] == "running").await;
+    let seen = t.events();
+    assert!(rises(&seen, p).is_empty() && rises(&seen, q).is_empty(), "{seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+    t.c.input(q, b"7501;state=done:app=mytool:msg=QWxsIGRvbmUu\r");
+    let a = wait_agent(&t.c, q, "the rise", |a| a["state"] == "done" && a["attention"] == true).await;
+    not_idle(&a, "a finished turn");
+    assert_eq!(a["message"], "All done.", "{a}");
+    ack(&t.c, q).await;
+    end_osc_printer(&t.c, q).await;
+    wait_agent(&t.c, q, "gone with the program", |a| a.is_null()).await;
+}
+
+/// A hooked agy waits because its own `blocked` said so, and serve restarts (an upgrade): that
+/// the wait came from the pane's output is still known after it, so agy's `working` ends it.
+#[tokio::test]
+async fn antigravity_hooked_wait_ends_with_working_after_a_restart() {
+    let vars = [("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")];
+    let t = Agy::new(&vars).await;
+    t.turn_hooks();
+    t.start("1").await;
+    t.send("!prompt");
+    t.send("!pre");
+    t.wait("the tool, from the hook", |a| a["tool"] == "run_command").await;
+    t.send(AGY_PERMISSION);
+    let before = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    agy_hooked(&before, "blocked");
+    // Stored with the pane within a tick.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let Agy { relay: _relay, mut env, c, ev, p } = t;
+    drop((c, ev));
+    env.kill();
+    start_alerts(&mut env, &vars);
+    let c = env.client().await;
+    let a = pane_agent(&c, p).await;
+    agy_hooked(&a, "restored");
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["message"].clone(), a["attention_id"].clone()), (json!("waiting"), json!(true), json!("Approve Bash: touch x"), before["attention_id"].clone()), "restored as it was left: {a}");
+    // Answered: the stand-in (it outlived serve, as agy does) prints working.
+    c.input(p, format!("{AGY_WORKING}\r").as_bytes());
+    let a = wait_agent(&c, p, "running again", |a| a["state"] == "running").await;
+    agy_hooked(&a, "working");
+    assert_eq!((a["attention"].clone(), a["message"].clone()), (json!(false), Value::Null), "{a}");
+    assert!(a.get("plain_text").is_none(), "{a}");
+    c.input(p, b"\x04");
+    wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
+}
+
+/// A resumed agy with hooks: its `idle` comes first (an `osc` agent), a `blocked` is refused
+/// by the pane's rise limit and kept for the refill, and then its hooks report a turn and its
+/// end. The kept `blocked` is older than all of that: the refill does not put `waiting` over
+/// what the hooks said.
+#[tokio::test]
+async fn a_held_blocked_is_not_applied_over_a_later_hook_report() {
+    const REFILL: Duration = Duration::from_millis(6000);
+    let t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "6000"), ("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    t.turn_hooks();
+    t.start("1").await;
+    t.send(AGY_IDLE);
+    let a = t.wait("idle", |a| a["source"] == "osc" && a["idle"] == true).await;
+    agy_osc(&a, "idle");
+    // The pane's three rises.
+    let first = Instant::now();
+    for (report, text) in [(AGY_PERMISSION, "Approve Bash: touch x"), (AGY_TRUST, "Trust this folder?"), (AGY_ONBOARDING, "Finish setup")] {
+        t.send(report);
+        t.wait(text, |a| a["state"] == "waiting" && a["message"] == text && a["attention"] == true).await;
+        t.send(AGY_WORKING);
+        let a = t.wait("working", |a| a["state"] == "running").await;
+        assert_eq!(a["attention"], false, "{a}");
+    }
+    // The fourth is refused and kept: nothing shows of it.
+    t.send(AGY_SIGN_IN);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a = t.agent().await;
+    agy_osc(&a, "the blocked is held");
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("running"), json!(false)), "{a}");
+    // The hooks' first report, and the turn's end.
+    t.send("!prompt");
+    let a = t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    agy_hooked(&a, "PreInvocation");
+    t.send("!stop");
+    let a = t.wait("done, from the hook", |a| a["state"] == "done").await;
+    agy_hooked(&a, "Stop");
+    assert!(first.elapsed() + Duration::from_millis(1000) < REFILL, "too slow to show anything: it took {:?}", first.elapsed());
+    // Through the refill and the ticks after it.
+    while first.elapsed() < REFILL + Duration::from_millis(2500) {
+        let a = t.agent().await;
+        assert!(a["state"] == "done" && a["source"] == "hook" && a["message"] != "Sign in required", "the held blocked was applied over the hook's state: {a}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let a = t.agent().await;
+    agy_hooked(&a, "after the refill");
+    assert!(a["message"].as_str().is_some_and(|m| m.starts_with("Installed the dependencies.")), "{a}");
+    ack(&t.c, t.p).await;
+    t.end("1").await;
+    t.wait("cleared when agy exits", |a| a.is_null()).await;
+}
+
+/// agy's own notification says nothing its status has not said, while it runs. Once it has
+/// exited (its finished turn still raised, never acknowledged), the pane is any pane again:
+/// another program's `OSC 9` gives it a `waiting` agent of kind `other` with that text.
+#[tokio::test]
+async fn a_notification_after_antigravity_exited_is_not_ignored() {
+    let t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let p = t.p;
+    t.start("1").await;
+    t.send(AGY_WORKING);
+    t.wait("working", |a| a["state"] == "running").await;
+    t.send(AGY_DONE);
+    let before = t.wait("the rise", |a| a["state"] == "done" && a["attention"] == true).await;
+    agy_osc(&before, "the rise");
+    // Its own OSC 9, while it runs: ignored.
+    t.send("9;Antigravity needs your attention");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a = t.agent().await;
+    agy_osc(&a, "its own notification");
+    assert_eq!((a["state"].clone(), a["message"].clone(), a["attention_id"].clone()), (json!("done"), json!(AGY_DONE_TEXT), before["attention_id"].clone()), "{a}");
+    // It exits, with no ack; then a plain script notifies.
+    t.end("1").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    run_script(&t.env, &t.c, p, "note", r"printf '\033]9;Build finished\007'");
+    let a = t.wait("the script's notification", |a| a["message"] == "Build finished").await;
+    assert_eq!(
+        (a["kind"].clone(), a["source"].clone(), a["state"].clone(), a["attention"].clone(), a["needs_user"].clone()),
+        (json!("other"), json!("osc"), json!("waiting"), json!(true), json!(true)),
+        "{a}"
+    );
+    ack(&t.c, p).await;
+    assert!(t.agent().await.is_null(), "gone once seen");
+}
+
+/// The hooked kinds get no "a first done is idle" rule, and need none. A Claude `SessionStart`
+/// and a Copilot `sessionStart` are `starting`: no attention, no push decision. Codex has no
+/// other hook than its notify, so its turn's end comes with no `running` before it, and still
+/// alerts (as it does for the agents `RestoreEnv::agent` starts). A Claude without hooks rises
+/// only on a BEL: `detects_an_agent_without_hooks`.
+#[tokio::test]
+async fn fresh_starts_of_hooked_agents() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let dir = t.env.dir.path().to_path_buf();
+    let b = test_bin();
+    let claude = hook_line(&dir, "session-start", "--claude-hook", &json!({"session_id": "s1", "transcript_path": "/t.jsonl", "cwd": "/p", "hook_event_name": "SessionStart", "source": "startup"}).to_string(), None);
+    let copilot = format!("'{b}' report starting --agent copilot");
+    let mut started = Vec::new();
+    for (kind, line) in [("claude", claude), ("copilot", copilot)] {
+        let p = if kind == "claude" { t.p } else { new_pane(&t.c, sh()).await };
+        run_script(&t.env, &t.c, p, &format!("fresh-{}", started.len()), &format!("{line}\nsleep 60"));
+        let a = wait_agent(&t.c, p, "starting", |a| a["kind"] == kind).await;
+        assert_eq!((a["state"].clone(), a["source"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("starting"), json!("hook"), json!(false), json!(false)), "{kind}: {a}");
+        started.push((kind, p));
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let seen = t.events();
+    for (kind, p) in &started {
+        let a = pane_agent(&t.c, *p).await;
+        assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("starting"), json!(false)), "{kind}: {a}");
+        not_idle(&a, kind);
+        assert!(rises(&seen, *p).is_empty(), "{kind}: {seen:?}");
+    }
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+
+    // Codex: the notify is its first word.
+    let q = new_pane(&t.c, sh()).await;
+    let payload = json!({"type": "agent-turn-complete", "thread-id": "th1", "turn-id": "t1", "cwd": "/p", "input-messages": ["hi"], "last-assistant-message": "The build is fixed."});
+    run_script(&t.env, &t.c, q, "fresh-codex", &format!("'{b}' report --codex-notify '{payload}'\nsleep 60"));
+    let a = wait_agent(&t.c, q, "the turn's end", |a| a["kind"] == "codex" && a["attention"] == true).await;
+    assert_eq!((a["state"].clone(), a["source"].clone(), a["message"].clone()), (json!("done"), json!("hook"), json!("The build is fixed.")), "{a}");
+    not_idle(&a, "codex");
+    assert_eq!(opened(&t.relay.next().1)["s"], "done");
+    assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
 }
 
 /// `clothod report` by hand, from a script or a prompt: what calls the user outlives the script

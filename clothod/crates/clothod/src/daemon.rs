@@ -349,9 +349,14 @@ struct Agent {
     /// carried over from an `osc` one): like an `osc` agent's, it is never sent to the model.
     message_from_output: bool,
     /// A hook-reported agent that speaks OSC 7501 (`kinds::speaks_psp`) is waiting because its
-    /// own `blocked` report said so (`osc_state`): its `working` report ends that wait. Not
-    /// stored: after a restart the next hook report moves it on.
+    /// own `blocked` report said so (`osc_state`): its `working` or `idle` report ends that
+    /// wait. Stored with the pane, so a restart during the wait keeps it (`from_saved` also
+    /// infers it for a record stored by 0.1.38, which did not write it).
     osc_blocked: bool,
+    /// An `osc` agent has reported `working` in its life (or took over from an agent that
+    /// worked): only then is its OSC 7501 `done` a turn's end. A `done` before any work is the
+    /// program at rest, and is read as `idle` (`osc_state`).
+    worked: bool,
     /// Canonical 3-tier classification ("action" | "review" | "passive", feature `alerts.v2`).
     tier: AlertTier,
     /// Monotonic id stamped on each attention rise (`agent.resolved` references it).
@@ -529,6 +534,7 @@ impl Agent {
             needs_user_fixed: None,
             message_from_output: false,
             osc_blocked: false,
+            worked: false,
             tier: AlertTier::Passive,
             attention_id: None,
             choices: Vec::new(),
@@ -614,6 +620,12 @@ impl Agent {
         if a.attention && a.needs_user.is_none() {
             a.needs_user = Some(a.state != "done" || crate::summary::needs_user_guess(a.message.as_deref(), None));
         }
+        // 0.1.38 did not store `osc_blocked`: a hook-reported agent of a kind that speaks OSC
+        // 7501, waiting with text from the pane's output, waits because of its own `blocked`.
+        let hooked = a.source == "hook" && !a.pane_bound;
+        a.osc_blocked = hooked && (flag("osc_blocked") || (crate::kinds::speaks_psp(&a.kind) && a.state == "waiting" && a.message_from_output));
+        // An `osc` agent stored while it worked has worked, whatever build stored it.
+        a.worked = a.source == "osc" && (flag("worked") || a.state == "running");
         a.tier = match v.get("tier").and_then(Value::as_str) {
             Some("action") => AlertTier::Action,
             Some("review") => AlertTier::Review,
@@ -647,7 +659,16 @@ impl Agent {
             v["exit_clears"] = json!(self.exit_clears);
             v["in_pane_group"] = json!(self.in_pane_group);
             v["seen"] = json!(self.seen);
-            v["silent"] = json!(self.silent);
+        }
+        // Not only a pane-bound agent's: a hooked agent that went idle stays idle over a restart.
+        if self.silent {
+            v["silent"] = json!(true);
+        }
+        if self.osc_blocked {
+            v["osc_blocked"] = json!(true);
+        }
+        if self.worked {
+            v["worked"] = json!(true);
         }
         if let Some(n) = self.needs_user_fixed {
             v["needs_user_fixed"] = json!(n);
@@ -720,6 +741,15 @@ impl Agent {
         }
         if self.stalled {
             v["stalled"] = json!(true);
+        }
+        // Both left out when false. `idle`: the state is `done` but nothing ended: the program
+        // is at rest (an OSC 7501 `idle`), with nothing to resolve. `plain_text`: `message` and
+        // `summary` came from the pane's output and are shown as they came, never as markup.
+        if self.silent && !self.attention {
+            v["idle"] = json!(true);
+        }
+        if self.untrusted_text() {
+            v["plain_text"] = json!(true);
         }
         v
     }
@@ -2760,6 +2790,7 @@ impl Daemon {
             tier: Some(a.tier),
             active_review: a.active_review,
             src: Some(a.source.into()),
+            plain: a.untrusted_text(),
             replyable: Some(a.replyable()),
             git_changes: self.compact_git_summary(p),
             choices,
@@ -3160,24 +3191,31 @@ impl Daemon {
     ///   `speaks_psp` kind whose OSC 7501 report names that kind becomes its own reporter: the
     ///   pane's agent turns into one of source `osc` with the reported state.
     /// - Otherwise the pane gets, or keeps, an agent of source `osc`. While that is of a
-    ///   `speaks_psp` kind, a plain notification is ignored: its 7501 state already said it.
+    ///   `speaks_psp` kind and its program runs, a plain notification is ignored: its 7501
+    ///   state already said it.
+    /// - `idle` (a `silent` done) ends the program's own `blocked` and clears its attention. It
+    ///   never touches an alert: a raised `done` or `error`, or a notification's wait, stays.
+    /// - A `done` from an `osc` agent that has not worked (`Agent::worked`) is read as `idle`.
     ///
     /// Limits: a notification the rise bucket refuses is dropped whole. An OSC 7501 state it
     /// refuses is held (`OscLimit::held`) and applied by `osc_tick` once the bucket refills,
     /// unless a newer report came first.
-    fn osc_state(&self, p: &mut Pane, r: OscReport) {
+    fn osc_state(&self, p: &mut Pane, mut r: OscReport) {
         let speaks = crate::kinds::speaks_psp;
         // The program states its own status over OSC 7501: its notification says nothing more.
-        // (A status the user has seen still stands for its running program.)
-        if r.notification && p.agent.as_ref().is_some_and(|a| a.source == "osc" && speaks(&a.kind)) {
+        // (A status the user has seen still stands for its running program.) Only while that
+        // program runs: once it is gone, what it left in the pane (its `done` or `error`) is
+        // over like a status the user has seen, and the notification is another program's.
+        let left = r.notification && p.agent.as_ref().is_some_and(|a| a.source == "osc" && speaks(&a.kind));
+        if left && p.agent.as_ref().is_some_and(|a| owner::known_alive(p.pid, a.owner())) {
             return;
         }
         // A status the user has seen (`seen`) is over: this report starts afresh. Its program
         // is most likely the one reporting again, so its owner is kept when nothing better is
-        // known.
-        let seen = p.agent.clone().filter(|a| a.seen);
-        let seen_owner = seen.as_ref().filter(|a| a.source == "osc").map(Agent::owner);
-        let cur = p.agent.clone().filter(|a| !a.seen);
+        // known (never a program that is gone).
+        let seen = p.agent.clone().filter(|a| a.seen || left);
+        let seen_owner = seen.as_ref().filter(|a| a.source == "osc" && !left).map(Agent::owner);
+        let cur = p.agent.clone().filter(|a| !a.seen && !left);
         // A detected agent whose own OSC 7501 report this is: it takes over below.
         let own = |a: &Agent| !r.notification && speaks(&a.kind) && r.kind.as_deref() == Some(a.kind.as_str());
         match cur.as_ref().map(|a| a.source) {
@@ -3229,6 +3267,27 @@ impl Daemon {
             return;
         }
         let was_held = r.held_owner.is_some();
+        // Whether the program has worked: its own `working` in this agent's life, in the agent
+        // the user has seen that this report replaces, in a report the flip limit still holds,
+        // or in the detected agent it takes over from (never detection's guess).
+        let worked = osc.as_ref().is_some_and(|a| a.worked)
+            || seen.as_ref().is_some_and(|a| a.source == "osc" && a.worked && !left)
+            || p.osc.held.as_ref().is_some_and(|h| h.state == "running")
+            || detected.as_ref().is_some_and(|a| !a.guess && a.state == "running");
+        // A `done` before any work ended nothing: the program is at rest (some print `done`
+        // where they mean `idle`, as they start). A held `done` was judged when it arrived.
+        if r.state == "done" && !r.silent && !r.notification && !was_held && !worked {
+            r = OscReport { silent: true, exit_clears: true, message: None, ..r };
+        }
+        // Idle never touches an alert: a `done` or an `error` the user has not seen, or a
+        // notification's wait (not the program's own `blocked`, which its idle ends), stays as
+        // it is, with its text. It is still the program's newest word over a held report.
+        if r.silent && osc.as_ref().is_some_and(|a| a.attention && (matches!(a.state.as_str(), "done" | "error") || (a.state == "waiting" && !a.exit_clears))) {
+            if !was_held {
+                p.osc.held = None;
+            }
+            return;
+        }
         if osc.as_ref().is_some_and(|a| a.state == r.state && a.message == r.message && a.silent == r.silent) {
             // The program says again what the pane shows: that is its newest word, and an
             // older report still held is not applied over it.
@@ -3270,6 +3329,8 @@ impl Daemon {
             return;
         }
         let mut a = osc.unwrap_or_else(|| Agent::blank("other", r.state, "osc"));
+        // Work it reports now, or a turn's end (only taken as one after work, above).
+        a.worked = worked || r.state == "running" || (r.state == "done" && !r.silent);
         // What the detected agent leaves to the `osc` one that replaces it (`detect_agent`
         // carries the same the other way).
         if let Some(o) = &detected {
@@ -3303,7 +3364,9 @@ impl Daemon {
     ///   model), within the pane's rise and update limits. A refused rise is held, as in
     ///   `osc_state`;
     /// - `working`, while it waits because of such a report, sets it running again and clears
-    ///   attention as a hook's `running` does.
+    ///   attention as a hook's `running` does;
+    /// - `idle`, while it waits because of such a report, ends that wait too (the user answered,
+    ///   and no work followed): it rests, as a `done` that raises nothing (`silent`).
     ///
     /// Everything else is ignored whole: the hooks say it.
     fn osc_hook_blocked(&self, p: &mut Pane, mut a: Agent, r: OscReport) {
@@ -3348,6 +3411,17 @@ impl Daemon {
                 a.message = None;
                 a.message_from_output = false;
                 a.osc_blocked = false;
+                self.set_agent(p, Some(a));
+            }
+            // Not `running`: no hook follows a rest, and the stall check would alert on it.
+            "done" if r.silent && a.osc_blocked && a.state == "waiting" => {
+                a.state = "done".into();
+                a.silent = true;
+                a.needs_user_fixed = Some(false);
+                a.message = None;
+                a.message_from_output = false;
+                a.osc_blocked = false;
+                a.settling = false;
                 self.set_agent(p, Some(a));
             }
             _ => {}
@@ -3988,7 +4062,11 @@ impl Daemon {
                         }
                     }
                 } else {
-                    a.attention = had && !working;
+                    // Idle (`silent`) ends the program's own wait: the user answered it. And
+                    // the program's own first word that it rests stands over what detection
+                    // read from its output (a BEL), so an idle agent never has attention.
+                    let rests = a.silent && old.as_ref().is_some_and(|o| o.state == "waiting" || (o.source == "detected" && a.source == "osc"));
+                    a.attention = had && !working && !rests;
                     a.settling = false;
                     a.active_review = false;
                     a.tier = if a.attention {
@@ -4033,7 +4111,8 @@ impl Daemon {
                 a.needs_user = Some(a.state != "done" || crate::summary::needs_user_guess(a.message.as_deref(), a.tail.as_deref()));
             }
             // The agent went on working before its `done` settled: that turn's end is no news.
-            if let Some(o) = old.as_ref().filter(|o| o.settling && matches!(a.state.as_str(), "running" | "starting")) {
+            // Nor is it when the program went idle meanwhile (the user is typing in the pane).
+            if let Some(o) = old.as_ref().filter(|o| o.settling && (matches!(a.state.as_str(), "running" | "starting") || (a.silent && !o.silent))) {
                 self.push.dropped(p.id, &o.kind, &o.state, o.needs_user, "settled away");
             }
             // A Tier-2 `review` turn that ends while the user is at the pane is quiet (no banner,
@@ -4803,11 +4882,6 @@ impl Daemon {
             self.set_agent(&mut pp, None);
         }
         let prev = pp.agent.clone().filter(|a| a.source == "hook");
-        // Its hooks moved on: a `blocked` of its own that the rise limit still holds
-        // (`osc_hook_blocked`) is older than this report and must not be applied over it.
-        if prev.as_ref().is_some_and(|a| !a.pane_bound && crate::kinds::speaks_psp(&a.kind)) {
-            pp.osc.held = None;
-        }
         // The agent is whatever owns the terminal while it reports.
         let fg = platform::foreground(pp.pid).filter(|f| f.pgrp != pp.pid);
         let pid = fg.as_ref().map(|f| f.pgrp).or(prev.as_ref().and_then(|a| a.pid));
@@ -4821,6 +4895,12 @@ impl Daemon {
             || p.get("pid").and_then(Value::as_u64).map(|r| r as u32).is_some_and(|r| is_agent(r) || platform::ancestors(r, pp.pid).into_iter().any(is_agent));
         let kind = kind.or(prev.as_ref().map(|a| a.kind.clone())).unwrap_or_else(|| "other".into());
         let pane_bound = !by_agent && !crate::kinds::known(&kind) && !prev.as_ref().is_some_and(|a| !a.pane_bound && a.pid.is_some_and(platform::process_alive));
+        // Its hooks moved on: a `blocked` of its own that the rise limit still holds (from
+        // `osc_hook_blocked`, or from the `osc` agent this report replaces) is older than this
+        // report and must not be applied over it.
+        if !pane_bound && crate::kinds::speaks_psp(&kind) {
+            pp.osc.held = None;
+        }
         // A script's status ends with its owner (`crate::owner` has the rule): a process group,
         // never the pane's own.
         let reporter = p.get("pid").and_then(Value::as_u64).map(|r| r as u32);
@@ -7265,8 +7345,8 @@ mod tests {
             assert!(!a.pane_bound && !a.exit_clears, "it stays the hook's agent");
             assert_eq!(a.needs_user, Some(true));
             assert_eq!(a.tool.as_deref(), Some("run_command"), "what the hooks told stays");
-            assert_eq!(a.saved().get("osc_blocked"), None, "not stored");
-            assert!(!Agent::from_saved(&a.saved()).unwrap().osc_blocked);
+            assert_eq!(a.saved().get("osc_blocked"), Some(&json!(true)), "stored: a restart keeps the wait its own");
+            assert!(Agent::from_saved(&a.saved()).unwrap().osc_blocked);
             // Still not its `done`: the hook reports that.
             d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
             assert_eq!(p.agent.as_ref().unwrap().state, "waiting");
@@ -7462,6 +7542,422 @@ mod tests {
             let a = p.agent.clone().unwrap();
             assert_eq!((a.source, a.state.as_str(), a.message.as_deref()), ("hook", "done", Some("All done")));
         });
+    }
+
+    /// An OSC 7501 `idle` naming its program.
+    fn idle(app: &str) -> OscReport {
+        OscReport { state: "done", silent: true, exit_clears: true, kind: Some(app.into()), ..OscReport::default() }
+    }
+
+    /// The pane's agent with its attention raised, as after the settle time.
+    fn raise(p: &mut Pane) -> Agent {
+        let mut a = p.agent.clone().unwrap();
+        (a.attention, a.settling, a.attention_id, a.tier, a.needs_user) = (true, false, Some(99), AlertTier::Review, Some(false));
+        p.agent = Some(a.clone());
+        a
+    }
+
+    /// A process group that is gone (`alive: false`), or one that runs until the child is killed.
+    fn group(alive: bool) -> (std::process::Child, Owner) {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new(if alive { "sleep" } else { "true" }).args(alive.then_some("30")).process_group(0).spawn().unwrap();
+        if !alive {
+            child.wait().unwrap();
+        }
+        let owner = Owner::Group(child.id());
+        (child, owner)
+    }
+
+    /// agy at startup: `blocked` ("Trust this folder?"), the user answers, `idle`. The wait was
+    /// the program's own, and its idle ends it: no "done" is left to resolve.
+    #[test]
+    fn idle_ends_the_programs_own_wait_and_clears_attention() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Trust this folder?")));
+            let a = p.agent.clone().unwrap();
+            assert!(a.attention && a.attention_id.is_some() && a.exit_clears);
+            d.osc_state(&mut p, idle("antigravity"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.silent, a.attention, a.attention_id, a.message.as_deref()), ("osc", "done", true, false, None, None));
+            assert_eq!(a.tier, AlertTier::Passive);
+            assert_eq!(a.json()["idle"], true);
+
+            // The same on a hook-reported antigravity: it stays the hook's agent, at rest.
+            let mut p = test_pane();
+            let mut hook = Agent::blank("antigravity", "starting", "hook");
+            hook.session = Some("abc".into());
+            d.set_agent(&mut p, Some(hook));
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Trust this folder?")));
+            assert!(p.agent.as_ref().is_some_and(|a| a.attention && a.osc_blocked));
+            d.osc_state(&mut p, idle("antigravity"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.silent, a.osc_blocked, a.message.as_deref()), ("hook", "done", true, false, None));
+            assert!(!a.attention && !a.settling && !a.message_from_output && !a.pane_bound);
+            assert_eq!((a.attention_id, a.needs_user, a.session.as_deref()), (None, Some(false), Some("abc")));
+            // A second idle, and one while it does not wait on its own `blocked`, change nothing.
+            d.osc_state(&mut p, idle("antigravity"));
+            assert!(p.agent.as_ref() == Some(&a));
+            let mut waiting = Agent::blank("antigravity", "waiting", "hook");
+            waiting.attention = true;
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(waiting));
+            let before = p.agent.clone();
+            d.osc_state(&mut p, idle("antigravity"));
+            assert!(p.agent == before, "a wait its hook reported is not the output's to end");
+        });
+    }
+
+    /// agy rang the bell before its first report, and detection read the redraw after it as
+    /// work: its own `idle` then stands, and an idle agent never keeps that attention.
+    #[test]
+    fn idle_taking_over_from_detection_leaves_no_attention() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            for (state, guess) in [("waiting", false), ("running", true)] {
+                let mut p = test_pane();
+                let mut det = Agent::blank("antigravity", state, "detected");
+                (det.attention, det.attention_id, det.guess, det.tier) = (true, Some(5), guess, AlertTier::Action);
+                p.agent = Some(det);
+                d.osc_state(&mut p, idle("antigravity"));
+                let a = p.agent.clone().unwrap();
+                assert_eq!((a.source, a.state.as_str(), a.silent, a.attention, a.attention_id), ("osc", "done", true, false, None), "{state}");
+                assert_eq!(a.json()["idle"], true);
+            }
+        });
+    }
+
+    /// Typing in the pane makes agy say `idle`: an alert the user has not seen keeps its state,
+    /// its text and its attention. A `done` that still settles is cancelled, with a log line.
+    #[test]
+    fn idle_never_touches_a_raised_alert_and_cancels_a_settling_done() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path());
+        // A raised done.
+        let mut p = test_pane();
+        d.osc_state(&mut p, psp("antigravity", "running", None));
+        d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+        let done = raise(&mut p);
+        d.osc_state(&mut p, idle("antigravity"));
+        assert!(p.agent.as_ref() == Some(&done), "state, message, summary and attention stay");
+        assert_eq!(done.summary().as_deref(), Some("All done"));
+        // A raised error.
+        let mut p = test_pane();
+        d.osc_state(&mut p, psp("antigravity", "error", Some("It broke")));
+        let error = p.agent.clone().unwrap();
+        assert!(error.attention);
+        d.osc_state(&mut p, idle("antigravity"));
+        assert!(p.agent.as_ref() == Some(&error));
+        // A notification's wait is not the program's own `blocked`.
+        let mut p = test_pane();
+        d.osc_state(&mut p, psp("mytool", "running", None));
+        d.osc_state(&mut p, notification("Build finished"));
+        let note = p.agent.clone().unwrap();
+        assert!(note.attention && !note.exit_clears);
+        d.osc_state(&mut p, idle("mytool"));
+        assert!(p.agent.as_ref() == Some(&note));
+        // Idle is still the program's newest word over a report a limit holds.
+        p.osc.held = Some(psp("mytool", "running", None));
+        d.osc_state(&mut p, idle("mytool"));
+        assert!(p.osc.held.is_none() && p.agent.as_ref() == Some(&note));
+
+        // A settling done: the settle is cancelled, and nothing rises.
+        let mut p = test_pane();
+        d.osc_state(&mut p, psp("antigravity", "running", None));
+        d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+        assert!(p.agent.as_ref().is_some_and(|a| a.settling && !a.attention));
+        d.osc_state(&mut p, idle("antigravity"));
+        let a = p.agent.clone().unwrap();
+        assert_eq!((a.state.as_str(), a.silent, a.settling, a.attention, a.message.as_deref()), ("done", true, false, false, None));
+        let log = rt.block_on(d.push.request("push.log", &json!({}))).ok().unwrap();
+        let last = log["entries"].as_array().unwrap().last().cloned().unwrap();
+        assert_eq!((last["decision"].as_str(), last["reason"].as_str(), last["pane"].as_u64()), (Some("dropped"), Some("settled away"), Some(7)));
+    }
+
+    /// agy prints `done` where it means "ready": a `done` with no `working` before it in that
+    /// agent's life ended nothing, and is idle. After work it is a turn's end.
+    #[test]
+    fn a_first_done_without_work_is_idle_and_a_done_after_work_settles() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "done", Some("Ready")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.message.as_deref()), ("osc", "antigravity", "done", None));
+            assert!(a.silent && a.exit_clears && !a.attention && !a.settling && !a.worked);
+            assert_eq!(p.osc.rises, OSC_RISES, "no rise spent");
+            // Again, and after a `blocked`: still no work.
+            d.osc_state(&mut p, psp("antigravity", "done", Some("Ready")));
+            assert!(p.agent.as_ref() == Some(&a));
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Sign in required")));
+            assert!(p.agent.as_ref().unwrap().attention, "blocked rises as before");
+            d.osc_state(&mut p, psp("antigravity", "done", None));
+            let a = p.agent.clone().unwrap();
+            assert!(a.silent && !a.attention && !a.worked);
+
+            // `working`, then `done`: a turn's end, which settles.
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            assert!(p.agent.as_ref().unwrap().worked);
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.silent, a.settling, a.message.as_deref()), ("done", false, true, Some("All done")));
+            assert!(a.worked && !a.exit_clears);
+            // The flag is the agent's: idle, then `done` with other text, is a turn's end again.
+            d.osc_state(&mut p, idle("antigravity"));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("More done")));
+            assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.settling));
+
+            // An error with no work before it is unchanged.
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "error", Some("It broke")));
+            assert!(p.agent.as_ref().is_some_and(|a| a.state == "error" && a.attention && !a.silent));
+
+            // A `working` the flip limit holds, replaced by `done`: it worked.
+            let mut p = test_pane();
+            p.osc.flips = (0..OSC_FLIPS).map(|_| Instant::now()).collect();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            assert!(p.agent.is_none() && p.osc.held.as_ref().is_some_and(|r| r.state == "running"));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.silent, a.settling, a.worked), ("done", false, true, true));
+            assert!(p.osc.held.is_none());
+
+            // A `done` the rise bucket holds was judged when it arrived.
+            let mut p = test_pane();
+            p.osc.flips = (0..OSC_FLIPS).map(|_| Instant::now()).collect();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            (p.osc.rises, p.osc.refilled) = (0, Instant::now());
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            let held = p.osc.held.clone().unwrap();
+            assert_eq!((held.state, held.silent), ("done", false));
+            p.osc.held = None;
+            p.osc.rises = 1;
+            d.osc_state(&mut p, held);
+            assert!(p.agent.as_ref().is_some_and(|a| a.state == "done" && !a.silent && a.worked));
+
+            // The flag carries over the agent the user has seen.
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            let mut seen = p.agent.clone().unwrap();
+            (seen.seen, seen.settling) = (true, false);
+            p.agent = Some(seen.clone());
+            d.osc_state(&mut p, psp("antigravity", "done", Some("Done again")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.silent, a.settling, a.worked, a.seen, a.message.as_deref()), (false, true, true, false, Some("Done again")));
+            // A seen agent that never worked leaves none.
+            seen.worked = false;
+            p.agent = Some(seen);
+            d.osc_state(&mut p, psp("antigravity", "done", Some("Done again")));
+            assert!(p.agent.as_ref().is_some_and(|a| a.silent && !a.worked && !a.seen));
+
+            // A detected agent of that kind taken over while it works (not by a guess).
+            for (guess, silent) in [(false, false), (true, true)] {
+                let mut p = test_pane();
+                let mut det = Agent::blank("antigravity", "running", "detected");
+                det.guess = guess;
+                p.agent = Some(det);
+                d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+                let a = p.agent.clone().unwrap();
+                assert_eq!((a.source, a.state.as_str(), a.silent, a.worked), ("osc", "done", silent, !silent), "guess={guess}");
+            }
+        });
+    }
+
+    /// What a restart must keep: a hooked agent's own `blocked` (so `working` still ends it), a
+    /// hooked agent at rest, and that an `osc` agent has worked.
+    #[test]
+    fn a_restart_keeps_osc_blocked_worked_and_a_hook_agents_idle() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            d.set_agent(&mut p, Some(Agent::blank("antigravity", "running", "hook")));
+            assert_eq!(p.agent.as_ref().unwrap().saved().get("osc_blocked"), None, "left out when false");
+            assert_eq!(p.agent.as_ref().unwrap().saved().get("silent"), None);
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Allow `npm test`?")));
+            let stored = p.agent.as_ref().unwrap().saved();
+            assert_eq!(stored["osc_blocked"], true);
+            let back = Agent::from_saved(&stored).unwrap();
+            assert!(back.osc_blocked && back.attention && back.message_from_output && !back.pane_bound);
+
+            // As 0.1.38 stored it (no `osc_blocked`, none of the new keys): inferred.
+            let mut old = stored.clone();
+            for k in ["osc_blocked", "plain_text", "idle"] {
+                old.as_object_mut().unwrap().remove(k);
+            }
+            let inferred = Agent::from_saved(&old).unwrap();
+            assert!(inferred.osc_blocked);
+            // Not for another kind, a wait a hook reported, or a script's report under that name.
+            let not = |f: &dyn Fn(&mut Value)| {
+                let mut v = old.clone();
+                f(&mut v);
+                !Agent::from_saved(&v).unwrap().osc_blocked
+            };
+            assert!(not(&|v| v["kind"] = json!("claude")));
+            assert!(not(&|v| v["message_from_output"] = json!(false)));
+            assert!(not(&|v| v["state"] = json!("done")));
+            assert!(not(&|v| v["pane_bound"] = json!(true)));
+
+            // After the restart its `working` ends the wait, and so does its `idle`.
+            for (report, state) in [(psp("antigravity", "running", None), "running"), (idle("antigravity"), "done")] {
+                let mut p = test_pane();
+                p.agent = Some(inferred.clone());
+                d.osc_state(&mut p, report);
+                let a = p.agent.clone().unwrap();
+                assert_eq!((a.source, a.state.as_str(), a.attention, a.attention_id, a.osc_blocked, a.message.as_deref()), ("hook", state, false, None, false, None));
+            }
+
+            // A hooked agent at rest stays at rest.
+            let mut p = test_pane();
+            p.agent = Some(inferred.clone());
+            d.osc_state(&mut p, idle("antigravity"));
+            let stored = p.agent.as_ref().unwrap().saved();
+            assert_eq!((&stored["silent"], &stored["idle"], stored.get("pane_bound")), (&json!(true), &json!(true), None));
+            let back = Agent::from_saved(&stored).unwrap();
+            assert_eq!((back.source, back.state.as_str(), back.silent, back.attention, back.tier), ("hook", "done", true, false, AlertTier::Passive));
+            // The wire keys are for clients: only `silent` and `message_from_output` are read.
+            let wire = json!({"kind": "antigravity", "state": "done", "source": "hook", "message": "x", "since": 1.0, "attention": false, "pid": 1, "idle": true, "plain_text": true});
+            let a = Agent::from_saved(&wire).unwrap();
+            assert!(!a.silent && !a.message_from_output && !a.untrusted_text());
+
+            // An `osc` agent that worked: stored, and inferred from a stored `running`.
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "done", None));
+            assert_eq!(p.agent.as_ref().unwrap().saved().get("worked"), None);
+            assert!(p.agent.as_ref().unwrap().saved()["silent"] == true);
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            let mut stored = p.agent.as_ref().unwrap().saved();
+            assert_eq!(stored["worked"], true);
+            assert!(Agent::from_saved(&stored).unwrap().worked);
+            stored.as_object_mut().unwrap().remove("worked");
+            let back = Agent::from_saved(&stored).unwrap();
+            assert!(back.worked && back.source == "osc");
+            d.osc_state(&mut p, idle("antigravity"));
+            let back = Agent::from_saved(&p.agent.as_ref().unwrap().saved()).unwrap();
+            assert!(back.worked && back.silent);
+            let mut p = test_pane();
+            p.agent = Some(back);
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.settling), "a turn's end after the restart");
+        });
+    }
+
+    /// agy started without its hooks' agent yet: its `blocked` is held by the rise limit, then
+    /// its hooks report. The held question is older than that report, whoever the pane's agent
+    /// was.
+    #[test]
+    fn a_hook_report_drops_a_blocked_held_for_the_osc_agent_it_replaces() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            (p.osc.rises, p.osc.refilled) = (0, Instant::now());
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            assert!(p.osc.held.as_ref().is_some_and(|r| r.state == "waiting"));
+            assert_eq!(p.agent.as_ref().map(|a| (a.source, a.state.as_str())), Some(("osc", "running")));
+            let id = p.id;
+            let p = Arc::new(Mutex::new(p));
+            d.panes.lock().unwrap().insert(id, p.clone());
+            assert!(d.agent_report_with_turn(&json!({"pane": id, "state": "running", "kind": "antigravity"}), None).is_ok());
+            let mut p = p.lock().unwrap();
+            assert!(p.osc.held.is_none());
+            p.osc.rises = OSC_RISES;
+            d.osc_tick(&mut p);
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention, a.message.as_deref()), ("hook", "running", false, None));
+
+            // A script's report (pane-bound, another kind) is not its hooks: the held one stays.
+            drop(p);
+            let mut p = test_pane();
+            p.id = 8;
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            (p.osc.rises, p.osc.refilled) = (0, Instant::now());
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Question 4")));
+            let p = Arc::new(Mutex::new(p));
+            d.panes.lock().unwrap().insert(8, p.clone());
+            assert!(d.agent_report_with_turn(&json!({"pane": 8, "state": "running", "kind": "deploy"}), None).is_ok());
+            assert!(p.lock().unwrap().osc.held.is_some());
+        });
+    }
+
+    /// The notification rule holds only while agy runs. Once it is gone, the `done` it left is
+    /// over, and another program's notification is that program's: a new agent, not Antigravity.
+    #[test]
+    fn a_notification_after_the_antigravity_program_is_gone_makes_a_new_agent() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            // Its program runs (a live process group): ignored, raised done or not.
+            let (mut child, owner) = group(true);
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            p.agent.as_mut().unwrap().set_owner(owner);
+            let done = raise(&mut p);
+            d.osc_state(&mut p, notification("Antigravity: task finished"));
+            assert!(p.agent.as_ref() == Some(&done));
+            assert_eq!(p.osc.dropped, 0);
+            let _ = child.kill();
+            let _ = child.wait();
+
+            // Gone, with the done not acknowledged.
+            let (_, owner) = group(false);
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            p.agent.as_mut().unwrap().set_owner(owner);
+            let done = raise(&mut p);
+            let rises = p.osc.rises;
+            d.osc_state(&mut p, notification("Build finished"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.message.as_deref()), ("osc", "other", "waiting", Some("Build finished")));
+            assert!(a.attention && !a.exit_clears && !a.seen && !a.worked && a.pane_bound);
+            assert_ne!(a.attention_id, done.attention_id, "a rise of its own");
+            assert_ne!(a.owner(), owner, "not the program that is gone");
+            assert_eq!(p.osc.rises, rises - 1, "one rise from the bucket");
+
+            // With the bucket empty the notification is dropped whole, and the done stays.
+            let mut p = test_pane();
+            d.osc_state(&mut p, psp("antigravity", "running", None));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            p.agent.as_mut().unwrap().set_owner(owner);
+            let done = raise(&mut p);
+            (p.osc.rises, p.osc.refilled) = (0, Instant::now());
+            d.osc_state(&mut p, notification("Build finished"));
+            assert!(p.agent.as_ref() == Some(&done) && p.osc.held.is_none());
+            assert_eq!(p.osc.dropped, 1);
+        });
+    }
+
+    /// The two flags clients read, each left out when false.
+    #[test]
+    fn agent_json_has_idle_and_plain_text_only_when_true() {
+        let hook = Agent::blank("claude", "done", "hook");
+        assert_eq!((hook.json().get("idle"), hook.json().get("plain_text")), (None, None));
+        let mut rests = Agent::blank("antigravity", "done", "hook");
+        rests.silent = true;
+        assert_eq!((rests.json().get("idle"), rests.json().get("plain_text")), (Some(&json!(true)), None));
+        // Every `osc` agent's text is the pane's output.
+        let osc = Agent::blank("other", "waiting", "osc");
+        assert_eq!((osc.json().get("idle"), osc.json().get("plain_text")), (None, Some(&json!(true))));
+        // So is a hook or detected agent's message that came from output.
+        for source in ["hook", "detected"] {
+            let mut a = Agent::blank("antigravity", "waiting", source);
+            assert_eq!(a.json().get("plain_text"), None);
+            a.message_from_output = true;
+            assert_eq!(a.json()["plain_text"], true);
+        }
+        let mut both = Agent::blank("antigravity", "done", "osc");
+        both.silent = true;
+        assert_eq!((&both.json()["idle"], &both.json()["plain_text"], &both.json()["state"]), (&json!(true), &json!(true), &json!("done")));
     }
 
     #[test]

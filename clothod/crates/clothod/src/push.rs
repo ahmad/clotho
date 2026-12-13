@@ -221,6 +221,9 @@ pub struct Alert {
     pub active_review: bool,
     /// Agent source ("hook", "detected", "osc"), so iOS stops guessing from `k`.
     pub src: Option<String>,
+    /// `message` and `summary` came from the pane's output (the agent's `plain_text`): shown
+    /// as they came, never as markup.
+    pub plain: bool,
     /// Whether the agent accepts replies from clients/notifications.
     pub replyable: Option<bool>,
     /// Compact git diff summary (e.g. "+128 -32 · 6f", <= 32 chars).
@@ -599,7 +602,7 @@ pub fn open(private_b64: &str, ciphertext_b64: &str, aad: &[u8]) -> Option<Vec<u
 
 /// The record a phone decrypts: `{"v":1, "m", "p", "k", "s", "msg", "t"}`, plus what of
 /// `w`, `wid`, `tb`, `pj`, `q`, `tool`, `cmd`, `sm`, `d`, `rq`, `nu`, and v2 fields (`tr`, `src`,
-/// `replyable`, `gc`, `choices`, `rk`, `qs`, `ny`, `batch`) the alert has (docs/push.md).
+/// `pt`, `replyable`, `gc`, `choices`, `rk`, `qs`, `ny`, `batch`) the alert has (docs/push.md).
 ///
 /// Each text is first held to its own cap (bytes, on a char boundary). If the record would still
 /// pass MAX_RECORD padded (long names, escape-heavy text), optional batch, `qs` (dropping
@@ -662,6 +665,9 @@ fn plaintext(label: &str, pane: u64, a: &Alert) -> Vec<u8> {
         }
         if let Some(src) = a.src.as_deref().filter(|s| matches!(*s, "hook" | "detected" | "osc")) {
             v["src"] = json!(src);
+        }
+        if a.plain {
+            v["pt"] = json!(true);
         }
         if let Some(replyable) = a.replyable {
             v["replyable"] = json!(replyable);
@@ -2720,6 +2726,38 @@ mod tests {
         let b = body(&reg, 7, &review).unwrap();
         assert_eq!(b["tier"], "review");
         assert!(b.get("silent").is_none());
+    }
+
+    /// `pt` says the texts came from the pane's output (the agent's `plain_text`): only when so.
+    #[test]
+    fn the_record_has_pt_only_for_text_from_the_panes_output() {
+        let v: Value = serde_json::from_slice(&plaintext(LABEL, 7, &full())).unwrap();
+        assert!(v.get("pt").is_none());
+        let a = Alert { kind: "antigravity".into(), state: "waiting".into(), src: Some("osc".into()), plain: true, ..full() };
+        let v: Value = serde_json::from_slice(&plaintext(LABEL, 7, &a)).unwrap();
+        assert_eq!((&v["pt"], &v["src"]), (&json!(true), &json!("osc")));
+        // The plain record's bytes are as before (the iOS vector).
+        assert_eq!(String::from_utf8(plaintext(LABEL, 7, &alert())).unwrap(), PADDED);
+    }
+
+    /// The Live Activity's content has no such key: the relay refuses keys it does not know.
+    #[test]
+    fn live_activity_content_keys_are_unchanged() {
+        let c = Live {
+            kind: "antigravity".into(),
+            state: "waiting".into(),
+            since: 10,
+            started: 5,
+            tool: Some("run_command".into()),
+            detail: Some("npm test".into()),
+            msg: Some("Allow `npm test`?".into()),
+            src: Some("osc".into()),
+            replyable: Some(false),
+        }
+        .content();
+        let mut keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["detail", "kind", "msg", "replyable", "since", "src", "started", "state", "tool"]);
     }
 
     #[test]
