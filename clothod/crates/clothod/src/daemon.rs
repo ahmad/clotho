@@ -354,8 +354,10 @@ struct Agent {
     /// infers it for a record stored by 0.1.38, which did not write it).
     osc_blocked: bool,
     /// An `osc` agent has reported `working` in its life (or took over from an agent that
-    /// worked): only then is its OSC 7501 `done` a turn's end. A `done` before any work is the
-    /// program at rest, and is read as `idle` (`osc_state`).
+    /// worked). For a kind that speaks OSC 7501 (`kinds::speaks_psp`) only then is its `done` a
+    /// turn's end: a `done` before any work is the program at rest, and is read as `idle`
+    /// (`osc_state`). Stored for every `osc` agent, true or false: a record without the key is
+    /// from 0.1.38, and `from_saved` infers it.
     worked: bool,
     /// Canonical 3-tier classification ("action" | "review" | "passive", feature `alerts.v2`).
     tier: AlertTier,
@@ -624,8 +626,13 @@ impl Agent {
         // 7501, waiting with text from the pane's output, waits because of its own `blocked`.
         let hooked = a.source == "hook" && !a.pane_bound;
         a.osc_blocked = hooked && (flag("osc_blocked") || (crate::kinds::speaks_psp(&a.kind) && a.state == "waiting" && a.message_from_output));
-        // An `osc` agent stored while it worked has worked, whatever build stored it.
-        a.worked = a.source == "osc" && (flag("worked") || a.state == "running");
+        // 0.1.38 did not store `worked`, and took every `done` as a turn's end. What it stored
+        // in the middle of a turn (working, or waiting), or as a turn's end that is raised or
+        // settling, has worked: the `done` that follows the upgrade is a turn's end too.
+        a.worked = a.source == "osc"
+            && v.get("worked").and_then(Value::as_bool).unwrap_or_else(|| {
+                matches!(a.state.as_str(), "running" | "waiting") || (a.state == "done" && !a.silent && (a.attention || a.settling))
+            });
         a.tier = match v.get("tier").and_then(Value::as_str) {
             Some("action") => AlertTier::Action,
             Some("review") => AlertTier::Review,
@@ -667,8 +674,9 @@ impl Agent {
         if self.osc_blocked {
             v["osc_blocked"] = json!(true);
         }
-        if self.worked {
-            v["worked"] = json!(true);
+        // Always for an `osc` agent: a record without it is 0.1.38's (`from_saved`).
+        if self.source == "osc" {
+            v["worked"] = json!(self.worked);
         }
         if let Some(n) = self.needs_user_fixed {
             v["needs_user_fixed"] = json!(n);
@@ -3195,7 +3203,9 @@ impl Daemon {
     ///   state already said it.
     /// - `idle` (a `silent` done) ends the program's own `blocked` and clears its attention. It
     ///   never touches an alert: a raised `done` or `error`, or a notification's wait, stays.
-    /// - A `done` from an `osc` agent that has not worked (`Agent::worked`) is read as `idle`.
+    /// - A `done` from an `osc` agent of a `speaks_psp` kind that has not worked
+    ///   (`Agent::worked`) is read as `idle`. Any other program's first `done` is a `done`: a
+    ///   script that only ever prints `done` alerts.
     ///
     /// Limits: a notification the rise bucket refuses is dropped whole. An OSC 7501 state it
     /// refuses is held (`OscLimit::held`) and applied by `osc_tick` once the bucket refills,
@@ -3274,9 +3284,14 @@ impl Daemon {
             || seen.as_ref().is_some_and(|a| a.source == "osc" && a.worked && !left)
             || p.osc.held.as_ref().is_some_and(|h| h.state == "running")
             || detected.as_ref().is_some_and(|a| !a.guess && a.state == "running");
-        // A `done` before any work ended nothing: the program is at rest (some print `done`
-        // where they mean `idle`, as they start). A held `done` was judged when it arrived.
-        if r.state == "done" && !r.silent && !r.notification && !was_held && !worked {
+        // The kind the report is for: the one it names, else the pane's `osc` agent's (or the
+        // seen one's that it replaces).
+        let rests_first = r.kind.as_deref().or(osc.as_ref().or(seen.as_ref().filter(|a| a.source == "osc" && !left)).map(|a| a.kind.as_str())).is_some_and(speaks);
+        // A `done` before any work ended nothing: the program is at rest. Only for a kind that
+        // speaks the protocol (Antigravity prints `done` where it means `idle`, as it starts):
+        // any other program's `done` is its whole report, and alerts. A held `done` was judged
+        // when it arrived.
+        if r.state == "done" && !r.silent && !r.notification && !was_held && !worked && rests_first {
             r = OscReport { silent: true, exit_clears: true, message: None, ..r };
         }
         // Idle never touches an alert: a `done` or an `error` the user has not seen, or a
@@ -3366,7 +3381,9 @@ impl Daemon {
     /// - `working`, while it waits because of such a report, sets it running again and clears
     ///   attention as a hook's `running` does;
     /// - `idle`, while it waits because of such a report, ends that wait too (the user answered,
-    ///   and no work followed): it rests, as a `done` that raises nothing (`silent`).
+    ///   and no work followed): it rests, as a `done` that raises nothing (`silent`). The turn
+    ///   is over with it: its prompt and tool are cleared, and an open turn is closed
+    ///   (`close_turn_at_rest`).
     ///
     /// Everything else is ignored whole: the hooks say it.
     fn osc_hook_blocked(&self, p: &mut Pane, mut a: Agent, r: OscReport) {
@@ -3426,10 +3443,48 @@ impl Daemon {
                 a.message_from_output = false;
                 a.osc_blocked = false;
                 a.settling = false;
+                // The turn it waited in is over: nothing of it is left on an agent at rest.
+                let prompt = a.prompt.take();
+                (a.tool, a.tool_input) = (None, None);
+                a.choices.clear();
+                a.questions.clear();
                 self.set_agent(p, Some(a));
+                self.close_turn_at_rest(p, prompt);
             }
             _ => {}
         }
+    }
+
+    /// Closes the pane's open turn for a hook-reported agent that went to rest without a hook
+    /// saying so (its own OSC 7501 `idle`, `osc_hook_blocked`): the record a turn's end writes
+    /// (`agent_report_with_turn`), as `done`, `passive`, with no summary or reply, and its
+    /// `agent.turn` event. Never an alert. No diff delta: nothing here waits for git. The
+    /// agent keeps `turn_started`, so a `Stop` hook that still follows updates this record
+    /// instead of adding one.
+    fn close_turn_at_rest(&self, p: &mut Pane, prompt: Option<String>) {
+        let Some(mut act) = p.turns.active.take() else { return };
+        if let Some(pt) = act.pending_tool.take() {
+            act.tools.push(crate::turns::TurnTool { name: pt.name, input: pt.input, ok: true, ms: Some(pt.started.elapsed().as_millis() as u64) });
+        }
+        let turn = crate::turns::Turn {
+            turn_id: act.turn_id,
+            session: act.session.or_else(|| p.agent.as_ref().and_then(|a| a.session.clone())),
+            prompt: act.prompt.or(prompt),
+            started_at: act.started_at,
+            ended_at: Some(unix_now()),
+            state: "done".into(),
+            tier: AlertTier::Passive,
+            summary: None,
+            full_reply: None,
+            tools: act.tools,
+            diff_delta: None,
+        };
+        let (finalized, plan) = p.turns.push_finalized(turn);
+        if let Some(a) = p.agent.as_mut() {
+            a.last_turn_id = Some(finalized.turn_id);
+        }
+        self.turns.persist(p.id, plan);
+        self.broadcast("agent.turn", json!({"pane": p.id, "turn": finalized.lightweight_json()}));
     }
 
     /// The program in the pane reports progress (None: it ended). It is the pane's `progress`,
@@ -7785,6 +7840,80 @@ mod tests {
         });
     }
 
+    /// The rule above is Antigravity's (`kinds::speaks_psp`). Any other program's first `done`,
+    /// named or not, is its report: it settles to rise once, as in 0.1.38.
+    #[test]
+    fn a_first_done_from_any_other_program_is_a_done() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            for app in [Some("build"), None] {
+                let mut p = test_pane();
+                d.osc_state(&mut p, OscReport { state: "done", message: Some("Build finished".into()), kind: app.map(String::from), ..OscReport::default() });
+                let a = p.agent.clone().unwrap();
+                assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.message.as_deref()), ("osc", app.unwrap_or("other"), "done", Some("Build finished")), "{app:?}");
+                assert!(!a.silent && a.settling && !a.exit_clears && !a.attention, "{app:?}: it settles, to rise");
+                assert_eq!(p.osc.rises, OSC_RISES - 1, "{app:?}: one rise spent");
+                // The same again is no news; its idle after that cancels the settle as ever.
+                d.osc_state(&mut p, OscReport { state: "done", message: Some("Build finished".into()), kind: app.map(String::from), ..OscReport::default() });
+                assert!(p.agent.as_ref() == Some(&a), "{app:?}");
+                assert_eq!(p.osc.rises, OSC_RISES - 1, "{app:?}");
+            }
+            // After an idle of its own, and after the user has seen an earlier one: still a done.
+            let mut p = test_pane();
+            d.osc_state(&mut p, idle("build"));
+            assert!(p.agent.as_ref().is_some_and(|a| a.silent && !a.worked));
+            d.osc_state(&mut p, psp("build", "done", Some("Build finished")));
+            assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.settling));
+            let mut seen = p.agent.clone().unwrap();
+            (seen.seen, seen.settling, seen.worked) = (true, false, false);
+            p.agent = Some(seen);
+            d.osc_state(&mut p, OscReport { state: "done", message: Some("Again".into()), ..OscReport::default() });
+            assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.settling && !a.seen));
+            // A report with no name in Antigravity's pane is Antigravity's: at rest.
+            let mut p = test_pane();
+            d.osc_state(&mut p, idle("antigravity"));
+            d.osc_state(&mut p, OscReport { state: "done", message: Some("Ready".into()), ..OscReport::default() });
+            assert!(p.agent.as_ref().is_some_and(|a| a.kind == "antigravity" && a.silent && !a.settling));
+        });
+    }
+
+    /// A hooked agent's `idle` ends the turn its `blocked` came in: the prompt and the tool go,
+    /// the open turn is closed as a passive `done`, and nothing rises.
+    #[test]
+    fn a_hooked_agents_idle_closes_the_turn() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = Arc::new(Mutex::new(test_pane()));
+            d.panes.lock().unwrap().insert(7, p.clone());
+            assert!(d.agent_report_with_turn(&json!({"pane": 7, "state": "running", "kind": "antigravity", "prompt": "install the deps", "session": "s1"}), None).is_ok());
+            assert!(d.agent_report_with_turn(&json!({"pane": 7, "state": "running", "kind": "antigravity", "tool": "run_command", "tool_input": "touch x", "tool_event": "pre"}), None).is_ok());
+            let mut p = p.lock().unwrap();
+            d.osc_state(&mut p, psp("antigravity", "waiting", Some("Approve Bash: touch x")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.prompt.as_deref(), a.tool.as_deref(), a.tool_input.as_deref()), ("waiting", Some("install the deps"), Some("run_command"), Some("touch x")));
+            let (open, started) = (p.turns.active.as_ref().map(|t| t.turn_id).unwrap(), a.turn_started);
+            assert_eq!(p.turns.len(), 0);
+            d.osc_state(&mut p, idle("antigravity"));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.silent, a.attention, a.settling), ("hook", "done", true, false, false));
+            assert_eq!((a.prompt, a.tool, a.tool_input, a.message), (None, None, None, None));
+            assert_eq!((a.last_turn_id, a.turn_started), (Some(open), started));
+            assert!(p.turns.active.is_none(), "the turn is closed");
+            let t = p.turns.last_finalized().cloned().unwrap();
+            assert_eq!((t.turn_id, t.state.as_str(), t.tier, t.prompt.as_deref(), t.session.as_deref(), t.summary), (open, "done", AlertTier::Passive, Some("install the deps"), Some("s1"), None));
+            assert!(t.ended_at.is_some() && t.tools.len() == 1 && t.tools[0].name == "run_command", "{:?}", t.tools);
+            // The next prompt is a new turn.
+            drop(p);
+            assert!(d.agent_report_with_turn(&json!({"pane": 7, "state": "running", "kind": "antigravity", "prompt": "again"}), None).is_ok());
+            let p = d.panes.lock().unwrap().get(&7).cloned().unwrap();
+            let p = p.lock().unwrap();
+            assert!(p.turns.active.as_ref().is_some_and(|t| t.turn_id != open && t.prompt.as_deref() == Some("again")));
+            assert_eq!(p.turns.len(), 1);
+        });
+    }
+
     /// What a restart must keep: a hooked agent's own `blocked` (so `working` still ends it), a
     /// hooked agent at rest, and that an `osc` agent has worked.
     #[test]
@@ -7845,8 +7974,9 @@ mod tests {
             // An `osc` agent that worked: stored, and inferred from a stored `running`.
             let mut p = test_pane();
             d.osc_state(&mut p, psp("antigravity", "done", None));
-            assert_eq!(p.agent.as_ref().unwrap().saved().get("worked"), None);
-            assert!(p.agent.as_ref().unwrap().saved()["silent"] == true);
+            let rest = p.agent.as_ref().unwrap().saved();
+            assert_eq!((&rest["worked"], &rest["silent"]), (&json!(false), &json!(true)), "stored when false too");
+            assert!(!Agent::from_saved(&rest).unwrap().worked);
             d.osc_state(&mut p, psp("antigravity", "running", None));
             let mut stored = p.agent.as_ref().unwrap().saved();
             assert_eq!(stored["worked"], true);
@@ -7861,6 +7991,29 @@ mod tests {
             p.agent = Some(back);
             d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
             assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.settling), "a turn's end after the restart");
+
+            // As 0.1.38 stored an `osc` agent (no `worked`): what it left in the middle of a
+            // turn, or as a turn's end raised or settling, has worked. The stored key decides
+            // whenever it is there.
+            let old = |state: &str, f: &dyn Fn(&mut Value)| {
+                let mut v = json!({"kind": "antigravity", "state": state, "source": "osc", "pane_bound": true, "since": 1.0, "attention": false, "pid": 1});
+                f(&mut v);
+                Agent::from_saved(&v).unwrap()
+            };
+            assert!(old("running", &|_| ()).worked);
+            assert!(old("waiting", &|v| v["attention"] = json!(true)).worked, "blocked in the middle of a turn");
+            assert!(old("done", &|v| v["attention"] = json!(true)).worked, "a raised turn's end");
+            assert!(old("done", &|v| v["settling"] = json!(true)).worked, "a settling turn's end");
+            assert!(!old("done", &|v| v["silent"] = json!(true)).worked, "idle");
+            assert!(!old("done", &|_| ()).worked, "a done the user has seen");
+            assert!(!old("error", &|v| v["attention"] = json!(true)).worked);
+            assert!(!old("waiting", &|v| v["worked"] = json!(false)).worked, "0.1.39 said it had not");
+            assert!(!old("running", &|v| v["source"] = json!("hook")).worked, "only an osc agent");
+            // So the first `done` after the upgrade is a turn's end, not idle.
+            let mut p = test_pane();
+            p.agent = Some(old("waiting", &|v| v["attention"] = json!(true)));
+            d.osc_state(&mut p, psp("antigravity", "done", Some("All done")));
+            assert!(p.agent.as_ref().is_some_and(|a| !a.silent && a.message.as_deref() == Some("All done")), "a turn's end after the upgrade");
         });
     }
 

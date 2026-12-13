@@ -1520,7 +1520,9 @@ stray sequence, and they are read as that:
   follows that `blocked` puts it back to `running` and clears `attention`. Since 0.1.39 the
   `idle` that follows that `blocked` ends the wait too (the user answered and no turn
   started, as with a trust or sign-in prompt): `attention` clears with `agent.resolved` and
-  the agent is idle (`state: "done"`, `idle: true`). A later `blocked` is a wait again: it
+  the agent is idle (`state: "done"`, `idle: true`). The turn it waited in is over: `prompt`,
+  `tool` and `tool_input` are null, and an open turn is closed as a `done` of tier `passive`
+  (an `agent.turn` event, with no summary, reply or `diff_delta`). A later `blocked` is a wait again: it
   rises as any other, with a new `attention_id`, and `idle` is gone. The wait's
   `message` is the report's text, which is the pane's output: plain text
   (`plain_text: true`), never sent to a model, as for any `osc` text. Everything else (`done`,
@@ -1614,7 +1616,7 @@ What a report becomes:
 |---|---|---|
 | `working` | `running` | clears `attention`, like any agent working again |
 | `blocked` | `waiting` | `message` is `msg`; without one it is worded from `kind`: `permission`, `question` or `auth` ("Needs your permission", "Has a question for you", "Needs you to sign in"; no message when there is neither). Unlike a notification's alert it ends when the program that reported it exits, as the protocol asks. `attention` rises at once |
-| `done` | `done` | settles like a hook's `done` (the settle window, then the rise). `needs_user` comes from the text heuristic on `msg`; no model is asked. **Only after a `working` in that agent's life** (since 0.1.39): a `done` from a program that has not reported `working` since its agent appeared finished nothing, and is read as `idle` |
+| `done` | `done` | settles like a hook's `done` (the settle window, then the rise). `needs_user` comes from the text heuristic on `msg`; no model is asked. A script whose only report is `done` alerts this way: no `working` is needed first. **The one exception is a kind clothod answers** (today only `antigravity`; since 0.1.39), by the report's `app`, or the pane's `osc` agent's kind when the report names none: its `done` is a turn's end **only after a `working` in that agent's life**. Before one it finished nothing (Antigravity prints `done` as it starts) and is read as `idle` |
 | `error` | `error` | `message` is `msg`. `attention` rises at once |
 | `idle` | `done`, with `idle: true` | `needs_user: false` and **no rise**: the program has nothing going on, which is not news. It ends when the program that reported it exits (there is no alert to acknowledge it away with). Since 0.1.39: after the program's own `blocked` it ends that wait, and `attention` clears with `agent.resolved`; it is **ignored while a `done` or `error` has `attention`** (what the user has not seen stays); and it cancels a `done` that is still `settling`, which then never rises |
 | `clear` | – | removes the pane's `osc` agent. It never removes a detected or hook-reported one |
@@ -2857,9 +2859,15 @@ agent that had done nothing.
   It can now end with `agent.resolved` followed by an idle agent (`state: "done"`, `idle:
   true`, `attention` false): take down the wait's alert on `agent.resolved`, as for any
   resolve, and don't expect a `running` after it.
-- **A first `done` no longer alerts.** A program whose first OSC 7501 report is `done`, with
-  no `working` before it in that agent's life, shows as idle and never raises `attention`.
-  Hook-reported agents are not affected: their `done` settles and rises as before.
+- **Antigravity's first `done` no longer alerts.** An Antigravity (`source: "osc"`, the only
+  kind clothod answers) whose OSC 7501 `done` has no `working` before it in that agent's life
+  shows as idle and never raises `attention`. Every other program is as in 0.1.38: a script
+  whose first or only OSC 7501 report is `done` settles and rises once. Hook-reported agents
+  are not affected either: their `done` settles and rises as before.
+- **A hooked Antigravity's `idle` ends its turn.** When `idle` ends the wait of a
+  hook-reported Antigravity, `prompt`, `tool` and `tool_input` become null with it, and the
+  open turn is closed: an `agent.turn` event with `state: "done"`, `tier: "passive"`, no
+  summary, no reply and no `diff_delta`. Nothing rises.
 - **`idle` leaves a raised `done` or `error` alone.** An `idle` that arrives while one of
   them has `attention` changes nothing, so the alert stays until the user resolves it or the
   agent works again. Nothing for a client to do.

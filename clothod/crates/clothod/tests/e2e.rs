@@ -8850,6 +8850,13 @@ async fn antigravity_hooked_cancelled_permission_ends_with_idle() {
     agy_hooked(&a, "idle");
     assert_eq!((a["state"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("done"), json!(false), json!(false)), "{a}");
     assert!(a.get("plain_text").is_none(), "the wait's text went with the wait: {a}");
+    // So did the turn: its prompt and tool are gone, and its record is closed.
+    assert_eq!((a["prompt"].clone(), a["tool"].clone(), a["tool_input"].clone()), (Value::Null, Value::Null, Value::Null), "{a}");
+    let turns = t.c.request("agent.turns", json!({"pane": p})).await.unwrap()["turns"].clone();
+    let turns = turns.as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!((turns[0]["state"].clone(), turns[0]["prompt"].clone(), turns[0]["tier"].clone()), (json!("done"), json!("install the deps"), json!("passive")), "{turns:?}");
+    assert!(turns[0]["ended_at"].is_number(), "{turns:?}");
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let a = t.agent().await;
     agy_hooked(&a, "idle, past the settle time");
@@ -8914,10 +8921,11 @@ async fn antigravity_idle_leaves_a_raised_done_alone() {
     t.wait("gone with agy", |a| a.is_null()).await;
 }
 
-/// A `done` that no `working` came before, in that agent's life, ends no turn: it is read as
-/// idle. No settle, no rise, no push decision. From the agy stand-in and from any program.
+/// Antigravity's `done` that no `working` came before, in that agent's life, ends no turn: it
+/// is read as idle. No settle, no rise, no push decision. Only Antigravity's: a plain script
+/// whose one report is `done` alerts, once, after the settle.
 #[tokio::test]
-async fn a_first_done_without_working_is_idle() {
+async fn a_first_done_without_working_is_idle_only_for_antigravity() {
     let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")]).await;
     let p = t.p;
     t.start("1").await;
@@ -8930,31 +8938,32 @@ async fn a_first_done_without_working_is_idle() {
     assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
     t.end("1").await;
     t.wait("gone with agy", |a| a.is_null()).await;
-
-    // A program of another name, in another pane. "All done." in base64.
-    let q = new_pane(&t.c, sh()).await;
-    osc_printer(&t.env, &t.c, q).await;
-    t.c.input(q, b"7501;state=done:app=mytool:msg=QWxsIGRvbmUu\r");
-    let a = wait_agent(&t.c, q, "done, read as idle", |a| a["state"] == "done").await;
-    assert_eq!((a["kind"].clone(), a["source"].clone()), (json!("mytool"), json!("osc")), "{a}");
-    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let a = pane_agent(&t.c, q).await;
-    assert_eq!((a["settling"].clone(), a["attention"].clone(), a["idle"].clone()), (json!(false), json!(false), json!(true)), "{a}");
-    // After a `working` the same report is a turn's end.
-    t.c.input(q, b"7501;state=working:app=mytool\r");
-    wait_agent(&t.c, q, "working", |a| a["state"] == "running").await;
     let seen = t.events();
-    assert!(rises(&seen, p).is_empty() && rises(&seen, q).is_empty(), "{seen:?}");
+    assert!(rises(&seen, p).is_empty(), "{seen:?}");
     t.relay.none_for(Duration::from_millis(300));
     assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
-    t.c.input(q, b"7501;state=done:app=mytool:msg=QWxsIGRvbmUu\r");
-    let a = wait_agent(&t.c, q, "the rise", |a| a["state"] == "done" && a["attention"] == true).await;
-    not_idle(&a, "a finished turn");
-    assert_eq!(a["message"], "All done.", "{a}");
+
+    // A plain script, in another pane: `done` is all it ever says ("All done." in base64), and
+    // it exits. That is a finished step: it settles, rises once, and is pushed once.
+    let q = new_pane(&t.c, sh()).await;
+    let at = Instant::now();
+    run_script(&t.env, &t.c, q, "build", r"printf '\033]7501;state=done:app=build:msg=QWxsIGRvbmUu\033\\'");
+    let a = wait_agent(&t.c, q, "done, settling", |a| a["state"] == "done").await;
+    assert_eq!((a["kind"].clone(), a["source"].clone(), a["message"].clone()), (json!("build"), json!("osc"), json!("All done.")), "{a}");
+    not_idle(&a, "a script's done");
+    let a = wait_agent(&t.c, q, "the rise", |a| a["attention"] == true).await;
+    assert!(at.elapsed() >= Duration::from_millis(700), "raised early: {:?}", at.elapsed());
+    not_idle(&a, "the rise");
+    assert_eq!((a["state"].clone(), a["needs_user"].clone(), a["message"].clone(), a["settling"].clone()), (json!("done"), json!(false), json!("All done."), json!(false)), "{a}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let seen = t.events();
+    assert_eq!(rises(&seen, q).len(), 1, "one rise for the script's done: {seen:?}");
+    assert_eq!(opened(&t.relay.next().1)["s"], "done");
+    assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
+    t.relay.none_for(Duration::from_millis(300));
+    // It stays after the script, until seen.
     ack(&t.c, q).await;
-    end_osc_printer(&t.c, q).await;
-    wait_agent(&t.c, q, "gone with the program", |a| a.is_null()).await;
+    assert!(pane_agent(&t.c, q).await.is_null(), "gone once seen");
 }
 
 /// A hooked agy waits because its own `blocked` said so, and serve restarts (an upgrade): that
