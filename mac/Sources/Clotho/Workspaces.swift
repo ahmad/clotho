@@ -127,10 +127,11 @@ extension AppDelegate {
             // The header, the outline and the ask bar. An agent on a machine whose agents aren't watched
             // shows nowhere, so not here either.
             let pane = state.pane(id)
-            host.chrome = PaneChrome(agent: monitorsAgents(focusedMachine) ? pane?.agent : nil, command: pane?.command, cwd: pane?.cwd,
-                                     home: store.hello?.machine?.home, canDecide: store.features.contains(.agentDecide),
-                                     progress: showsProgress(store) ? pane?.progress : nil,
-                                     git: paneGit)
+            let chrome = PaneChrome(agent: monitorsAgents(focusedMachine) ? pane?.agent : nil, command: pane?.command, cwd: pane?.cwd,
+                                    home: store.hello?.machine?.home, canDecide: store.features.contains(.agentDecide),
+                                    progress: showsProgress(store) ? pane?.progress : nil,
+                                    git: paneGit)
+            host.chrome = withAnswer(chrome, machine: focusedMachine, pane: id, store: store)
             // The 30 s clock (`agentClock`) lands here, so the header's time moves on.
             host.refreshElapsed()
         }
@@ -210,6 +211,9 @@ extension AppDelegate {
         }
         host.onChoose = { [weak self] choice in
             self?.reply(machine: key.machine, pane: key.pane, text: choice, keys: ["enter"])
+        }
+        host.onAnswerQuestion = { [weak self] question, answer in
+            self?.answerQuestion(machine: key.machine, pane: key.pane, question: question, answer)
         }
         if let cachedScreen = launchCache.screenSnapshot(machine: session.key, pane: pane.id) {
             host.seedCachedScreen(cachedScreen)

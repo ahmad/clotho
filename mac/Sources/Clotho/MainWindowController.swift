@@ -218,6 +218,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             overviewView.quickLookDrawer.onReply = { [weak self] key, text in
                 self?.app?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
             }
+            overviewView.quickLookDrawer.onAnswerQuestion = { [weak self] key, question, answer in
+                self?.app?.answerQuestion(machine: key.machine, pane: key.pane, question: question, answer)
+            }
             overviewView.quickLookDrawer.onOpenChangedFile = { [weak self] key, file, group in
                 self?.app?.window?.makeKeyAndOrderFront(nil)
                 self?.app?.overviewOpenChangedFile(key: key, file: file, group: group)
@@ -337,6 +340,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     created.onChoose = { [weak app] choice in
                         app?.reply(machine: machine, pane: paneID, text: choice, keys: ["enter"])
                     }
+                    created.onAnswerQuestion = { [weak app] question, answer in
+                        app?.answerQuestion(machine: machine, pane: paneID, question: question, answer)
+                    }
                     created.agentMenu = { [weak app, weak store] in
                         guard let app else { return nil }
                         let agent = store?.state.pane(paneID)?.agent
@@ -365,7 +371,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
                 let paneGit = app.git(paneID, in: store)
                 host.git = paneGit
-                host.chrome = PaneChrome(
+                host.chrome = app.withAnswer(PaneChrome(
                     agent: app.monitorsAgents(machine) ? pane.agent : nil,
                     command: pane.command,
                     cwd: pane.cwd,
@@ -373,7 +379,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     canDecide: store.features.contains(.agentDecide),
                     progress: app.showsProgress(store) ? pane.progress : nil,
                     git: paneGit
-                )
+                ), machine: machine, pane: paneID, store: store)
                 host.refreshElapsed()
                 shownHosts[paneID] = host
             }

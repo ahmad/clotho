@@ -22,6 +22,20 @@ struct PaneChrome: Equatable {
     var progress: PaneProgress?
     /// The pane's git info (folded into `PaneHeader` to reclaim the 20pt bottom `GitStrip` height).
     var git: PaneGit? = nil
+    /// How the question the agent's picker shows may be answered (an Antigravity that asks with
+    /// `ask_question`; `agent.answer`, clothod 0.1.40), from the app's `AgentAnswerCenter`: nil for any
+    /// other agent. With whether an answer is on its way and how the last one was refused.
+    var answerPolicy: AgentAnswerPolicy? = nil
+    var answerSending = false
+    var answerFailure: AgentAnswerFailure? = nil
+
+    /// The picker question the answer bar shows (AskBar.swift): once the agent waits on it and still has
+    /// the user's attention, and never beside a permission request. Before Antigravity's `blocked` (it
+    /// still runs, with `questions`) there is no bar.
+    var answer: AgentAnswerPolicy? {
+        guard let agent, agent.state == .waiting, agent.needsAttention, asks.isEmpty else { return nil }
+        return answerPolicy
+    }
 
     /// The program's name for a pane with no agent: the spawn command's, so a shell running vim still
     /// reads "zsh". A login shell's leading "-" is dropped.
@@ -673,6 +687,7 @@ extension PaneHostView {
         previousAgentMark = newMark
         header.show(chrome)
         updateAskBar()
+        updateAnswerBar()
         if newMark == .done, !wasDone, chrome.agent?.needsAttention == true {
             triggerReviewPulse()
         }

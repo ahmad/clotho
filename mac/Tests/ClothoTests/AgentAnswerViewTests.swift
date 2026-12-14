@@ -1,0 +1,376 @@
+import AppKit
+import ClothoFake
+import ClothoKit
+import XCTest
+@testable import Clotho
+
+/// The question an Antigravity agent's picker shows, as the shared answer view draws it from its policy,
+/// and the app's one call that answers it (`agent.answer`): one press, one answer, never a retry.
+@MainActor
+final class AgentAnswerViewTests: XCTestCase {
+    private var window: NSWindow!
+    private var answers: [(id: String, answer: AgentAnswer)] = []
+    private var opened = 0
+    private var stores: [ModelStore] = []
+
+    override func setUp() async throws {
+        _ = NSApplication.shared
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        answers = []
+        opened = 0
+    }
+
+    override func tearDown() async throws {
+        stores.forEach { $0.stop() }
+        stores = []
+        window.close()
+    }
+
+    private func waitFor(_ what: String, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition() {
+            if Date() > deadline { return XCTFail("timed out waiting for \(what)") }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private nonisolated static let threeLabels = ["(Recommended) Keep the cache", "Drop it", "Ask me later"]
+
+    /// An Antigravity that asks one question with `labels` as its options, answerable in `ways`.
+    private func agent(_ labels: [String] = threeLabels, ways: [String]? = ["option", "text", "skip"], id: String = "q1",
+                       inPicker: Int? = nil) -> AgentInfo {
+        let question = AskQuestion(question: "What about the cache?", options: labels.map { AskQuestionOption(label: $0) })
+        return AgentInfo(kind: "antigravity", state: .waiting, source: "hook", questions: [question],
+                         question: ways.map { AgentQuestion(id: id, answer: $0, options: inPicker ?? labels.count) })
+    }
+
+    private func policy(_ labels: [String] = threeLabels, ways: [String]? = ["option", "text", "skip"], id: String = "q1",
+                        inPicker: Int? = nil, canAnswer: Bool = true) throws -> AgentAnswerPolicy {
+        try XCTUnwrap(agent(labels, ways: ways, id: id, inPicker: inPicker).answerPolicy(canAnswer: canAnswer))
+    }
+
+    private func view(_ policy: AgentAnswerPolicy, enabled: Bool = true, sending: Bool = false, failure: AgentAnswerFailure? = nil,
+                      style: AgentAnswerView.Style = .card) -> AgentAnswerView {
+        let view = AgentAnswerView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
+        view.onAnswer = { [unowned self] id, answer in self.answers.append((id, answer)) }
+        view.onOpenPane = { [unowned self] in self.opened += 1 }
+        view.configure(policy: policy, enabled: enabled, sending: sending, failure: failure, style: style, agentName: "Antigravity")
+        window.contentView!.addSubview(view)
+        view.layoutSubtreeIfNeeded()
+        return view
+    }
+
+    /// Every control that answers.
+    private func answerControls(_ view: AgentAnswerView) -> [NSControl] {
+        let others: [NSControl?] = [view.writeInField, view.sendButton, view.skipButton]
+        return view.optionButtons + others.compactMap { $0 }
+    }
+
+    // MARK: The view
+
+    func testAllThreeWaysDrawOptionsWriteInAndSkip() throws {
+        let view = view(try policy())
+        XCTAssertEqual(view.optionButtons.map(\.title), Self.threeLabels, "the options in the picker's order, words kept")
+        XCTAssertEqual(view.optionButtons.map { $0.accessibilityLabel() }, Self.threeLabels.map { "Answer: \($0)" as String? })
+        XCTAssertTrue(view.optionButtons.allSatisfy(\.isEnabled))
+        XCTAssertEqual(view.writeInField?.placeholderString, "Write-in…")
+        XCTAssertEqual(view.sendButton?.title, "Send")
+        XCTAssertEqual(view.skipButton?.title, "Skip")
+        XCTAssertEqual(view.skipButton?.accessibilityLabel(), "Skip question")
+        XCTAssertNotNil(view.writeInField?.accessibilityLabel())
+        XCTAssertTrue(view.optionLabels.isEmpty)
+        XCTAssertNil(view.viewOnlyLabel)
+        XCTAssertNil(view.moreOptionsLabel)
+        XCTAssertNil(view.failureLabel)
+        XCTAssertNil(view.openPaneButton, "nothing to open the Pane for")
+        let titles = allButtons(in: view).map(\.title)
+        XCTAssertFalse(titles.contains("Allow"))
+        XCTAssertFalse(titles.contains("Deny"))
+    }
+
+    private func allButtons(in view: NSView) -> [NSButton] {
+        view.subviews.flatMap { ($0 as? NSButton).map { [$0] } ?? allButtons(in: $0) }
+    }
+
+    func testAnOptionsClickAnswersWithItsPlace() throws {
+        let view = view(try policy())
+        for (offset, button) in view.optionButtons.enumerated() {
+            button.performClick(nil)
+            XCTAssertEqual(answers.last?.id, "q1")
+            XCTAssertEqual(answers.last?.answer, .option(offset + 1))
+        }
+        XCTAssertEqual(answers.count, 3, "one call per press")
+    }
+
+    func testWriteInSendsTrimmedTextAndNothingWhenEmpty() throws {
+        let view = view(try policy())
+        view.sendButton?.performClick(nil)
+        XCTAssertTrue(answers.isEmpty, "an empty field sends nothing")
+        view.writeInText = "  \n "
+        view.sendButton?.performClick(nil)
+        XCTAssertTrue(answers.isEmpty, "only spaces sends nothing")
+        view.writeInText = "  use sqlite \n"
+        view.sendButton?.performClick(nil)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.last?.id, "q1")
+        XCTAssertEqual(answers.last?.answer, .text("use sqlite"))
+    }
+
+    func testSkipSendsSkip() throws {
+        let view = view(try policy())
+        view.skipButton?.performClick(nil)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.last?.id, "q1")
+        XCTAssertEqual(answers.last?.answer, .skip)
+    }
+
+    func testOnlyOptionInTheWaysHasNoFieldAndNoSkip() throws {
+        let view = view(try policy(ways: ["option"]))
+        XCTAssertEqual(view.optionButtons.count, 3)
+        XCTAssertTrue(view.optionButtons.allSatisfy(\.isEnabled))
+        XCTAssertNil(view.writeInField)
+        XCTAssertNil(view.sendButton)
+        XCTAssertNil(view.skipButton)
+        XCTAssertFalse(view.focusWriteIn(), "no field to give the keyboard to")
+    }
+
+    func testOnlyTextAndSkipShowTheOptionsOffButStillAsButtons() throws {
+        let view = view(try policy(ways: ["text", "skip"]))
+        XCTAssertEqual(view.optionButtons.count, 3)
+        XCTAssertTrue(view.optionButtons.allSatisfy { !$0.isEnabled }, "an option can't be picked from here")
+        view.optionButtons[0].performClick(nil)
+        XCTAssertTrue(answers.isEmpty)
+        XCTAssertEqual(view.writeInField?.isEnabled, true)
+        XCTAssertEqual(view.skipButton?.isEnabled, true)
+    }
+
+    func testAnOptionADigitCannotReachIsOff() throws {
+        let labels = (1...6).map { "Option \($0)" }
+        // The picker has four lines: the fifth and sixth listed options can't be picked.
+        let view = view(try policy(labels, inPicker: 4))
+        XCTAssertEqual(view.optionButtons.map(\.isEnabled), [true, true, true, true, false, false])
+    }
+
+    func testViewOnlyShowsLabelsTheTerminalNoteAndOpenPane() throws {
+        let viewOnly = [try policy(ways: nil), try policy(ways: []), try policy(canAnswer: false)]
+        for shown in viewOnly {
+            let view = view(shown)
+            XCTAssertTrue(view.optionButtons.isEmpty, "nothing to press")
+            XCTAssertEqual(view.optionLabels.map(\.stringValue), Self.threeLabels)
+            XCTAssertNil(view.writeInField)
+            XCTAssertNil(view.sendButton)
+            XCTAssertNil(view.skipButton)
+            XCTAssertEqual(view.viewOnlyLabel?.stringValue, "Answer in the terminal")
+            XCTAssertEqual(view.openPaneButton?.title, "Open Pane")
+            XCTAssertEqual(view.openPaneButton?.isEnabled, true)
+            view.openPaneButton?.performClick(nil)
+            view.removeFromSuperview()
+        }
+        XCTAssertEqual(opened, 3)
+        XCTAssertTrue(answers.isEmpty)
+    }
+
+    func testABarSaysGoToTerminal() throws {
+        let view = view(try policy(ways: nil), style: .bar)
+        XCTAssertEqual(view.openPaneButton?.title, "Go to Terminal")
+        view.openPaneButton?.performClick(nil)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testAnsweredFromHereWaitsForAntigravity() throws {
+        let policy = try XCTUnwrap(agent().answerPolicy(canAnswer: true, answered: true))
+        let view = view(policy)
+        XCTAssertTrue(view.optionButtons.isEmpty)
+        XCTAssertEqual(view.optionLabels.count, 3)
+        XCTAssertEqual(view.viewOnlyLabel?.stringValue, "Answered. Waiting for Antigravity.")
+    }
+
+    func testUnlistedOptionsSayHowManyMore() throws {
+        XCTAssertEqual(view(try policy(inPicker: 5)).moreOptionsLabel?.stringValue, "2 more options in the terminal")
+        XCTAssertEqual(view(try policy(inPicker: 4)).moreOptionsLabel?.stringValue, "1 more option in the terminal")
+        XCTAssertNil(view(try policy(inPicker: 3)).moreOptionsLabel)
+    }
+
+    func testEveryControlIsOffWhileSendingAndWhileNotEnabled() throws {
+        for (enabled, sending) in [(true, true), (false, false), (false, true)] {
+            let view = view(try policy(), enabled: enabled, sending: sending)
+            let controls = answerControls(view)
+            XCTAssertEqual(controls.count, 6)
+            XCTAssertTrue(controls.allSatisfy { !$0.isEnabled }, "enabled \(enabled), sending \(sending)")
+            view.optionButtons[0].performClick(nil)
+            view.writeInText = "hello"
+            view.sendButton?.performClick(nil)
+            view.skipButton?.performClick(nil)
+            XCTAssertFalse(view.focusWriteIn())
+            view.removeFromSuperview()
+        }
+        XCTAssertTrue(answers.isEmpty)
+    }
+
+    func testEachFailureSaysItsWordsAndOffersThePaneWhereItHelps() throws {
+        let cases: [(AgentAnswerFailure, String, Bool)] = [
+            (.changed, "This question was already answered or is gone.", true),
+            (.notShowing, "The question isn't on the Pane's screen right now. Answer it in the terminal.", true),
+            (.unsupported, "This one can't be answered from here. Answer it in the terminal.", true),
+            (.questionPending, "The agent is asking a question. Answer it in the Pane.", true),
+            (.busy, "An answer was just sent. Try again in a moment.", false),
+            (.other("connection lost"), "connection lost", false),
+        ]
+        for (failure, words, offersPane) in cases {
+            let view = view(try policy(), failure: failure)
+            XCTAssertEqual(view.failureLabel?.stringValue, words)
+            XCTAssertEqual(view.openPaneButton != nil, offersPane, "\(failure)")
+            let controls = answerControls(view)
+            if failure == .busy {
+                XCTAssertTrue(controls.allSatisfy(\.isEnabled), "after busy the user may press again")
+            } else {
+                XCTAssertTrue(controls.allSatisfy { !$0.isEnabled }, "\(failure): nothing more goes for this question")
+            }
+            view.removeFromSuperview()
+        }
+        // The view never presses again itself.
+        XCTAssertTrue(answers.isEmpty)
+        let busy = view(try policy(), failure: .busy)
+        busy.optionButtons[1].performClick(nil)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.last?.answer, .option(2))
+    }
+
+    func testAnOptionLabelWithControlCharactersIsDrawnSanitized() throws {
+        let hostile = "Use \u{1B}[31mred\u{202E} text"
+        let view = view(try policy(["Plain", hostile]))
+        let title = view.optionButtons[1].title
+        XCTAssertEqual(title, DiffText.display(hostile))
+        XCTAssertFalse(title.unicodeScalars.contains { $0.value == 0x1B || $0.value == 0x202E })
+        XCTAssertEqual(view.optionButtons[1].accessibilityLabel(), "Answer: \(DiffText.display(hostile))")
+        view.optionButtons[1].performClick(nil)
+        XCTAssertEqual(answers.last?.id, "q1")
+        XCTAssertEqual(answers.last?.answer, .option(2), "the place in the picker is what goes, never the label")
+
+        let readOnly = self.view(try policy(["Plain", hostile], ways: nil))
+        XCTAssertEqual(readOnly.optionLabels[1].stringValue, DiffText.display(hostile))
+    }
+
+    func testTheWriteInDraftStaysForTheSameQuestionOnly() throws {
+        let view = view(try policy())
+        view.writeInText = "half a thought"
+        view.configure(policy: try policy(), enabled: true, sending: true, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertEqual(view.writeInText, "half a thought")
+        XCTAssertEqual(view.writeInField?.isEnabled, false)
+        view.configure(policy: try policy(), enabled: true, sending: false, failure: .busy, style: .card, agentName: "Antigravity")
+        XCTAssertEqual(view.writeInText, "half a thought", "after busy it can be sent again as it is")
+        view.configure(policy: try policy(id: "q2"), enabled: true, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertEqual(view.writeInText, "", "another question starts empty")
+    }
+
+    func testFocusAndHeight() throws {
+        let view = view(try policy())
+        XCTAssertTrue(view.focusWriteIn())
+        let three = view.preferredHeight(forWidth: 320)
+        XCTAssertGreaterThan(three, 0)
+        let six = self.view(try policy((1...6).map { "Option \($0)" })).preferredHeight(forWidth: 320)
+        XCTAssertGreaterThan(six, three, "more options need more room")
+    }
+
+    // MARK: The app's call
+
+    private func app(features: [String]) async throws -> (AppDelegate, FakeBackend, PaneID, PaneKey) {
+        let backend = FakeBackend(extraFeatures: features)
+        let app = AppDelegate()
+        let session = MachineConnection(machine: .local, backend: backend)
+        app.connections[AppDelegate.localKey] = session
+        try await session.store.start()
+        stores.append(session.store)
+        let created = try await backend.createWorkspace(name: "One", spawn: SpawnOptions(command: ["/bin/sleep", "30"]))
+        try await waitFor("the pane") { session.store.state.pane(created.pane) != nil }
+        backend.setAgent(created.pane, agent())
+        try await waitFor("the agent") { session.store.state.pane(created.pane)?.agent?.question?.id == "q1" }
+        return (app, backend, created.pane, PaneKey(machine: AppDelegate.localKey, pane: created.pane))
+    }
+
+    func testOneCallRecordsOneAnswerWithTheQuestionsID() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        var changes: [PaneKey] = []
+        app.agentAnswers.onChange = { changes.append($0) }
+
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(2))
+        XCTAssertTrue(app.agentAnswers.isSending(for: key), "on its way from the press on")
+        try await waitFor("the answer") { !app.agentAnswers.isSending(for: key) }
+        XCTAssertEqual(backend.answers.count, 1)
+        XCTAssertEqual(backend.answers.first?.pane, pane)
+        XCTAssertEqual(backend.answers.first?.question, "q1")
+        XCTAssertEqual(backend.answers.first?.answer, .option(2))
+        XCTAssertNil(app.agentAnswers.failure(for: key))
+        XCTAssertEqual(changes, [key, key], "once as it begins, once as it ends")
+
+        // Answered from here: nothing more to press until Antigravity moves on, and nothing more goes.
+        let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
+        try await waitFor("the question to leave the agent") { store.state.pane(pane)?.agent?.question == nil }
+        let info = try XCTUnwrap(store.state.pane(pane)?.agent)
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        XCTAssertEqual(policy.viewOnly, .answered)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1)
+    }
+
+    func testASecondPressWhileOneIsOnItsWaySendsNothing() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(3))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("and this"))
+        try await waitFor("the answer") { !app.agentAnswers.isSending(for: key) }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1)
+        XCTAssertEqual(backend.answers.first?.answer, .option(1))
+    }
+
+    func testAStaleAnswerEndsAsChangedAndIsNeverSentAgain() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        backend.answerError = BackendError(code: "stale", message: "question q1 was already answered or is gone")
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .changed)
+        XCTAssertFalse(app.agentAnswers.isSending(for: key))
+        XCTAssertEqual(backend.answers.count, 1, "sent once, not retried")
+
+        // The user pressing again sends nothing either: the question is gone.
+        backend.answerError = nil
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1)
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .changed)
+    }
+
+    func testAfterBusyTheUserMayPressAgain() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        backend.answerError = BackendError(code: "busy", message: "an answer was just sent")
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .busy)
+        XCTAssertEqual(backend.answers.count, 1, "not sent again for the user")
+
+        backend.answerError = nil
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        try await waitFor("the second answer") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
+        XCTAssertNil(app.agentAnswers.failure(for: key))
+    }
+
+    func testNoCallWithoutTheAgentAnswerFeature() async throws {
+        let (app, backend, pane, key) = try await app(features: [])
+        var changes = 0
+        app.agentAnswers.onChange = { _ in changes += 1 }
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        XCTAssertFalse(app.agentAnswers.isSending(for: key))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(backend.answers.isEmpty)
+        XCTAssertEqual(changes, 0)
+    }
+
+    func testAWriteInIsLoggedAsItsLength() {
+        XCTAssertEqual(AppDelegate.answerLogText(.text("my secret plan")), "write-in (14 chars)")
+        XCTAssertEqual(AppDelegate.answerLogText(.option(3)), "option 3")
+        XCTAssertEqual(AppDelegate.answerLogText(.skip), "skip")
+    }
+}

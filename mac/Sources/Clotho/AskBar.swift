@@ -1170,8 +1170,296 @@ final class QuickReplyBar: NSView, NSTextFieldDelegate {
     }
 }
 
+// A Pane whose Antigravity agent waits on a question in its picker (`ask_question`) shows the question
+// in a bar at its bottom, where the ask bar would be: the options as the picker lists them, Write-in and
+// Skip, each sent as `agent.answer` (never as typed text), or read-only with "Go to Terminal" when the
+// daemon lists no way to answer it. The controls are the shared `AgentAnswerView`; the bar adds the
+// question's text and the same rule the ask bar has: nothing can be pressed until the question has been
+// this bar's for `AskBar.settleDelay`, and again after the keyboard comes to the Pane. It has no hotkeys.
+
+final class AgentAnswerBar: NSView {
+    let label = NSTextField(wrappingLabelWithString: "")
+    let answerView = AgentAnswerView()
+    /// "Go to Terminal", in a Pane too short for the options (`isCompact`).
+    let goButton = NSButton(title: AgentAnswerView.Style.bar.openPaneTitle, target: nil, action: nil)
+
+    private(set) var policy: AgentAnswerPolicy
+    private(set) var sending = false
+    private(set) var failure: AgentAnswerFailure?
+    private(set) var agentName = ""
+    private(set) var decisionGuard = DecisionGuard()
+    /// The Pane is too short for the options: the bar is one row, the question and "Go to Terminal".
+    private(set) var isCompact = false
+
+    /// The question's id and the answer pressed, once the settle has passed.
+    var onAnswer: ((String, AgentAnswer) -> Void)?
+    var onReturnKeyboard: (() -> Void)?
+    var onLayoutChange: (() -> Void)?
+
+    private var settleGeneration: UInt = 0
+    private var measured: (width: CGFloat, height: CGFloat)?
+
+    override var isFlipped: Bool { true }
+
+    init(_ policy: AgentAnswerPolicy, sending: Bool, failure: AgentAnswerFailure?, agentName: String) {
+        self.policy = policy
+        super.init(frame: .zero)
+        wantsLayer = true
+        label.textColor = Theme.foreground
+        label.maximumNumberOfLines = 2
+        label.lineBreakMode = .byTruncatingTail
+        label.cell?.truncatesLastVisibleLine = true
+        label.isSelectable = false
+        goButton.bezelStyle = .rounded
+        goButton.controlSize = .small
+        goButton.target = self
+        goButton.action = #selector(goTapped)
+        goButton.isHidden = true
+        for view in [label, answerView, goButton] as [NSView] { addSubview(view) }
+        answerView.onAnswer = { [weak self] question, answer in self?.pressed(question, answer) }
+        answerView.onOpenPane = { [weak self] in self?.onReturnKeyboard?() }
+        answerView.onEscape = { [weak self] in self?.onReturnKeyboard?() }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        applyScale()
+        show(policy, sending: sending, failure: failure, agentName: agentName, force: true)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func windowBecameKey(_ notification: Notification) {
+        if let window, notification.object as AnyObject? === window { becameKeyTarget() }
+    }
+
+    @objc private func goTapped() { onReturnKeyboard?() }
+
+    /// What the settle guard is keyed by: the question's id while it can be answered, nothing otherwise.
+    private var guardID: String? { TriagePopoverController.answerGuardID(policy) }
+
+    /// Whether a press answers right now.
+    var canAnswer: Bool {
+        guard let guardID else { return false }
+        return decisionGuard.canDecide(requestID: guardID, at: Date())
+    }
+
+    /// The question that just showed, until `AskBar.settleDelay` passes.
+    var isSettling: Bool { decisionGuard.isSettling() }
+
+    /// Fonts at the current zoom.
+    func applyScale() {
+        label.font = .systemFont(ofSize: s(12), weight: .medium)
+        answerView.applyScale()
+        measured = nil
+        needsLayout = true
+    }
+
+    /// Shows the question as it is now. A new question id arms the settle again.
+    func show(_ policy: AgentAnswerPolicy, sending: Bool, failure: AgentAnswerFailure?, agentName: String, force: Bool = false) {
+        let previousID = guardID
+        let changed = force || policy != self.policy || sending != self.sending || failure != self.failure || agentName != self.agentName
+        self.policy = policy
+        self.sending = sending
+        self.failure = failure
+        self.agentName = agentName
+        if force || guardID != previousID {
+            armSettle()
+        } else if changed {
+            refresh()
+        }
+    }
+
+    /// The keyboard came to this Pane (or its window became key): a press aimed at getting here must not
+    /// answer, so the settle starts over.
+    func becameKeyTarget() {
+        guard guardID != nil else { return }
+        settleGeneration &+= 1
+        decisionGuard.becameActive(now: Date(), settleDelay: AskBar.settleDelay)
+        scheduleSettleCheck(generation: settleGeneration)
+        refresh()
+    }
+
+    private func armSettle() {
+        settleGeneration &+= 1
+        decisionGuard.reset()
+        decisionGuard.show(requestID: guardID, now: Date(), settleDelay: AskBar.settleDelay)
+        scheduleSettleCheck(generation: settleGeneration)
+        refresh()
+    }
+
+    private func scheduleSettleCheck(generation: UInt) {
+        let remaining = decisionGuard.remainingSettle(at: Date())
+        guard remaining > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining + 0.005) { [weak self] in
+            guard let self, settleGeneration == generation else { return }
+            if decisionGuard.remainingSettle(at: Date()) > 0 {
+                scheduleSettleCheck(generation: generation)
+            } else {
+                refresh()
+            }
+        }
+    }
+
+    private func refresh() {
+        let text = DiffText.display(policy.prompt)
+        if label.stringValue != text { label.stringValue = text }
+        label.toolTip = text
+        answerView.configure(policy: policy, enabled: canAnswer, sending: sending, failure: failure, style: .bar, agentName: agentName)
+        setAccessibilityLabel("\(DiffText.display(agentName)) asks: \(text)")
+        measured = nil
+        needsLayout = true
+        onLayoutChange?()
+    }
+
+    private func pressed(_ question: String, _ answer: AgentAnswer) {
+        guard !isCompact, !sending, policy.questionID == question, canAnswer else { return }
+        onAnswer?(question, answer)
+        // A Write-in was typed here: the keyboard goes back to the terminal with the answer.
+        if case .text = answer { onReturnKeyboard?() }
+    }
+
+    /// Gives the keyboard to the Write-in field, when the bar shows one that takes it.
+    @discardableResult
+    func focusWriteIn() -> Bool {
+        !isCompact && answerView.focusWriteIn()
+    }
+
+    // MARK: Size
+
+    private var pad: CGFloat { s(10) }
+    private var vpad: CGFloat { s(7) }
+    private var gap: CGFloat { s(5) }
+
+    private func labelHeight(forWidth width: CGFloat) -> CGFloat {
+        let wanted = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(width, 1), height: .greatestFiniteMagnitude)).height ?? 0
+        let line = ceil((label.font ?? .systemFont(ofSize: s(12))).boundingRectForFont.height)
+        return ceil(min(wanted, line * 2))
+    }
+
+    /// The height the whole question takes at `width`.
+    func fullHeight(forWidth width: CGFloat) -> CGFloat {
+        if let measured, measured.width == width { return measured.height }
+        let inner = max(1, width - pad * 2)
+        let height = ceil(vpad + labelHeight(forWidth: inner) + gap + answerView.preferredHeight(forWidth: inner) + vpad)
+        measured = (width, height)
+        return height
+    }
+
+    /// The bar's height at `width` when it may take at most `limit` of the Pane: the whole question, or
+    /// one row with "Go to Terminal" where that doesn't fit.
+    func fit(width: CGFloat, limit: CGFloat) -> CGFloat {
+        guard width > 0 else { return AskBar.height }
+        let full = fullHeight(forWidth: width)
+        let compact = full > limit
+        if compact != isCompact {
+            isCompact = compact
+            // A field that goes out of sight gives the keyboard back.
+            if compact, answerView.writeInHasKeyboard { onReturnKeyboard?() }
+            needsLayout = true
+        }
+        return compact ? AskBar.height : full
+    }
+
+    override func layout() {
+        super.layout()
+        answerView.isHidden = isCompact
+        goButton.isHidden = !isCompact
+        label.maximumNumberOfLines = isCompact ? 1 : 2
+        let inner = max(0, bounds.width - pad * 2)
+        if isCompact {
+            let size = goButton.fittingSize
+            goButton.frame = NSRect(x: bounds.width - pad - size.width, y: ((bounds.height - size.height) / 2).rounded(),
+                                    width: size.width, height: size.height)
+            let line = ceil((label.font ?? .systemFont(ofSize: s(12))).boundingRectForFont.height)
+            label.frame = NSRect(x: pad, y: ((bounds.height - line) / 2).rounded(),
+                                 width: max(0, goButton.frame.minX - gap - pad), height: line)
+            return
+        }
+        let labelHeight = labelHeight(forWidth: inner)
+        label.frame = NSRect(x: pad, y: vpad, width: inner, height: labelHeight)
+        let top = vpad + labelHeight + gap
+        answerView.frame = NSRect(x: pad, y: top, width: inner, height: max(0, bounds.height - top - vpad))
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    /// The ask bar's look: the Needs you tint and border.
+    override func updateLayer() {
+        let appearance: ClothoPalette.Appearance = effectiveAppearance.isDark ? .dark : .light
+        let background = NSColor(hex: Theme.palette(for: effectiveAppearance).background)
+        let amber = NSColor(hex: AgentMark.needsYou.hex(for: appearance))
+        layer?.backgroundColor = (background.blended(withFraction: AgentMark.tintAlpha(for: appearance), of: amber) ?? background).cgColor
+        layer?.borderColor = amber.cgColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        answerView.applyScale()
+    }
+}
+
 extension PaneHostView {
+    /// Shows, updates or removes the bar for the question the agent's picker shows (`chrome.answer`).
+    func updateAnswerBar() {
+        // No typed reply may go to an agent that asks with its picker: a Quick Reply that was open closes.
+        if chrome.agent?.holdsPickerQuestion == true, let reply = quickReplyBar {
+            let typing = (window?.firstResponder as? NSTextView)?.delegate as AnyObject? === reply.field
+            endQuickReply(restoreKeyboard: typing)
+        }
+        guard let policy = chrome.answer else {
+            guard let bar = answerBar else { return }
+            let typing = bar.answerView.writeInHasKeyboard
+            bar.removeFromSuperview()
+            answerBar = nil
+            needsLayout = true
+            if typing { onReturnKeyboard?() }
+            return
+        }
+        let name = chrome.agent?.shortKindName ?? ""
+        if let bar = answerBar {
+            bar.show(policy, sending: chrome.answerSending, failure: chrome.answerFailure, agentName: name)
+            return
+        }
+        let bar = AgentAnswerBar(policy, sending: chrome.answerSending, failure: chrome.answerFailure, agentName: name)
+        bar.onAnswer = { [weak self] question, answer in self?.onAnswerQuestion?(question, answer) }
+        bar.onReturnKeyboard = { [weak self] in self?.onReturnKeyboard?() }
+        bar.onLayoutChange = { [weak self] in self?.needsLayout = true }
+        addSubview(bar)
+        answerBar = bar
+        needsLayout = true
+    }
+
+    private var answerBarWidth: CGFloat { max(0, bounds.width - AskBar.margin * 2) }
+
+    /// The most of the Pane the answer bar may take: half of what the header and the git strip leave.
+    private var answerBarLimit: CGFloat { max(AskBar.height, (bounds.height - PaneHeader.height - gitStripHeight) / 2) }
+
+    /// Room the answer bar takes at the pane's bottom, with its margin.
+    var answerBarHeight: CGFloat {
+        guard let bar = answerBar else { return 0 }
+        return bar.fit(width: answerBarWidth, limit: answerBarLimit) + AskBar.margin
+    }
+
+    /// Where the answer bar goes (flipped): the ask bar's place. The two never show together.
+    var answerBarFrame: NSRect {
+        guard let bar = answerBar else { return .zero }
+        let h = bar.fit(width: answerBarWidth, limit: answerBarLimit)
+        return NSRect(x: AskBar.margin, y: bounds.height - gitStripHeight - askBarHeight - AskBar.margin - h,
+                      width: answerBarWidth, height: h)
+    }
+
     func beginQuickReply() {
+        // An agent that asks with its picker takes no typed reply (`pane.keys` would be refused with
+        // `question_pending`): the keyboard goes to its Write-in field when the bar has one, and nowhere
+        // otherwise.
+        if chrome.agent?.holdsPickerQuestion == true {
+            answerBar?.focusWriteIn()
+            return
+        }
         let placeholder = chrome.agent.map { "Reply to \($0.shortKindName) (Return to send, Esc to close)…" }
             ?? "Send reply (Return to send, Esc to close)…"
         let choices = chrome.agent?.pendingChoices ?? []
@@ -1209,7 +1497,7 @@ extension PaneHostView {
 
     var quickReplyBarFrame: NSRect {
         let h = quickReplyBar?.preferredHeight ?? QuickReplyBar.height
-        let bottomOffset = gitStripHeight + askBarHeight
+        let bottomOffset = gitStripHeight + askBarHeight + answerBarHeight
         return NSRect(x: QuickReplyBar.margin, y: bounds.height - bottomOffset - QuickReplyBar.margin - h,
                       width: max(0, bounds.width - QuickReplyBar.margin * 2), height: h)
     }

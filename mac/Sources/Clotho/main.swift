@@ -570,6 +570,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var settingsWindow: SettingsWindowController?
     var pushLogWindow: PushLogWindowController?
     var menuBarController: MenuBarController?
+    /// Answers to Antigravity's picker questions, by Pane (AgentAnswers.swift).
+    let agentAnswers = AgentAnswerCenter()
+    /// The last "the agent is asking a question" shown for a typed reply that didn't go (Agents.swift).
+    var lastQuestionPendingNotice: (key: PaneKey, text: String)?
     /// Additional secondary Clotho windows (workspaces or Overview on other displays).
     var secondaryWindows: [MainWindowController] = []
     var turnReviewDrawer: TurnReviewDrawerView?
@@ -932,6 +936,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installPaneFocusReporting()
         menuBarController = MenuBarController(app: self)
         menuBarController?.applyConfiguration()
+        // An answer began, went or was refused: the Needs you card and the Pane's answer bar draw it.
+        agentAnswers.onChange = { [weak self] _ in self?.sync() }
         firstResponderObservation = window.observe(\.firstResponder) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.firstResponderChanged() }
         }

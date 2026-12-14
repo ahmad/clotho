@@ -112,7 +112,10 @@ final class PaneTerminalView: TerminalView {
         get { Self.assumesKeyWindow ? hasKeyboard : super.hasFocus }
         set {
             // The keyboard came here: ⌘↩ and ⌘. now mean this pane's ask bar (AskBar.swift).
-            if newValue, !hasKeyboard { (superview as? PaneHostView)?.askBar?.becameKeyTarget() }
+            if newValue, !hasKeyboard {
+                (superview as? PaneHostView)?.askBar?.becameKeyTarget()
+                (superview as? PaneHostView)?.answerBar?.becameKeyTarget()
+            }
             hasKeyboard = newValue
             super.hasFocus = newValue
         }
@@ -490,6 +493,8 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     var askBar: AskBar?
     /// Non-modal inline Quick-Reply Bar docked at pane bottom for freeform agent replies (AskBar.swift).
     var quickReplyBar: QuickReplyBar?
+    /// The question an Antigravity agent's picker shows, with its options to press (AskBar.swift).
+    var answerBar: AgentAnswerBar?
     /// Tracks previous mark to fire a brief green pulse when transitioning into `.done` (`review`).
     var previousAgentMark: AgentMark?
     var reviewPulseActive = false
@@ -511,6 +516,8 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     var onAnswer: ((String, [String: String]) -> Void)?
     /// Sends a chosen `AskUserQuestion` choice to the pane (text + Enter).
     var onChoose: ((String) -> Void)?
+    /// Answers the picker question with this id (`agent.answer`): the answer bar's options, Write-in and Skip.
+    var onAnswerQuestion: ((String, AgentAnswer) -> Void)?
     /// Vim Keyboard Copy Mode (`⇧⌘X`), while active on this pane (`CopyMode.swift`).
     var copyMode: PaneCopyModeController?
     /// Non-blocking inline prompt for pastes > 10 KiB (`Large paste (N KB) — Paste inline | Paste as File`).
@@ -629,6 +636,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     private func scaleChanged() {
         header.applyScale()
         askBar?.applyScale()
+        answerBar?.applyScale()
         needsLayout = true
     }
 
@@ -867,7 +875,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         // Every pane has the header, so a new pane's first size (`size` given) counts it too. This pane
         // also keeps room for its ask bar while one shows, and in a repo for the git strip, whether or
         // not it's focused.
-        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + quickReplyBarHeight + largePasteBarHeight + gitStripHeight : 0)
+        let height = bounds.height - PaneHeader.height - Self.padding * 2 - (size == nil ? askBarHeight + answerBarHeight + quickReplyBarHeight + largePasteBarHeight + gitStripHeight : 0)
         return Size(cols: max(2, Int(width / cell.width)), rows: max(1, Int(height / cell.height)))
     }
 
@@ -941,6 +949,10 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
         if let askBar, askBar.frame != askBarFrame {
             askBar.frame = askBarFrame
             askBar.needsLayout = true
+        }
+        if let answerBar, answerBar.frame != answerBarFrame {
+            answerBar.frame = answerBarFrame
+            answerBar.needsLayout = true
         }
         if let quickReplyBar, quickReplyBar.frame != quickReplyBarFrame {
             quickReplyBar.frame = quickReplyBarFrame
@@ -1127,7 +1139,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     private func positionToast(_ toast: PaneToastView) {
         let size = toast.fittingSize
-        let bottomOffset = gitStripHeight + askBarHeight + quickReplyBarHeight + largePasteBarHeight + s(12)
+        let bottomOffset = gitStripHeight + askBarHeight + answerBarHeight + quickReplyBarHeight + largePasteBarHeight + s(12)
         let x = ((bounds.width - size.width) / 2).rounded()
         let y = max(PaneHeader.height + s(8), bounds.height - bottomOffset - size.height)
         toast.frame = NSRect(x: x, y: y, width: size.width, height: size.height)
@@ -1140,7 +1152,7 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
 
     var largePasteBarFrame: NSRect {
         let h = largePasteBar?.preferredHeight ?? AskBar.height
-        let bottomOffset = gitStripHeight + askBarHeight + quickReplyBarHeight
+        let bottomOffset = gitStripHeight + askBarHeight + answerBarHeight + quickReplyBarHeight
         return NSRect(x: AskBar.margin, y: bounds.height - bottomOffset - AskBar.margin - h,
                       width: max(0, bounds.width - AskBar.margin * 2), height: h)
     }

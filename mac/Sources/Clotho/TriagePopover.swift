@@ -37,6 +37,9 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     private(set) var pendingReload = false
     /// Submit actions registered for active text fields so pressing Return submits cleanly.
     private var fieldSubmitHandlers: [ObjectIdentifier: () -> Void] = [:]
+    /// The answer view of each card whose agent asks with its picker, by card key. Kept across reloads so
+    /// a Write-in draft stays while the question is the same (`AgentAnswerView.configure` sees to that).
+    private(set) var answerViews: [String: AgentAnswerView] = [:]
     private(set) var renderedNeedsYouCount = 0
     private(set) var renderedDoneCount = 0
 
@@ -167,7 +170,8 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         }
     }
 
-    /// True while the user is actively typing in any `NSTextField` inside the popover (Deny Reason or Quick Reply).
+    /// True while the user is actively typing in any `NSTextField` inside the popover (Deny Reason, Quick
+    /// Reply, or a picker question's Write-in).
     var isEditingTextField: Bool {
         guard let responder = view.window?.firstResponder as? NSTextView,
               let delegate = responder.delegate as? NSView else { return false }
@@ -249,7 +253,10 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             activeKeys.insert(cardKey)
             var guardState = guards[cardKey] ?? DecisionGuard()
             let prevRequestID = guardState.requestID
+            // A permission request first; else the picker question the card can answer (`agent.answer`),
+            // so the settle arms when the question becomes the card's target and again when its id changes.
             let nextRequestID = entry.info.pendingRequests.first?.id
+                ?? answerPolicy(for: entry).flatMap { Self.answerGuardID($0) }
             if prevRequestID != nextRequestID {
                 retryTimers.removeValue(forKey: cardKey)?.invalidate()
                 questionDrafts.removeValue(forKey: cardKey)
@@ -262,6 +269,9 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             questionDrafts.removeValue(forKey: staleKey)
         }
         guards = guards.filter { activeKeys.contains($0.key) }
+        // Before the deferral below: an answer view that is being typed in stays in `stack`, so its card is
+        // in `activeKeys`; one whose card is gone is dropped with its draft.
+        answerViews = answerViews.filter { activeKeys.contains($0.key) }
 
         // Defer destructive stack rebuild while the user is actively typing in a card's text field.
         if !force && isEditingTextField {
@@ -333,6 +343,15 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         return card
     }
 
+    /// A Needs you card's header: `place · kind · machine · age`. The kind is left out only where the
+    /// place is already the kind's name (a Pane with no Workspace, Tab or title to show).
+    static func needsYouHeaderTitle(_ entry: AgentEntry, place: String, machine: String, age: String) -> String {
+        let kind = DiffText.display(entry.info.shortKindName)
+        let placeIsKind = entry.place.isEmpty && entry.paneTitle == nil
+        return [place, placeIsKind ? nil : kind, machine, age.isEmpty ? nil : age]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
     private func makeNeedsYouCard(_ entry: AgentEntry) -> NSView {
         let cardKey = "\(entry.machine)|\(entry.pane)"
         let expanded = expandedKeys.contains(cardKey)
@@ -341,11 +360,19 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         let placeText = DiffText.display(entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place)
         let machineText = DiffText.display(entry.machineName)
         let age = entry.info.since.map { RelativeTime.compact(since: $0) } ?? ""
-        let headerBtn = NSButton(title: "\(placeText) · \(machineText)\(age.isEmpty ? "" : " · \(age)")", target: nil, action: nil)
+        let headerBtn = NSButton(title: Self.needsYouHeaderTitle(entry, place: placeText, machine: machineText, age: age),
+                                 target: nil, action: nil)
         headerBtn.isBordered = false
         headerBtn.font = .systemFont(ofSize: 12, weight: .semibold)
         headerBtn.contentTintColor = .labelColor
         headerBtn.alignment = .left
+        // The agent's kind, as the Done card's meta line names it: the Tab's title is the terminal's own
+        // ("zsh") and says nothing of who is asking. The symbol is decoration, the title carries the name.
+        headerBtn.image = entry.info.kindImage(pointSize: 11, weight: .medium)
+        headerBtn.imagePosition = .imageLeading
+        headerBtn.imageHugsTitle = true
+        headerBtn.lineBreakMode = .byTruncatingTail
+        headerBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         headerBtn.onClick { [weak self] in
             self?.app?.openAgent(machine: entry.machine, pane: entry.pane)
             self?.app?.menuBarController?.closePopover()
@@ -361,8 +388,13 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         let rawFullText: String
         let headReq = entry.info.pendingRequests.first
         let hasStructuredQuestions = headReq?.reqKind == .question && !(headReq?.questions.isEmpty ?? true)
+        // A picker question (`agent.answer`) only where there is no request to decide: Antigravity has none.
+        let pickerPolicy = headReq == nil ? answerPolicy(for: entry) : nil
+        if pickerPolicy == nil { answerViews[cardKey] = nil }
         if let req = headReq {
             rawFullText = req.question
+        } else if let pickerPolicy {
+            rawFullText = pickerPolicy.prompt
         } else {
             rawFullText = entry.info.headline ?? entry.info.message ?? entry.info.shownState.label
         }
@@ -499,6 +531,11 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
                 bodyStack.addArrangedSubview(reasonField)
                 reasonField.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
             }
+        } else if let policy = pickerPolicy {
+            // An Antigravity picker question (`agent.answer`): the options as the picker lists them, Write-in
+            // and Skip, or read-only with Open Pane. Never a chip or a reply field: typed text would land on
+            // whichever line the picker highlights. Not Resolve either: the question is still up.
+            addAnswerView(policy, cardKey: cardKey, entry: entry, into: bodyStack)
         } else if entry.canReply && entry.info.acceptsReplies {
             // Quick choices if present (AskUserQuestion)
             if !entry.info.pendingChoices.isEmpty {
@@ -562,6 +599,81 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             bodyStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
         ])
         return card
+    }
+
+    // MARK: Picker questions (`agent.answer`)
+
+    /// How the entry's picker question may be answered; nil unless its agent holds one (an Antigravity
+    /// without `questions`, as an older daemon reports it, is nil and keeps today's reply field).
+    private func answerPolicy(for entry: AgentEntry) -> AgentAnswerPolicy? {
+        guard let app else { return nil }
+        return app.agentAnswers.policy(for: entry.info, machine: entry.machine, pane: entry.pane,
+                                       canAnswer: app.canAnswerQuestions(on: entry.machine))
+    }
+
+    /// What a card's `DecisionGuard` is keyed by while its question can be answered from here; nil for a
+    /// view-only question, which has nothing to settle.
+    static func answerGuardID(_ policy: AgentAnswerPolicy) -> String? {
+        guard policy.canAnswer, let id = policy.questionID else { return nil }
+        return answerGuardID(question: id)
+    }
+
+    static func answerGuardID(question: String) -> String { "answer:" + question }
+
+    private func addAnswerView(_ policy: AgentAnswerPolicy, cardKey: String, entry: AgentEntry, into bodyStack: NSStackView) {
+        guard let app else { return }
+        let key = PaneKey(machine: entry.machine, pane: entry.pane)
+        let settled = Self.answerGuardID(policy).map { guards[cardKey]?.canDecide(requestID: $0) ?? false } ?? false
+        let answerView = answerViews[cardKey] ?? AgentAnswerView()
+        answerViews[cardKey] = answerView
+        answerView.translatesAutoresizingMaskIntoConstraints = false
+        answerView.configure(policy: policy, enabled: settled, sending: app.agentAnswers.isSending(for: key),
+                             failure: app.agentAnswers.failure(for: key), style: .card, agentName: entry.info.shortKindName)
+        answerView.onAnswer = { [weak self] question, answer in
+            _ = self?.performQuestionAnswer(cardKey: cardKey, entry: entry, question: question, answer)
+        }
+        answerView.onOpenPane = { [weak self] in
+            self?.app?.openAgent(machine: entry.machine, pane: entry.pane)
+            self?.app?.menuBarController?.closePopover()
+        }
+        // The Write-in field answers to the popover, as its other fields do: Return submits through
+        // `fieldSubmitHandlers`, Esc gives the keyboard back, and a reload waits while it is typed in.
+        if let field = answerView.writeInField {
+            field.delegate = self
+            fieldSubmitHandlers[ObjectIdentifier(field)] = { [weak self, weak answerView] in
+                guard let self, let answerView, let policy = answerView.policy, policy.allowsWriteIn,
+                      let question = policy.questionID else { return }
+                let text = answerView.writeInText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                _ = self.performQuestionAnswer(cardKey: cardKey, entry: entry, question: question, .text(text))
+            }
+        }
+        bodyStack.addArrangedSubview(answerView)
+        answerView.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+    }
+
+    /// Sends one answer for the card's picker question (`AppDelegate.answerQuestion`), once the card's
+    /// 0.5 s settle has passed and no answer for that Pane is on its way. Returns whether one is on its
+    /// way now: the app's tracker still refuses a question already answered or refused. Nothing is retried.
+    @discardableResult
+    func performQuestionAnswer(cardKey: String, entry: AgentEntry, question: String, _ answer: AgentAnswer,
+                               now: Date = Date()) -> Bool {
+        guard let app else { return false }
+        guard guards[cardKey]?.canDecide(requestID: Self.answerGuardID(question: question), at: now) == true else { return false }
+        let key = PaneKey(machine: entry.machine, pane: entry.pane)
+        guard !app.agentAnswers.isSending(for: key) else { return false }
+        if case .text = answer {
+            // The draft has gone: let a reload that waited on the typing through.
+            view.window?.makeFirstResponder(nil)
+        }
+        app.answerQuestion(machine: entry.machine, pane: entry.pane, question: question, answer)
+        // On its way now, unless the app refused it (answered or refused before, or a daemon without it).
+        let sent = app.agentAnswers.isSending(for: key)
+        if pendingReload {
+            pendingReload = false
+            reload(force: true)
+        }
+        return sent
     }
 
     private func makeDoneCard(_ entry: AgentEntry) -> NSView {

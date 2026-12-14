@@ -220,19 +220,65 @@ extension AppDelegate {
     /// machine's daemon for the agent's terminal modes (`pane.keys`). It doesn't resolve the agent: the
     /// answer sets it running, which clears its attention in the daemon. Only the checkmark and Resolve
     /// acknowledge (resolveAgent); viewing never does.
-    func reply(machine: MachineKey, pane: PaneID, text: String? = nil, keys: [String]) {
+    ///
+    /// Never to an agent that asks with its picker (`holdsPickerQuestion`, an Antigravity with
+    /// `questions`): text would land on whichever line the picker highlights (the daemon refuses it with
+    /// `question_pending`), and a bare key ("1", Return, Esc) would pick or skip a line with none of
+    /// `agent.answer`'s checks. Nothing is sent then, and the user is told where they acted
+    /// (`showQuestionPending`); it is not a failure and is never retried. Returns whether anything was
+    /// handed to the daemon.
+    @discardableResult
+    func reply(machine: MachineKey, pane: PaneID, text: String? = nil, keys: [String]) -> Bool {
         guard let session = connections[machine], session.store.hello?.features.contains(.paneKeys) == true else {
-            return log("reply to \(machine)/\(pane): this clothod can't send keys")
+            log("reply to \(machine)/\(pane): this clothod can't send keys")
+            return false
+        }
+        if session.store.state.pane(pane)?.agent?.holdsPickerQuestion == true {
+            log("reply to \(machine)/\(pane): not sent, the agent is asking a question")
+            showQuestionPending(machine: machine, pane: pane)
+            return false
         }
         let backend = session.store.backend
         log("reply to \(machine)/\(pane): \(text.map { "text (\($0.count) chars) + " } ?? "")\(keys)")
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             do {
                 try await backend.sendKeys(pane, text: text, keys: keys)
+            } catch let error as BackendError where error.isQuestionPending {
+                // The agent began asking between the press and the send. Nothing was typed.
+                log("reply to \(machine)/\(pane): not sent, the agent is asking a question")
+                self?.showQuestionPending(machine: machine, pane: pane)
             } catch {
                 log("reply to \(machine)/\(pane) failed: \(error.localizedDescription)")
             }
         }
+        return true
+    }
+
+    /// What a typed reply that didn't go says: the agent is asking a question, answered in its Pane.
+    static func questionPendingText(agent: AgentInfo?) -> String {
+        "\(agent.map { DiffText.display($0.shortKindName) } ?? "The agent") is asking a question. Answer it in the Pane."
+    }
+
+    /// Tells the user, where they acted, that a typed reply didn't go because the Pane's agent asks with
+    /// its picker: a toast on the Pane (in whichever window shows it), and the menu bar's card and the
+    /// sidebar drawn again, so they show the question's own controls.
+    func showQuestionPending(machine: MachineKey, pane: PaneID) {
+        let key = PaneKey(machine: machine, pane: pane)
+        let text = Self.questionPendingText(agent: connections[machine]?.store.state.pane(pane)?.agent)
+        lastQuestionPendingNotice = (key, text)
+        // On the Pane where it is in sight; under the tab bar, with a way there, where it isn't (the reply
+        // came from the diff's comment box, which covers the Panes, or the Pane is in another Tab).
+        var hosts = isPaneAreaCovered ? [] : [paneHosts[key]]
+        hosts += secondaryWindows.map { $0.paneHosts[key] }
+        let inSight = hosts.compactMap { $0 }.filter { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor }
+        inSight.forEach { $0.showToast(text, duration: 3) }
+        if inSight.isEmpty {
+            showNotice(text, detail: nil, action: "Open Pane") { [weak self] in
+                self?.hideNotice()
+                self?.openAgent(machine: machine, pane: pane)
+            }
+        }
+        sync()
     }
 
     /// Answers one permission, question, or plan request (`agent.decide`), optionally passing a `message`
@@ -765,6 +811,11 @@ extension AppDelegate {
                   let question = userInfo["question"] as? String else { return }
             decide(machine: machine, pane: pane, request: request!, .allow, answers: [question: choices[index]])
         case "reply" where !(text ?? "").isEmpty:
+            // A banner delivered before the agent began asking with its picker still has Reply…: the
+            // text isn't sent, and the user lands on the Pane, where the answer bar is.
+            if connections[machine]?.store.state.pane(pane)?.agent?.holdsPickerQuestion == true {
+                openAgent(machine: machine, pane: pane)
+            }
             reply(machine: machine, pane: pane, text: text, keys: ["enter"])
         case "resolve":
             resolveAgent(machine: machine, pane: pane)

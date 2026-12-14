@@ -23,6 +23,12 @@ struct OverviewQuickLookDetail {
     var canReply: Bool
     var peekLines: [String]
     var changedFiles: [OverviewQuickLookFile]
+    /// How the question the agent's picker shows may be answered (an Antigravity that asks with
+    /// `ask_question`; `agent.answer`), from the app's `AgentAnswerCenter`; nil for any other agent. With
+    /// whether an answer is on its way and how the last one was refused.
+    var answerPolicy: AgentAnswerPolicy? = nil
+    var answerSending = false
+    var answerFailure: AgentAnswerFailure? = nil
 }
 
 @MainActor
@@ -40,6 +46,11 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     let denyButton = NSButton(title: "Deny", target: nil, action: nil)
     let denyReasonButton = NSButton(title: "Deny with Reason…", target: nil, action: nil)
     let replyField = NSTextField()
+    /// The question an Antigravity agent's picker shows: its text and the shared answer controls.
+    let answerContainer = NSView()
+    let answerTitleLabel = NSTextField(labelWithString: "Question")
+    let answerPromptLabel = NSTextField(wrappingLabelWithString: "")
+    let answerView = AgentAnswerView()
     let peekHeading = NSTextField(labelWithString: "TERMINAL PEEK (LIVE)")
     let peekScroll = NSScrollView()
     let peekTextView = NSTextView()
@@ -51,6 +62,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     /// Shared 0.5s settle guard protecting Allow / Deny against accidental taps/keypresses.
     private(set) var decisionGuard = DecisionGuard()
     private var settleTimer: Timer?
+    /// The same 0.5 s settle for the picker question's controls, keyed by the question's id.
+    private(set) var answerGuard = DecisionGuard()
+    private var answerSettleTimer: Timer?
     private var retryTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     private(set) var currentDetail: OverviewQuickLookDetail?
@@ -69,6 +83,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     var onDecide: ((PaneKey, String, PermissionDecision, String?) -> Void)?
     var onAnswer: ((PaneKey, String, [String: String]) -> Void)?
     var onReply: ((PaneKey, String) -> Void)?
+    /// Answers the picker question with this id (`agent.answer`).
+    var onAnswerQuestion: ((PaneKey, String, AgentAnswer) -> Void)?
     var onOpenChangedFile: ((PaneKey, GitChangedFile, GitChangeGroup) -> Void)?
 
     static var drawerWidth: CGFloat { s(420) }
@@ -183,6 +199,42 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             reasonField.widthAnchor.constraint(equalTo: askStack.widthAnchor, constant: -s(20)),
         ])
 
+        // Picker question section (Antigravity's `ask_question`)
+        answerContainer.wantsLayer = true
+        answerContainer.layer?.cornerRadius = s(8)
+        answerContainer.layer?.cornerCurve = .continuous
+        answerContainer.layer?.borderWidth = 1
+        answerContainer.isHidden = true
+        answerTitleLabel.font = .systemFont(ofSize: s(12), weight: .semibold)
+        answerTitleLabel.textColor = Theme.caution
+        answerPromptLabel.font = .systemFont(ofSize: s(12), weight: .medium)
+        answerPromptLabel.textColor = Theme.foreground
+        answerPromptLabel.isSelectable = true
+        answerView.onAnswer = { [weak self] question, answer in self?.answerPressed(question, answer) }
+        answerView.onOpenPane = { [weak self] in
+            guard let self, let key = currentDetail?.card.key else { return }
+            onOpenPane?(key)
+        }
+        answerView.onEscape = { [weak self] in
+            guard let self else { return }
+            window?.makeFirstResponder(superview)
+        }
+        let answerStack = NSStackView(views: [answerTitleLabel, answerPromptLabel, answerView])
+        answerStack.orientation = .vertical
+        answerStack.alignment = .leading
+        answerStack.spacing = s(6)
+        answerStack.edgeInsets = NSEdgeInsets(top: s(8), left: s(10), bottom: s(8), right: s(10))
+        answerStack.translatesAutoresizingMaskIntoConstraints = false
+        answerContainer.addSubview(answerStack)
+        NSLayoutConstraint.activate([
+            answerStack.topAnchor.constraint(equalTo: answerContainer.topAnchor),
+            answerStack.bottomAnchor.constraint(equalTo: answerContainer.bottomAnchor),
+            answerStack.leadingAnchor.constraint(equalTo: answerContainer.leadingAnchor),
+            answerStack.trailingAnchor.constraint(equalTo: answerContainer.trailingAnchor),
+            answerPromptLabel.widthAnchor.constraint(equalTo: answerStack.widthAnchor, constant: -s(20)),
+            answerView.widthAnchor.constraint(equalTo: answerStack.widthAnchor, constant: -s(20)),
+        ])
+
         // Live 12-line peek section
         peekHeading.font = .systemFont(ofSize: s(10), weight: .semibold)
         peekHeading.textColor = Theme.dimText
@@ -229,7 +281,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         leftRule.translatesAutoresizingMaskIntoConstraints = false
         addSubview(leftRule)
 
-        let body = NSStackView(views: [headerRow, subtitleLabel, askContainer, peekHeading, peekScroll, filesHeading, filesStack, replyRow])
+        let body = NSStackView(views: [headerRow, subtitleLabel, askContainer, answerContainer, peekHeading, peekScroll, filesHeading, filesStack, replyRow])
         body.orientation = .vertical
         body.alignment = .leading
         body.spacing = s(8)
@@ -250,6 +302,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             body.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerRow.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -s(28)),
             askContainer.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -s(28)),
+            answerContainer.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -s(28)),
             peekScroll.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -s(28)),
             peekMinHeight,
             filesStack.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -s(28)),
@@ -265,8 +318,10 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.isHidden,
-                      let req = self.currentDetail?.agent?.pendingRequests.first else { return }
+                guard let self, !self.isHidden else { return }
+                self.answerGuard.becameActive(now: Date())
+                self.refreshAnswer()
+                guard let req = self.currentDetail?.agent?.pendingRequests.first else { return }
                 let now = Date()
                 self.decisionGuard.becameActive(now: now)
                 self.scheduleSettleRefresh(now: now)
@@ -278,6 +333,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     deinit {
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         settleTimer?.invalidate()
+        answerSettleTimer?.invalidate()
         retryTimer?.invalidate()
     }
 
@@ -289,6 +345,10 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         retryTimer = nil
         currentDetail = nil
         decisionGuard.reset()
+        answerSettleTimer?.invalidate()
+        answerSettleTimer = nil
+        answerGuard.reset()
+        answerContainer.isHidden = true
         showingReasonInput = false
         reasonField.stringValue = ""
         reasonField.isHidden = true
@@ -315,6 +375,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             layer?.shadowOffset = CGSize(width: -2, height: 0)
             askContainer.layer?.backgroundColor = Theme.caution.withAlphaComponent(0.10).cgColor
             askContainer.layer?.borderColor = Theme.caution.withAlphaComponent(0.45).cgColor
+            answerContainer.layer?.backgroundColor = Theme.caution.withAlphaComponent(0.10).cgColor
+            answerContainer.layer?.borderColor = Theme.caution.withAlphaComponent(0.45).cgColor
             peekTextView.backgroundColor = Theme.background
             peekScroll.layer?.borderColor = Theme.divider.cgColor
         }
@@ -445,6 +507,17 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             reasonField.isHidden = true
         }
 
+        // The picker question, where there is no request to decide (Antigravity has none).
+        if request == nil, detail.answerPolicy != nil {
+            if detail.card.key != prevPaneKey { answerGuard.reset() }
+            answerGuard.show(requestID: detail.answerPolicy.flatMap { TriagePopoverController.answerGuardID($0) }, now: now)
+            answerContainer.isHidden = false
+        } else {
+            answerGuard.reset()
+            answerContainer.isHidden = true
+        }
+        refreshAnswer(now: now)
+
         // Live 12-line peek through DiffText.display.
         let safePeek = detail.peekLines.suffix(PeekLines.detailRequested).map(DiffText.display).joined(separator: "\n")
         peekTextView.string = safePeek.isEmpty ? "Waiting for terminal output…" : safePeek
@@ -476,6 +549,32 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         // Inline Quick Reply only when agent accepts replies.
         let canReply = detail.canReply && detail.agent?.acceptsReplies == true
         replyField.superview?.isHidden = !canReply
+    }
+
+    /// Draws the picker question's controls as they are at `now`: off until the settle has passed.
+    func refreshAnswer(now: Date = Date()) {
+        answerSettleTimer?.invalidate()
+        answerSettleTimer = nil
+        guard !answerContainer.isHidden, let detail = currentDetail, let policy = detail.answerPolicy else { return }
+        let prompt = DiffText.display(policy.prompt)
+        if answerPromptLabel.stringValue != prompt { answerPromptLabel.stringValue = prompt }
+        let guardID = TriagePopoverController.answerGuardID(policy)
+        let ready = guardID.map { answerGuard.canDecide(requestID: $0, at: now) } ?? false
+        answerView.configure(policy: policy, enabled: ready, sending: detail.answerSending, failure: detail.answerFailure,
+                             style: .drawer, agentName: detail.agent?.shortKindName ?? "")
+        let remaining = answerGuard.remainingSettle(at: now)
+        guard remaining > 0 else { return }
+        answerSettleTimer = Timer.scheduledTimer(withTimeInterval: remaining + 0.02, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshAnswer() }
+        }
+    }
+
+    /// One press on the picker question's controls: sent once the settle has passed, never twice.
+    func answerPressed(_ question: String, _ answer: AgentAnswer, now: Date = Date()) {
+        guard let detail = currentDetail, let policy = detail.answerPolicy, policy.questionID == question,
+              !detail.answerSending,
+              answerGuard.canDecide(requestID: TriagePopoverController.answerGuardID(question: question), at: now) else { return }
+        onAnswerQuestion?(detail.card.key, question, answer)
     }
 
     private func scheduleSettleRefresh(now: Date = Date()) {
