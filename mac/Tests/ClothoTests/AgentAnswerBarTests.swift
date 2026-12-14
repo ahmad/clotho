@@ -219,6 +219,72 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertEqual(answers.first?.answer, .option(3))
     }
 
+    /// The window becoming key while the Write-in is being typed in starts the settle over: nothing can
+    /// be sent for 0.5 s, and the field, turned off for that long, has the draft and the keyboard again
+    /// when it is back on.
+    func testTheWindowBecomingKeyWhileTypingKeepsTheDraftAndGivesTheKeyboardBack() async throws {
+        AskBar.settleDelay = 0.3
+        let (host, pane) = try await host()
+        try await set(asking(), in: host, pane)
+        let bar = try XCTUnwrap(host.answerBar)
+        try await waitFor("the settle to end") { bar.canAnswer && bar.answerView.writeInField?.isEnabled == true }
+
+        XCTAssertTrue(bar.focusWriteIn())
+        let editor = try XCTUnwrap(bar.answerView.writeInField?.currentEditor() as? NSTextView)
+        editor.insertText("neither rerun", replacementRange: editor.selectedRange())
+        XCTAssertEqual(bar.answerView.writeInText, "neither rerun")
+        editor.setSelectedRange(NSRange(location: 7, length: 0))
+        XCTAssertTrue(bar.answerView.writeInHasKeyboard)
+
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        XCTAssertFalse(bar.canAnswer, "the settle started over")
+        XCTAssertEqual(bar.answerView.writeInField?.isEnabled, false)
+        XCTAssertEqual(bar.answerView.sendButton?.isEnabled, false)
+        XCTAssertTrue(bar.answerView.optionButtons.allSatisfy { !$0.isEnabled })
+        XCTAssertEqual(bar.answerView.writeInText, "neither rerun", "the draft stays")
+        // Nothing goes inside the settle, by Send, by an option or by Return's path.
+        bar.answerView.sendButton?.performClick(nil)
+        bar.answerView.optionButtons[0].performClick(nil)
+        bar.answerView.onAnswer?("q1", .text("neither rerun"))
+        XCTAssertTrue(answers.isEmpty)
+        XCTAssertEqual(keyboardReturns, 0)
+
+        try await waitFor("the field to come back on") { bar.answerView.writeInField?.isEnabled == true }
+        XCTAssertTrue(bar.canAnswer)
+        XCTAssertTrue(bar.answerView.writeInHasKeyboard, "the keyboard is back in the field: the next key is not lost")
+        XCTAssertEqual(bar.answerView.writeInText, "neither rerun")
+        let again = try XCTUnwrap(bar.answerView.writeInField?.currentEditor() as? NSTextView)
+        XCTAssertEqual(again.selectedRange(), NSRange(location: 7, length: 0), "the insertion point is where it was, nothing selected")
+        again.insertText(",", replacementRange: again.selectedRange())
+        XCTAssertEqual(bar.answerView.writeInText, "neither, rerun", "typing goes on where it stopped")
+        bar.answerView.sendButton?.performClick(nil)
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.last?.answer, .text("neither, rerun"))
+    }
+
+    /// The keyboard is not taken back from wherever the user put it during the settle.
+    func testTheKeyboardIsNotTakenBackFromTheTerminal() async throws {
+        AskBar.settleDelay = 0.3
+        let (host, pane) = try await host()
+        try await set(asking(), in: host, pane)
+        let bar = try XCTUnwrap(host.answerBar)
+        try await waitFor("the settle to end") { bar.canAnswer && bar.answerView.writeInField?.isEnabled == true }
+        XCTAssertTrue(bar.focusWriteIn())
+        bar.answerView.writeInText = "half"
+
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        XCTAssertEqual(bar.answerView.writeInField?.isEnabled, false)
+        // The user clicks somewhere else meanwhile.
+        let elsewhere = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 22))
+        window.contentView!.addSubview(elsewhere)
+        XCTAssertTrue(window.makeFirstResponder(elsewhere))
+
+        try await waitFor("the field to come back on") { bar.answerView.writeInField?.isEnabled == true }
+        XCTAssertFalse(bar.answerView.writeInHasKeyboard, "the keyboard stays where the user put it")
+        XCTAssertEqual(bar.answerView.writeInText, "half", "the draft stays all the same")
+        XCTAssertTrue(answers.isEmpty)
+    }
+
     func testWriteInAndSkipSendTheirAnswers() async throws {
         let (host, pane) = try await host()
         try await set(asking(), in: host, pane)
@@ -264,8 +330,18 @@ final class AgentAnswerBarTests: XCTestCase {
         sync(host, pane, failure: .notShowing)
         XCTAssertEqual(bar.answerView.failureLabel?.stringValue, AgentAnswerFailure.notShowing.message)
         XCTAssertEqual(bar.answerView.openPaneButton?.title, "Go to Terminal")
-        XCTAssertTrue(bar.answerView.optionButtons.allSatisfy { !$0.isEnabled }, "a refusal is not sent again")
+        XCTAssertTrue(bar.answerView.optionButtons.allSatisfy(\.isEnabled), "the picker may be back: the user may press again")
+        XCTAssertEqual(bar.answerView.writeInField?.isEnabled, true)
+        XCTAssertEqual(bar.answerView.skipButton?.isEnabled, true)
+        XCTAssertTrue(answers.isEmpty, "nothing is sent again on its own")
         XCTAssertGreaterThan(bar.frame.height, before, "the bar grows for the words")
+
+        // The question is over: nothing more to press.
+        sync(host, pane, failure: .changed)
+        XCTAssertEqual(bar.answerView.failureLabel?.stringValue, AgentAnswerFailure.changed.message)
+        XCTAssertTrue(bar.answerView.optionButtons.allSatisfy { !$0.isEnabled }, "a stale question takes no answer")
+        XCTAssertEqual(bar.answerView.writeInField?.isEnabled, false)
+        XCTAssertEqual(bar.answerView.skipButton?.isEnabled, false)
 
         sync(host, pane, failure: .busy)
         XCTAssertEqual(bar.answerView.failureLabel?.stringValue, AgentAnswerFailure.busy.message)

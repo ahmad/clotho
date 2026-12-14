@@ -277,7 +277,7 @@ final class AgentAnswerDaemonTests: XCTestCase {
         window.contentView?.subviews.forEach { $0.removeFromSuperview() }
         window.contentView?.addSubview(view)
         view.onAnswer = { question, answer in
-            guard presses.tracker.begin(questionID: question) else { return }
+            guard presses.tracker.begin(questionID: question, answer) else { return }
             presses.sent.append((question, answer))
             Task { @MainActor in
                 var failure: Error?
@@ -338,7 +338,6 @@ final class AgentAnswerDaemonTests: XCTestCase {
             guard let failure = presses.tracker.failure else { break }
             guard failure == .notShowing else { return XCTFail("agent.answer was refused: \(failure)") }
             XCTAssertTrue(pickerKeys().isEmpty, "a refusal types nothing")
-            presses.tracker = AgentAnswerTracker()
             try await Task.sleep(nanoseconds: 150_000_000)
         }
         XCTAssertNil(presses.tracker.failure)
@@ -360,7 +359,7 @@ final class AgentAnswerDaemonTests: XCTestCase {
         XCTAssertTrue(view.optionButtons.isEmpty)
         XCTAssertEqual(view.viewOnlyLabel?.stringValue, "Answered. Waiting for Antigravity.")
         // A second answer for the same question is refused by the tracker before it is sent...
-        XCTAssertFalse(presses.tracker.begin(questionID: Self.askID))
+        XCTAssertFalse(presses.tracker.begin(questionID: Self.askID, .option(1)))
         // ...and by the daemon, had it been.
         do {
             try await backend.answer(pane: pane, question: Self.askID, .skip)
@@ -395,14 +394,24 @@ final class AgentAnswerDaemonTests: XCTestCase {
         // The words show where the user pressed, with the way to the Pane; nothing was typed.
         view.configure(policy: policy, enabled: true, sending: false, failure: presses.tracker.failure, style: .card,
                        agentName: agent.shortKindName)
-        XCTAssertEqual(view.failureLabel?.stringValue, "The question isn't on the Pane's screen right now. Answer it in the terminal.")
+        XCTAssertEqual(view.failureLabel?.stringValue,
+                       "The question isn't on the Pane's screen right now. Try again once it is, or answer it in the terminal.")
         XCTAssertEqual(view.openPaneButton?.title, "Open Pane")
-        XCTAssertTrue(view.optionButtons.allSatisfy { !$0.isEnabled }, "not sent again")
-        view.optionButtons[0].performClick(nil)
         try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(presses.sent.count, 1, "never retried")
+        XCTAssertEqual(presses.sent.count, 1, "never retried on its own")
         XCTAssertTrue(pickerKeys().isEmpty, "nothing reached the stand-in")
         XCTAssertEqual(collector.agent(pane)?.question?.id, Self.askID, "a refusal marks nothing: the question is still offered")
+
+        // The daemon would take an answer once the picker is back, so every way stays to press: a
+        // second press by the user is a second `agent.answer`, and the daemon decides again.
+        XCTAssertTrue(view.optionButtons.allSatisfy(\.isEnabled), "the question can still be answered")
+        XCTAssertEqual(view.writeInField?.isEnabled, true)
+        XCTAssertEqual(view.skipButton?.isEnabled, true)
+        view.optionButtons[0].performClick(nil)
+        XCTAssertEqual(presses.sent.count, 2, "one press, one send")
+        try await waitFor("the second refusal") { presses.finished == 2 }
+        XCTAssertEqual(presses.tracker.failure, .notShowing)
+        XCTAssertTrue(pickerKeys().isEmpty, "still nothing reached the stand-in")
 
         backend.sendInput(pane, Data([0x04]))
     }

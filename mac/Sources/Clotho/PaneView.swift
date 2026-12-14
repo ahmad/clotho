@@ -1240,11 +1240,17 @@ final class PaneToastView: NSView {
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
+        // The Pane frames the toast by hand, and it has no size until the Pane's first layout: the far
+        // edges give way then instead of being a conflict (a padded label can't fit in no room).
+        let bottom = label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4)
+        let trailing = label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10)
+        bottom.priority = .yieldingEdge
+        trailing.priority = .yieldingEdge
         NSLayoutConstraint.activate([
             label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            bottom,
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            trailing,
         ])
         applyColors()
     }

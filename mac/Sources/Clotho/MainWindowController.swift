@@ -379,7 +379,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     canDecide: store.features.contains(.agentDecide),
                     progress: app.showsProgress(store) ? pane.progress : nil,
                     git: paneGit
-                ), machine: machine, pane: paneID, store: store)
+                ), machine: machine, pane: paneID)
                 host.refreshElapsed()
                 shownHosts[paneID] = host
             }

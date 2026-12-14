@@ -20,10 +20,12 @@ final class AgentAnswerCenter {
     /// How `info`'s picker question may be answered right now; nil unless it holds one. `canAnswer`:
     /// the Pane's daemon has `agent.answer` and this surface may send to it. Brings the Pane's tracker
     /// up to date with `info` first, so an answered mark or a failure about another question is gone.
+    /// With everything the tracker knows: an answer on its way reads as that even when the daemon's
+    /// event took the `question` back before its reply, and a way the daemon refused takes no press.
     func policy(for info: AgentInfo, machine: MachineKey, pane: PaneID, canAnswer: Bool) -> AgentAnswerPolicy? {
         let key = PaneKey(machine: machine, pane: pane)
         sync(key, with: info)
-        return info.answerPolicy(canAnswer: canAnswer, answered: trackers[key]?.isAnswered(info) ?? false)
+        return (trackers[key] ?? AgentAnswerTracker()).policy(for: info, canAnswer: canAnswer)
     }
 
     /// How the last answer for this Pane's question failed, until the question changes or another begins.
@@ -44,10 +46,10 @@ final class AgentAnswerCenter {
         }
     }
 
-    /// Whether an answer for `question` may go now (`AgentAnswerTracker.begin`). True marks it as on its way.
-    func begin(_ key: PaneKey, question: String) -> Bool {
+    /// Whether `answer` for `question` may go now (`AgentAnswerTracker.begin`). True marks it as on its way.
+    func begin(_ key: PaneKey, question: String, _ answer: AgentAnswer) -> Bool {
         var tracker = trackers[key] ?? AgentAnswerTracker()
-        let begun = tracker.begin(questionID: question)
+        let begun = tracker.begin(questionID: question, answer)
         if begun { trackers[key] = tracker }
         return begun
     }
@@ -62,9 +64,10 @@ extension AppDelegate {
     /// Answers the question the Pane's Antigravity agent shows in its picker, without switching to the
     /// Pane: one `agent.answer` for one press. Nothing goes unless the machine's daemon has
     /// `agent.answer` (hello's features, never its version) and the Pane's tracker allows it: not while
-    /// an answer is on its way, not for a question already answered from here, and not after a refusal
-    /// for the same question unless it was `busy`. A refusal is kept for the surfaces to show
-    /// (`agentAnswers.failure`) and is never retried.
+    /// an answer is on its way, not for a question already answered from here, not after `stale` for
+    /// the same question, and not a way the daemon refused for it with `unsupported`. A refusal is
+    /// kept for the surfaces to show (`agentAnswers.failure`) and is never retried: after any other
+    /// refusal the user may press again, and that press is a new send.
     func answerQuestion(machine: MachineKey, pane: PaneID, question: String, _ answer: AgentAnswer) {
         let what = "answer to \(machine)/\(pane) question \(question)"
         guard let session = connections[machine], canAnswerQuestions(on: machine) else {
@@ -73,8 +76,8 @@ extension AppDelegate {
         let key = PaneKey(machine: machine, pane: pane)
         let info = session.store.state.pane(pane)?.agent
         agentAnswers.sync(key, with: info)
-        guard agentAnswers.begin(key, question: question) else {
-            return log("\(what): not sent (one is on its way, or this question was answered or refused)")
+        guard agentAnswers.begin(key, question: question, answer) else {
+            return log("\(what): not sent (one is on its way, or this question was answered or this way refused)")
         }
         let backend = session.store.backend
         let questions = info?.questions ?? []
@@ -117,7 +120,7 @@ extension AppDelegate {
 
     /// `chrome` with what the Pane's answer bar draws: how its agent's picker question may be answered,
     /// whether an answer is on its way, and how the last one was refused. Unchanged for any other agent.
-    func withAnswer(_ chrome: PaneChrome, machine: MachineKey, pane: PaneID, store: ModelStore) -> PaneChrome {
+    func withAnswer(_ chrome: PaneChrome, machine: MachineKey, pane: PaneID) -> PaneChrome {
         guard let agent = chrome.agent, agent.holdsPickerQuestion else { return chrome }
         var chrome = chrome
         let key = PaneKey(machine: machine, pane: pane)

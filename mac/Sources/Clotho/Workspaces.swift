@@ -131,7 +131,7 @@ extension AppDelegate {
                                     home: store.hello?.machine?.home, canDecide: store.features.contains(.agentDecide),
                                     progress: showsProgress(store) ? pane?.progress : nil,
                                     git: paneGit)
-            host.chrome = withAnswer(chrome, machine: focusedMachine, pane: id, store: store)
+            host.chrome = withAnswer(chrome, machine: focusedMachine, pane: id)
             // The 30 s clock (`agentClock`) lands here, so the header's time moves on.
             host.refreshElapsed()
         }

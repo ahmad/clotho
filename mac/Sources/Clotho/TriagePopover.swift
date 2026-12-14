@@ -357,6 +357,22 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// The list's insets at each side of a card, and a card's own at each side of its text.
+    static let listInset: CGFloat = 12
+    static let cardInset: CGFloat = 10
+
+    /// The width a card's text wraps at in a popover `width` wide: what the list's insets and the card's
+    /// leave. (A label's frame reaches 2 pt past that at each side, which its cell keeps clear.)
+    static func cardTextWidth(popoverWidth width: CGFloat) -> CGFloat {
+        max(1, width - listInset * 2 - cardInset * 2)
+    }
+
+    /// The width this popover's cards wrap their text at now.
+    var cardTextWidth: CGFloat {
+        let width = scrollView.bounds.width > 0 ? scrollView.bounds.width : view.bounds.width
+        return Self.cardTextWidth(popoverWidth: width)
+    }
+
     /// How many lines `text` takes in `font` when it wraps at `width`.
     static func lineCount(of text: String, font: NSFont?, width: CGFloat) -> Int {
         let font = font ?? .systemFont(ofSize: 11.5)
@@ -438,9 +454,10 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
                 pickerHeadlines[cardKey] = headline
             }
 
-            // A picker question gets "Show More" only when it takes more lines than the card shows. Measured a
-            // little narrower than the card, so the button is never missing where a line is cut.
-            let pickerQuestionIsCut = pickerPolicy != nil && Self.lineCount(of: fullText, font: headline.font, width: 300) > Self.pickerQuestionLines
+            // A picker question gets "Show More" only when it takes more lines than the card shows, measured
+            // at the width the card gives its text.
+            let pickerQuestionIsCut = pickerPolicy != nil
+                && Self.lineCount(of: fullText, font: headline.font, width: cardTextWidth) > Self.pickerQuestionLines
             if pickerPolicy != nil ? pickerQuestionIsCut : (fullText.count > 70 || fullText.contains("\n")) {
                 let collapsedTitle = pickerPolicy != nil ? "Show More" : "Expand Command…"
                 let expandBtn = NSButton(title: expanded ? "Show Less" : collapsedTitle, target: nil, action: nil)
@@ -672,7 +689,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         if let field = answerView.writeInField {
             field.delegate = self
             fieldSubmitHandlers[ObjectIdentifier(field)] = { [weak self, weak answerView] in
-                guard let self, let answerView, let policy = answerView.policy, policy.allowsWriteIn,
+                guard let self, let answerView, let policy = answerView.policy, policy.canSendWriteIn,
                       let question = policy.questionID else { return }
                 let text = answerView.writeInText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { return }

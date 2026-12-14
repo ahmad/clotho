@@ -98,6 +98,47 @@ final class AnswerOptionButton: NSButton {
     }
 }
 
+extension NSLayoutConstraint.Priority {
+    /// For the far edges (trailing, bottom) of what a view pins inside itself when its host frames it by
+    /// hand: just under required, so it holds against every content size and gives way, without a
+    /// conflict, while the host has the view at no size (before its first layout, or out of sight).
+    static let yieldingEdge = NSLayoutConstraint.Priority(999)
+}
+
+/// The Write-in field: it stops at the longest answer the daemon takes (`AgentAnswer.writeInLimit`),
+/// whoever its delegate is (the menu bar's popover takes its own fields' delegate), so a Write-in is
+/// never refused for its length.
+final class WriteInField: NSTextField {
+    /// What the field holds changed: typed, pasted, cut to the limit, or set.
+    var onChange: (() -> Void)?
+
+    override func textDidChange(_ notification: Notification) {
+        clamp()
+        super.textDidChange(notification)
+        onChange?()
+    }
+
+    override var stringValue: String {
+        get { super.stringValue }
+        set {
+            super.stringValue = AgentAnswer.clampedWriteIn(newValue).text
+            onChange?()
+        }
+    }
+
+    /// Cuts what is over the limit from just before the insertion point (the end of what was typed or
+    /// pasted), and beeps. Not while an input method is still composing: its text isn't final.
+    private func clamp() {
+        guard let editor = currentEditor() as? NSTextView, !editor.hasMarkedText() else { return }
+        let text = editor.string
+        guard AgentAnswer.writeInLength(text) > AgentAnswer.writeInLimit else { return }
+        let cut = AgentAnswer.clampedWriteIn(text, caret: editor.selectedRange().location)
+        editor.string = cut.text
+        editor.setSelectedRange(NSRange(location: cut.caret, length: 0))
+        NSSound.beep()
+    }
+}
+
 final class AgentAnswerView: NSView, NSTextFieldDelegate {
     enum Style: Equatable {
         /// In a card (the menu bar popover, the Overview's Quick Look): system colors, "Open Pane".
@@ -126,11 +167,16 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     /// "2 more options in the terminal".
     private(set) var moreOptionsLabel: NSTextField?
     private(set) var writeInField: NSTextField?
+    /// "500/512", beside the Write-in field once its text is within `countShownWithin` of the limit.
+    private(set) var writeInCountLabel: NSTextField?
     private(set) var sendButton: NSButton?
     private(set) var skipButton: NSButton?
-    /// "Answer in the terminal", or "Answered. Waiting for Antigravity."
+    /// "Answer in the terminal", "Sending your answer…" or "Answered. Waiting for Antigravity."
     private(set) var viewOnlyLabel: NSTextField?
     private(set) var failureLabel: NSTextField?
+    /// "The Write-in can't be sent from here…", while the Write-in is refused and the failure shown is
+    /// about something else (or gone).
+    private(set) var writeInRefusedLabel: NSTextField?
     /// "Open Pane" ("Go to Terminal" in a bar): for a view-only question, and beside a failure that offers it.
     private(set) var openPaneButton: NSButton?
 
@@ -152,11 +198,21 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         set { writeInField?.stringValue = newValue }
     }
 
-    /// Whether the answer controls take a press now: the host allows it, no answer is on its way, and
-    /// the last one wasn't refused for good (after `busy` the user may press again).
+    /// Whether answers are taken now: the host allows it, no answer is on its way, and the question
+    /// isn't over (`stale`). After any other refusal the user may press again. Which controls take a
+    /// press is the policy's: a way the daemon refused for this question is off, the others stay on.
     var acceptsAnswers: Bool {
-        isEnabled && !isSending && (failure?.canRetry ?? true) && policy?.canAnswer == true && policy?.questionID != nil
+        isEnabled && !isSending && failure?.locksQuestion != true && policy?.canAnswer == true && policy?.questionID != nil
     }
+
+    /// How near the limit the Write-in's count shows.
+    static let countShownWithin = 32
+
+    /// The Write-in field had the keyboard when a redraw turned it off (the host's settle, an answer on
+    /// its way): it gets the keyboard back when it is on again, unless the user took it elsewhere.
+    private var keyboardOwed = false
+    /// Where the insertion point was in the Write-in field when it last had the keyboard.
+    private var writeInSelection: NSRange?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -165,11 +221,18 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
+        // The far edges give way: a host that frames the view by hand (the Pane's answer bar) has it at
+        // no size before its first layout, and at less than its rows need while it is out of sight. The
+        // rows keep their own sizes then and the view clips nothing it shows.
+        let trailing = stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor)
+        trailing.priority = .yieldingEdge
+        bottom.priority = .yieldingEdge
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            trailing,
+            bottom,
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
@@ -178,7 +241,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     /// Draws `policy`. `enabled` false or `sending` true turns every answer control off; so does a
-    /// `failure` other than `busy`. A Write-in draft and the keyboard stay while the question is the same.
+    /// `stale` failure. A Write-in draft and the keyboard stay while the question is the same: a field
+    /// that is turned off while it is typed in takes the keyboard again when it is back on.
     func configure(policy: AgentAnswerPolicy, enabled: Bool, sending: Bool, failure: AgentAnswerFailure?, style: Style,
                    agentName: String) {
         if self.policy == policy, isEnabled == enabled, isSending == sending, self.failure == failure, self.style == style,
@@ -187,7 +251,11 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         }
         let sameQuestion = self.policy != nil && self.policy?.questionID == policy.questionID
         let draft = sameQuestion ? writeInText : ""
-        let hadKeyboard = sameQuestion && writeInHasKeyboard
+        if !sameQuestion {
+            keyboardOwed = false
+            writeInSelection = nil
+        }
+        let wantsKeyboard = sameQuestion && claimKeyboard()
 
         self.policy = policy
         isEnabled = enabled
@@ -198,7 +266,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         rebuild()
 
         writeInText = draft
-        if hadKeyboard { focusWriteIn() }
+        giveKeyboardBack(wantsKeyboard)
         setAccessibilityLabel("\(DiffText.display(agentName)) asks: \(DiffText.display(policy.prompt))")
         invalidateIntrinsicContentSize()
     }
@@ -258,11 +326,48 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     func applyScale() {
         guard policy != nil else { return }
         let draft = writeInText
-        let hadKeyboard = writeInHasKeyboard
+        let wantsKeyboard = claimKeyboard()
         rebuild()
         writeInText = draft
-        if hadKeyboard { focusWriteIn() }
+        giveKeyboardBack(wantsKeyboard)
         invalidateIntrinsicContentSize()
+    }
+
+    /// Whether the keyboard belongs in the Write-in field across a redraw: it is typed in now, or it was
+    /// when a redraw turned it off and nothing else has taken the keyboard since. Remembers where the
+    /// insertion point is. Call before `rebuild`.
+    private func claimKeyboard() -> Bool {
+        if writeInHasKeyboard {
+            writeInSelection = writeInField?.currentEditor()?.selectedRange
+            return true
+        }
+        guard keyboardOwed, let window else { return keyboardOwed }
+        // A field taken out of the window leaves the keyboard with the window itself. Anything else
+        // holding it is the user's choice.
+        if window.firstResponder == nil || window.firstResponder === window { return true }
+        keyboardOwed = false
+        return false
+    }
+
+    /// After `rebuild`: gives the keyboard to the new Write-in field with the insertion point where it
+    /// was (a field that takes the keyboard selects all it holds, and the next key would replace the
+    /// draft), or remembers that it is owed while the field is off.
+    private func giveKeyboardBack(_ wanted: Bool) {
+        guard wanted else { return }
+        guard writeInField != nil else {
+            keyboardOwed = false
+            return
+        }
+        guard focusWriteIn() else {
+            keyboardOwed = true
+            return
+        }
+        keyboardOwed = false
+        guard let editor = writeInField?.currentEditor() else { return }
+        let length = (editor.string as NSString).length
+        let wantedRange = writeInSelection ?? NSRange(location: length, length: 0)
+        let location = min(wantedRange.location, length)
+        editor.selectedRange = NSRange(location: location, length: min(wantedRange.length, length - location))
     }
 
     // MARK: Building
@@ -289,6 +394,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         optionLabels = []
         moreOptionsLabel = nil
         writeInField = nil
+        writeInCountLabel = nil
+        writeInRefusedLabel = nil
         sendButton = nil
         skipButton = nil
         viewOnlyLabel = nil
@@ -337,7 +444,11 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         }
 
         if policy.allowsWriteIn {
-            let field = NSTextField()
+            // Off alone, with the options and Skip still on, once the daemon refused a Write-in for
+            // this question.
+            let takesWriteIn = live && policy.canSendWriteIn
+            let field = WriteInField()
+            field.onChange = { [weak self] in self?.updateWriteInCount() }
             field.placeholderString = policy.writeInPlaceholder
             field.font = textFont
             field.controlSize = .small
@@ -345,21 +456,30 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             field.cell?.usesSingleLineMode = true
             field.cell?.isScrollable = true
             field.delegate = self
-            field.isEnabled = live
+            field.isEnabled = takesWriteIn
+            if !policy.canSendWriteIn { field.toolTip = policy.writeInRefusedText }
             field.setAccessibilityLabel("Write-in answer")
             field.setContentHuggingPriority(.defaultLow, for: .horizontal)
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let send = NSButton(title: "Send", target: self, action: #selector(sendPressed))
             send.bezelStyle = .rounded
             send.controlSize = .small
-            send.isEnabled = live
+            send.isEnabled = takesWriteIn
             send.setAccessibilityLabel("Send write-in answer")
             send.setContentHuggingPriority(.required, for: .horizontal)
-            let row = NSStackView(views: [field, send])
+            // The count sits in the row, between the field and Send: showing it moves nothing else.
+            let count = NSTextField(labelWithString: "")
+            count.font = .monospacedDigitSystemFont(ofSize: smallFont.pointSize, weight: .regular)
+            count.textColor = secondaryColor
+            count.isHidden = true
+            count.setContentHuggingPriority(.required, for: .horizontal)
+            count.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let row = NSStackView(views: [field, count, send])
             row.orientation = .horizontal
             row.spacing = 6
             add(row, fills: true)
             writeInField = field
+            writeInCountLabel = count
             sendButton = send
         }
 
@@ -367,7 +487,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             let skip = NSButton(title: "Skip", target: self, action: #selector(skipPressed))
             skip.bezelStyle = .rounded
             skip.controlSize = .small
-            skip.isEnabled = live
+            skip.isEnabled = live && policy.canSkip
             skip.setAccessibilityLabel("Skip question")
             add(skip)
             skipButton = skip
@@ -377,7 +497,11 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             viewOnlyLabel = addNote(text, color: secondaryColor)
         }
         if let failure {
-            failureLabel = addNote(failure.message, color: Theme.caution)
+            failureLabel = addNote(policy.failureText(failure), color: Theme.caution)
+        }
+        if policy.allowsWriteIn, !policy.canSendWriteIn, failure != .unsupported {
+            // The refusal's own words are gone (another answer began since): the field still says why it is off.
+            writeInRefusedLabel = addNote(policy.writeInRefusedText, color: secondaryColor)
         }
         if !policy.canAnswer || failure?.offersOpenPane == true {
             // Not an answer: it sends nothing, so it stays on whatever the answer controls do.
@@ -407,6 +531,21 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             text.addAttributes([.font: smallFont, .foregroundColor: dim], range: prefix)
         }
         return text
+    }
+
+    /// Shows how much of the limit the Write-in has used, once it is near it; hidden before that.
+    private func updateWriteInCount() {
+        guard let label = writeInCountLabel, let field = writeInField else { return }
+        let length = AgentAnswer.writeInLength(field.stringValue)
+        let limit = AgentAnswer.writeInLimit
+        let shows = length >= limit - Self.countShownWithin
+        if shows {
+            label.stringValue = "\(length)/\(limit)"
+            label.textColor = length >= limit ? Theme.caution : secondaryColor
+            label.toolTip = "A Write-in takes up to \(limit) characters."
+            label.setAccessibilityLabel("\(length) of \(limit) characters")
+        }
+        if label.isHidden == shows { label.isHidden = !shows }
     }
 
     private func addNote(_ text: String, color: NSColor) -> NSTextField {
@@ -441,14 +580,15 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
 
     /// Sends what the Write-in field holds, trimmed; nothing when that is empty.
     @objc private func sendPressed() {
-        guard acceptsAnswers, let policy, policy.allowsWriteIn, let id = policy.questionID else { return }
+        guard acceptsAnswers, let policy, policy.canSendWriteIn, let id = policy.questionID else { return }
         let text = writeInText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        // The field stops at the limit; a text still over it (an input method's, mid-word) isn't sent cut.
+        guard !text.isEmpty, AgentAnswer.writeInLength(text) <= AgentAnswer.writeInLimit else { return }
         onAnswer?(id, .text(text))
     }
 
     @objc private func skipPressed() {
-        guard acceptsAnswers, let policy, policy.allowsSkip, let id = policy.questionID else { return }
+        guard acceptsAnswers, let policy, policy.canSkip, let id = policy.questionID else { return }
         onAnswer?(id, .skip)
     }
 

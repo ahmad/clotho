@@ -10,7 +10,7 @@ import XCTest
 /// a daemon that reports no `questions`. And the agent's kind in every Needs you card's header.
 @MainActor
 final class AgentAnswerPopoverTests: XCTestCase {
-    private static let labels = ["(Recommended) Rebase onto main", "Merge main in", "Leave it"]
+    private nonisolated static let labels = ["(Recommended) Rebase onto main", "Merge main in", "Leave it"]
 
     private static func asking(question: AgentQuestion?, prompt: String = "How should I update the branch?",
                                labels: [String] = labels) -> AgentInfo {
@@ -220,15 +220,135 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertEqual(refused.failureLabel?.stringValue, AgentAnswerFailure.notShowing.message)
         XCTAssertFalse(refused.failureLabel?.isHiddenOrHasHiddenAncestor ?? true)
         XCTAssertEqual(refused.openPaneButton?.title, "Open Pane")
-        XCTAssertEqual(refused.optionButtons.count, 3, "the options stay, to read")
-        XCTAssertTrue(refused.optionButtons.allSatisfy { !$0.isEnabled }, "a refusal is never sent again")
+        XCTAssertEqual(refused.optionButtons.count, 3)
+        // The card retries nothing itself.
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(s.fake.answers.count, 1, "never sent again for the user")
 
-        // Nothing is retried, by the card or by a press.
+        // The daemon marked nothing and takes an answer once the picker is back: every way stays to
+        // press, and the user's next press is one more `agent.answer`.
+        XCTAssertTrue(refused.optionButtons.allSatisfy(\.isEnabled), "the question can still be answered")
+        XCTAssertEqual(refused.writeInField?.isEnabled, true)
+        XCTAssertEqual(refused.skipButton?.isEnabled, true)
+        s.fake.answerError = nil
         refused.optionButtons[2].performClick(nil)
+        try await ChangesFixture.wait("the second answer") {
+            s.fake.answers.count == 2 && !s.app.agentAnswers.isSending(for: s.paneKey)
+        }
+        XCTAssertNil(s.app.agentAnswers.failure(for: s.paneKey))
+        XCTAssertEqual(s.fake.answers.last?.answer, .option(3))
+        // Answered now: nothing more goes.
         XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(3),
                                                        now: Date().addingTimeInterval(5)))
         try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(s.fake.answers.count, 2)
+    }
+
+    /// A Write-in the daemon refuses (`unsupported`: the application has bracketed paste off) turns off
+    /// the Write-in alone: the options and Skip still answer, on every surface.
+    func testARefusedWriteInLeavesTheOptionsAndSkipToPress() async throws {
+        let s = try await scene(features: Self.answering, info: Self.asking(question: Self.offered))
+        defer { s.close() }
+        s.fake.answerError = BackendError(code: "unsupported", message: "the application has bracketed paste off")
+        s.popover.armGuard(cardKey: s.cardKey, requestID: TriagePopoverController.answerGuardID(question: "q1"),
+                           now: Date().addingTimeInterval(-1))
+        s.popover.reload()
+
+        let view = try XCTUnwrap(s.answerView)
+        view.writeInText = "squash it first"
+        view.sendButton?.performClick(nil)
+        try await ChangesFixture.wait("the refusal") { s.app.agentAnswers.failure(for: s.paneKey) == .unsupported }
         XCTAssertEqual(s.fake.answers.count, 1)
+
+        s.popover.reload(force: true)
+        let refused = try XCTUnwrap(s.answerView)
+        XCTAssertEqual(refused.failureLabel?.stringValue, "The Write-in can't be sent from here. Type it in the terminal.")
+        XCTAssertEqual(refused.openPaneButton?.title, "Open Pane")
+        XCTAssertEqual(refused.writeInField?.isEnabled, false, "the daemon would refuse it again")
+        XCTAssertEqual(refused.sendButton?.isEnabled, false)
+        XCTAssertEqual(refused.writeInText, "squash it first", "the draft stays, to read")
+        XCTAssertTrue(refused.optionButtons.allSatisfy(\.isEnabled), "an option still goes")
+        XCTAssertEqual(refused.skipButton?.isEnabled, true, "and so does Skip")
+        // The Pane's bar draws from the same policy.
+        try await ChangesFixture.wait("the Pane's bar") { s.app.paneHosts[s.paneKey]?.answerBar?.policy.refusedWays == [.text] }
+        let bar = try XCTUnwrap(s.app.paneHosts[s.paneKey]?.answerBar)
+        XCTAssertEqual(bar.answerView.writeInField?.isEnabled, false)
+        XCTAssertEqual(bar.answerView.failureLabel?.stringValue, "The Write-in can't be sent from here. Type it in the terminal.")
+
+        // A second Write-in is not sent; an option is.
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .text("again"),
+                                                       now: Date().addingTimeInterval(5)))
+        s.fake.answerError = nil
+        refused.optionButtons[0].performClick(nil)
+        try await ChangesFixture.wait("the option's answer") {
+            s.fake.answers.count == 2 && !s.app.agentAnswers.isSending(for: s.paneKey)
+        }
+        XCTAssertEqual(s.fake.answers.last?.answer, .option(1))
+        XCTAssertNil(s.app.agentAnswers.failure(for: s.paneKey))
+    }
+
+    /// The daemon's `agent` event (the `question` taken back) can come before its reply to
+    /// `agent.answer`: the card says the answer is on its way, never "Answer in the terminal".
+    func testAnAnswerWhoseEventComesBeforeItsReplyReadsAsSending() async throws {
+        let s = try await scene(features: Self.answering, info: Self.asking(question: Self.offered))
+        defer { s.close() }
+        s.fake.answerReplyDelay = 0.4
+        s.popover.armGuard(cardKey: s.cardKey, requestID: TriagePopoverController.answerGuardID(question: "q1"),
+                           now: Date().addingTimeInterval(-1))
+        s.popover.reload()
+        try XCTUnwrap(s.answerView).optionButtons[1].performClick(nil)
+
+        try await ChangesFixture.wait("the daemon's event") { s.app.store.state.pane(s.pane)?.agent?.question == nil }
+        XCTAssertTrue(s.app.agentAnswers.isSending(for: s.paneKey), "the reply is still on its way")
+        s.popover.reload(force: true)
+        let sending = try XCTUnwrap(s.answerView)
+        XCTAssertEqual(sending.policy?.viewOnly, .sending)
+        XCTAssertEqual(sending.viewOnlyLabel?.stringValue, "Sending your answer…")
+        XCTAssertNil(sending.failureLabel)
+        XCTAssertTrue(sending.optionButtons.isEmpty, "nothing to press")
+        XCTAssertEqual(sending.optionLabels.map(\.stringValue), Self.labels)
+        try await ChangesFixture.wait("the Pane's bar to say so too") {
+            s.app.paneHosts[s.paneKey]?.answerBar?.policy.viewOnly == .sending
+        }
+        XCTAssertTrue(s.app.agentAnswers.isSending(for: s.paneKey), "all of that before the reply")
+
+        try await ChangesFixture.wait("the reply") { !s.app.agentAnswers.isSending(for: s.paneKey) }
+        s.popover.reload(force: true)
+        XCTAssertEqual(try XCTUnwrap(s.answerView).viewOnlyLabel?.stringValue, "Answered. Waiting for Antigravity.")
+        XCTAssertEqual(s.fake.answers.count, 1)
+    }
+
+    /// "Show More" is there exactly when the question takes more lines than the card shows at the width
+    /// the card really gives its text.
+    func testShowMoreIsMeasuredAtTheCardsTextWidth() async throws {
+        let s = try await scene(features: Self.answering, info: Self.asking(question: Self.offered))
+        defer { s.close() }
+        s.popover.reload()
+        s.popover.view.layoutSubtreeIfNeeded()
+        let shown = try XCTUnwrap(s.popover.pickerHeadlines[s.cardKey])
+        let textWidth = shown.alignmentRect(forFrame: shown.frame).width
+        XCTAssertEqual(s.popover.cardTextWidth, textWidth, accuracy: 0.5, "the measure is the label's own width")
+        XCTAssertGreaterThan(s.popover.cardTextWidth, 300, "wider than the old fixed guess")
+
+        // Questions of growing length, around the fourth line's end.
+        var withButton = 0, without = 0
+        for words in stride(from: 12, through: 60, by: 2) {
+            let prompt = (1...words).map { "word\($0)" }.joined(separator: " ")
+            let info = Self.asking(question: Self.offered, prompt: prompt)
+            s.fake.setAgent(s.pane, info)
+            try await ChangesFixture.wait("the question of \(words) words") { s.app.store.state.pane(s.pane)?.agent?.message == prompt }
+            s.popover.reload(force: true)
+            s.popover.view.layoutSubtreeIfNeeded()
+            let headline = try XCTUnwrap(s.popover.pickerHeadlines[s.cardKey])
+            let lines = TriagePopoverController.lineCount(of: prompt, font: headline.font,
+                                                          width: headline.alignmentRect(forFrame: headline.frame).width)
+            let isCut = lines > TriagePopoverController.pickerQuestionLines
+            let hasButton = s.otherButtons.contains { $0.title == "Show More" }
+            XCTAssertEqual(hasButton, isCut, "\(words) words take \(lines) lines")
+            if hasButton { withButton += 1 } else { without += 1 }
+        }
+        XCTAssertGreaterThan(withButton, 0, "the longer ones are cut")
+        XCTAssertGreaterThan(without, 0, "the shorter ones are not")
     }
 
     func testWriteInSubmitsThroughThePopoverAndAReloadWaitsOnTyping() async throws {

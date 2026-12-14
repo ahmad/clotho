@@ -30,7 +30,7 @@ final class AgentAnswerRenderTests: XCTestCase {
         ChangesFixture.restore(saved)
     }
 
-    static let prompt = "Which test option would you like to pick?"
+    nonisolated static let prompt = "Which test option would you like to pick?"
     nonisolated static let labels = ["(Recommended) Option A – everything looks good", "Option B – testing another choice",
                          "Option C – just checking the layout"]
 

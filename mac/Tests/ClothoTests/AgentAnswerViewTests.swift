@@ -211,7 +211,7 @@ final class AgentAnswerViewTests: XCTestCase {
     func testEachFailureSaysItsWordsAndOffersThePaneWhereItHelps() throws {
         let cases: [(AgentAnswerFailure, String, Bool)] = [
             (.changed, "This question was already answered or is gone.", true),
-            (.notShowing, "The question isn't on the Pane's screen right now. Answer it in the terminal.", true),
+            (.notShowing, "The question isn't on the Pane's screen right now. Try again once it is, or answer it in the terminal.", true),
             (.unsupported, "This one can't be answered from here. Answer it in the terminal.", true),
             (.questionPending, "The agent is asking a question. Answer it in the Pane.", true),
             (.busy, "An answer was just sent. Try again in a moment.", false),
@@ -222,19 +222,164 @@ final class AgentAnswerViewTests: XCTestCase {
             XCTAssertEqual(view.failureLabel?.stringValue, words)
             XCTAssertEqual(view.openPaneButton != nil, offersPane, "\(failure)")
             let controls = answerControls(view)
-            if failure == .busy {
-                XCTAssertTrue(controls.allSatisfy(\.isEnabled), "after busy the user may press again")
+            XCTAssertEqual(controls.count, 6)
+            if failure == .changed {
+                XCTAssertTrue(controls.allSatisfy { !$0.isEnabled }, "stale: the question is over, nothing more goes for it")
             } else {
-                XCTAssertTrue(controls.allSatisfy { !$0.isEnabled }, "\(failure): nothing more goes for this question")
+                // A refusal marks nothing at the daemon: what it would still take stays to press. (Which
+                // way `unsupported` turned off is the policy's `refusedWays`.)
+                XCTAssertTrue(controls.allSatisfy(\.isEnabled), "\(failure): the user may press again")
             }
             view.removeFromSuperview()
         }
         // The view never presses again itself.
         XCTAssertTrue(answers.isEmpty)
-        let busy = view(try policy(), failure: .busy)
-        busy.optionButtons[1].performClick(nil)
-        XCTAssertEqual(answers.count, 1)
-        XCTAssertEqual(answers.last?.answer, .option(2))
+        for failure in [AgentAnswerFailure.busy, .notShowing] {
+            let again = view(try policy(), failure: failure)
+            again.optionButtons[1].performClick(nil)
+            XCTAssertEqual(answers.last?.answer, .option(2), "\(failure)")
+            again.removeFromSuperview()
+        }
+        XCTAssertEqual(answers.count, 2, "one press, one answer")
+        let stale = view(try policy(), failure: .changed)
+        stale.optionButtons[1].performClick(nil)
+        stale.writeInText = "hello"
+        stale.sendButton?.performClick(nil)
+        stale.skipButton?.performClick(nil)
+        XCTAssertEqual(answers.count, 2, "a stale question takes nothing")
+    }
+
+    /// After `unsupported` from a Write-in only the Write-in is off: the options and Skip still answer,
+    /// and the words say it is the Write-in that can't go from here.
+    func testARefusedWriteInTurnsOffOnlyTheWriteIn() throws {
+        let refused = try XCTUnwrap(agent().answerPolicy(canAnswer: true, refused: [.text]))
+        let view = view(refused, failure: .unsupported)
+        XCTAssertEqual(view.failureLabel?.stringValue, "The Write-in can't be sent from here. Type it in the terminal.")
+        XCTAssertNil(view.writeInRefusedLabel, "said once")
+        XCTAssertEqual(view.openPaneButton?.title, "Open Pane")
+        XCTAssertEqual(view.writeInField?.isEnabled, false)
+        XCTAssertEqual(view.sendButton?.isEnabled, false)
+        XCTAssertTrue(view.optionButtons.allSatisfy(\.isEnabled))
+        XCTAssertEqual(view.skipButton?.isEnabled, true)
+        XCTAssertFalse(view.focusWriteIn())
+
+        view.writeInText = "use redis"
+        view.sendButton?.performClick(nil)
+        XCTAssertTrue(answers.isEmpty, "a Write-in is not sent again")
+        view.optionButtons[2].performClick(nil)
+        XCTAssertEqual(answers.last?.answer, .option(3))
+        view.skipButton?.performClick(nil)
+        XCTAssertEqual(answers.last?.answer, .skip)
+        XCTAssertEqual(answers.count, 2)
+
+        // Another answer began and was refused for the moment: the field still says why it is off.
+        view.configure(policy: refused, enabled: true, sending: false, failure: .busy, style: .card, agentName: "Antigravity")
+        XCTAssertEqual(view.failureLabel?.stringValue, AgentAnswerFailure.busy.message)
+        XCTAssertEqual(view.writeInRefusedLabel?.stringValue, "The Write-in can't be sent from here. Type it in the terminal.")
+        XCTAssertEqual(view.writeInField?.isEnabled, false)
+        XCTAssertEqual(view.writeInText, "use redis", "the draft stays, to read")
+        XCTAssertTrue(view.optionButtons.allSatisfy(\.isEnabled))
+        view.configure(policy: refused, enabled: true, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertNil(view.failureLabel)
+        XCTAssertNotNil(view.writeInRefusedLabel)
+
+        // Skip refused alone.
+        let noSkip = self.view(try XCTUnwrap(agent().answerPolicy(canAnswer: true, refused: [.skip])), failure: .unsupported)
+        XCTAssertEqual(noSkip.skipButton?.isEnabled, false)
+        XCTAssertEqual(noSkip.writeInField?.isEnabled, true)
+        XCTAssertTrue(noSkip.optionButtons.allSatisfy(\.isEnabled))
+        XCTAssertEqual(noSkip.failureLabel?.stringValue, AgentAnswerFailure.unsupported.message)
+    }
+
+    /// The Write-in field stops at the daemon's 512 characters, with a count once it is near them: a
+    /// Write-in is never refused for its length.
+    func testTheWriteInFieldStopsAtTheLimitAndCounts() throws {
+        let view = view(try policy())
+        let count = try XCTUnwrap(view.writeInCountLabel)
+        XCTAssertTrue(count.isHidden, "no count for a short answer")
+        view.writeInText = String(repeating: "a", count: 400)
+        XCTAssertTrue(count.isHidden)
+        view.writeInText = String(repeating: "a", count: 480)
+        XCTAssertFalse(count.isHidden)
+        XCTAssertEqual(count.stringValue, "480/512")
+        XCTAssertEqual(count.accessibilityLabel(), "480 of 512 characters")
+
+        // Set whole (a draft carried over): cut to the limit.
+        view.writeInText = String(repeating: "b", count: 700)
+        XCTAssertEqual(view.writeInText.count, 512)
+        XCTAssertEqual(count.stringValue, "512/512")
+
+        // Typed and pasted: the field takes no more than the limit, whoever its delegate is.
+        view.writeInText = String(repeating: "a", count: 510)
+        view.writeInField?.delegate = nil
+        XCTAssertTrue(view.focusWriteIn())
+        let editor = try XCTUnwrap(view.writeInField?.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 510, length: 0))
+        editor.insertText("xyz", replacementRange: editor.selectedRange())
+        XCTAssertEqual(view.writeInText, String(repeating: "a", count: 510) + "xy")
+        XCTAssertEqual(count.stringValue, "512/512")
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        editor.insertText(String(repeating: "P", count: 50), replacementRange: editor.selectedRange())
+        XCTAssertEqual(view.writeInText.count, 512, "a paste at the limit adds nothing")
+        XCTAssertFalse(view.writeInText.contains("P"))
+        XCTAssertEqual(editor.selectedRange().location, 0)
+
+        // What is sent fits.
+        view.sendButton?.performClick(nil)
+        guard case .text(let sent)? = answers.last?.answer else { return XCTFail("no Write-in sent") }
+        XCTAssertEqual(sent.unicodeScalars.count, 512)
+
+        // Back under the limit, the count goes again.
+        view.writeInText = "short"
+        XCTAssertTrue(count.isHidden)
+        // The count sits in the Write-in's row: showing it changes no height.
+        let short = view.preferredHeight(forWidth: 320)
+        view.writeInText = String(repeating: "a", count: 512)
+        XCTAssertEqual(view.preferredHeight(forWidth: 320), short, accuracy: 0.5)
+    }
+
+    /// A redraw that turns the Write-in field off while it is typed in (a settle, an answer on its way)
+    /// keeps the draft, and the field has the keyboard and its insertion point again when it is back on.
+    func testTheKeyboardReturnsToTheWriteInWhenItIsBackOn() throws {
+        let view = view(try policy())
+        XCTAssertTrue(view.focusWriteIn())
+        let editor = try XCTUnwrap(view.writeInField?.currentEditor() as? NSTextView)
+        editor.insertText("half a thought", replacementRange: editor.selectedRange())
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+
+        view.configure(policy: try policy(), enabled: false, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertEqual(view.writeInField?.isEnabled, false)
+        XCTAssertFalse(view.writeInHasKeyboard)
+        XCTAssertEqual(view.writeInText, "half a thought")
+        // Redrawn again while off (a failure's words): still owed.
+        view.configure(policy: try policy(), enabled: false, sending: false, failure: .busy, style: .card, agentName: "Antigravity")
+        XCTAssertFalse(view.writeInHasKeyboard)
+
+        view.configure(policy: try policy(), enabled: true, sending: false, failure: .busy, style: .card, agentName: "Antigravity")
+        XCTAssertTrue(view.writeInHasKeyboard, "the keyboard is back")
+        XCTAssertEqual(view.writeInText, "half a thought")
+        let again = try XCTUnwrap(view.writeInField?.currentEditor() as? NSTextView)
+        XCTAssertEqual(again.selectedRange(), NSRange(location: 4, length: 0), "not all selected: the next key adds, it doesn't replace")
+
+        // A redraw with the field on keeps both as well.
+        view.configure(policy: try policy(), enabled: true, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertTrue(view.writeInHasKeyboard)
+        XCTAssertEqual((view.writeInField?.currentEditor() as? NSTextView)?.selectedRange(), NSRange(location: 4, length: 0))
+
+        // Not for another question, and not once the user put the keyboard elsewhere.
+        view.configure(policy: try policy(), enabled: false, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        view.configure(policy: try policy(id: "q2"), enabled: true, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertFalse(view.writeInHasKeyboard, "a new question doesn't take the keyboard")
+        XCTAssertEqual(view.writeInText, "")
+
+        XCTAssertTrue(view.focusWriteIn())
+        view.configure(policy: try policy(id: "q2"), enabled: false, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        let elsewhere = NSTextField(frame: NSRect(x: 0, y: 320, width: 80, height: 22))
+        window.contentView!.addSubview(elsewhere)
+        XCTAssertTrue(window.makeFirstResponder(elsewhere))
+        view.configure(policy: try policy(id: "q2"), enabled: true, sending: false, failure: nil, style: .card, agentName: "Antigravity")
+        XCTAssertFalse(view.writeInHasKeyboard, "the keyboard stays where the user put it")
+        XCTAssertTrue(window.firstResponder === elsewhere.currentEditor() || window.firstResponder === elsewhere)
     }
 
     func testAnOptionLabelWithControlCharactersIsDrawnSanitized() throws {
@@ -388,6 +533,78 @@ final class AgentAnswerViewTests: XCTestCase {
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1)
         XCTAssertEqual(app.agentAnswers.failure(for: key), .changed)
+    }
+
+    /// `not_showing`: the picker's list was off the screen (the user was in its Write-in screen in the
+    /// terminal). Nothing is sent again for the user; their next press is a new send, any way they like.
+    func testAfterNotShowingTheUserMayPressAgain() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        backend.answerError = BackendError(code: "not_showing", message: "the picker is not on the pane's screen")
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(2))
+        try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .notShowing)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1, "not sent again for the user")
+        let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
+        let info = try XCTUnwrap(store.state.pane(pane)?.agent)
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        XCTAssertTrue(policy.canAnswer)
+        XCTAssertEqual(policy.options.map(\.canPick), [true, true, true])
+        XCTAssertTrue(policy.canSendWriteIn)
+        XCTAssertTrue(policy.canSkip)
+
+        backend.answerError = nil
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("the other one"))
+        try await waitFor("the second answer") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
+        XCTAssertNil(app.agentAnswers.failure(for: key))
+        XCTAssertEqual(backend.answers.last?.answer, .text("the other one"))
+    }
+
+    /// `unsupported` from a Write-in: the Write-in is off for that question, on every surface (they
+    /// share the Pane's tracker); an option or Skip still goes.
+    func testAfterARefusedWriteInTheOtherWaysStillGo() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        backend.answerError = BackendError(code: "unsupported", message: "the application has bracketed paste off")
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("use redis"))
+        try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .unsupported)
+        let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
+        let info = try XCTUnwrap(store.state.pane(pane)?.agent)
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        XCTAssertEqual(policy.refusedWays, [.text])
+        XCTAssertFalse(policy.canSendWriteIn)
+        XCTAssertEqual(policy.options.map(\.canPick), [true, true, true])
+        XCTAssertTrue(policy.canSkip)
+
+        backend.answerError = nil
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("use redis, please"))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1, "the daemon would refuse a Write-in again: not sent")
+        XCTAssertEqual(app.agentAnswers.failure(for: key), .unsupported)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        try await waitFor("the skip") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
+        XCTAssertEqual(backend.answers.last?.answer, .skip)
+        XCTAssertNil(app.agentAnswers.failure(for: key))
+    }
+
+    /// The `agent` event that takes the `question` back can come before the reply: the policy every
+    /// surface draws from says the answer is on its way, then that it was answered.
+    func testTheEventBeforeTheReplyReadsAsSendingThenAnswered() async throws {
+        let (app, backend, pane, key) = try await app(features: ["agent.answer"])
+        backend.answerReplyDelay = 0.4
+        let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        try await waitFor("the daemon's event") { store.state.pane(pane)?.agent?.question == nil }
+        XCTAssertTrue(app.agentAnswers.isSending(for: key), "the reply is still on its way")
+        let during = try XCTUnwrap(store.state.pane(pane)?.agent)
+        var policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        XCTAssertEqual(policy.viewOnly, .sending)
+        XCTAssertEqual(policy.viewOnlyText, "Sending your answer…")
+
+        try await waitFor("the reply") { !app.agentAnswers.isSending(for: key) }
+        policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        XCTAssertEqual(policy.viewOnly, .answered)
+        XCTAssertEqual(policy.viewOnlyText, "Answered. Waiting for Antigravity.")
     }
 
     func testAfterBusyTheUserMayPressAgain() async throws {
