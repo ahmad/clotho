@@ -233,7 +233,7 @@ public struct AgentAnswerPolicy: Equatable, Sendable {
     /// Non-nil when nothing may be sent: show the options read-only with `viewOnlyText`.
     public var viewOnly: ViewOnlyReason?
     /// How many of the picker's options aren't in `options` (the list is capped); 0 without `question`
-    /// (with `agent.answer.steps`: without `step`).
+    /// (with `agent.answer.steps`: without `step`, or when no listed question is drawn).
     public var unlistedOptions: Int
     /// The ways the daemon refused for this question with `unsupported` (`AgentAnswerTracker.refusedWays`):
     /// their controls stay in sight and take no press, while every other way stays usable. In practice
@@ -496,7 +496,8 @@ extension AgentInfo {
             allowsWriteIn: answerable && byText,
             allowsSkip: answerable && bySkip,
             viewOnly: viewOnly,
-            unlistedOptions: step.map { max(0, $0.options - options.count) } ?? 0,
+            // Nothing drawn (a step past what `questions` lists): no option is "more" than none.
+            unlistedOptions: drawn == nil ? 0 : step.map { max(0, $0.options - options.count) } ?? 0,
             refusedWays: answerable ? known.refused : []
         )
         if let question, let step { policy.target = AgentAnswerTarget(questionID: question.id, index: step.index) }

@@ -571,6 +571,16 @@ final class AgentAnswerRenderTests: XCTestCase {
         try await show(Self.stepping([Self.theme, Self.languages, Self.tools, Self.licence], id: "q-six", count: 6,
                                      step: Self.single(5), since: now - 95), "question 5 of 6")
         try await viewOnly("not-listed", .notListed)
+        do {
+            // Nothing listed to draw: just "Question 5 of 6" and the words, no empty question row and no
+            // "more options" under no options.
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertNil(bar.answerView.moreOptionsLabel)
+            XCTAssertTrue(bar.label.isHidden, "no empty question row in the bar")
+            XCTAssertNil(popover.pickerHeadlines[cardKey], "no empty headline on the card")
+            XCTAssertNil(popover.answerViews[cardKey]?.moreOptionsLabel)
+            XCTAssertEqual(popover.pickerPositions[cardKey]?.stringValue, "Question 5 of 6")
+        }
         try await show(Self.stepping(id: "q-none", step: Self.single(1, answer: []), since: now - 95), "a step with no way")
         try await viewOnly("not-answerable", .notAnswerable)
         // Answered from here: waiting for the next page, then back on it with ←, then every answer sent.

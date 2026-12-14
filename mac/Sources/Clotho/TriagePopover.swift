@@ -437,6 +437,8 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         }
         let fullText = DiffText.display(rawFullText)
 
+        // A step past the questions listed has no question to show: just its position, no empty row.
+        let noPickerQuestion = pickerPolicy != nil && fullText.isEmpty
         if !hasStructuredQuestions {
             if let position = pickerPolicy?.positionText {
                 // Which of the picker's questions the headline is (`agent.answer.steps`).
@@ -446,6 +448,8 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
                 bodyStack.addArrangedSubview(caption)
                 pickerPositions[cardKey] = caption
             }
+        }
+        if !hasStructuredQuestions, !noPickerQuestion {
             let headline = NSTextField(wrappingLabelWithString: fullText)
             headline.font = entry.info.pendingRequests.isEmpty || headReq?.reqKind == .plan
                 ? .systemFont(ofSize: 11.5, weight: headReq?.reqKind == .plan ? .medium : .regular)

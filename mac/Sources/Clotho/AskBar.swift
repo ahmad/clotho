@@ -1315,11 +1315,12 @@ final class AgentAnswerBar: NSView {
     /// "Question 1 of 2", or nil.
     private var positionText: String? { policy.positionText }
 
-    /// What the question's label shows: the question, after its position in a compact bar.
+    /// What the question's label shows: the question, after its position in a compact bar. A step past
+    /// the questions listed has none: a compact bar shows just its position.
     private var shownQuestion: String {
         let text = DiffText.display(policy.prompt)
         guard isCompact, let positionText else { return text }
-        return "\(positionText): \(text)"
+        return text.isEmpty ? positionText : "\(positionText): \(text)"
     }
 
     private func refresh() {
@@ -1331,7 +1332,7 @@ final class AgentAnswerBar: NSView {
         positionLabel.isHidden = positionText == nil || isCompact
         answerView.configure(policy: policy, enabled: canAnswer, sending: sending, failure: failure, style: .bar, agentName: agentName)
         let asks = positionText.map { "asks, \($0)" } ?? "asks"
-        setAccessibilityLabel("\(DiffText.display(agentName)) \(asks): \(text)")
+        setAccessibilityLabel(text.isEmpty ? "\(DiffText.display(agentName)) \(asks)" : "\(DiffText.display(agentName)) \(asks): \(text)")
         measured = nil
         needsLayout = true
         onLayoutChange?()
@@ -1366,7 +1367,9 @@ final class AgentAnswerBar: NSView {
 
     /// The question's height when it wraps at `width`, at most `questionLines` lines. Measured from the
     /// text itself, so it is the same whichever way the label is drawing just now (one row when compact).
+    /// 0 when there is no question to show (a step past the questions listed): no empty row.
     private func labelHeight(forWidth width: CGFloat) -> CGFloat {
+        guard !policy.prompt.isEmpty else { return 0 }
         let font = label.font ?? .systemFont(ofSize: s(12))
         // A label's cell keeps 2 pt clear at each side of its text.
         let wanted = (DiffText.display(policy.prompt) as NSString).boundingRect(
@@ -1425,6 +1428,7 @@ final class AgentAnswerBar: NSView {
             goButton.frame = NSRect(x: bounds.width - pad - size.width, y: ((bounds.height - size.height) / 2).rounded(),
                                     width: size.width, height: size.height)
             let line = questionLineHeight
+            label.isHidden = false
             label.frame = NSRect(x: pad, y: ((bounds.height - line) / 2).rounded(),
                                  width: max(0, goButton.frame.minX - gap - pad), height: line)
             return
@@ -1434,6 +1438,7 @@ final class AgentAnswerBar: NSView {
             positionLabel.frame = NSRect(x: pad, y: vpad, width: inner, height: position - s(2))
         }
         let labelHeight = labelHeight(forWidth: inner)
+        label.isHidden = labelHeight == 0
         label.frame = NSRect(x: pad, y: vpad + position, width: inner, height: labelHeight)
         let top = vpad + position + labelHeight + gap
         answerView.frame = NSRect(x: pad, y: top, width: inner, height: max(0, bounds.height - top - vpad))

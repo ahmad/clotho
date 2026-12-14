@@ -260,6 +260,8 @@ final class AgentAnswerStepsTests: XCTestCase {
         XCTAssertEqual(p.positionText, "Question 5 of 6")
         XCTAssertEqual(p.prompt, "", "no question listed to draw")
         XCTAssertEqual(p.options, [])
+        XCTAssertEqual(p.unlistedOptions, 0, "no option is drawn, so none is 'more'")
+        XCTAssertNil(p.moreOptionsText)
         XCTAssertTrue(p.answersInTerminal)
         XCTAssertFalse(p.allowsSkip, "even though the step lists skip")
         XCTAssertEqual(p.questions.count, 4)

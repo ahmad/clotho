@@ -64,6 +64,9 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
     /// The last error per machine, shown in red in place of the footnote until the next change.
     private var errors: [MachineKey: String] = [:]
     private var shownSignature = ""
+    /// What the details were last built from: a settings load that brings back what they already show
+    /// rebuilds nothing (the rows, and a field's focus, stay).
+    private var detailsBuiltFrom: DetailsInputs?
     /// The shown machine's "Agent status" row (nil while the machine can't be asked): its caption follows
     /// the hooks' status on its own, so a status that arrives never rebuilds the details.
     private(set) var hooksRow: FormRow?
@@ -394,6 +397,7 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
         }
         details.arrangedSubviews.forEach { $0.removeFromSuperview() }
         targets.removeAll()
+        detailsBuiltFrom = detailsInputs()
         let machine = detailMachine
         let key = machine.key
         let name = machine.isLocal ? ComputerName.current : machine.label
@@ -741,9 +745,26 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
                 } catch {
                     self?.errors[key] = error.localizedDescription
                 }
-                self?.reloadDetails()
+                // Another reload may already have drawn what came back: rebuild only for something new.
+                guard let self, detailsBuiltFrom != detailsInputs() else { return }
+                reloadDetails()
             }
         }
+    }
+
+    /// What a settings load can change in the details: the machine shown, and its settings, service
+    /// status and error.
+    private struct DetailsInputs: Equatable {
+        var key: MachineKey
+        var settings: DaemonSettings?
+        var service: DaemonService?
+        var error: String?
+    }
+
+    private func detailsInputs() -> DetailsInputs {
+        let key = detailMachine.key
+        let store = app?.connections[key]?.store
+        return DetailsInputs(key: key, settings: store?.settings, service: store?.service, error: errors[key])
     }
 
     func setStartsAtLogin(_ on: Bool, on key: MachineKey) {

@@ -358,7 +358,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         writeInText = draft
         giveKeyboardBack(wantsKeyboard)
         let position = policy.positionText.map { ", \($0)" } ?? ""
-        setAccessibilityLabel("\(DiffText.display(agentName)) asks\(position): \(DiffText.display(policy.prompt))")
+        let question = DiffText.display(policy.prompt)
+        setAccessibilityLabel("\(DiffText.display(agentName)) asks\(position)\(question.isEmpty ? "" : ": \(question)")")
         invalidateIntrinsicContentSize()
     }
 

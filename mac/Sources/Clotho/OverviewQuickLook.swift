@@ -564,6 +564,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         guard !answerContainer.isHidden, let detail = currentDetail, let policy = detail.answerPolicy else { return }
         let prompt = DiffText.display(policy.prompt)
         if answerPromptLabel.stringValue != prompt { answerPromptLabel.stringValue = prompt }
+        // A step past the questions listed has no question to show: no empty row under its position.
+        answerPromptLabel.isHidden = prompt.isEmpty
         let position = policy.positionText ?? ""
         if answerPositionLabel.stringValue != position { answerPositionLabel.stringValue = position }
         answerPositionLabel.isHidden = policy.positionText == nil

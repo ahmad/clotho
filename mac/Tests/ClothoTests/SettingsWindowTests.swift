@@ -325,6 +325,10 @@ final class RewriteHealthTests: XCTestCase {
         app.showMachineManager(nil)
         let settings = try XCTUnwrap(app.settingsWindow), tab = settings.machines.view
         func hooks() -> FormRow? { settings.machines.hooksRow }
+        // Settings and the service status both loaded: no load still on its way rebuilds the rows under the test.
+        try await wait("the machine's settings") {
+            app.store.settings != nil && (app.store.service != nil || app.store.hello?.features.contains(.service) != true)
+        }
         try await wait("every row") { tab.descendants(of: FormRow.self).contains { $0.titleLabel.stringValue == "Summarize agent messages" } && hooks() != nil }
         try await wait("the summary") { hooks()?.captionLabel?.stringValue == "3 of 6 installed, 1 update available" }
         let row = try XCTUnwrap(hooks())
