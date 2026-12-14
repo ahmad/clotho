@@ -125,7 +125,10 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
       `"p"` for `ExitPlanMode` / `EnterPlanMode`, `"t"` for tool permission).
     - `qs` (feature `agent.questions`): compact structured questions array from `AskUserQuestion`:
       `[{q, h?, ms?, o: [{l, d?}]}]` (up to 4 questions, up to 6 options each; `ms` is omitted when
-      `false`; `h` and `d` are omitted when absent).
+      `false`; `h` and `d` are omitted when absent). Since clothod 0.1.40 (feature `agent.answer`) `qs`
+      is also the questions of a hooked Antigravity's `ask_question`, in the same shape. That record has
+      no `rq` and no `rk`: the question is answered in Antigravity's own picker, with `agent.answer`
+      from a connected app, never with `agent.decide`.
     - `ny`: array of up to 16 pane IDs (`[u64]`) currently needing Tier-1 (`action`) attention on this
       machine. The notification service extension uses `ny` to reconcile stale delivered alerts, prune
       `AgentsSummary`, and compute `content.badge` locally without exposing counts to the relay or APNs.
@@ -179,6 +182,18 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     arrives as `src: "hook"`. Since clothod 0.1.39 that wait arrives with `pt: true` and is drawn as
     typed; from 0.1.38 it is still cleaned as Markdown (stars and backticks in it are read as
     formatting).
+  - Antigravity asking with its picker (`k: "antigravity"`, `src` not `"osc"`, with `qs`; clothod
+    0.1.40): the alert shows the question and has no actions. There are no option buttons, because
+    those answer a request (`rq`) and this record has none; and no Reply, whatever `replyable` says,
+    because typed text can't answer a picker. The app's own banner is the same, and so are the Live
+    Activity, the widget and the Siri shortcuts: none of them answers or replies. Tapping the alert
+    opens the Pane, where the answer controls are (the options, Write-in and Skip Question, as the
+    daemon allows; see `agent.answer` in docs/protocol.md). While the machine reconnects, the sheet
+    that stands in shows the options to read only. It does not open the question sheet a Claude
+    `AskUserQuestion` alert opens. The phone knows of the picker only from `qs`: an alert for
+    the same wait without it that is `replyable` still has Reply. A Reply sent from such an alert is
+    refused by clothod with `question_pending`, nothing is typed into the picker, and the app reports
+    that the agent is asking a question, to be answered in the Pane.
   - sound: the default sound, except none for a done with `nu` false (a plain finished turn). The
     relay already sends such a push without a sound (`silent`, below); the app's own banner and a push
     through an older relay drop it from `nu`.
