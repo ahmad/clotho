@@ -40,6 +40,10 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     /// The answer view of each card whose agent asks with its picker, by card key. Kept across reloads so
     /// a Write-in draft stays while the question is the same (`AgentAnswerView.configure` sees to that).
     private(set) var answerViews: [String: AgentAnswerView] = [:]
+    /// The question's text on each such card, by card key (for tests and the review images).
+    private(set) var pickerHeadlines: [String: NSTextField] = [:]
+    /// The lines of a picker question a card shows before "Show More".
+    static let pickerQuestionLines = 4
     private(set) var renderedNeedsYouCount = 0
     private(set) var renderedDoneCount = 0
 
@@ -272,6 +276,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         // Before the deferral below: an answer view that is being typed in stays in `stack`, so its card is
         // in `activeKeys`; one whose card is gone is dropped with its draft.
         answerViews = answerViews.filter { activeKeys.contains($0.key) }
+        pickerHeadlines = pickerHeadlines.filter { activeKeys.contains($0.key) }
 
         // Defer destructive stack rebuild while the user is actively typing in a card's text field.
         if !force && isEditingTextField {
@@ -352,6 +357,15 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// How many lines `text` takes in `font` when it wraps at `width`.
+    static func lineCount(of text: String, font: NSFont?, width: CGFloat) -> Int {
+        let font = font ?? .systemFont(ofSize: 11.5)
+        let height = (text as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                                                     options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                                     attributes: [.font: font]).height
+        return max(1, Int((height / NSLayoutManager().defaultLineHeight(for: font)).rounded()))
+    }
+
     private func makeNeedsYouCard(_ entry: AgentEntry) -> NSView {
         let cardKey = "\(entry.machine)|\(entry.pane)"
         let expanded = expandedKeys.contains(cardKey)
@@ -391,6 +405,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         // A picker question (`agent.answer`) only where there is no request to decide: Antigravity has none.
         let pickerPolicy = headReq == nil ? answerPolicy(for: entry) : nil
         if pickerPolicy == nil { answerViews[cardKey] = nil }
+        pickerHeadlines[cardKey] = nil
         if let req = headReq {
             rawFullText = req.question
         } else if let pickerPolicy {
@@ -408,11 +423,27 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             headline.textColor = .labelColor
             headline.maximumNumberOfLines = expanded ? 0 : 2
             headline.lineBreakMode = .byTruncatingTail
+            if pickerPolicy != nil {
+                // The question the options answer: it wraps (a tail-truncating label is one line however
+                // many it may take), to four lines before "Show More".
+                headline.maximumNumberOfLines = expanded ? 0 : Self.pickerQuestionLines
+                headline.lineBreakMode = .byWordWrapping
+                headline.cell?.truncatesLastVisibleLine = true
+                headline.toolTip = fullText
+            }
             headline.isSelectable = true
             bodyStack.addArrangedSubview(headline)
+            if pickerPolicy != nil {
+                headline.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+                pickerHeadlines[cardKey] = headline
+            }
 
-            if fullText.count > 70 || fullText.contains("\n") {
-                let expandBtn = NSButton(title: expanded ? "Show Less" : "Expand Command…", target: nil, action: nil)
+            // A picker question gets "Show More" only when it takes more lines than the card shows. Measured a
+            // little narrower than the card, so the button is never missing where a line is cut.
+            let pickerQuestionIsCut = pickerPolicy != nil && Self.lineCount(of: fullText, font: headline.font, width: 300) > Self.pickerQuestionLines
+            if pickerPolicy != nil ? pickerQuestionIsCut : (fullText.count > 70 || fullText.contains("\n")) {
+                let collapsedTitle = pickerPolicy != nil ? "Show More" : "Expand Command…"
+                let expandBtn = NSButton(title: expanded ? "Show Less" : collapsedTitle, target: nil, action: nil)
                 expandBtn.isBordered = false
                 expandBtn.font = .systemFont(ofSize: 10.5)
                 expandBtn.contentTintColor = Theme.accent

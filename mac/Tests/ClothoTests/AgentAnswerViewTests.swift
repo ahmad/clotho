@@ -264,6 +264,53 @@ final class AgentAnswerViewTests: XCTestCase {
         XCTAssertEqual(view.writeInText, "", "another question starts empty")
     }
 
+    private nonisolated static let longLabels = ["(Recommended) Keep both caches, rebuild them from the index once the migration has finished, and drop only the entries that fail their checksum",
+                                            "Drop the disk cache now and let the daemon rebuild it lazily, one entry at a time, as the Panes ask for them",
+                                            "Ask again"]
+
+    /// An answer can't be taken back: an option too long for one line wraps, so its words can be read
+    /// before it is pressed. A short one stays one line, as wide as its words.
+    func testALongOptionWrapsInsteadOfBeingCut() throws {
+        for style in [AgentAnswerView.Style.card, .bar, .drawer] {
+            let view = view(try policy(Self.longLabels), style: style)
+            view.frame.size = NSSize(width: 320, height: view.preferredHeight(forWidth: 320))
+            view.layoutSubtreeIfNeeded()
+            let buttons = view.optionButtons
+            XCTAssertEqual(buttons.map(\.title), Self.longLabels, "every word kept, \(style)")
+            for button in buttons {
+                XCTAssertLessThanOrEqual(button.frame.width, 320.5, "inside the view, \(style)")
+                XCTAssertLessThanOrEqual(button.shownLineCount, AnswerOptionButton.maxLines)
+                XCTAssertGreaterThanOrEqual(button.frame.height, button.size(forWidth: 320).height - 0.5, "room for every line, \(style)")
+            }
+            XCTAssertGreaterThanOrEqual(buttons[0].shownLineCount, 2, "the long option takes more than one line, \(style)")
+            XCTAssertGreaterThanOrEqual(buttons[1].shownLineCount, 2, "\(style)")
+            XCTAssertEqual(buttons[2].shownLineCount, 1, "a short one stays one line, \(style)")
+            XCTAssertLessThan(buttons[2].frame.width, 160, "and as wide as its words, \(style)")
+            XCTAssertEqual(buttons[0].toolTip, Self.longLabels[0])
+
+            let short = self.view(try policy(["One", "Two", "Three"]), style: style)
+            XCTAssertGreaterThan(view.preferredHeight(forWidth: 320), short.preferredHeight(forWidth: 320) + 20,
+                                 "the wrapped lines count in the height, \(style)")
+            XCTAssertLessThan(view.preferredHeight(forWidth: 900), view.preferredHeight(forWidth: 320), "wider needs less, \(style)")
+            buttons[0].performClick(nil)
+            XCTAssertEqual(answers.last?.answer, .option(1), "a wrapped option answers as any other, \(style)")
+        }
+    }
+
+    func testALongViewOnlyOptionWrapsToo() throws {
+        let view = view(try policy(Self.longLabels, ways: []))
+        view.frame.size = NSSize(width: 320, height: view.preferredHeight(forWidth: 320))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(view.optionButtons.isEmpty)
+        XCTAssertEqual(view.optionLabels.map(\.stringValue), Self.longLabels)
+        XCTAssertEqual(view.optionLabels.map(\.maximumNumberOfLines), [3, 3, 3])
+        XCTAssertGreaterThan(view.optionLabels[0].frame.height, view.optionLabels[2].frame.height * 1.8, "more than one line")
+        // A label's frame reaches 2 pt past its alignment rect at each side.
+        XCTAssertLessThanOrEqual(view.optionLabels[0].frame.width, 324.5)
+        let short = self.view(try policy(["One", "Two", "Three"], ways: []))
+        XCTAssertGreaterThan(view.preferredHeight(forWidth: 320), short.preferredHeight(forWidth: 320) + 20)
+    }
+
     func testFocusAndHeight() throws {
         let view = view(try policy())
         XCTAssertTrue(view.focusWriteIn())

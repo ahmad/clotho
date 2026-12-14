@@ -72,10 +72,11 @@ final class AgentAnswerBarTests: XCTestCase {
     }
 
     private func asking(state: AgentInfo.State = .waiting, question: AgentQuestion? = AgentQuestion(id: "q1", answer: ["option", "text", "skip"], options: 3),
-                        multiSelect: Bool = false, labels: [String] = labels) -> AgentInfo {
-        AgentInfo(kind: "antigravity", state: state, source: "hook", message: "Which test option would you like to pick?",
+                        multiSelect: Bool = false, labels: [String] = labels,
+                        prompt: String = "Which test option would you like to pick?") -> AgentInfo {
+        AgentInfo(kind: "antigravity", state: state, source: "hook", message: prompt,
                   session: UUID().uuidString,
-                  questions: [AskQuestion(question: "Which test option would you like to pick?", multiSelect: multiSelect,
+                  questions: [AskQuestion(question: prompt, multiSelect: multiSelect,
                                           options: labels.map { AskQuestionOption(label: $0) })],
                   question: question)
     }
@@ -110,6 +111,39 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertEqual(bar.frame.maxY, host.bounds.height - AskBar.margin, accuracy: 1, "at the Pane's bottom")
         XCTAssertGreaterThanOrEqual(bar.answerView.frame.height, bar.answerView.preferredHeight(forWidth: bar.answerView.frame.width) - 1,
                                     "every control is inside the bar")
+    }
+
+    /// A question longer than one line wraps in the bar (to `questionLines` lines), and so do its options:
+    /// in a narrow Pane too, the user reads what is asked before answering.
+    func testALongQuestionAndItsOptionsWrapInTheBar() async throws {
+        let prompt = "The migration touches both caches and the index. Which of the two caches should the daemon keep while the index is rebuilt, and what should happen to the entries that were written after the last checkpoint?"
+        let long = ["(Recommended) Keep both caches, rebuild them from the index once the migration has finished, and drop only the entries that fail their checksum",
+                                            "Drop the disk cache now and let the daemon rebuild it lazily, one entry at a time, as the Panes ask for them",
+                                            "Ask again"]
+        for width in [760.0, 420.0, 380.0] as [CGFloat] {
+            let (host, pane) = try await host(frame: NSRect(x: 0, y: 0, width: width, height: 700))
+            try await set(asking(labels: long, prompt: prompt), in: host, pane)
+            let bar = try XCTUnwrap(host.answerBar)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(bar.isCompact, "\(width)")
+            XCTAssertEqual(bar.label.stringValue, prompt)
+            XCTAssertGreaterThanOrEqual(bar.shownQuestionLines, 2, "the question takes more than one line at \(width)")
+            XCTAssertLessThanOrEqual(bar.shownQuestionLines, AgentAnswerBar.questionLines)
+            XCTAssertGreaterThanOrEqual(bar.answerView.optionButtons[0].shownLineCount, 2, "so does a long option at \(width)")
+            XCTAssertEqual(bar.answerView.optionButtons[2].shownLineCount, 1)
+            for button in bar.answerView.optionButtons {
+                let frame = button.convert(button.bounds, to: bar)
+                XCTAssertTrue(bar.bounds.insetBy(dx: 4, dy: 4).contains(frame), "inside the bar at \(width): \(frame) in \(bar.bounds)")
+            }
+            XCTAssertTrue(host.bounds.contains(bar.frame), "the bar is inside its Pane at \(width)")
+            XCTAssertGreaterThanOrEqual(bar.answerView.frame.height, bar.answerView.preferredHeight(forWidth: bar.answerView.frame.width) - 1,
+                                        "every control is inside the bar at \(width)")
+            host.removeFromSuperview()
+        }
+        // A one-line question stays one line.
+        let (host, pane) = try await host()
+        try await set(asking(), in: host, pane)
+        XCTAssertEqual(host.answerBar?.shownQuestionLines, 1)
     }
 
     func testNoBarBeforeTheAgentWaitsOrWithoutAttention() async throws {
@@ -179,7 +213,7 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertFalse(bar.canAnswer)
         XCTAssertNil(bar.answerView.writeInField, "this one lists no Write-in")
         XCTAssertNil(bar.answerView.skipButton)
-        try await waitFor("the next question's settle") { bar.canAnswer }
+        try await waitFor("the next question's settle") { bar.canAnswer && bar.answerView.optionButtons.last?.isEnabled == true }
         bar.answerView.optionButtons[2].performClick(nil)
         XCTAssertEqual(answers.first?.id, "q2")
         XCTAssertEqual(answers.first?.answer, .option(3))

@@ -1206,8 +1206,9 @@ final class AgentAnswerBar: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         label.textColor = Theme.foreground
-        label.maximumNumberOfLines = 2
-        label.lineBreakMode = .byTruncatingTail
+        // Wrapping: a tail-truncating label is one line however many it may take.
+        label.maximumNumberOfLines = Self.questionLines
+        label.lineBreakMode = .byWordWrapping
         label.cell?.truncatesLastVisibleLine = true
         label.isSelectable = false
         goButton.bezelStyle = .rounded
@@ -1330,11 +1331,28 @@ final class AgentAnswerBar: NSView {
     private var vpad: CGFloat { s(7) }
     private var gap: CGFloat { s(5) }
 
-    private func labelHeight(forWidth width: CGFloat) -> CGFloat {
-        let wanted = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(width, 1), height: .greatestFiniteMagnitude)).height ?? 0
-        let line = ceil((label.font ?? .systemFont(ofSize: s(12))).boundingRectForFont.height)
-        return ceil(min(wanted, line * 2))
+    /// The most lines of the question the bar shows before the last ends in "…" (the tooltip has it all).
+    static let questionLines = 4
+
+    /// One line of the question.
+    private var questionLineHeight: CGFloat {
+        ceil(NSLayoutManager().defaultLineHeight(for: label.font ?? .systemFont(ofSize: s(12))))
     }
+
+    /// The question's height when it wraps at `width`, at most `questionLines` lines. Measured from the
+    /// text itself, so it is the same whichever way the label is drawing just now (one row when compact).
+    private func labelHeight(forWidth width: CGFloat) -> CGFloat {
+        let font = label.font ?? .systemFont(ofSize: s(12))
+        // A label's cell keeps 2 pt clear at each side of its text.
+        let wanted = (label.stringValue as NSString).boundingRect(
+            with: NSSize(width: max(width - 4, 1), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
+        let line = questionLineHeight
+        return ceil(min(max(wanted, line), line * CGFloat(Self.questionLines)))
+    }
+
+    /// How many lines the question takes in the bar as it is laid out now.
+    var shownQuestionLines: Int { max(1, Int((label.frame.height / questionLineHeight).rounded())) }
 
     /// The height the whole question takes at `width`.
     func fullHeight(forWidth width: CGFloat) -> CGFloat {
@@ -1364,13 +1382,14 @@ final class AgentAnswerBar: NSView {
         super.layout()
         answerView.isHidden = isCompact
         goButton.isHidden = !isCompact
-        label.maximumNumberOfLines = isCompact ? 1 : 2
+        label.maximumNumberOfLines = isCompact ? 1 : Self.questionLines
+        label.lineBreakMode = isCompact ? .byTruncatingTail : .byWordWrapping
         let inner = max(0, bounds.width - pad * 2)
         if isCompact {
             let size = goButton.fittingSize
             goButton.frame = NSRect(x: bounds.width - pad - size.width, y: ((bounds.height - size.height) / 2).rounded(),
                                     width: size.width, height: size.height)
-            let line = ceil((label.font ?? .systemFont(ofSize: s(12))).boundingRectForFont.height)
+            let line = questionLineHeight
             label.frame = NSRect(x: pad, y: ((bounds.height - line) / 2).rounded(),
                                  width: max(0, goButton.frame.minX - gap - pad), height: line)
             return

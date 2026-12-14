@@ -12,10 +12,11 @@ import XCTest
 final class AgentAnswerPopoverTests: XCTestCase {
     private static let labels = ["(Recommended) Rebase onto main", "Merge main in", "Leave it"]
 
-    private static func asking(question: AgentQuestion?) -> AgentInfo {
-        AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: "How should I update the branch?",
+    private static func asking(question: AgentQuestion?, prompt: String = "How should I update the branch?",
+                               labels: [String] = labels) -> AgentInfo {
+        AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: prompt,
                   attention: true, needsUser: true,
-                  questions: [AskQuestion(question: "How should I update the branch?",
+                  questions: [AskQuestion(question: prompt,
                                           options: labels.map { AskQuestionOption(label: $0) })],
                   question: question)
     }
@@ -263,6 +264,65 @@ final class AgentAnswerPopoverTests: XCTestCase {
     }
 
     // MARK: Nothing to press
+
+    /// The terminal is not in view from the menu bar: a long question and long options wrap in the card,
+    /// so what is asked, and what a press answers, can be read there.
+    func testALongQuestionAndItsOptionsWrapInTheCard() async throws {
+        let prompt = "The migration touches both caches and the index. Which of the two caches should the daemon keep while the index is rebuilt, and what should happen to the entries that were written after the last checkpoint?"
+        let long = ["(Recommended) Keep both caches, rebuild them from the index once the migration has finished, and drop only the entries that fail their checksum",
+                                            "Drop the disk cache now and let the daemon rebuild it lazily, one entry at a time, as the Panes ask for them",
+                                            "Ask again"]
+        let s = try await scene(features: Self.answering, info: Self.asking(question: Self.offered, prompt: prompt, labels: long))
+        defer { s.close() }
+        s.popover.armGuard(cardKey: s.cardKey, requestID: TriagePopoverController.answerGuardID(question: "q1"),
+                           now: Date().addingTimeInterval(-1))
+        s.popover.reload()
+        s.popover.view.layoutSubtreeIfNeeded()
+
+        let view = try XCTUnwrap(s.answerView)
+        XCTAssertEqual(view.optionButtons.map(\.title), long)
+        XCTAssertLessThanOrEqual(view.frame.width, 372)
+        XCTAssertGreaterThanOrEqual(view.optionButtons[0].shownLineCount, 2, "a long option takes more than one line")
+        XCTAssertGreaterThanOrEqual(view.optionButtons[1].shownLineCount, 2)
+        XCTAssertEqual(view.optionButtons[2].shownLineCount, 1)
+        for button in view.optionButtons {
+            XCTAssertLessThanOrEqual(button.frame.width, view.bounds.width + 0.5, "inside the card")
+            XCTAssertGreaterThanOrEqual(button.frame.height, button.size(forWidth: view.bounds.width).height - 0.5, "room for every line")
+        }
+        let headline = try XCTUnwrap(s.popover.pickerHeadlines[s.cardKey])
+        XCTAssertEqual(headline.stringValue, prompt)
+        XCTAssertEqual(headline.maximumNumberOfLines, TriagePopoverController.pickerQuestionLines)
+        let oneLine = ceil(NSLayoutManager().defaultLineHeight(for: try XCTUnwrap(headline.font)))
+        XCTAssertGreaterThan(headline.frame.height, oneLine * 1.8, "the question takes more than one line")
+        // A label's frame reaches 2 pt past its alignment rect at each side.
+        XCTAssertLessThanOrEqual(headline.frame.width, view.frame.width + 4.5)
+        XCTAssertFalse(s.otherButtons.contains { $0.title == "Show More" }, "all of it shows: nothing more to show")
+        XCTAssertFalse(s.otherButtons.contains { $0.title.contains("Command") }, "a question is no command")
+
+        view.optionButtons[0].performClick(nil)
+        try await ChangesFixture.wait("the answer") { s.fake.answers.count == 1 }
+    }
+
+    /// A question of more lines than the card shows is cut at the fourth, with "Show More" for the rest.
+    func testAQuestionLongerThanTheCardShowsGetsShowMore() async throws {
+        let prompt = (1...12).map { "Sentence \($0) of a question that goes on for a good while longer." }.joined(separator: " ")
+        let s = try await scene(features: Self.answering, info: Self.asking(question: Self.offered, prompt: prompt))
+        defer { s.close() }
+        s.popover.reload()
+        s.popover.view.layoutSubtreeIfNeeded()
+        let collapsed = try XCTUnwrap(s.popover.pickerHeadlines[s.cardKey])
+        XCTAssertEqual(collapsed.maximumNumberOfLines, TriagePopoverController.pickerQuestionLines)
+        XCTAssertEqual(collapsed.toolTip, prompt)
+        let collapsedHeight = collapsed.frame.height
+        let more = try XCTUnwrap(s.otherButtons.first { $0.title == "Show More" }, "\(s.otherButtons.map(\.title))")
+        more.performClick(nil)
+        s.popover.view.layoutSubtreeIfNeeded()
+        let expanded = try XCTUnwrap(s.popover.pickerHeadlines[s.cardKey])
+        XCTAssertEqual(expanded.maximumNumberOfLines, 0, "every line")
+        XCTAssertGreaterThan(expanded.frame.height, collapsedHeight)
+        XCTAssertTrue(s.otherButtons.contains { $0.title == "Show Less" })
+        XCTAssertTrue(s.fake.answers.isEmpty, "showing more answers nothing")
+    }
 
     func testWithoutAQuestionTheCardIsReadOnlyWithOpenPane() async throws {
         let s = try await scene(features: Self.answering, info: Self.asking(question: nil))

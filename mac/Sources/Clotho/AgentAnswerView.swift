@@ -8,6 +8,95 @@ import ClothoKit
 //
 // The view sends nothing itself and never retries. A press calls `onAnswer` once; whether it goes, and
 // what comes of it, is the host's (`AppDelegate.answerQuestion`), which configures the view again.
+//
+// An option's words are what the user answers with, and an answer can't be taken back: a label too long
+// for one line wraps, to `AnswerOptionButton.maxLines` lines, in every host.
+
+/// One option of a picker question, to press: a button whose title wraps where it is too long for one
+/// line (a system bezel draws one line only). It draws itself: a rounded fill and border in its tint.
+final class AnswerOptionButton: NSButton {
+    /// The most lines an option's label takes before its last one ends in "…" (the tooltip has it all).
+    static let maxLines = 3
+
+    /// The option's words as drawn: wrapping, never tail-truncated to one line.
+    private(set) var shownTitle = NSAttributedString()
+    private var tint = NSColor.labelColor
+    private var lineHeight: CGFloat = 15
+    private var hInset: CGFloat = 8
+    private var vInset: CGFloat = 3
+
+    /// The width the button may take, told by `AgentAnswerView` before it is measured; 0 until then.
+    var wrapWidth: CGFloat = 0 {
+        didSet {
+            guard wrapWidth != oldValue else { return }
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
+    init(title: NSAttributedString, tint: NSColor, lineHeight: CGFloat, scale: CGFloat) {
+        super.init(frame: .zero)
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        focusRingType = .exterior
+        show(title: title, tint: tint, lineHeight: lineHeight, scale: scale)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(title: NSAttributedString, tint: NSColor, lineHeight: CGFloat, scale: CGFloat) {
+        shownTitle = title
+        attributedTitle = title
+        self.tint = tint
+        self.lineHeight = lineHeight
+        hInset = (8 * scale).rounded()
+        vInset = (3 * scale).rounded()
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    private static let drawing: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
+
+    /// The title's height when it wraps at `width`, at most `maxLines` lines.
+    private func titleHeight(forWidth width: CGFloat) -> CGFloat {
+        let wanted = shownTitle.boundingRect(with: NSSize(width: max(width, 1), height: .greatestFiniteMagnitude),
+                                             options: [.usesLineFragmentOrigin, .usesFontLeading]).height
+        return ceil(min(max(wanted, lineHeight), lineHeight * CGFloat(Self.maxLines)))
+    }
+
+    /// The size the button takes when it may be `limit` wide: its title's own width where that fits on
+    /// one line, `limit` and as many lines as the title needs (to `maxLines`) where it doesn't.
+    func size(forWidth limit: CGFloat) -> NSSize {
+        let natural = ceil(shownTitle.size().width) + 1
+        let textWidth = max(1, min(natural, limit - hInset * 2))
+        return NSSize(width: ceil(textWidth + hInset * 2), height: titleHeight(forWidth: textWidth) + vInset * 2)
+    }
+
+    /// How many lines the title takes in the button as it is laid out now.
+    var shownLineCount: Int {
+        max(1, Int(((bounds.height - vInset * 2) / lineHeight).rounded()))
+    }
+
+    override var intrinsicContentSize: NSSize {
+        size(forWidth: wrapWidth > 0 ? wrapWidth : .greatestFiniteMagnitude)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 5, yRadius: 5)
+        tint.withAlphaComponent(isEnabled ? (isHighlighted ? 0.22 : 0.08) : 0.03).setFill()
+        shape.fill()
+        tint.withAlphaComponent(isEnabled ? 0.28 : 0.10).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+        shownTitle.draw(with: bounds.insetBy(dx: hInset, dy: vInset), options: Self.drawing)
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+    }
+}
 
 final class AgentAnswerView: NSView, NSTextFieldDelegate {
     enum Style: Equatable {
@@ -31,7 +120,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     var onEscape: (() -> Void)?
 
     /// One per option, in the policy's order; empty when the question is view-only.
-    private(set) var optionButtons: [NSButton] = []
+    private(set) var optionButtons: [AnswerOptionButton] = []
     /// The options as plain text, one per option, when the question is view-only.
     private(set) var optionLabels: [NSTextField] = []
     /// "2 more options in the terminal".
@@ -54,7 +143,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
 
     private let stack = NSStackView()
     private var options: [AgentAnswerPolicy.Option] = []
-    /// The wrapping lines (the notes), told their width before the view is measured.
+    /// The wrapping lines (the notes, and a view-only question's options), measured at the view's width.
     private var notes: [NSTextField] = []
 
     /// What the Write-in field holds: a host that builds a new view for the same question carries it over.
@@ -128,16 +217,41 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         let rows = stack.arrangedSubviews
         guard !rows.isEmpty else { return 0 }
         let width = max(width, 1)
+        wrapOptions(at: width)
         var total = stack.spacing * CGFloat(rows.count - 1)
         for row in rows {
-            if let note = row as? NSTextField, notes.contains(where: { $0 === note }) {
-                total += ceil(note.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height
-                              ?? note.intrinsicContentSize.height)
+            if let option = row as? AnswerOptionButton {
+                total += option.size(forWidth: width).height
+            } else if let note = row as? NSTextField, notes.contains(where: { $0 === note }) {
+                var height = ceil(note.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height
+                                  ?? note.intrinsicContentSize.height)
+                if note.maximumNumberOfLines > 0 {
+                    height = min(height, ceil(lineHeight * CGFloat(note.maximumNumberOfLines)))
+                }
+                total += height
             } else {
                 total += ceil(row.fittingSize.height)
             }
         }
         return ceil(total)
+    }
+
+    /// Tells each option button the width it may wrap at. True when that changed one.
+    @discardableResult
+    private func wrapOptions(at width: CGFloat) -> Bool {
+        guard width > 0 else { return false }
+        var changed = false
+        for button in optionButtons where abs(button.wrapWidth - width) > 0.5 {
+            button.wrapWidth = width
+            changed = true
+        }
+        return changed
+    }
+
+    /// An option's height follows the view's width: once that is known, the options wrap at it.
+    override func layout() {
+        super.layout()
+        if wrapOptions(at: bounds.width) { super.layout() }
     }
 
     /// Draws again at the app's current zoom (a bar's fonts follow it), keeping the draft and the keyboard.
@@ -163,6 +277,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     private var secondaryColor: NSColor { style.isThemed ? Theme.secondaryText : .secondaryLabelColor }
     private var textFont: NSFont { .systemFont(ofSize: style.isThemed ? s(12) : 11.5) }
     private var smallFont: NSFont { .systemFont(ofSize: style.isThemed ? s(10.5) : 10.5) }
+    /// One line of an option's label.
+    private var lineHeight: CGFloat { ceil(NSLayoutManager().defaultLineHeight(for: textFont)) }
 
     private func rebuild() {
         stack.arrangedSubviews.forEach {
@@ -185,28 +301,33 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
 
         if policy.canAnswer {
             for (offset, option) in policy.options.enumerated() {
-                let button = NSButton(title: DiffText.display(option.label), target: self, action: #selector(optionPressed(_:)))
+                let pickable = live && option.canPick
+                let button = AnswerOptionButton(title: optionTitle(option, enabled: pickable), tint: primaryColor,
+                                                lineHeight: lineHeight, scale: style.isThemed ? s(1) : 1)
+                button.target = self
+                button.action = #selector(optionPressed(_:))
                 button.tag = offset
-                button.bezelStyle = .rounded
-                button.controlSize = .small
-                button.alignment = .left
-                button.lineBreakMode = .byTruncatingTail
-                button.isEnabled = live && option.canPick
-                button.attributedTitle = optionTitle(option, enabled: button.isEnabled)
+                button.isEnabled = pickable
                 button.toolTip = DiffText.display(option.label)
                 button.setAccessibilityLabel("Answer: \(DiffText.display(option.label))")
                 button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                if bounds.width > 0 { button.wrapWidth = bounds.width }
                 add(button)
                 optionButtons.append(button)
             }
         } else {
             for option in policy.options {
-                let label = NSTextField(labelWithAttributedString: optionTitle(option, enabled: true))
-                label.lineBreakMode = .byTruncatingTail
+                // To read, not to press: it wraps as a button's title does.
+                let label = NSTextField(wrappingLabelWithString: "")
+                label.attributedStringValue = optionTitle(option, enabled: true)
+                label.maximumNumberOfLines = AnswerOptionButton.maxLines
+                label.cell?.truncatesLastVisibleLine = true
+                label.isSelectable = false
                 label.toolTip = DiffText.display(option.label)
                 label.setAccessibilityLabel("Option: \(DiffText.display(option.label))")
                 label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                add(label)
+                add(label, fills: true)
+                notes.append(label)
                 optionLabels.append(label)
             }
         }
@@ -276,7 +397,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         let main = enabled ? primaryColor : NSColor.disabledControlTextColor
         let dim = enabled ? secondaryColor : NSColor.disabledControlTextColor
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
+        // Wrapping: a tail-truncating paragraph is one line however much room it has.
+        paragraph.lineBreakMode = .byWordWrapping
         paragraph.alignment = .left
         let text = NSMutableAttributedString(string: whole, attributes: [.font: textFont, .foregroundColor: main, .paragraphStyle: paragraph])
         let title = DiffText.display(option.title)

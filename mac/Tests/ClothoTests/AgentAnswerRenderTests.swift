@@ -9,6 +9,7 @@ import XCTest
 /// - the menu bar's Needs you card and the Pane's answer bar with three options, Write-in and Skip;
 /// - both view-only (a multi-select question): the options to read, "Answer in the terminal";
 /// - both with 8 options in the picker and 6 listed;
+/// - a long question with long options, in the card, the bar (a wide Pane and a 420 pt one) and Quick Look;
 /// - both after a refusal (`not_showing`);
 /// - the Overview's Quick Look with the question;
 /// - the card on an older daemon (no `agent.answer`): the text and "Quick reply to Antigravity…".
@@ -33,7 +34,13 @@ final class AgentAnswerRenderTests: XCTestCase {
     nonisolated static let labels = ["(Recommended) Option A – everything looks good", "Option B – testing another choice",
                          "Option C – just checking the layout"]
 
-    private static func asking(_ labels: [String] = labels, question: AgentQuestion?, multiSelect: Bool = false, since: Double) -> AgentInfo {
+    static let longPrompt = "The migration touches both caches and the index. Which of the two caches should the daemon keep while the index is rebuilt, and what should happen to the entries that were written after the last checkpoint?"
+    nonisolated static let longLabels = ["(Recommended) Keep both caches, rebuild them from the index once the migration has finished, and drop only the entries that fail their checksum",
+                                            "Drop the disk cache now and let the daemon rebuild it lazily, one entry at a time, as the Panes ask for them",
+                                            "Ask again"]
+
+    private static func asking(_ labels: [String] = labels, question: AgentQuestion?, multiSelect: Bool = false, since: Double,
+                               prompt: String = prompt) -> AgentInfo {
         AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: prompt, since: since, attention: true, needsUser: true,
                   questions: [AskQuestion(question: prompt, multiSelect: multiSelect, options: labels.map { AskQuestionOption(label: $0) })],
                   question: question)
@@ -225,6 +232,60 @@ final class AgentAnswerRenderTests: XCTestCase {
             XCTAssertEqual(bar.answerView.moreOptionsLabel?.stringValue, "2 more options in the terminal")
             try save("more-options", mode)
         }
+
+        // 3b. A long question with long options: both wrap, in the bar, the card and Quick Look.
+        try await show(Self.asking(Self.longLabels, question: AgentQuestion(id: "q-long", answer: ["option", "text", "skip"], options: 3),
+                                   since: now - 95, prompt: Self.longPrompt), "the long-worded question")
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            try save("long", mode)
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertGreaterThanOrEqual(bar.shownQuestionLines, 2, "the question wraps in the bar")
+            XCTAssertGreaterThanOrEqual(bar.answerView.optionButtons[0].shownLineCount, 1)
+            let card = try XCTUnwrap(popover.answerViews[cardKey])
+            XCTAssertGreaterThanOrEqual(card.optionButtons[0].shownLineCount, 2, "a long option wraps in the card")
+            let headline = try XCTUnwrap(popover.pickerHeadlines[cardKey])
+            XCTAssertGreaterThan(headline.frame.height, 24, "the question wraps in the card")
+        }
+        // The same in a Pane 420 pt wide.
+        let wideSidebar = app.sidebarWidth.constant
+        app.window.setContentSize(NSSize(width: 240 + 420, height: 640))
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            let host = try XCTUnwrap(app.paneHosts[key])
+            let bar = try XCTUnwrap(host.answerBar)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(bar.isCompact)
+            XCTAssertGreaterThanOrEqual(bar.shownQuestionLines, 2, "the question wraps in a narrow Pane")
+            XCTAssertGreaterThanOrEqual(bar.answerView.optionButtons[0].shownLineCount, 2, "so does a long option")
+            XCTAssertTrue(host.bounds.contains(bar.frame))
+            saveCloseUp(of: host, in: app.container, to: "\(folder)/answer-pane-long-narrow-\(mode.rawValue).png")
+        }
+        app.window.setContentSize(NSSize(width: 1000, height: 640))
+        app.sidebarWidth.constant = wideSidebar
+        try await settle()
+        app.showOverview()
+        try await ChangesFixture.wait("the Overview again") { app.isOverviewShown && app.overview.shownCards.contains { $0.key == key } }
+        app.overview.select(key)
+        app.overview.openQuickLook(for: key)
+        app.refreshOverviewQuickLook(for: key, fetchFiles: false)
+        try await Task.sleep(nanoseconds: UInt64((DecisionGuard.defaultSettleDelay + 0.2) * 1_000_000_000))
+        for mode in [Theme.Mode.dark, .light] {
+            try await look(mode)
+            let drawer = app.overview.quickLookDrawer
+            drawer.layoutSubtreeIfNeeded()
+            XCTAssertFalse(drawer.answerContainer.isHidden)
+            XCTAssertEqual(drawer.answerPromptLabel.stringValue, Self.longPrompt)
+            XCTAssertGreaterThan(drawer.answerPromptLabel.frame.height, 24, "the question wraps in Quick Look")
+            XCTAssertGreaterThanOrEqual(drawer.answerView.optionButtons[0].shownLineCount, 2, "a long option wraps in Quick Look")
+            for button in drawer.answerView.optionButtons {
+                XCTAssertLessThanOrEqual(button.frame.width, drawer.answerView.bounds.width + 0.5)
+            }
+            saveCloseUp(of: drawer, in: app.container, to: "\(folder)/answer-quicklook-long-\(mode.rawValue).png")
+        }
+        app.overview.closeQuickLook()
+        app.closeOverview(restoreKeyboard: false)
+        try await ChangesFixture.wait("the Overview to close again") { !app.isOverviewShown }
 
         // 4. A refusal: the picker isn't on the Pane's screen.
         try await show(Self.asking(question: AgentQuestion(id: "q-refused", answer: ["option", "text", "skip"], options: 3), since: now - 95),
