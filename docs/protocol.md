@@ -2374,6 +2374,25 @@ Antigravity's own OSC 7501 `blocked` has made the agent `waiting`, and is gone a
 answer was sent. A change of `question` alone arrives as an `agent` event whose `from` equals
 the state.
 
+The order of the hook's report and the `blocked` does not matter. Usually the report comes
+first and the `blocked` then offers `question`. An `ask_question` `PreToolUse` that arrives
+while the agent already waits on its own `blocked` keeps that wait and offers `question`
+with it, as an `agent` event whose `from` equals the state. And a `blocked` that the pane's
+rise limit still holds (see "Rate limits" under
+[Notifications from any program](#notifications-from-any-program)) is not dropped by
+`ask_question`'s own `PreToolUse`: it is applied when the bucket refills and offers
+`question` then. Any other hook report drops a held `blocked`, as before.
+
+Antigravity 1.5.27 runs its `PreToolUse` hook before it draws the picker and waits for it (a
+hook slowed by 1.5 s delayed the `blocked` by as much), so there the report comes first. The
+other order is handled because nothing in the hook contract promises that.
+
+The rule, since 0.1.41: a hook-reported Antigravity that waits on its own `blocked` keeps
+that wait (`state`, `message` and `attention`) through a hook report with a `tool_event` and
+no `prompt` that is either `ask_question`'s own `PreToolUse`, or another tool's `pre`, `post`
+or `fail` while the agent holds `questions`. Before 0.1.41 both made the agent `running`, and
+`question` was then not offered until the next `blocked`.
+
 **What ends it.** `questions` and `question` are removed by:
 
 - `ask_question`'s own `PostToolUse` (picked, skipped or failed), or a new `ask_question`
@@ -2390,10 +2409,11 @@ other tools in one model turn. While the agent holds `questions`, a report with 
 `questions` and the stored `question` exactly as they were, an answer already sent included;
 the agent's `tool` and `tool_input` become that tool's, so `tool` is not always
 `ask_question` while `questions` is there. The picker is still up, and
-`question_pending` (under `pane.keys`) still refuses text. Such a report makes the agent `running`
-like any hook report: when it comes after Antigravity's `blocked`, `question` is no longer
-offered (`agent.answer` answers `stale`) and the question is view-only until it is answered
-in the terminal. When it comes before the `blocked`, the `blocked` offers `question` as usual.
+`question_pending` (under `pane.keys`) still refuses text. When such a report comes after
+Antigravity's `blocked`, the agent keeps the wait (since 0.1.41): it stays `waiting` with its
+`message` and `attention`, and `question` stays offered (or stays gone, when an answer was
+already sent). When it comes before the `blocked`, it makes the agent `running` like any hook
+report, and the `blocked` offers `question` as usual.
 The question cannot outlive its turn: the next model call comes only after every tool call
 of the turn has returned, and it, the turn's `Stop`, the next prompt and the process's exit
 each remove it whatever came before.

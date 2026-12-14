@@ -611,7 +611,9 @@ impl Agent {
 
     /// Whether question `q` of this agent is one a client may answer now (`agent.answer` checks
     /// more, at the moment of sending): it waits because its own `blocked` said so, and nothing
-    /// was sent for `q` yet.
+    /// was sent for `q` yet. That wait lasts through `ask_question`'s own PreToolUse and through
+    /// another tool's events while a question is held (`agent_report_with_turn`), so a question
+    /// whose hook report comes after the `blocked` is offered too.
     fn answerable(&self, q: &PendingQuestion) -> bool {
         self.state == "waiting" && self.osc_blocked && !q.answered
     }
@@ -5142,10 +5144,28 @@ impl Daemon {
             || p.get("pid").and_then(Value::as_u64).map(|r| r as u32).is_some_and(|r| is_agent(r) || platform::ancestors(r, pp.pid).into_iter().any(is_agent));
         let kind = kind.or(prev.as_ref().map(|a| a.kind.clone())).unwrap_or_else(|| "other".into());
         let pane_bound = !by_agent && !crate::kinds::known(&kind) && !prev.as_ref().is_some_and(|a| !a.pane_bound && a.pid.is_some_and(platform::process_alive));
+        // Tool event tracking (`pre` | `post` | `fail`) for Turn timeline & repeated failure escalation.
+        let tool_event = p.get("tool_event").and_then(Value::as_str);
+        let text = |k: &str, max: usize| p.get(k).and_then(Value::as_str).map(|t| clotho_vt::printable(t, max));
+        let asked = text("prompt", AGENT_PROMPT_MAX);
+        let raw_tool_name = text("tool", AGENT_TOOL_NAME_MAX).filter(|t| !t.is_empty());
+        let antigravity = kind == "antigravity" && !pane_bound;
+        // The PreToolUse of Antigravity's own `ask_question`: the call whose picker its `blocked`
+        // is about. The two come from different places (a hook, the pane's output) and in
+        // either order.
+        let own_pre = antigravity
+            && raw_state == "running"
+            && asked.is_none()
+            && tool_event == Some("pre")
+            && raw_tool_name.as_deref() == Some(crate::agents::ANTIGRAVITY_ASK);
         // Its hooks moved on: a `blocked` of its own that the rise limit still holds (from
         // `osc_hook_blocked`, or from the `osc` agent this report replaces) is older than this
-        // report and must not be applied over it.
-        if !pane_bound && crate::kinds::speaks_psp(&kind) {
+        // report and must not be applied over it. Except over `ask_question`'s own PreToolUse:
+        // every hook report before this one dropped what was held then, so a `blocked` held now
+        // came after the last of them and belongs to this call. It stays, is applied at the
+        // refill, and offers the question then (`agent.answer` says `not_showing` until it is).
+        let held_for_question = own_pre && pp.osc.held.as_ref().is_some_and(|h| h.state == "waiting");
+        if !pane_bound && crate::kinds::speaks_psp(&kind) && !held_for_question {
             pp.osc.held = None;
         }
         // A script's status ends with its owner (`crate::owner` has the rule): a process group,
@@ -5159,10 +5179,6 @@ impl Daemon {
         if pane_bound {
             pp.osc.agent_idle = 0;
         }
-        // Tool event tracking (`pre` | `post` | `fail`) for Turn timeline & repeated failure escalation.
-        let tool_event = p.get("tool_event").and_then(Value::as_str);
-        let text = |k: &str, max: usize| p.get(k).and_then(Value::as_str).map(|t| clotho_vt::printable(t, max));
-        let asked = text("prompt", AGENT_PROMPT_MAX);
         let fresh = raw_state == "starting";
         let resumed = raw_state == "running" && prev.as_ref().is_none_or(|a| !matches!(a.state.as_str(), "running" | "waiting") || a.stalled);
         let new_turn = asked.is_some() || resumed || fresh;
@@ -5176,18 +5192,6 @@ impl Daemon {
             _ => prev.as_ref().map(|a| a.consecutive_tool_failures).unwrap_or(0),
         };
         let escalated_failure = tool_event == Some("fail") && consecutive_tool_failures >= CONSECUTIVE_TOOL_FAILURE_THRESHOLD;
-        let state = if escalated_failure { "error" } else { raw_state };
-
-        let prompt = match asked {
-            Some(q) => Some(q).filter(|q| !q.is_empty()),
-            None if new_turn => None,
-            None => prev.as_ref().and_then(|a| a.prompt.clone()),
-        };
-        let raw_tool_name = text("tool", AGENT_TOOL_NAME_MAX).filter(|t| !t.is_empty());
-        let raw_tool_input = text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty());
-        // A tool report brings both (the input may be absent); otherwise the turn's last stays.
-        // An empty tool clears it (a wait that isn't about a tool).
-        let antigravity = kind == "antigravity" && !pane_bound;
         // Antigravity's `ask_question` is still open (its picker is up, or about to be) and
         // this is another tool's event: a call made in the same model turn. It says nothing
         // about the question, so `questions` and `question` stay as they are, and with them the
@@ -5203,6 +5207,33 @@ impl Daemon {
                 && matches!(tool_event, Some("pre" | "post" | "fail"))
                 && raw_tool_name.as_deref().is_some_and(|t| t != crate::agents::ANTIGRAVITY_ASK)
         });
+        // The wait its own `blocked` began is kept through the hook reports that say nothing
+        // about its end: `ask_question`'s own PreToolUse (the `blocked` came first: the call
+        // is stored, and offered at once), and another tool's event while a question is held
+        // (`asking`). The agent stays `waiting` as it was (state, text, attention and
+        // `osc_blocked`), so the question stays answerable; nothing rises or is pushed again.
+        // Never a stalled wait (`check_stall` made that one, not its `blocked`), and three
+        // failures in a row are still an `error`. agy's `working` or `idle`, `ask_question`'s
+        // own PostToolUse, and every other hook report end the wait as before.
+        let keeps_wait = !escalated_failure
+            && (own_pre || asking.is_some())
+            && prev.as_ref().is_some_and(|a| a.kind == "antigravity" && !a.pane_bound && a.state == "waiting" && a.osc_blocked && !a.stalled);
+        let state = if escalated_failure {
+            "error"
+        } else if keeps_wait {
+            "waiting"
+        } else {
+            raw_state
+        };
+
+        let prompt = match asked {
+            Some(q) => Some(q).filter(|q| !q.is_empty()),
+            None if new_turn => None,
+            None => prev.as_ref().and_then(|a| a.prompt.clone()),
+        };
+        let raw_tool_input = text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty());
+        // A tool report brings both (the input may be absent); otherwise the turn's last stays.
+        // An empty tool clears it (a wait that isn't about a tool).
         let (mut tool, mut tool_input, mut choices, mut questions) = match text("tool", AGENT_TOOL_NAME_MAX) {
             Some(t) if t.is_empty() => (None, None, Vec::new(), Vec::new()),
             Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p), asking.map_or_else(|| crate::agents::parse_questions(p), |a| a.questions.clone())),
@@ -5224,10 +5255,13 @@ impl Daemon {
                 },
             ),
         };
-        // Antigravity's question: from its `ask_question` PreToolUse alone, kept through
-        // another tool's events while it is open (`asking`) and through a `waiting` report that
-        // names no tool, like `questions`. Any other report (the answer's PostToolUse, the next
-        // model call, a new turn, the turn's end) leaves none.
+        // Antigravity's question: from its `ask_question` PreToolUse alone (always a new call,
+        // so `answered` is false, whatever was stored), kept through another tool's events while
+        // it is open (`asking`) and through a `waiting` report that names no tool, like
+        // `questions`. Any other report (the answer's PostToolUse, the next model call, a new
+        // turn, the turn's end) leaves none. Clients are offered it while the agent waits on
+        // its own `blocked` (`answerable`), and `keeps_wait` above keeps that wait through the
+        // reports that keep or bring the question.
         let question = match text("tool", AGENT_TOOL_NAME_MAX) {
             Some(_) if asking.is_some() => asking.and_then(|a| a.question.clone()),
             Some(t) if !t.is_empty() => p.get("question").filter(|_| antigravity && tool_event == Some("pre") && !questions.is_empty()).and_then(PendingQuestion::parse).map(|q| PendingQuestion { answered: false, ..q }),
@@ -5292,6 +5326,8 @@ impl Daemon {
                 raw
             }
         };
+        // A kept wait keeps its text (its `blocked`'s) unless this report has its own.
+        let message = if keeps_wait { message.or_else(|| prev.as_ref().and_then(|a| a.message.clone())) } else { message };
         // A reply's end belongs to its message: a second report with another message and no
         // `tail` has none.
         let tail = tail.filter(|t| !t.is_empty()).or_else(|| same.filter(|a| a.message == message).and_then(|a| a.tail.clone()));
@@ -5378,9 +5414,18 @@ impl Daemon {
             stalled: false,
             stalled_alerted: false,
             last_turn_id,
+            // A kept wait is still its own `blocked`'s, with text that may be the pane's output.
+            osc_blocked: keeps_wait,
+            message_from_output: keeps_wait && prev.as_ref().is_some_and(|a| a.message_from_output),
             ..Agent::blank("", "", "hook")
         };
+        let before = keeps_wait.then(|| pp.agent.clone());
         self.set_agent(&mut pp, Some(a));
+        // `set_agent` sends `agent` only for a new state: a kept wait has none, and what
+        // clients show of it changed (the question to answer, the tool).
+        if before.is_some_and(|b| b != pp.agent) {
+            self.broadcast("agent", json!({"pane": pane, "agent": pp.agent.as_ref().map(Agent::json), "from": state}));
+        }
 
         // Finalize turn record on `done` or `error` (non-pane-bound hooked agents).
         if !pane_bound && matches!(state, "done" | "error") {
@@ -8435,7 +8480,8 @@ mod tests {
     }
 
     /// Another tool's events while `ask_question` is open (a call of the same model turn) leave
-    /// `questions` and `question` as they are, and so the `question_pending` guard. Its own
+    /// `questions` and `question` as they are, and so the `question_pending` guard. After agy's
+    /// `blocked` they leave the wait as it is too, so the question stays offered. Its own
     /// PostToolUse (or failure), the next model call, the turn's end and a new prompt end them.
     #[test]
     fn another_tools_events_keep_an_open_question() {
@@ -8473,17 +8519,39 @@ mod tests {
                 assert_eq!((a.tool.as_deref(), &a.questions, &a.question), (Some("run_command"), &asked.questions, &asked.question), "{what}");
                 assert!(a.asks_in_picker() && a.choices.is_empty(), "{what}");
             }
-            // Kept as it was: agy's `blocked` still offers it, and an answer already sent stays sent.
+            // Kept as it was: agy's `blocked` still offers it.
             let mut p1 = p.lock().unwrap();
             d.osc_state(&mut p1, psp("antigravity", "waiting", Some("Which?")));
-            assert_eq!(p1.agent.as_ref().unwrap().json()["question"]["id"], "t1");
-            p1.agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
+            let blocked = p1.agent.clone().unwrap();
+            assert_eq!(blocked.json()["question"]["id"], "t1");
+            assert!(blocked.attention && blocked.osc_blocked && blocked.attention_id.is_some(), "{}", blocked.saved());
             drop(p1);
+            // After it, another tool's events keep the wait too: the same rise, the same text,
+            // and the question still offered.
+            for event in ["pre", "post", "fail"] {
+                let a = report(other(event));
+                assert_eq!((a.state.as_str(), a.osc_blocked, a.attention, a.message.as_deref()), ("waiting", true, true, Some("Which?")), "{event}: {}", a.saved());
+                assert_eq!((a.since, a.attention_id, a.message_from_output), (blocked.since, blocked.attention_id, true), "{event}");
+                assert_eq!((a.tool.as_deref(), &a.questions, &a.question), (Some("run_command"), &asked.questions, &asked.question), "{event}");
+                assert_eq!(a.json()["question"]["id"], "t1", "{event}: {}", a.json());
+            }
+            // An answer already sent stays sent.
+            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
             let a = report(other("post"));
-            assert!(a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.answered), "{}", a.saved());
-            // A stalled agent's next tool event is not a turn's start for the question.
+            assert!(a.state == "waiting" && a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.answered), "{}", a.saved());
+            assert_eq!(a.json().get("question"), None);
+            // A stalled agent's next tool event is not a turn's start for the question. Its wait
+            // is the stall check's, not its `blocked`'s: not kept.
             p.lock().unwrap().agent.as_mut().unwrap().stalled = true;
-            assert!(report(other("post")).asks_in_picker());
+            let a = report(other("post"));
+            assert!(a.asks_in_picker() && a.state == "running" && !a.osc_blocked, "{}", a.saved());
+            // A third failure in a row is an `error`, wait or not.
+            ask();
+            d.osc_state(&mut p.lock().unwrap(), psp("antigravity", "waiting", Some("Which?")));
+            assert_eq!(report(other("fail")).state, "waiting");
+            assert_eq!(report(other("fail")).state, "waiting");
+            let a = report(other("fail"));
+            assert!(a.state == "error" && !a.osc_blocked && a.asks_in_picker() && a.json().get("question").is_none(), "{}", a.saved());
             // What ends it: its own post or fail, the next model call, Stop, a prompt, no tool.
             let ends = [
                 json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "post"}),
@@ -8502,6 +8570,117 @@ mod tests {
             // With no question open, another tool's event brings none.
             let a = report(other("pre"));
             assert!(a.questions.is_empty() && a.question.is_none());
+        });
+    }
+
+    /// agy's `blocked` and the PreToolUse of the `ask_question` it is about come in either
+    /// order. When the `blocked` is first, the hook report keeps the wait (the same rise) and
+    /// stores the call, unanswered, so it is offered at once. The call's own PostToolUse ends
+    /// both. Never for a stalled wait, another kind, or a pane-bound report.
+    #[test]
+    fn its_own_pre_after_blocked_keeps_the_wait_and_offers_the_question() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = Arc::new(Mutex::new(test_pane()));
+            d.panes.lock().unwrap().insert(7, p.clone());
+            let report = |more: Value| {
+                let mut v = json!({"pane": 7, "state": "running", "kind": "antigravity"});
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                assert!(d.agent_report_with_turn(&v, None).is_ok(), "{v}");
+                p.lock().unwrap().agent.clone().unwrap()
+            };
+            let pre = |id: &str| {
+                json!({
+                    "tool": "ask_question", "tool_input": "Which?", "tool_event": "pre",
+                    "questions": [{"question": "Which?", "multi_select": false, "options": [{"label": "a"}, {"label": "b"}]}],
+                    "question": {"id": id, "count": 1, "options": 2},
+                })
+            };
+            let block = || {
+                d.osc_state(&mut p.lock().unwrap(), psp("antigravity", "waiting", Some("Which?")));
+                p.lock().unwrap().agent.clone().unwrap()
+            };
+            report(json!({"prompt": "pick a database", "session": "s1"}));
+            let blocked = block();
+            assert!(blocked.state == "waiting" && blocked.osc_blocked && blocked.attention && blocked.question.is_none(), "{}", blocked.saved());
+            let a = report(pre("t1"));
+            assert_eq!((a.state.as_str(), a.osc_blocked, a.attention, a.message.as_deref()), ("waiting", true, true, Some("Which?")), "{}", a.saved());
+            assert_eq!((a.since, a.attention_id, a.message_from_output, a.silent), (blocked.since, blocked.attention_id, true, false));
+            assert_eq!(a.question, Some(PendingQuestion { id: "t1".into(), count: 1, options: 2, answered: false }));
+            assert_eq!(a.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 2}));
+            assert_eq!(p.lock().unwrap().turns.active.as_ref().map(|t| t.state.as_str()), Some("waiting"));
+            // A later call over a stored, answered one: the new call, unanswered.
+            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
+            let a = report(pre("t2"));
+            assert_eq!((a.state.as_str(), a.osc_blocked, a.attention_id), ("waiting", true, blocked.attention_id), "{}", a.saved());
+            assert_eq!(a.question, Some(PendingQuestion { id: "t2".into(), count: 1, options: 2, answered: false }));
+            assert_eq!(a.json()["question"]["id"], "t2");
+            // Its own PostToolUse: answered, the wait and the question are over.
+            let a = report(json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "post"}));
+            assert_eq!((a.state.as_str(), a.osc_blocked, a.attention, a.message.as_deref(), &a.question), ("running", false, false, None, &None), "{}", a.saved());
+            assert!(a.questions.is_empty() && a.json().get("question").is_none());
+            // Another tool's event with no question held is no reason to keep a wait.
+            block();
+            let a = report(json!({"tool": "run_command", "tool_input": "touch x", "tool_event": "pre"}));
+            assert!(a.state == "running" && !a.osc_blocked, "{}", a.saved());
+            // A prompt with it is a new turn, not the question's report.
+            block();
+            let mut prompted = pre("t3");
+            prompted["prompt"] = json!("next");
+            let a = report(prompted);
+            assert!(a.state == "running" && !a.osc_blocked && a.json().get("question").is_none(), "{}", a.saved());
+            // A stalled wait is the stall check's: not kept.
+            block();
+            p.lock().unwrap().agent.as_mut().unwrap().stalled = true;
+            let a = report(pre("t4"));
+            assert!(a.state == "running" && !a.osc_blocked && a.question.as_ref().is_some_and(|q| q.id == "t4"), "{}", a.saved());
+            assert_eq!(a.json().get("question"), None);
+
+            // A `blocked` the rise limit holds when its PreToolUse comes stays held, and offers
+            // the question once it is applied. Any other hook report drops it.
+            report(json!({"prompt": "again"}));
+            let mut p1 = p.lock().unwrap();
+            (p1.osc.rises, p1.osc.refilled) = (0, Instant::now());
+            d.osc_state(&mut p1, psp("antigravity", "waiting", Some("Which?")));
+            assert!(p1.osc.held.as_ref().is_some_and(|r| r.state == "waiting") && p1.agent.as_ref().unwrap().state == "running");
+            drop(p1);
+            let a = report(pre("t5"));
+            assert!(a.state == "running" && a.json().get("question").is_none(), "{}", a.saved());
+            let mut p1 = p.lock().unwrap();
+            assert!(p1.osc.held.is_some());
+            p1.osc.rises = OSC_RISES;
+            d.osc_tick(&mut p1);
+            let a = p1.agent.clone().unwrap();
+            assert!(p1.osc.held.is_none() && a.state == "waiting" && a.osc_blocked && a.attention, "{}", a.saved());
+            assert_eq!(a.json()["question"]["id"], "t5");
+            (p1.osc.rises, p1.osc.refilled) = (0, Instant::now());
+            p1.osc.held = Some(psp("antigravity", "waiting", Some("Which?")));
+            drop(p1);
+            report(json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "post"}));
+            assert!(p.lock().unwrap().osc.held.is_none());
+
+            // Another kind: its hooks say when it waits, and nothing here is kept.
+            let q = Arc::new(Mutex::new(test_pane()));
+            q.lock().unwrap().id = 8;
+            d.panes.lock().unwrap().insert(8, q.clone());
+            let other = |kind: &str, state: &str, more: Value| {
+                let mut v = json!({"pane": 8, "state": state, "kind": kind});
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                assert!(d.agent_report_with_turn(&v, None).is_ok(), "{v}");
+                q.lock().unwrap().agent.clone().unwrap()
+            };
+            other("claude", "waiting", json!({"message": "May it deploy?"}));
+            q.lock().unwrap().agent.as_mut().unwrap().osc_blocked = true;
+            let a = other("claude", "running", pre("t1"));
+            assert!(a.state == "running" && !a.osc_blocked && !a.attention && a.question.is_none(), "{}", a.saved());
+            // A script's report (pane-bound), whatever it names.
+            d.set_agent(&mut q.lock().unwrap(), None);
+            let a = other("deploy", "waiting", json!({"message": "Confirm"}));
+            assert!(a.pane_bound, "{}", a.saved());
+            q.lock().unwrap().agent.as_mut().unwrap().osc_blocked = true;
+            let a = other("deploy", "running", pre("t1"));
+            assert!(a.pane_bound && a.state == "running" && !a.osc_blocked && a.question.is_none(), "{}", a.saved());
         });
     }
 

@@ -8573,6 +8573,9 @@ const AGY_QUESTION: &str = "7501;state=blocked:kind=question:app=antigravity:msg
 const ASK_ID: &str = "4502bbef-09dc-4edf-b808-60d790733f0c";
 const ASK_MULTI_ID: &str = "eb197ee7-8110-4097-9467-d54758c87653";
 const ASK_THREE_ID: &str = "c81004e8-39e7-41a5-b7bf-a81300eb7a13";
+/// The tool call ids of a conversation's later `ask_question` calls (`Agy::later_ask_hooks`).
+const ASK_SECOND_ID: &str = "t-second";
+const ASK_THIRD_ID: &str = "t-third";
 const AGY_VARS: [(&str, &str); 2] = [("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")];
 
 /// A daemon with a phone registered for pushes, a pane, and a client that reads events.
@@ -8699,12 +8702,24 @@ echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/
         screen("plain", &["", "  Thinking about databases."]);
     }
 
-    /// `!ask`, then agy's `blocked`: the question is up, and offered.
+    /// The hooks of two later `ask_question` calls of the conversation, each with its own id
+    /// and one single-select question with three options: `!ask2` and `!post2`, `!ask3` and
+    /// `!post3`.
+    fn later_ask_hooks(&self) {
+        for (n, id, question, options) in [(2, ASK_SECOND_ID, "Which test runner?", ["Vitest", "Jest", "None"]), (3, ASK_THIRD_ID, "Which licence?", ["MIT", "Apache-2.0", "None"])] {
+            let call = json!({"id": id, "name": "ask_question", "args": {"questions": [{"question": question, "is_multi_select": false, "options": options}]}});
+            self.hook(&format!("ask{n}"), "PreToolUse", json!({"toolCall": call}));
+            self.hook(&format!("post{n}"), "PostToolUse", json!({"toolCall": call, "error": ""}));
+        }
+    }
+
+    /// `!ask`, then agy's `blocked`: the question is up, and offered. (An agent that already
+    /// waits on a `blocked` of agy's keeps waiting through the hook, and is offered it at once.)
     async fn ask(&self) -> Value {
         self.send("!ask");
-        self.wait("the question, from the hook", |a| a["state"] == "running" && a["tool"] == "ask_question" && a["questions"].is_array()).await;
+        self.wait("the question, from the hook", |a| a["tool"] == "ask_question" && a["questions"].is_array()).await;
         self.send(AGY_QUESTION);
-        self.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID).await
+        self.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID && a["message"] == "Which database should the notes app use?").await
     }
 
     /// `?line`: the stand-in shows that screen and takes keys.
@@ -8741,7 +8756,32 @@ echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/
 
     /// `agent.answer` for the `!ask` question.
     async fn answer(&self, how: Value) -> Result<Value> {
-        self.c.request("agent.answer", with(json!({"pane": self.p, "question": ASK_ID}), how)).await
+        self.answer_id(ASK_ID, how).await
+    }
+
+    /// `agent.answer` for question `id`.
+    async fn answer_id(&self, id: &str, how: Value) -> Result<Value> {
+        self.c.request("agent.answer", with(json!({"pane": self.p, "question": id}), how)).await
+    }
+
+    /// The agent waits with question `id` offered every way. With the picker's list up, one
+    /// `agent.answer` picks `option`: its digit, alone, is all agy gets on top of `keys` (what
+    /// it had: updated to what it has after), and a second answer to it is `stale`. It first
+    /// waits out the pane's answer gap.
+    async fn answer_once(&self, id: &str, option: u8, keys: &mut Vec<u8>) {
+        let a = self.agent().await;
+        assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("waiting"), json!(true)), "{id}: {a}");
+        assert_eq!(a["question"], json!({"id": id, "answer": ["option", "text", "skip"], "options": 3}), "{a}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        self.pick("pick").await;
+        assert_eq!(self.answer_id(id, json!({"option": option})).await.unwrap(), json!({}), "{id}");
+        keys.push(b'0' + option);
+        self.wait_keys(keys).await;
+        let a = self.agent().await;
+        assert!(a["state"] == "waiting" && a.get("question").is_none() && a["questions"].is_array(), "{id}, answered: {a}");
+        assert_eq!(self.refused(id, json!({"option": option})).await, "stale", "{id}, a second answer");
+        self.end_pick("pick").await;
+        keys.push(0x18);
     }
 
     /// The code `agent.answer` refuses with, for question `id`. It sent nothing: what agy got
@@ -9185,9 +9225,10 @@ async fn antigravity_question_is_on_the_agent() {
     // Shown, not answered: multi-select, and a call with three questions.
     for (hook, id, questions, options) in [("!multi", ASK_MULTI_ID, 1, 4), ("!three", ASK_THREE_ID, 3, 3)] {
         t.send(hook);
-        t.wait(hook, |a| a["state"] == "running" && a["questions"].as_array().is_some_and(|q| q.len() == questions)).await;
+        // agy still waits on its `blocked` for the call before: it keeps waiting through the hook.
+        t.wait(hook, |a| a["questions"].as_array().is_some_and(|q| q.len() == questions)).await;
         t.send(AGY_QUESTION);
-        let a = t.wait("waiting", |a| a["state"] == "waiting" && a["question"].is_object()).await;
+        let a = t.wait("waiting", |a| a["state"] == "waiting" && a["question"]["id"] == id).await;
         assert_eq!(a["question"], json!({"id": id, "answer": [], "options": options}), "{hook}: {a}");
         assert!(a.get("choices").is_none(), "{hook}: {a}");
     }
@@ -9382,7 +9423,7 @@ async fn antigravity_answer_refusals_send_nothing() {
     // Shown, with no way to answer.
     for (hook, id) in [("!multi", ASK_MULTI_ID), ("!three", ASK_THREE_ID)] {
         t.send(hook);
-        t.wait(hook, |a| a["state"] == "running" && a["questions"].is_array()).await;
+        t.wait(hook, |a| a["questions"].is_array()).await;
         t.send(AGY_QUESTION);
         let a = t.wait("waiting", |a| a["state"] == "waiting" && a["question"]["id"] == id).await;
         assert_eq!(a["question"]["answer"], json!([]), "{a}");
@@ -9544,8 +9585,9 @@ async fn pane_keys_text_is_refused_while_antigravity_asks() {
 
 /// agy calls `ask_question` together with another tool in one model turn: the other tool's
 /// PreToolUse and PostToolUse say nothing about the question, so `questions` stay, the picker
-/// can still be answered once agy's `blocked` comes, and `pane.keys` text is refused all the
-/// while. The question's own PostToolUse ends it.
+/// can still be answered once agy's `blocked` comes (and after the other tool's PostToolUse:
+/// the wait is agy's own, and that hook does not end it), and `pane.keys` text is refused all
+/// the while. The question's own PostToolUse ends it.
 #[tokio::test]
 async fn another_tools_hooks_keep_antigravitys_question_and_its_guard() {
     let t = Agy::new(&AGY_VARS).await;
@@ -9569,14 +9611,20 @@ async fn another_tools_hooks_keep_antigravitys_question_and_its_guard() {
     t.send(AGY_QUESTION);
     let a = t.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID).await;
     assert_eq!((a["questions"].clone(), a["question"]["answer"].clone()), (asked["questions"].clone(), json!(["option", "text", "skip"])), "{a}");
-    // The other tool's PostToolUse: the agent runs again, as after any hook report, and the
-    // question stays. `agent.answer` answers only a wait of agy's own, as ever.
+    // The other tool's PostToolUse says nothing about the question either: agy still waits
+    // on its own `blocked`, as it was (the stand-in shows the screen only after the hook has
+    // reported), and the question is still answered from a client.
+    let before = a;
     t.send("!ran");
-    let a = t.wait("the other tool's PostToolUse", |a| a["state"] == "running").await;
-    assert_eq!((a["tool"].clone(), a["questions"].clone(), a.get("question")), (json!("run_command"), asked["questions"].clone(), None), "{a}");
     t.pick("pick").await;
+    let a = t.agent().await;
+    assert_eq!((a["state"].clone(), a["tool"].clone(), a["questions"].clone()), (json!("waiting"), json!("run_command"), asked["questions"].clone()), "{a}");
+    assert_eq!(a["question"], json!({"id": ASK_ID, "answer": ["option", "text", "skip"], "options": 3}), "{a}");
+    assert_eq!((a["attention"].clone(), a["attention_id"].clone(), a["message"].clone()), (json!(true), before["attention_id"].clone(), before["message"].clone()), "the wait is kept: {a}");
     t.keys_text_refused("after another tool's PostToolUse").await;
-    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale");
+    assert_eq!(t.answer(json!({"option": 1})).await.unwrap(), json!({}));
+    t.wait_keys(b"\x181").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "answered once");
     t.end_pick("pick").await;
     // Its own PostToolUse: over, and text passes again.
     t.send("!post");
@@ -9588,6 +9636,188 @@ async fn another_tools_hooks_keep_antigravitys_question_and_its_guard() {
     t.c.request("pane.keys", json!({"pane": p, "text": "ok", "keys": ["enter"]})).await.unwrap();
     t.wait_keys(&[before, b"ok\r".to_vec()].concat()).await;
     t.end_pick("plain").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// agy's `blocked` comes before the `ask_question` PreToolUse hook (nothing orders the two):
+/// the agent already waits, on agy's own report, when the hook says what is asked. It keeps
+/// waiting, with the same attention, and the question is offered (an `agent` event says so)
+/// and answered once.
+#[tokio::test]
+async fn antigravity_question_after_its_blocked_is_offered() {
+    let mut t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.start("1").await;
+    t.send("!prompt");
+    t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    t.send(AGY_QUESTION);
+    let before = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    no_question(&before, "before the hook");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "nothing says what is asked yet");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    t.events();
+    t.send("!ask");
+    let a = t.wait("the question, from the hook", |a| a["question"]["id"] == ASK_ID).await;
+    agy_hooked(&a, "PreToolUse");
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["attention_id"].clone(), a["message"].clone()), (json!("waiting"), json!(true), before["attention_id"].clone(), before["message"].clone()), "the wait is kept: {a}");
+    assert_eq!(a["tool"], "ask_question", "{a}");
+    assert_eq!(option_labels(&a), [["(Recommended) SQLite", "PostgreSQL", "Plain JSON files"]], "{a}");
+    assert!(a.get("choices").is_none(), "{a}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = t.events();
+    assert!(named(&seen, "agent", p).iter().any(|e| e["from"] == "waiting" && e["agent"]["state"] == "waiting" && e["agent"]["question"]["id"] == ASK_ID), "{seen:?}");
+    assert!(resolved(&seen, p).is_empty(), "the attention is the same one: {seen:?}");
+    let mut keys = Vec::new();
+    t.answer_once(ASK_ID, 2, &mut keys).await;
+    assert_eq!(t.reads(), [1, 1], "the digit, and what ended the screen");
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// The same order, with agy's `blocked` held back by the pane's rise limit when the hook
+/// reports: the held report is the question's own, so it is kept. Until it is applied the
+/// question is not offered and an answer is refused as `not_showing`; then it is answered.
+#[tokio::test]
+async fn antigravity_question_after_a_held_blocked_is_offered() {
+    const REFILL: Duration = Duration::from_millis(6000);
+    let t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "6000"), ("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.start("1").await;
+    t.send("!prompt");
+    t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    // The pane's three rises.
+    let first = Instant::now();
+    for (report, text) in [(AGY_PERMISSION, "Approve Bash: touch x"), (AGY_TRUST, "Trust this folder?"), (AGY_ONBOARDING, "Finish setup")] {
+        t.send(report);
+        t.wait(text, |a| a["state"] == "waiting" && a["message"] == text && a["attention"] == true).await;
+        t.send(AGY_WORKING);
+        t.wait("working", |a| a["state"] == "running").await;
+    }
+    // The fourth is refused and kept: nothing shows of it.
+    t.send(AGY_QUESTION);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let a = t.agent().await;
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("running"), json!(false)), "the blocked is held: {a}");
+    t.send("!ask");
+    t.wait("the question, from the hook", |a| a["tool"] == "ask_question" && a["questions"].is_array()).await;
+    t.pick("pick").await;
+    assert!(first.elapsed() + Duration::from_millis(1500) < REFILL, "too slow to show anything: it took {:?}", first.elapsed());
+    let a = t.agent().await;
+    assert!(a["state"] == "running" && a.get("question").is_none() && a["questions"].is_array(), "the blocked is still held: {a}");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "not_showing");
+    t.keys_text_refused("the blocked is held").await;
+    // The refill: the report is applied, and the question can be answered.
+    let a = t.wait("waiting, after the refill", |a| a["state"] == "waiting").await;
+    assert_eq!(a["question"], json!({"id": ASK_ID, "answer": ["option", "text", "skip"], "options": 3}), "{a}");
+    assert_eq!((a["attention"].clone(), a["message"].clone()), (json!(true), json!("Which database should the notes app use?")), "{a}");
+    assert_eq!(t.answer(json!({"option": 2})).await.unwrap(), json!({}));
+    t.wait_keys(b"2").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "stale", "answered once");
+    assert_eq!((t.keys(), t.reads()), (b"2".to_vec(), vec![1]));
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// Three `ask_question` calls in one conversation, each with its own id: the first in one
+/// turn, the second in the next (after that turn ended and its alert rose), the third in the
+/// second's turn with no prompt between. Each is offered and answered once, by its own id: an
+/// earlier call's id is `stale`.
+#[tokio::test]
+async fn antigravity_later_questions_of_a_conversation_are_answered() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.later_ask_hooks();
+    t.start("1").await;
+    let mut keys = Vec::new();
+    // The first, and the end of its turn.
+    t.send("!prompt");
+    t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    t.ask().await;
+    t.answer_once(ASK_ID, 2, &mut keys).await;
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.send(AGY_WORKING);
+    t.send("!stop");
+    let a = t.wait("the turn's end, past the settle", |a| a["state"] == "done" && a["attention"] == true).await;
+    no_question(&a, "Stop");
+    // The second, in a new turn.
+    t.send("!prompt");
+    t.wait("running again", |a| a["state"] == "running" && a["attention"] == false).await;
+    t.send("!ask2");
+    let a = t.wait("the second question, from the hook", |a| a["state"] == "running" && a["questions"][0]["question"] == "Which test runner?").await;
+    assert!(a.get("question").is_none(), "not before the picker is up: {a}");
+    t.send(AGY_QUESTION);
+    let a = t.wait("waiting, with the second question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_SECOND_ID).await;
+    assert_eq!(option_labels(&a), [["Vitest", "Jest", "None"]], "{a}");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "the first call's id");
+    t.answer_once(ASK_SECOND_ID, 1, &mut keys).await;
+    t.send("!post2");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "the second's PostToolUse");
+    // The third, in the same turn: no prompt between.
+    t.send("!ask3");
+    t.wait("the third question, from the hook", |a| a["state"] == "running" && a["questions"][0]["question"] == "Which licence?").await;
+    t.send(AGY_QUESTION);
+    let a = t.wait("waiting, with the third question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_THIRD_ID).await;
+    assert_eq!(option_labels(&a), [["MIT", "Apache-2.0", "None"]], "{a}");
+    for id in [ASK_ID, ASK_SECOND_ID] {
+        assert_eq!(t.refused(id, json!({"option": 1})).await, "stale", "an earlier call's id: {id}");
+    }
+    t.answer_once(ASK_THIRD_ID, 3, &mut keys).await;
+    assert_eq!((t.keys(), t.reads()), (b"2\x181\x183\x18".to_vec(), vec![1; 6]));
+    t.send("!post3");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "the third's PostToolUse");
+    let log = t.env.log();
+    for (id, option) in [(ASK_ID, 2), (ASK_SECOND_ID, 1), (ASK_THIRD_ID, 3)] {
+        assert_eq!(log.matches(&format!("answered pane {p} question {id} option {option}")).count(), 1, "{id}: {log}");
+    }
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// A second `ask_question` in the same turn whose `blocked` comes before its PreToolUse hook:
+/// after the first's PostToolUse the agent waits again on agy's report, with nothing asked,
+/// and the hook then gives it the new call. It is offered and answered, by the new id alone.
+#[tokio::test]
+async fn antigravity_second_question_after_its_blocked_is_offered() {
+    let t = Agy::new(&AGY_VARS).await;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.later_ask_hooks();
+    t.start("1").await;
+    let mut keys = Vec::new();
+    t.send("!prompt");
+    t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    t.ask().await;
+    t.answer_once(ASK_ID, 3, &mut keys).await;
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.send(AGY_QUESTION);
+    let before = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    no_question(&before, "before the second's hook");
+    t.send("!ask2");
+    let a = t.wait("the second question, from the hook", |a| a["question"]["id"] == ASK_SECOND_ID).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["attention_id"].clone(), a["message"].clone()), (json!("waiting"), json!(true), before["attention_id"].clone(), before["message"].clone()), "the wait is kept: {a}");
+    assert_eq!(option_labels(&a), [["Vitest", "Jest", "None"]], "{a}");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "the first call's id");
+    t.answer_once(ASK_SECOND_ID, 2, &mut keys).await;
+    assert_eq!(t.keys(), b"3\x182\x18");
+    t.send("!post2");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "the second's PostToolUse");
     t.end("1").await;
     t.wait("gone with agy", |a| a.is_null()).await;
 }
