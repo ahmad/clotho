@@ -1,0 +1,41 @@
+{
+  "artifactDirectoryPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "conversationId": "6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "cwd": "/private/tmp/clt-agy/project",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "u1 askq-user",
+  "modelName": "gemini-3.1-pro-low",
+  "rootConversationId": "6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "stepIdx": 30,
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": false,
+          "options": [
+            "(Recommended) Dark",
+            "Light",
+            "High contrast"
+          ],
+          "question": "What editor theme do you prefer?"
+        },
+        {
+          "is_multi_select": true,
+          "options": [
+            "Rust",
+            "Swift",
+            "Go",
+            "Python"
+          ],
+          "question": "Which languages do you use most?"
+        }
+      ]
+    },
+    "id": "cd497527-e640-477f-904b-3d0e9842ba33",
+    "name": "ask_question"
+  },
+  "transcriptPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/6bea6ba9-8514-4f20-b274-667ca3d9b916/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/private/tmp/clt-agy/project"
+  ]
+}

@@ -1,0 +1,24 @@
+     ▀▀▀▀▀▀       Gemini API key
+    ▀▀▀▀▀▀▀▀      Gemini 3.1 Pro (Low)
+   ▄▀▀    ▀▀▄     /private/tmp/clt-agy/project
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> x1 askq-user
+
+? What editor theme do you prefer?
+? Which languages do you use most?
+
+Question
+────────────────────────────────────────────────────────────────────────────────
+
+Question 2/2: Which languages do you use most?
+
+  1. [ ] Rust
+> 2. [ ] Swift
+  3. [ ] Go
+  4. [ ] Python
+  5. Write-in...
+
+  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip
+esc to cancel                                               Gemini 3.1 Pro · low

@@ -1,0 +1,24 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.27
+     ▀▀▀▀▀▀       Gemini API key
+    ▀▀▀▀▀▀▀▀      Gemini 3.1 Pro (Low)
+   ▄▀▀    ▀▀▄     /private/tmp/clt-agy/project
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> x1 askq-user
+
+? What editor theme do you prefer?
+> Light
+? Which languages do you use most?
+> Swift, Python
+
+  Noted. Done.
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                             Gemini 3.1 Pro · low
+
+
+

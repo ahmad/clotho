@@ -109,7 +109,8 @@ The first request on a connection must be `hello`. Any other request gets `hands
                   "presence", "alerts.v2", "agent.rich", "hooks",
                   "agent.turns", "pane.commands", "git.v2", "search.all",
                   "snapshot.zstd", "sync.delta", "daemon.health",
-                  "agent.questions", "pane.paste", "agent.answer"],
+                  "agent.questions", "pane.paste", "agent.answer",
+                  "agent.answer.steps"],
      "daemon": "clothod", "version": "0.1.0",
      "instance": "7f3a9c2e5b104d8a",
      "pid": 4242,
@@ -195,6 +196,9 @@ The first request on a connection must be `hello`. Any other request gets `hands
   `agent.answer` request that answers its question picker, `agent.report`'s `question`, and
   `pane.keys` refusing `text` with `question_pending` while that agent has `questions`; see
   [Answering an Antigravity question](#answering-an-antigravity-question)).
+  Since 0.1.41: `agent.answer.steps` (a call with several questions, and a multi-select
+  question, are answered one question at a time: `question.count` and `question.step`, and
+  `agent.answer`'s `index` and `options`).
   Clients opt into wire-format extensions by passing an optional `"features": [...]` string array
   in their `hello` request params (currently `"snapshot.zstd"` and `"sync.delta"`); older clients
   that omit `hello.features` always receive uncompressed `SNAPSHOT` frames and full `state`
@@ -972,9 +976,9 @@ INPUT frames for a pane that doesn't exist are dropped silently. There is no rep
 frame.
 
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars), `answers?` (object `{"<question>": "<answer>"}`, `<= 8` entries, string values only, `<= 300` char keys, `<= 512` char values; passed back to `AskUserQuestion` hooks on `"allow"` as `updatedInput`) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
-| `agent.answer` | `pane`, `question` (the `id` of the agent's `question`), and exactly one of `option` (a number from 1), `text` (a string) or `skip` (`true`) | `{}`: the keys for that answer went to Antigravity's question picker, as one write. Errors: `bad_request`, `not_found`, `stale`, `not_showing`, `unsupported`, `busy`; on any of them nothing is sent. Since 0.1.40, feature `agent.answer`. See [Answering an Antigravity question](#answering-an-antigravity-question) |
+| `agent.answer` | `pane`, `question` (the `id` of the agent's `question`), `index?` (which question of the call, from 1: the agent's `question.step.index`; required when `question.count` is more than 1 or the step is multi-select; since 0.1.41), and exactly one of `option` (a number from 1), `options` (a non-empty list of numbers from 1, for a multi-select step; since 0.1.41), `text` (a string) or `skip` (`true`) | `{}`: the keys for that answer went to Antigravity's question picker, as one write. Errors, on any of which nothing is sent: `bad_request` (also an `index` that is 0 or past `question.count`); `not_found`; `stale` (the question is gone or was answered; since 0.1.41 also: `index` is not the question showing, or that question was already answered from a client); `not_showing` (the picker's list page for that question is not provably on the pane's screen, which is also what a request without `index` gets for a call with several questions; since 0.1.41 also: a multi-select step has a box already checked or not all its option lines visible); `unsupported` (not a way this question takes); `busy` (another answer went to the pane less than 500 ms ago; since 0.1.41, for a request with `index`, also: something was typed into the pane in the last 150 ms). Since 0.1.40, feature `agent.answer`; `index` and `options` since 0.1.41, feature `agent.answer.steps`. See [Answering an Antigravity question](#answering-an-antigravity-question) |
 | `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `req_kind?` (`"question" \| "plan" \| "permission"`), `choices?` (`[string]`, at most 6, 80 chars each), `questions?` (`[{question, header?, multi_select, options: [{label, description?}]}]`, at most 4 questions, 6 options each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?, "answers"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options"}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options", "steps"?}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`; `steps` (`[{"options", "multi"}]`, one per question) since 0.1.41, feature `agent.answer.steps`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
@@ -1306,7 +1310,7 @@ otherwise:
 | `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command; for `Edit` `<path> +N -M` when both `old_string` and `new_string` are given; for `Write` `<path> (N lines)`; for `MultiEdit` `<path> (N edits)`; for `AskUserQuestion` the question text; for `ExitPlanMode` the plan summary/title; the file of Read, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. While `waiting` with queued `requests`, reflects the oldest queued request (`requests[0]`, FIFO). Cleared by a new turn and by a wait that isn't a permission prompt |
 | `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Kept populated alongside `questions` for backwards compatibility. **Never present on an Antigravity agent** (`choices` in a report of kind `antigravity` are dropped): clients answer a choice by typing its label and Enter, and in Antigravity's picker Enter takes the highlighted option, whichever label was typed. Feature flag: `agent.rich` |
 | `questions` | optional array of up to 4 structured questions extracted from `AskUserQuestion` (omitted when empty): `[{"question": string (<=300 chars), "header"?: string (<=48 chars), "multi_select": bool, "options": [{"label": string (<=120 chars), "description"?: string (<=200 chars)}] (<=6)}]`. Also carried on the corresponding entry in `requests` and compactly in encrypted push records (`qs`). Since 0.1.40 (feature `agent.answer`) also what a hook-reported Antigravity asks with its `ask_question` tool, from its `PreToolUse` hook: same shape and caps, labels as Antigravity gives them (the recommended option first, with its `(Recommended) ` prefix). There they are on the agent only (Antigravity has no `requests`), from the hook on, so possibly a moment before the agent is `waiting`; see `question`. Feature flag: `agent.questions` |
-| `question` | optional object `{"id": string, "answer": [string], "options": number}`, on a hook-reported Antigravity only: the `ask_question` call that `questions` belong to. **Present only while its picker is believed to be up and no answer was sent for it**: the agent is `waiting` on its own OSC 7501 `blocked`, and `agent.answer` has not sent keys for this `id`. Left out otherwise (before the `blocked`, after an answer, and when the hook could not name the call or its listed options would not line up with the picker's lines). `id` is what `agent.answer` takes as `question` (1 to 64 of `A-Z a-z 0-9 _ -`). `answer` lists the ways `agent.answer` can answer it, from `"option"`, `"text"` (Write-in; it can still be refused with `unsupported` when the application has bracketed paste off) and `"skip"`; **`[]` means view-only** (multi-select, or more than one question): show it and send the user to the terminal. `options` is how many options the first question has in the picker, **uncut**: more than `questions[0].options` holds when that list was capped at 6. Since 0.1.40. Feature flag: `agent.answer` |
+| `question` | optional object `{"id": string, "answer": [string], "options": number, "count": number, "step"?: {"index": number, "multi": bool, "options": number, "answer": [string]}}`, on a hook-reported Antigravity only: the `ask_question` call that `questions` belong to. **Present only while its picker is believed to be up and no answer was sent for it**: the agent is `waiting` on its own OSC 7501 `blocked`, and `agent.answer` has not sent keys for this `id`. Left out otherwise (before the `blocked`, after an answer, and when the hook could not name the call or its listed options would not line up with the picker's lines). `id` is what `agent.answer` takes as `question` (1 to 64 of `A-Z a-z 0-9 _ -`). `answer` lists the ways `agent.answer` can answer it, from `"option"`, `"text"` (Write-in; it can still be refused with `unsupported` when the application has bracketed paste off) and `"skip"`; **`[]` means view-only** (multi-select, or more than one question): show it and send the user to the terminal. `options` is how many options the first question has in the picker, **uncut**: more than `questions[0].options` holds when that list was capped at 6. Since 0.1.40. Feature flag: `agent.answer`. **Since 0.1.41 (feature `agent.answer.steps`)**: `count` is how many questions the call has, uncut (more than `questions` holds when that list was capped at 4). `step` is the question the picker shows now, read from the page marker on the pane's screen: `index` (from 1; the question is `questions[index - 1]` when `index` is at most 4), `multi` (it is multi-select), `options` (how many options that question has in the picker, uncut) and `answer`, the ways `agent.answer` can answer **that step**, from `"option"` (single-select), `"options"` (multi-select), `"text"` and `"skip"`. **No `step`, or a `step` with `answer: []`, means view-only right now.** A call with one question always has a `step` (index 1); a call with several has one only while the screen proves which question is up. `step` changes while `id` stays: each change arrives as an `agent` event whose `from` equals the state. A call with several questions keeps its `question` for the whole wait, through the answers sent for it (only a one-question call's `question` leaves once its answer was sent, as in 0.1.40). `answer` and `options` are unchanged by all this and still speak of a call with one single-select question only: `answer` stays `[]` for a call with several questions and for multi-select, whatever `step` offers, because the apps released before 0.1.41 read only that key and draw the first question's buttons whenever it is non-empty. A client that knows `agent.answer.steps` reads `step` and ignores `answer` |
 | `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "req_kind", "choices"?, "questions"?}]` (`"Bash"`, `"npm test"` or `null`). `req_kind` is `"question"` (`AskUserQuestion`), `"plan"` (`ExitPlanMode` / `EnterPlanMode`), or `"permission"` (all other tools). A client can answer one with `agent.decide` (Allow/Deny, or `answers` for `AskUserQuestion`). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. While `requests` is non-empty, redundant `"Claude needs your permission..."` boilerplate from `Notification` hooks is suppressed from `message`, `summary`, and push alerts. See [Permission requests](#permission-requests). Feature flags: `agent.decide`, `agent.questions` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
@@ -2154,6 +2158,12 @@ clothod report --codex-notify JSON # Codex's notify payload (agent-turn-complete
     `CLOTHO_PANE is not a pane id`, `no clothod reachable`, or the daemon's own message when it
     refused the report (for example `wrong_pane`'s, when no daemon has this process in that
     pane).
+- **A report that is ahead of its pane is sent again (since 0.1.41).** A program that reports
+  as it starts can reach the daemon before the daemon has registered the pane it runs in,
+  and is told `not_found`. When `not_found` is all that any answering daemon said, `report`
+  asks them all again after 25 ms, up to 4 rounds in all, in every form (a hook's too), and
+  only then gives up as above. `wrong_pane` comes from a daemon that has the pane, and a
+  daemon that does not answer says nothing about it: neither is waited for.
 
 Claude Code hook mapping (the installed hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
 `PostToolUse`, `PermissionRequest`, `Notification`, `Stop`, `SessionEnd`): `PermissionRequest` →
@@ -2224,11 +2234,16 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
     before the picker is drawn, with the call's id (`toolCall.id`) and its
     `args.questions` (each with `question`, `options` and `is_multi_select`). They go out
     as `questions`, cut to the usual caps (4 questions, 6 options each), with `question`:
-    `{"id", "count", "options"}`, where `count` is how many questions the call has and
-    `options` how many the first one has, both uncut. `question` is left out, and the
+    `{"id", "count", "options", "steps"}`, where `count` is how many questions the call
+    has and `options` how many the first one has, both uncut. `steps` (since 0.1.41,
+    feature `agent.answer.steps`) has one `{"options": number, "multi": bool}` per question
+    of the call, in the call's order: how many options that question has, uncut, and
+    whether it is multi-select (`is_multi_select`). A call of more than 16 questions is
+    reported without `steps`. `question` is left out, and the
     questions are then for viewing only, when the id is missing or is not 1 to 64 of
-    `A-Z a-z 0-9 _ -`, or when any question of the call, or any option of its first
-    question, is unusable (no text left once it is made one printable line). That is
+    `A-Z a-z 0-9 _ -`, or when any question of the call, or any option of any of its
+    questions (before 0.1.41: of its first question), is unusable (no text left once it is
+    made one printable line). That is
     counted over the whole arrays as Antigravity sent them, past the caps too: an unusable
     entry is dropped from what is listed, so every button after it would be one line off
     the picker's numbers.
@@ -2353,26 +2368,126 @@ Codex has no such hook: its agents never have `requests`.
 
 ### Answering an Antigravity question
 
-Feature `agent.answer`, since 0.1.40. Antigravity (`agy`) asks the user with its `ask_question`
-tool: a picker in its terminal UI that lists the first question's options numbered from 1,
-then a Write-in line numbered one past the last option. A digit picks that line at once,
-Write-in opens a text field that Enter submits, and Escape skips the question. Its hooks have
-no reply that answers it (there is no `requests` entry and no `agent.decide`), so the daemon
-answers it with the picker's own keys, and only while it can show that the same question is
-still up.
+Feature `agent.answer`, since 0.1.40; several questions and multi-select with feature
+`agent.answer.steps`, since 0.1.41. Antigravity (`agy`) asks the user with its `ask_question`
+tool. One call asks one question or several, and its picker shows them one page at a time
+under a heading `Question i/N:`. A page lists that question's options numbered from 1, then a
+Write-in line numbered one past the last option:
+
+- **Single-select.** A digit picks that line at once and the picker moves on to the next
+  question. The Write-in line's digit opens a text field that Enter submits.
+- **Multi-select.** Each option line has a box, `[ ]` or `[x]`. A digit toggles the box of
+  its line, and Enter submits the checked ones and moves on.
+- **Escape skips that question only** and moves on like an answer does (Antigravity records
+  `User Skipped` for it).
+- **The last question's answer or skip submits the whole call.** There is no review page and
+  nothing to confirm.
+- **`←` goes back** to an earlier question, where the answer given shows (a `✓` on the picked
+  line, `[x]` on the checked ones) and can be changed, until the last question is submitted.
+
+Its hooks have no reply that answers a question (there is no `requests` entry and no
+`agent.decide`), so the daemon answers with the picker's own keys, one question at a time,
+and only while it can show which question is up.
 
 **What the daemon knows.** The `PreToolUse` hook for `ask_question` reports `questions` and
-`question {id, count, options}` in `agent.report` (see the Antigravity hook rules under
-[Hooks RPC](#hooks-rpc)). The daemon takes `question` only from a report of
+`question {id, count, options, steps}` in `agent.report` (see the Antigravity hook rules
+under [Hooks RPC](#hooks-rpc)). The daemon takes `question` only from a report of
 kind `antigravity` that is not a script's, with `tool_event: "pre"`, a tool and non-empty
 `questions`, and only when `id` is 1 to 64 of `A-Z a-z 0-9 _ -` and `count` and `options` are
-numbers. The options themselves always come from the hook, never from the screen.
+numbers. `steps` says, for each question of the call, how many options it has and whether it
+is multi-select; it counts only when it describes every question of the call (a call of
+more than 16 questions is reported without it). The options themselves always come from the
+hook, never from the screen.
+
+**Nothing reports the move from one question to the next.** Between the call's `PreToolUse`
+and its `PostToolUse` Antigravity runs no hook and sends no OSC 7501, however many questions
+are answered in between (checked against agy 1.5.27 with calls of 2, 3 and 4 questions). So
+which question is up is read from the pane's screen, and from nothing else.
+
+**What is read from the screen**, all of it: the page marker, the footer's first words, and
+on a multi-select page the boxes. Never an option's text, never the question's.
+
+- **The page.** The screen shows the list page of question `i` when exactly one line starts,
+  at its first column, with `Question i/N:` (`N` must be the call's `count`); a line below it
+  starts, after its indent, with `↑/↓ Navigate` (the list's footer); and no line on the
+  screen starts with `Your answer:` or `enter Submit` or has `esc Back` (the Write-in field,
+  where a digit would be typed into the answer). Anything else (no heading, two of them, a
+  heading quoted further into a line, another `N`, no footer) is "not provable": nothing is
+  sent.
+- **The boxes**, for the lines below the heading: an option line with a box is `N. [ ]` or
+  `N. [x]` after the two-column highlight mark (`> ` or two spaces). A page with no such line
+  is a single-select page. On a multi-select page the boxes are clear when every option of
+  the question, 1 to its option count, has exactly one line and none is checked. One `[x]`,
+  or an option line missing from the screen (a pane too short for the list), and `options`
+  is not offered.
+
+The footers of agy 1.5.27, for reference. The daemon reads only how they start:
+
+| page | footer |
+|---|---|
+| single-select, the only question | `↑/↓ Navigate · enter Select · esc Skip` |
+| single-select, first of several | `↑/↓ Navigate · → Next · enter Select · esc Skip` |
+| single-select, a middle one | `↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip` |
+| single-select, last of several | `↑/↓ Navigate · ← Back · enter Submit All · esc Skip` |
+| any list, highlight on the Write-in line | the same with `enter Write-in` in place of `enter Select` or `enter Submit` |
+| multi-select, the only question | `↑/↓ Navigate · space Toggle · enter Submit · esc Skip` |
+| multi-select, a middle one | `↑/↓ Navigate · ← Back · → Next · space Toggle · enter Submit · esc Skip` |
+| multi-select, last of several | `↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip` |
+| the Write-in field | `Your answer:` above, and `enter Submit · esc Back` (`enter Submit All · esc Back` on the last question) |
+
+0.1.40 asked for `esc Skip` on the screen. That is the footer's end, which a narrow pane cuts
+off: depending on the page the footer is 49 to 73 columns wide, so most phone-sized panes
+never qualified. The footer's start, the heading, `Your answer:`, `enter Submit` and
+`esc Back` were all checked intact at 48 columns, so since 0.1.41 the list page is known by
+those and works in narrow panes, for 0.1.40's request without `index` too. `← Back` in a
+list's footer is not `esc Back`.
 
 **When it is offered.** The agent has `questions` from the hook's report on. Its `question`
-(`{id, answer, options}`, see the agent fields under [Agents](#agents)) appears when
-Antigravity's own OSC 7501 `blocked` has made the agent `waiting`, and is gone again once an
-answer was sent. A change of `question` alone arrives as an `agent` event whose `from` equals
-the state.
+(see the agent fields under [Agents](#agents)) appears when Antigravity's own OSC 7501
+`blocked` has made the agent `waiting`. Since 0.1.41 it carries `count` and `step`, the
+question the screen shows. For a call with several questions `step` is there only while the
+page is provable; for a call with one question it is always there, as question 1:
+
+```json
+"question": {"id": "cd497527-e640-477f-904b-3d0e9842ba33", "answer": [], "options": 3,
+             "count": 2,
+             "step": {"index": 1, "multi": false, "options": 3,
+                      "answer": ["option", "text", "skip"]}}
+```
+
+`step.answer` lists the ways that step can be answered now:
+
+| step | `step.answer` |
+|---|---|
+| single-select | `"option"` when it has options; `"text"` when the Write-in line's number (options plus 1) is at most 9; `"skip"` |
+| multi-select, every option line on screen with `[ ]` | `"options"` and `"skip"`. No `"text"`: Write-in on a multi-select page stays in the terminal |
+| multi-select with a box already checked, or an option line off screen | `"skip"` only |
+| multi-select whose page was not read yet (a one-question call, just offered) | `[]`, until the screen has settled |
+| a question already answered from a client (the user went back to it with `←`) | `[]` |
+| a question past the ones listed in `questions` (the fifth and later) | `[]` |
+| a call without `steps`, unless it is one single-select question | `[]` |
+| the page's lines do not fit the question (boxes on a single-select, none on a multi-select) | `[]` |
+| several questions, and the page is not provable or the Write-in field is open | no `step` |
+
+`question.answer` and `question.options` are what they were in 0.1.40 and speak of a call
+with one single-select question only: for a call with several questions and for multi-select
+`answer` stays `[]`, whatever `step` offers. The apps released before 0.1.41 read only that
+key, and draw the first question's buttons whenever it is non-empty: with a non-empty
+`answer` on a several-question call they would send answers for question 1 while another
+page is up. So the step lives under its own key, and those apps stay view-only for these
+calls.
+
+**How a new step is noticed.** While an agent's question is offered, any output of the pane
+marks its page to be read again. In its periodic tick the daemon reads the screen once that
+output has rested for 80 ms (or after 300 ms at the latest, so an animating screen can't
+starve it), and compares the page (which question, and its boxes) with the one it read
+before. When it has changed (the picker moved on after an answer, the user pressed `←` or
+opened Write-in in the terminal, a box was checked there), it sends an `agent` event whose
+`from` equals the state, with the new `question`. The page is read the same way when the
+question is first offered and after a serve restart or upgrade; which page was showing is
+never stored. The same check is made again at the moment of sending (below), so an answer
+never relies on that event being fresh. A change of `question` alone always arrives this
+way: an `agent` event with `from` equal to the state.
 
 The order of the hook's report and the `blocked` does not matter. Usually the report comes
 first and the `blocked` then offers `question`. An `ask_question` `PreToolUse` that arrives
@@ -2406,118 +2521,221 @@ or `fail` while the agent holds `questions`. Before 0.1.41 both made the agent `
 **Another tool's events do not end it.** Antigravity can call `ask_question` together with
 other tools in one model turn. While the agent holds `questions`, a report with `tool_event`
 `pre`, `post` or `fail` for a tool other than `ask_question` (and no `prompt`) leaves
-`questions` and the stored `question` exactly as they were, an answer already sent included;
+`questions` and the stored `question` exactly as they were, the answers already sent included;
 the agent's `tool` and `tool_input` become that tool's, so `tool` is not always
 `ask_question` while `questions` is there. The picker is still up, and
 `question_pending` (under `pane.keys`) still refuses text. When such a report comes after
 Antigravity's `blocked`, the agent keeps the wait (since 0.1.41): it stays `waiting` with its
-`message` and `attention`, and `question` stays offered (or stays gone, when an answer was
-already sent). When it comes before the `blocked`, it makes the agent `running` like any hook
-report, and the `blocked` offers `question` as usual.
+`message` and `attention`, and `question` stays offered (or stays gone, when a one-question
+call's answer was already sent). When it comes before the `blocked`, it makes the agent `running` like any
+hook report, and the `blocked` offers `question` as usual.
 The question cannot outlive its turn: the next model call comes only after every tool call
 of the turn has returned, and it, the turn's `Stop`, the next prompt and the process's exit
 each remove it whatever came before.
 
-A hook-reported agent's question, answered or not, is kept across serve restarts and in-place
-upgrades with the rest of the agent.
+A hook-reported agent's question, with its `steps` and which of its questions were answered,
+is kept across serve restarts and in-place upgrades with the rest of the agent. A question
+that 0.1.40 stored has no `steps`: after the upgrade it is offered as before when it is one
+single-select question, and is view-only (`step.answer` is `[]`) when it has several
+questions or is multi-select.
 
-**`agent.answer {pane, question, option | text | skip}`** returns `{}` once the keys were
-written. `question` is the `id` from the agent's `question`. Exactly one of:
+**`agent.answer {pane, question, index?, option | options | text | skip}`** returns `{}` once
+the keys were written. `question` is the `id` from the agent's `question`. `index` is the
+question of the call being answered, from 1: the `step.index` the client drew its buttons
+from. It is required when `question.count` is more than 1 or the step is multi-select.
+Without it the request is 0.1.40's and is taken as 0.1.40 took it: an answer to a call's
+only, single-select question. Exactly one of:
 
-- `option`: a number from 1, the option's place in `questions[0].options` (and in the picker);
-- `text`: a Write-in answer;
-- `skip`: `true`.
+- `option`: a number from 1, the option's place in `questions[index - 1].options` (and on
+  the picker's page). Single-select only;
+- `options`: a non-empty list of such numbers, each once, in any order. Multi-select only;
+- `text`: a Write-in answer. Single-select only;
+- `skip`: `true`. It skips that question only.
+
+```json
+{"id": 31, "method": "agent.answer", "params": {"pane": 7, "question": "cd497527-e640-477f-904b-3d0e9842ba33", "index": 1, "option": 2}}
+{"id": 32, "method": "agent.answer", "params": {"pane": 7, "question": "cd497527-e640-477f-904b-3d0e9842ba33", "index": 2, "options": [1, 3]}}
+```
 
 **The guard.** Every check below is made under the pane's lock at the moment of sending, in
 this order, and a failed check sends nothing:
 
-1. `bad_request`: `pane` or `question` is missing, not exactly one of `option`, `text` and
-   `skip` is given, `option` is not a non-negative integer, `text` is not a string, or `skip`
-   is not `true`.
+1. `bad_request`: `pane` or `question` is missing, not exactly one of `option`, `options`,
+   `text` and `skip` is given (a `null` field is one not given), `option` is not a
+   non-negative integer, `options` is not a list of non-negative integers, `text` is not a
+   string, `skip` is not `true`, or `index` is given and is not a non-negative integer.
 2. `not_found`: no such pane, or it has exited or is closing.
-3. `stale`: the pane's agent is not a hook-reported Antigravity, `question` is not the id of
-   the question it holds, or an answer was already sent for it.
-4. `not_showing`: Antigravity's `blocked` has arrived but is still held back by the pane's
+3. `stale`: the pane's agent is not a hook-reported Antigravity, or `question` is not the id
+   of the question it holds.
+4. `bad_request`: `index` is 0 or more than the call's `count`.
+5. `stale`: an answer was already sent for question `index` of this call (without `index`:
+   for its question 1).
+6. `not_showing`: Antigravity's `blocked` has arrived but is still held back by the pane's
    rate limit, so the picker may not be drawn.
-5. `stale`: the agent is not `waiting` on its own `blocked` (not yet, or no longer).
-6. `not_showing`: Antigravity is not the terminal's foreground program (the foreground process
-   group must be the agent's own, named `agy` or `antigravity`), or the pane's screen does
-   not show the picker's list page: a line that starts with `Question 1/1:`, a line with
-   `esc Skip`, and no line with `esc Back` (the Write-in field, where a digit would be typed
-   into the answer). The screen is read for this check alone. Checked against agy 1.5.27:
-   back from the Write-in field with Escape, the list's footer reads `enter Write-in · esc
-   Skip` with the highlight on the Write-in line, which is the list page too (a digit still
-   picks its line there).
-7. `unsupported`: the picker can't be answered that way: the way is not in `question.answer`
-   (more than one question, multi-select, or Write-in with 9 or more options), `option` is 0,
-   past the number of options or past 9, `text` is empty or longer than 512 characters
-   after cleaning, or `text` is given while the application has bracketed paste (`?2004`)
-   off.
-8. `busy`: another `agent.answer` sent keys to this pane less than 500 ms ago.
+7. `stale`: the agent is not `waiting` on its own `blocked` (not yet, or no longer).
+8. `not_showing`: Antigravity is not the terminal's foreground program (the foreground process
+   group must be the agent's own, named `agy` or `antigravity`). The pane's screen is read
+   now, for the checks below alone.
+9. Without `index`:
+   - `not_showing`: the screen does not show the list page under `Question 1/1:`. **That is
+     what a request without `index` gets for a call with several questions**, whose heading
+     is `Question i/N:`;
+   - `unsupported`: the way is not in `question.answer` (a one-question multi-select, or
+     Write-in with 9 or more options).
+10. With `index`:
+    - `unsupported`: the call has several questions and was reported without `steps`;
+    - `not_showing`: the page is not provable (see "What is read from the screen": no list
+      page, the Write-in field, a heading for another `count`);
+    - `stale`: the page showing is not question `index`: the picker moved on, or the user
+      went back in the terminal. The next `agent` event brings the step that is showing;
+    - `not_showing`: for `options` on a multi-select step, a box is already checked or not
+      every option line of the question is on the screen (`skip` still goes then);
+    - `unsupported`: the way is not one the step takes: `option` or `text` on a multi-select
+      step, `options` on a single-select one, Write-in with 9 or more options, a question
+      past the ones listed in `questions`, a multi-select kept from 0.1.40 without `steps`,
+      or a page whose lines do not fit the question.
+11. `unsupported`: the answer can't be keyed: `option` or a number in `options` is 0, past
+    the number of options or past 9; `options` is empty (send `skip`: Enter with no box
+    checked would submit an empty answer) or names an option twice; `text` is empty or
+    longer than 512 characters after cleaning, or is given while the application has
+    bracketed paste (`?2004`) off.
+12. `busy`, with `index` only: something was typed into the pane in the last 150 ms, in the
+    terminal or by any client. Antigravity takes about 40 ms to redraw after a key, and until
+    then the screen shows the page before it.
+13. `busy`: another `agent.answer` sent keys to this pane less than 500 ms ago.
+
+After `busy` the same answer can be sent again 500 ms later. After any other refusal it
+should not be repeated as it is.
+
+Checked against agy 1.5.27: back from the Write-in field with Escape, the list's footer
+reads `enter Write-in · esc Skip` with the highlight on the Write-in line, which is the list
+page too (a digit still picks its line there).
 
 **The keys**, exactly, as one write to the pane:
 
 | answer | bytes |
 |---|---|
 | `option: N` | the digit key `N` (1 to 9) as `pane.keys` encodes it for the application's modes: the ASCII digit, or `ESC[<code>u` (`ESC[50u` for 2) under kitty "report all keys as escape codes". No Enter: the digit picks the line |
+| `options: [..]` | the digit key of each number, once each, in ascending order whatever order they came in, then Enter, each key as `pane.keys` encodes it. `[3, 1]` is `13` and CR |
 | `skip: true` | Escape as `pane.keys` encodes it for the application's modes (`ESC`, or `ESC[27u` under kitty "disambiguate") |
 | `text` | the digit key of the Write-in line (the number of options plus 1), then the text wrapped in `ESC[200~`…`ESC[201~`, then Enter, each key as `pane.keys` encodes it. The text has bracketed-paste markers stripped, every control character turned into a space and its ends trimmed |
 
-Nothing else is ever sent: no arrow keys, no retry, no second write. Antigravity 1.5.27 sets
-kitty flags 5 (disambiguate, alternate keys) and bracketed paste: there a digit is its ASCII
-byte, Enter is CR and Escape is `ESC[27u`.
+Nothing else is ever sent: no arrow keys, no Space, no retry, no second write. Antigravity
+1.5.27 sets kitty flags 5 (disambiguate, alternate keys) and bracketed paste: there a digit
+is its ASCII byte, Enter is CR and Escape is `ESC[27u`.
+
+**The last step submits the call.** An `option`, `options`, `text` or `skip` for step
+`count` of `count` ends the picker and hands every answer to the agent, the earlier ones as
+they stand. There is no review page, so `agent.answer` has no `confirm` way, and a client
+says on that step that its button submits all answers.
 
 **Write-in needs bracketed paste.** Only the pasted form was checked against Antigravity
 itself, so a `text` answer is never typed key by key: when the application has bracketed
 paste off at the moment of sending, `text` is refused with `unsupported` and nothing is sent
-(`option` and `skip` still go). The agent's `question.answer` cannot say this ahead of time:
-it is built from the hook's report, the pane's modes are not part of the agent, and no
-`agent` event follows a change of mode. So `"text"` in `answer` means "Write-in has a line a
-digit reaches", and a client must still handle `unsupported` for it.
+(`option` and `skip` still go). `step.answer` cannot say this ahead of time: the pane's modes
+are not part of the agent, and no `agent` event follows a change of mode. So `"text"` there
+means "Write-in has a line a digit reaches", and a client must still handle `unsupported`
+for it.
 
-**One answer per question.** The question is marked answered before the keys go, so whatever
-happens next no second answer is sent for that `id`: a second `agent.answer` gets `stale`,
-and `question` leaves the agent (an `agent` event). `questions` stay until Antigravity says
-the question is over. If it asks again (a new call, with a new id), that one is offered anew.
-A refusal marks nothing: the question stays to be answered.
+**One answer per question of a call.** The step is marked answered before the keys go, by
+the call's id and the step's index, so whatever happens next no second answer is sent for
+it: a second `agent.answer` with that `index` gets `stale`. That holds when the user goes
+back to it with `←` in the terminal too: it shows as a `step` with `answer: []`. In the
+terminal the user can still change it, as Antigravity allows until the last question is
+submitted; from a client it was answered once. After the answer to a one-question call,
+`question` leaves the agent (an `agent` event), as in 0.1.40. After an answer to one
+question of several, `question` stays and `step` leaves it (the same `agent` event) until
+the daemon has read the next page, which brings another `agent` event; after the last one
+no page shows any more, and `question` stays without a `step` until the call's `PostToolUse`
+removes it. `questions` stay until Antigravity says the call is over. If it asks again (a new call, with a new id), that one is offered
+anew. A refusal marks nothing: the step stays to be answered.
 
 **The log.** Each request is one line in the daemon's log, with who sent it:
 `<client> answered pane 7 question <id> option 2`, or `<client> could not answer pane 7
-question <id> skip: not_showing`. A Write-in is logged as its length (`text (12 chars)`),
-never its text, and an id that is not a well-formed one is printed as `?`. The answer is
+question <id> skip: not_showing`. With `index` it reads `question <id> index 2 option 1`. A
+multi-select answer is logged as how many options it has (`options (2)`) and a Write-in as
+its length (`text (12 chars)`), never its text, and an id that is not a well-formed one is printed as `?`. The answer is
 logged as the request was read (a `null` field is one not given, so `{option: 2, text: null}`
 is `option 2`); a request that is not one answer is logged as `?`.
 
 **What is left of the race.** The daemon checks what it last saw of the screen, and the user
-can press a key in the terminal in the same instant (answer, or open Write-in). Between that
-key reaching Antigravity and its redraw reaching the daemon, the checks still pass, and the
-keys land on whatever Antigravity shows next: a digit typed into the Write-in field, or into
-the prompt after the picker. The window is that one redraw; everything else fails closed.
-Clients don't need to handle it, but should not retry an answer on their own.
+can press a key in the terminal in the same instant (answer, go back, or open Write-in).
+Between that key reaching Antigravity and its redraw reaching the daemon, the checks would
+still pass, and the keys would land on whatever Antigravity shows next: a digit picking a
+line of the next question, or typed into the Write-in field. Every key into a pane goes
+through the daemon, so an answer with `index` waits that redraw out: it is refused with
+`busy` for 150 ms after anything was typed. What is left is a redraw that takes longer than
+that. Everything else fails closed. A client retries only after `busy`, and never on its
+own after anything else.
 
 **View-only.** These are shown and not answered from a client; the user answers in the
-terminal:
+terminal. Each is a missing `step`, a `step` with `answer: []`, or a way missing from
+`step.answer`:
 
-- a multi-select question, and a call with more than one question: `answer` is `[]`;
+- the page can't be told from the screen (the list scrolled off a short pane, another
+  program's output over it, a heading that does not match the call), or the Write-in field
+  is open: no `step` for a call with several questions, and `not_showing` at the moment of
+  sending for any call. Nothing but the screen says which question is up, so there is nothing
+  to send keys by;
+- a question already answered from a client, when the user goes back to it: `answer: []`.
+  One answer per question is the rule that keeps a repeated tap from landing on the next
+  page;
+- a multi-select question with a box already checked in the terminal, or with an option
+  line off screen: only `"skip"`. A digit toggles, so the keys for "these options" are right
+  only when every box is known to be empty;
+- Write-in on a multi-select question: never offered. It was checked against agy only
+  together with a checked option, never as the only answer;
+- a multi-select answer with no option: refused (`unsupported`). Enter with nothing checked
+  submits an empty answer, which is not a skip; `skip` is offered for that;
 - options past the 9th: a single digit can't reach them (`unsupported`). Options 7 to 9 can
   be picked by number, but their labels are not in `questions` (the list is capped at 6;
-  `question.options` says how many there are);
-- Write-in when there are 9 or more options: its line would be 10 or more, so `answer` has no
-  `"text"`;
-- a question whose call the hook could not name, or whose listed options would not line up
-  with the picker's lines (one of them was unusable and dropped): there is no `question` at
-  all.
+  `step.options` says how many there are);
+- Write-in when there are 9 or more options: its line would be 10 or more, so no `"text"`;
+- questions past the fourth: `questions` lists 4, so a client has nothing to draw for the
+  fifth and later: `answer: []`;
+- a call of more than 16 questions (the hook reports no `steps` for it), and a question held
+  across the upgrade from 0.1.40 that has several questions or is multi-select:
+  `answer: []`;
+- a question whose call the hook could not name, or where some option of any of its
+  questions was unusable and dropped (its listed options would not line up with the
+  picker's lines): there is no `question` at all.
 
 **`pane.keys` while the agent has `questions`.** A non-empty `text` is refused with
 `question_pending`, whatever the agent's state and whether or not it has a `question`; see
 `pane.keys` under [Commands](#commands), which also lists every request that can type into a
 pane and whether it is checked. Together with the rule above this is the whole promise:
 while an Antigravity agent holds `questions`, no reply text from a client reaches its picker,
-and button N is the picker's line N or there is no button to press.
+and button N is line N of the page that is showing or there is no button to press.
 
 **Without the hooks** nothing changes: OSC 7501's `blocked` carries only the first question's
 text, so the agent waits with that text as its `message`, with no `questions`, no `question`,
 and `agent.answer` answers `stale`.
+
+**Checked against agy 1.5.27**, in a hand run with its hooks installed and every hook
+payload and screen captured:
+
+- calls of one, two, three and four questions, with a multi-select question first, in the
+  middle and last, each answered through to its `PostToolUse`;
+- no hook and no OSC 7501 between the questions of a call;
+- a digit on a single-select page picks and moves on; digits then Enter on a multi-select
+  page submit exactly those options; Escape skips one question and the rest are still asked;
+  the last question's answer or skip submits the call, with no page after it;
+- Write-in on a single-select page of a call with several questions; Write-in on a
+  multi-select page together with a checked option;
+- Enter on a multi-select page with nothing checked submits an empty answer;
+- `←` back to an answered question shows its answer, which can be changed there;
+- the heading, the footer's start and the Write-in field's lines at 48 columns;
+- answered through `agent.answer` alone, with this build: a single-select then a
+  multi-select question (`A1: Light`, `A2: Swift, Python` in the `PostToolUse`), the same in
+  a 48-column pane, a one-question multi-select, a Write-in on question 1 of 2 with a skip
+  on question 2, and a three-question call whose first question was answered in the
+  terminal (the step moved to 2 by the `agent` event alone);
+- about 40 ms from a key to the redrawn page.
+
+Not checked: a multi-select Write-in as the only answer; a question with more than 9
+options, or a call with more than 4 questions, in the picker itself; a list longer than the
+pane is tall; any Antigravity version other than 1.5.27. Where the screen does not match
+what was seen there, the page is not provable and the question is view-only.
 
 ### Agent history
 
@@ -3161,6 +3379,96 @@ Also in 0.1.40, with nothing for a client to opt into:
   [Agent history](#agent-history)).
 - **A tool pending when the agent went to rest is `ok: false`** in the closed turn's `tools`
   (see [Structured Turn Timeline](#structured-turn-timeline)).
+
+### What changes for clients in 0.1.41 (`agent.answer.steps`)
+
+A call with several questions, and a multi-select question, can be answered from a client,
+one question at a time. New feature `agent.answer.steps`, no `protocol` change. What was
+wrong before: those calls were view-only (`question.answer` was `[]`), and in a pane
+narrower than the picker's footer no question could be answered at all. The details are
+under [Answering an Antigravity question](#answering-an-antigravity-question).
+
+With `agent.answer.steps` in `features`, for an Antigravity agent with `questions` and a
+`question`:
+
+- **Read `question.step`, not `question.answer`.** `answer` still describes only a call with
+  one single-select question and is `[]` for every other call; `step` covers them all, the
+  one-question call included. Without the feature, keep doing what 0.1.40's section says.
+- **Draw one question: `questions[step.index - 1]`**, under "Question i of N" when
+  `question.count` (N) is more than 1, with i = `step.index`. Don't draw the other questions
+  as something to answer; they come as their own steps.
+- **Single-select** (`step.multi` is false): one button per option, sending
+  `agent.answer {pane, question: <question.id>, index: <step.index>, option: N}` (the
+  button's place, from 1) when `step.answer` has `"option"`; a Write-in field sending
+  `{index, text}` when it has `"text"`; Skip sending `{index, skip: true}` when it has
+  `"skip"`.
+- **Multi-select** (`step.multi` is true): checkable options, whose state is the client's
+  own and is sent nowhere until Submit, and a Submit button that is disabled until one is
+  checked and sends `{index, options: [..]}` with the numbers of the checked ones, when
+  `step.answer` has `"options"`. Skip as above. No Write-in field: it is never offered for
+  multi-select. Drop the checks when `step.index` or `question.id` changes.
+- **Always send `index`.** It is what ties the answer to the page the buttons were drawn
+  from; the daemon refuses it when another page is showing.
+- **On the last step (`step.index == question.count`) say that it submits all answers.**
+  There is no review page: that step's answer or skip ends the picker and hands every answer
+  to the agent. Label the action accordingly ("Submit all answers") when `count` is more
+  than 1.
+- **After sending, show nothing clickable until the next `agent` event brings a new
+  `step`.** After `{}` the `step` is gone or the `question` is; the next page arrives with
+  its own event a moment later (the daemon reads it from the screen once the output has
+  settled). The same events move the client on when the user answers in the terminal.
+- **View-only: no `question`, no `step`, or a `step` whose `answer` is empty.** Show the
+  question and its options read-only with "Answer in the terminal" and a way to open the
+  pane. The reasons, none of which the client has to tell apart:
+  - the question is not on the pane's screen as the daemon can prove it (a pane too short
+    for the list, other output over it);
+  - the Write-in field is open in the terminal;
+  - the question was already answered from a client, and the user went back to it in the
+    terminal with `←`;
+  - the question is past the fourth: `questions` lists only 4, so there is nothing to draw
+    for `step.index` 5 and later. Show "Question 5 of N" with "Answer in the terminal";
+  - the call was reported without what is needed to answer it (more than 16 questions, or
+    held from before the upgrade).
+- **Only Skip on a multi-select** (`step.answer` is `["skip"]`): options were already checked
+  in the terminal, or the list does not fit the pane's screen. Show the options read-only,
+  offer Skip, and say the rest is answered in the terminal.
+- **More options than listed.** When `step.options` is more than
+  `questions[step.index - 1].options` holds (the list is capped at 6), say that the rest are
+  in the terminal.
+- **Errors.**
+  - `stale`: the question is gone, was answered, or the picker shows another one than
+    `index`. Send nothing more; wait for the next `agent` event and draw what it brings.
+  - `not_showing`: the page can't be proven on the pane's screen right now, or a
+    multi-select's boxes are not all there and empty. Show this step view-only with "Answer
+    in the terminal" until an `agent` event brings a `step` that can be answered.
+  - `busy`: an answer went to the pane less than 500 ms ago, or something was typed into it
+    in the last 150 ms. Send the same answer again once, 500 ms later; if that is refused
+    too, give the buttons back to the user.
+  - `unsupported`: this step can't be answered that way from here (a Write-in while
+    Antigravity has bracketed paste off, say). Say that this one is answered in the
+    terminal.
+  - `bad_request` for an `index` outside 1 to `count`: a client bug.
+- **A request without `index` is 0.1.40's** and only ever answers a call with one
+  single-select question. For a call with several questions it is refused with
+  `not_showing`, and for a one-question multi-select with `unsupported`.
+- **Unchanged:** never send `pane.keys` with `text` while the agent has `questions`
+  (`question_pending`), no Allow/Deny, no `choices`, labels as given with `(Recommended) `
+  first.
+- **An older daemon** (`agent.answer` without `agent.answer.steps`) sends no `step`: go by
+  `question.answer` as in 0.1.40.
+- **Released apps on 0.1.41** (Mac 1.0.31, iOS 202612141621) are unchanged. They read
+  `question.answer` only and send no `index`: a single single-select question is answered as
+  before (in narrow panes too, now), and calls with several questions or multi-select stay
+  view-only with "answer in the terminal", because their `answer` is still `[]`.
+
+Also in 0.1.41, with nothing for a client to opt into:
+
+- **`question.count`** is on every `question`.
+- **The list page is known by the footer's start**, not by `esc Skip`, so answers work in
+  panes too narrow for the whole footer.
+- **`clothod report` asks again when no daemon knows its pane yet** (`not_found` from every
+  daemon that answered): up to 4 rounds, 25 ms apart. See `clothod report` under
+  [Hooks RPC](#hooks-rpc).
 
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 

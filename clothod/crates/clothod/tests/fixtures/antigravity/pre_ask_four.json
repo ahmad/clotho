@@ -1,0 +1,58 @@
+{
+  "artifactDirectoryPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "conversationId": "6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "cwd": "/private/tmp/clt-agy/project",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "g1 askq-four",
+  "modelName": "gemini-3.1-pro-low",
+  "rootConversationId": "6bea6ba9-8514-4f20-b274-667ca3d9b916",
+  "stepIdx": 42,
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": false,
+          "options": [
+            "(Recommended) Rust",
+            "Go",
+            "Python"
+          ],
+          "question": "Which language?"
+        },
+        {
+          "is_multi_select": true,
+          "options": [
+            "Unit tests",
+            "Lint",
+            "Type check"
+          ],
+          "question": "Which checks should run before a merge?"
+        },
+        {
+          "is_multi_select": false,
+          "options": [
+            "Yes",
+            "No"
+          ],
+          "question": "Add a CI workflow?"
+        },
+        {
+          "is_multi_select": true,
+          "options": [
+            "VS Code",
+            "Zed",
+            "Neovim",
+            "Xcode"
+          ],
+          "question": "Which editors should be configured?"
+        }
+      ]
+    },
+    "id": "3cb9cab5-12f6-4044-90b0-24e18cfd1f51",
+    "name": "ask_question"
+  },
+  "transcriptPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/6bea6ba9-8514-4f20-b274-667ca3d9b916/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/private/tmp/clt-agy/project"
+  ]
+}

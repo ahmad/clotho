@@ -168,27 +168,48 @@ fn stdin_json() -> Option<Value> {
     serde_json::from_str(&input).ok()
 }
 
+/// How many times a report goes round the daemons when none of them knows the pane yet, and how
+/// long it waits between two rounds.
+const REPORT_ROUNDS: usize = 4;
+const REPORT_ROUND_GAP: Duration = Duration::from_millis(25);
+
 /// `pane` is `$CLOTHO_PANE`; `sockets` lists the daemons to try (only called once there is
 /// something to send).
 fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> Vec<PathBuf>) -> Result<(), Failure> {
     let Some((params, by_hand)) = report_params(args, pane, stdin_json)? else { return Ok(()) };
+    let sockets = sockets();
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
-    for sock in sockets() {
-        match send_report(&sock, "agent.report", &params, Some(Duration::from_millis(500))) {
-            Ok(Ok(_)) => return Ok(()),
-            Ok(Err(e)) => {
-                let text = e["message"].as_str().unwrap_or("the daemon refused the report").to_string();
-                // Another daemon's pane (the id isn't its own, or this process isn't in it): try
-                // the next. Anything else is this daemon's answer.
-                let elsewhere = matches!(e["code"].as_str(), Some("wrong_pane" | "not_found"));
-                if by_hand && !elsewhere {
-                    return Err(failed(text));
+    for round in 1..=REPORT_ROUNDS {
+        // Whether a daemon answered this round, and whether every one that did said `not_found`.
+        let (mut answered, mut unknown) = (false, true);
+        for sock in &sockets {
+            match send_report(sock, "agent.report", &params, Some(Duration::from_millis(500))) {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => {
+                    let text = e["message"].as_str().unwrap_or("the daemon refused the report").to_string();
+                    // Another daemon's pane (the id isn't its own, or this process isn't in it): try
+                    // the next. Anything else is this daemon's answer.
+                    let elsewhere = matches!(e["code"].as_str(), Some("wrong_pane" | "not_found"));
+                    if by_hand && !elsewhere {
+                        return Err(failed(text));
+                    }
+                    answered = true;
+                    unknown &= e["code"] == "not_found";
+                    refused = Some(text);
                 }
-                refused = Some(text);
+                Err(_) => {}
             }
-            Err(_) => {}
         }
+        // A report can come before its pane exists in the daemon: the holder forks the pane's
+        // command before serve registers the pane on `Spawned`, so a program that reports as it
+        // starts is told `not_found`. When that is all any daemon said, go round again shortly.
+        // `wrong_pane` is a daemon that has the pane, and a daemon that didn't answer says
+        // nothing about it: neither is waited for.
+        if !(answered && unknown) || round == REPORT_ROUNDS {
+            break;
+        }
+        std::thread::sleep(REPORT_ROUND_GAP);
     }
     Err(failed(refused.unwrap_or_else(|| "no clothod reachable".into())))
 }
@@ -510,6 +531,12 @@ fn option_label(opt: &Value) -> Option<String> {
     Some(clotho_vt::printable(&one_line(raw, OPTION_LABEL_MAX), OPTION_LABEL_MAX)).filter(|l| !l.is_empty())
 }
 
+/// Whether a raw question takes several options: its `multiSelect`, `multi_select` or
+/// `is_multi_select`.
+fn raw_multi(q: &Value) -> bool {
+    q.get("multiSelect").or_else(|| q.get("multi_select")).or_else(|| q.get("is_multi_select")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
     let raw_q = q.get("question").and_then(Value::as_str)?;
     let question = clotho_vt::printable(&one_line(raw_q, QUESTION_MAX), QUESTION_MAX);
@@ -521,12 +548,7 @@ fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
         .and_then(Value::as_str)
         .map(|h| clotho_vt::printable(&one_line(h, QUESTION_HEADER_MAX), QUESTION_HEADER_MAX))
         .filter(|h| !h.is_empty());
-    let multi_select = q
-        .get("multiSelect")
-        .or_else(|| q.get("multi_select"))
-        .or_else(|| q.get("is_multi_select"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let multi_select = raw_multi(q);
     let options = raw_options(q)
         .iter()
         .filter_map(|opt| {
@@ -925,23 +947,34 @@ fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
 /// `options` and `is_multi_select`.
 pub(crate) const ANTIGRAVITY_ASK: &str = "ask_question";
 
+/// Most questions of an `ask_question` call that agent.report's `question.steps` describes.
+const ANTIGRAVITY_STEPS_MAX: usize = 16;
+
 /// An `ask_question` call's questions (cut to [`MAX_QUESTIONS`] and [`MAX_QUESTION_OPTIONS`]) and
-/// agent.report's `question` for it: `{"id", "count", "options"}`, where `count` is how many
-/// questions the call has and `options` how many the first one has, both uncut, since they say
-/// which keys the picker takes. No `question` (the questions are for viewing only) when the id
-/// is missing or not 1-64 of `[A-Za-z0-9_-]`, or when any question of the call, or any option
-/// of its first question, is unusable. That is counted over the whole raw arrays, past the
-/// caps too: an unusable entry is dropped from what is listed, and every one after it would
-/// then sit one line above its place in the picker.
+/// agent.report's `question` for it: `{"id", "count", "options", "steps"}`, where `count` is how
+/// many questions the call has and `options` how many the first one has, both uncut, since they
+/// say which keys the picker takes. `steps` has one `{"options", "multi"}` per question, in the
+/// call's order: how many options that question has (uncut too) and whether it takes several.
+/// A call of more than [`ANTIGRAVITY_STEPS_MAX`] questions has no `steps`: only its first
+/// question is described, as before `steps` existed. No `question` (the questions are for
+/// viewing only) when the id is missing or not 1-64 of `[A-Za-z0-9_-]`, or when any question
+/// of the call, or any option of any of its questions, is unusable. That is counted over the
+/// whole raw arrays, past the caps too: an unusable entry is dropped from what is listed, and
+/// every one after it would then sit one line above its place in the picker.
 fn antigravity_question(call: &Value) -> (Vec<AgentQuestion>, Option<Value>) {
     let questions = parse_questions(&call["args"]);
     let raw = call["args"]["questions"].as_array().map(Vec::as_slice).unwrap_or_default();
     let count = raw.len();
-    let first = raw.first().map(raw_options).unwrap_or_default();
-    let options = first.len();
+    let options = raw.first().map(raw_options).unwrap_or_default().len();
     let id = call["id"].as_str().filter(|i| (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-    let whole = raw.iter().all(|q| parse_question_item(q).is_some()) && first.iter().all(|o| option_label(o).is_some());
-    let question = id.filter(|_| whole && !questions.is_empty()).map(|id| json!({"id": id, "count": count, "options": options}));
+    let whole = raw.iter().all(|q| parse_question_item(q).is_some() && raw_options(q).iter().all(|o| option_label(o).is_some()));
+    let question = id.filter(|_| whole && !questions.is_empty()).map(|id| {
+        let mut question = json!({"id": id, "count": count, "options": options});
+        if count <= ANTIGRAVITY_STEPS_MAX {
+            question["steps"] = raw.iter().map(|q| json!({"options": raw_options(q).len(), "multi": raw_multi(q)})).collect();
+        }
+        question
+    });
     (questions, question)
 }
 
@@ -2137,6 +2170,73 @@ mod tests {
         assert_eq!(run(&["bogus"], Some("7")), Ok(()));
     }
 
+    /// A daemon for `try_report` to talk to: it answers each agent.report with what `reply`
+    /// makes of how many came before it (`Err` is the error's code), and counts them.
+    fn fake_daemon(dir: &Path, name: &str, reply: impl Fn(usize) -> std::result::Result<(), &'static str> + Send + 'static) -> (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = dir.join(name);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                while let Ok(Some(frame)) = clotho_proto::frame::read_frame_sync(&mut conn) {
+                    let Frame::Json(v) = frame else { continue };
+                    if v["method"] != "agent.report" {
+                        continue;
+                    }
+                    let answer = match reply(count.fetch_add(1, Ordering::SeqCst)) {
+                        Ok(()) => json!({"id": v["id"], "result": {}}),
+                        Err(code) => json!({"id": v["id"], "error": {"code": code, "message": format!("refused: {code}")}}),
+                    };
+                    let _ = conn.write_all(&Frame::Json(answer).encode());
+                    break;
+                }
+            }
+        });
+        (path, seen)
+    }
+
+    /// A program that reports as it starts can be ahead of the daemon registering its pane:
+    /// `not_found` from every daemon that answers is asked again, a few times.
+    #[test]
+    fn report_goes_round_again_while_the_pane_is_unknown() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let report = |args: &[&str], socks: Vec<PathBuf>| try_report(&strings(args), Some("7".into()), || socks);
+        // Unknown twice, then there.
+        let (sock, seen) = fake_daemon(dir.path(), "late.sock", |n| if n < 2 { Err("not_found") } else { Ok(()) });
+        assert_eq!(report(&["--state", "running"], vec![sock]), Ok(()));
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+        // Never there: four rounds, and the daemon's own words.
+        let (never, seen) = fake_daemon(dir.path(), "never.sock", |_| Err("not_found"));
+        assert_eq!(report(&["--state", "running"], vec![never.clone()]), Err(failed("refused: not_found")));
+        assert_eq!(seen.load(Ordering::SeqCst), REPORT_ROUNDS);
+        // A hook's form waits the same way.
+        assert_eq!(report(&["running"], vec![never.clone()]), Err(failed("refused: not_found")));
+        assert_eq!(seen.load(Ordering::SeqCst), 2 * REPORT_ROUNDS);
+        // A daemon that has the pane, with another process in it: asked once.
+        let (wrong, wrong_seen) = fake_daemon(dir.path(), "wrong.sock", |_| Err("wrong_pane"));
+        assert_eq!(report(&["--state", "running"], vec![wrong.clone()]), Err(failed("refused: wrong_pane")));
+        assert_eq!(wrong_seen.load(Ordering::SeqCst), 1);
+        // So is every daemon when one of them says that.
+        assert_eq!(report(&["--state", "running"], vec![never.clone(), wrong]), Err(failed("refused: wrong_pane")));
+        assert_eq!((seen.load(Ordering::SeqCst), wrong_seen.load(Ordering::SeqCst)), (2 * REPORT_ROUNDS + 1, 2));
+        // Any other refusal is that daemon's answer at once (by hand).
+        let (bad, bad_seen) = fake_daemon(dir.path(), "bad.sock", |_| Err("invalid_params"));
+        assert_eq!(report(&["--state", "running"], vec![bad]), Err(failed("refused: invalid_params")));
+        assert_eq!(bad_seen.load(Ordering::SeqCst), 1);
+        // A socket nobody listens on is no daemon, and nothing to wait for.
+        let dead = dir.path().join("dead.sock");
+        let started = std::time::Instant::now();
+        assert_eq!(report(&["--state", "running"], vec![dead.clone()]), Err(failed("no clothod reachable")));
+        assert!(started.elapsed() < REPORT_ROUND_GAP, "{:?}", started.elapsed());
+        // Beside one that doesn't know the pane, it changes nothing: that one is asked again.
+        let (late, seen) = fake_daemon(dir.path(), "late2.sock", |n| if n < 1 { Err("not_found") } else { Ok(()) });
+        assert_eq!(report(&["--state", "running"], vec![dead, late]), Ok(()));
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
     /// Payloads as Gemini CLI's docs/hooks/reference.md gives them.
     #[test]
     fn gemini_hook_events() {
@@ -2269,19 +2369,39 @@ mod tests {
         assert!(!single.questions[0].multi_select);
         // "(Recommended) " stays in the label, in Antigravity's order.
         assert_eq!(labels(&single.questions[0]), ["(Recommended) SQLite", "PostgreSQL", "Plain JSON files"]);
-        assert_eq!(single.question, Some(json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3})));
+        assert_eq!(single.question, Some(json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3, "steps": [{"options": 3, "multi": false}]})));
 
         let multi = hook(include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"));
         assert_eq!(multi.questions.len(), 1);
         assert!(multi.questions[0].multi_select);
-        assert_eq!(multi.question, Some(json!({"id": "eb197ee7-8110-4097-9467-d54758c87653", "count": 1, "options": 4})));
+        assert_eq!(multi.question, Some(json!({"id": "eb197ee7-8110-4097-9467-d54758c87653", "count": 1, "options": 4, "steps": [{"options": 4, "multi": true}]})));
 
         let three = hook(include_str!("../tests/fixtures/antigravity/pre_ask_three.json"));
         assert_eq!(three.questions.len(), 3);
-        assert_eq!(three.question, Some(json!({"id": "c81004e8-39e7-41a5-b7bf-a81300eb7a13", "count": 3, "options": 3})));
+        let step = |options: usize, multi: bool| json!({"options": options, "multi": multi});
+        assert_eq!(three.question, Some(json!({"id": "c81004e8-39e7-41a5-b7bf-a81300eb7a13", "count": 3, "options": 3, "steps": [step(3, false), step(2, false), step(2, false)]})));
+
+        // Several questions: `steps` has each one's own option count and kind, in order.
+        let two = hook(include_str!("../tests/fixtures/antigravity/pre_ask_two.json"));
+        assert_eq!(two.questions.len(), 2);
+        assert_eq!(two.question, Some(json!({"id": "b8b43c6e-af81-44f4-8a47-651693cb3ebe", "count": 2, "options": 3, "steps": [step(3, false), step(2, false)]})));
+        // One to pick from, then one to tick several of.
+        let user = hook(include_str!("../tests/fixtures/antigravity/pre_ask_user.json"));
+        assert_eq!(user.extra[1], ("tool_input", "What editor theme do you prefer?".to_string()));
+        assert_eq!(user.questions.iter().map(|q| q.multi_select).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(labels(&user.questions[0]), ["(Recommended) Dark", "Light", "High contrast"]);
+        assert_eq!(labels(&user.questions[1]), ["Rust", "Swift", "Go", "Python"]);
+        assert_eq!(user.question, Some(json!({"id": "cd497527-e640-477f-904b-3d0e9842ba33", "count": 2, "options": 3, "steps": [step(3, false), step(4, true)]})));
+        let four = hook(include_str!("../tests/fixtures/antigravity/pre_ask_four.json"));
+        assert_eq!(four.questions.len(), 4);
+        assert_eq!(four.question, Some(json!({"id": "3cb9cab5-12f6-4044-90b0-24e18cfd1f51", "count": 4, "options": 3, "steps": [step(3, false), step(3, true), step(2, false), step(4, true)]})));
 
         // The answer's event sends neither, picked or skipped: that clears them in the daemon.
-        for post in [include_str!("../tests/fixtures/antigravity/post_ask_picked.json"), include_str!("../tests/fixtures/antigravity/post_ask_skipped.json")] {
+        for post in [
+            include_str!("../tests/fixtures/antigravity/post_ask_picked.json"),
+            include_str!("../tests/fixtures/antigravity/post_ask_skipped.json"),
+            include_str!("../tests/fixtures/antigravity/post_ask_user.json"),
+        ] {
             let r = hook(post);
             assert_eq!((r.state, r.questions, r.question), ("running", vec![], None));
             assert_eq!(r.extra.last(), Some(&("tool_event", "post".to_string())));
@@ -2293,12 +2413,19 @@ mod tests {
         // The lists are cut to agent.report's caps; `question` says what the picker really holds.
         let eleven = ask(json!("t1"), one(11));
         assert_eq!(eleven.questions[0].options.len(), MAX_QUESTION_OPTIONS);
-        assert_eq!(eleven.question, Some(json!({"id": "t1", "count": 1, "options": 11})));
+        assert_eq!(eleven.question, Some(json!({"id": "t1", "count": 1, "options": 11, "steps": [step(11, false)]})));
         let many = ask(json!("t1"), json!((1..=6).map(|i| json!({"question": format!("Q{i}?"), "options": ["a", "b"]})).collect::<Vec<_>>()));
         assert_eq!(many.questions.len(), MAX_QUESTIONS);
-        assert_eq!(many.question, Some(json!({"id": "t1", "count": 6, "options": 2})));
+        assert_eq!(many.question, Some(json!({"id": "t1", "count": 6, "options": 2, "steps": vec![step(2, false); 6]})));
         let no_options = ask(json!("t1"), json!([{"question": "Why?"}]));
-        assert_eq!((no_options.questions.len(), no_options.question), (1, Some(json!({"id": "t1", "count": 1, "options": 0}))));
+        assert_eq!((no_options.questions.len(), no_options.question), (1, Some(json!({"id": "t1", "count": 1, "options": 0, "steps": [step(0, false)]}))));
+        // `multi` is read under the names the listed question's is, and `options` under both of its.
+        let kinds = ask(json!("t1"), json!([{"question": "A?", "choices": ["a", "b"], "multiSelect": true}, {"question": "B?", "options": ["a"], "multi_select": true}, {"question": "C?", "options": ["a"], "is_multi_select": "yes"}]));
+        assert_eq!(kinds.question, Some(json!({"id": "t1", "count": 3, "options": 2, "steps": [step(2, true), step(1, true), step(1, false)]})));
+        // Up to 16 questions have their steps; a longer call has none (its first question only).
+        let long = |n: usize| ask(json!("t1"), json!((1..=n).map(|i| json!({"question": format!("Q{i}?"), "options": ["a", "b", "c"]})).collect::<Vec<_>>())).question;
+        assert_eq!(long(16), Some(json!({"id": "t1", "count": 16, "options": 3, "steps": vec![step(3, false); 16]})));
+        assert_eq!(long(17), Some(json!({"id": "t1", "count": 17, "options": 3})));
         // A bad or missing id: the questions go out for viewing, with no `question`.
         for bad in [json!(""), json!("a b"), json!("id;rm"), json!("x".repeat(65)), json!("caf\u{e9}"), json!(7), Value::Null] {
             let r = ask(bad.clone(), one(3));
@@ -2316,7 +2443,13 @@ mod tests {
         // So is one unusable past the 6 that are listed, and an option that is no label at all.
         assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "b", "c", "d", "e", "f", "g", " "]}])).question, None);
         assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", {"description": "no label"}, 3]}])).question, None);
-        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "b", "c", "d", "e", "f", "g", "h"]}])).question, Some(json!({"id": "t1", "count": 1, "options": 8})));
+        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "b", "c", "d", "e", "f", "g", "h"]}])).question, Some(json!({"id": "t1", "count": 1, "options": 8, "steps": [step(8, false)]})));
+        // An unusable option in a later question shifts that question's numbers: view-only too.
+        let second = |options: Value| ask(json!("t1"), json!([{"question": "First?", "options": ["a", "b"]}, {"question": "Second?", "options": options}]));
+        assert_eq!(second(json!(["a", "", "c"])).question, None);
+        assert_eq!(second(json!(["a", {"description": "no label"}])).question, None);
+        assert_eq!(second(json!(["a", "b", "c", "d", "e", "f", "g", " "])).question, None);
+        assert_eq!(second(json!(["a", "b", "c"])).question, Some(json!({"id": "t1", "count": 2, "options": 2, "steps": [step(2, false), step(3, false)]})));
         // A question past the 4 listed that is unusable: view-only as well.
         let mut five: Vec<Value> = (1..=5).map(|i| json!({"question": format!("Q{i}?"), "options": ["a"]})).collect();
         five[4] = json!({"options": ["a"]});
@@ -2343,6 +2476,9 @@ mod tests {
             include_str!("../tests/fixtures/antigravity/pre_ask_single.json"),
             include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"),
             include_str!("../tests/fixtures/antigravity/pre_ask_three.json"),
+            include_str!("../tests/fixtures/antigravity/pre_ask_two.json"),
+            include_str!("../tests/fixtures/antigravity/pre_ask_user.json"),
+            include_str!("../tests/fixtures/antigravity/pre_ask_four.json"),
         ] {
             let (p, by_hand) = params(fixture);
             assert!(!by_hand);
@@ -2352,11 +2488,18 @@ mod tests {
             assert!(p["question"]["id"].is_string(), "{p}");
         }
         let (single, _) = params(include_str!("../tests/fixtures/antigravity/pre_ask_single.json"));
-        assert_eq!(single["question"], json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3}));
+        assert_eq!(single["question"], json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3, "steps": [{"options": 3, "multi": false}]}));
+        let (user, _) = params(include_str!("../tests/fixtures/antigravity/pre_ask_user.json"));
+        assert_eq!(user["question"], json!({"id": "cd497527-e640-477f-904b-3d0e9842ba33", "count": 2, "options": 3, "steps": [{"options": 3, "multi": false}, {"options": 4, "multi": true}]}));
+        assert_eq!(user["questions"][1]["multi_select"], json!(true));
         assert_eq!(single["questions"][0]["options"][0], json!({"label": "(Recommended) SQLite"}));
         let (multi, _) = params(include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"));
         assert_eq!(multi["questions"][0]["multi_select"], json!(true));
-        for fixture in [include_str!("../tests/fixtures/antigravity/post_ask_picked.json"), include_str!("../tests/fixtures/antigravity/post_ask_skipped.json")] {
+        for fixture in [
+            include_str!("../tests/fixtures/antigravity/post_ask_picked.json"),
+            include_str!("../tests/fixtures/antigravity/post_ask_skipped.json"),
+            include_str!("../tests/fixtures/antigravity/post_ask_user.json"),
+        ] {
             let (p, _) = params(fixture);
             assert!(p.get("choices").is_none() && p.get("questions").is_none() && p.get("question").is_none(), "{p}");
         }

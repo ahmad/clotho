@@ -5,7 +5,7 @@
 //! Lock order: model -> panes map -> pane -> clients map. Nothing that holds a pane lock takes
 //! the model lock.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -394,31 +394,86 @@ struct PendingQuestion {
     count: usize,
     /// How many options its first question has, uncut: the picker's Write-in line is the next.
     options: usize,
-    /// `agent.answer` sent keys for it: no second answer, and clients are no longer offered it.
-    answered: bool,
+    /// Each question of the call, in the order the picker pages them (feature
+    /// `agent.answer.steps`). Empty when the report had none (0.1.40's hook, or a call of more
+    /// questions than the hook describes): then only a call of one single-select question is
+    /// answered, as 0.1.40 did it.
+    steps: Vec<Step>,
+    /// The questions `agent.answer` sent keys for, numbered from 1: no second answer for one,
+    /// and clients are no longer offered it.
+    answered: BTreeSet<usize>,
+    /// The page the pane's screen showed when it last settled (`question_settle`): which
+    /// question, and its boxes. None when the screen did not prove one. Not stored.
+    shown: Option<(usize, crate::picker::Boxes)>,
+}
+
+/// One question of an `ask_question` call, as its page of the picker takes keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Step {
+    /// How many options it has, uncut: the page's Write-in line is the next.
+    options: usize,
+    /// Multi-select: each option has a box, and Enter submits the checked ones.
+    multi: bool,
 }
 
 impl PendingQuestion {
     /// agent.report's (or a stored agent's) `question`, when its id is one clothod keeps.
+    /// `steps` counts only when it describes every question of the call. `answered` is the
+    /// stored list of answered questions, or 0.1.40's flag for the only one it answered.
     fn parse(v: &Value) -> Option<PendingQuestion> {
         let id = v.get("id").and_then(Value::as_str).filter(|i| question_id(i))?;
-        let n = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-        Some(PendingQuestion { id: id.into(), count: n("count")?, options: n("options")?, answered: v.get("answered").and_then(Value::as_bool).unwrap_or(false) })
+        let size = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+        let n = |k: &str| v.get(k).and_then(size);
+        let count = n("count")?;
+        let step = |s: &Value| Some(Step { options: s.get("options").and_then(size)?, multi: s.get("multi")?.as_bool()? });
+        let steps = v.get("steps").and_then(Value::as_array).filter(|s| s.len() == count).and_then(|s| s.iter().map(step).collect::<Option<Vec<_>>>()).unwrap_or_default();
+        let answered = match v.get("answered") {
+            Some(Value::Bool(true)) => BTreeSet::from([1]),
+            Some(Value::Array(a)) => a.iter().filter_map(size).filter(|i| (1..=count).contains(i)).collect(),
+            _ => BTreeSet::new(),
+        };
+        Some(PendingQuestion { id: id.into(), count, options: n("options")?, steps, answered, shown: None })
     }
 }
 
-/// `agent.answer`'s answer: exactly one of `option` (a number from 1), `text` (a string) and
-/// `skip` (`true`). A field that is null is one not given.
-fn answer_given(p: &Value) -> std::result::Result<crate::picker::Answer<'_>, RpcError> {
+/// `agent.answer`'s answer: exactly one of `option` (a number from 1), `options` (an array of
+/// numbers from 1), `text` (a string) and `skip` (`true`). A field that is null is one not
+/// given. `picked` holds the numbers of `options` for the answer that borrows them.
+fn answer_given<'a>(p: &'a Value, picked: &'a mut Vec<usize>) -> std::result::Result<crate::picker::Answer<'a>, RpcError> {
     use crate::picker::Answer;
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
-    match (given("option"), given("text"), given("skip")) {
-        (Some(n), None, None) => Ok(Answer::Option(n.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err("bad_request", "option must be a number from 1"))?)),
-        (None, Some(t), None) => Ok(Answer::Text(t.as_str().ok_or_else(|| err("bad_request", "text must be a string"))?)),
-        (None, None, Some(Value::Bool(true))) => Ok(Answer::Skip),
-        _ => Err(err("bad_request", "give one of option, text or skip")),
+    let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+    match (given("option"), given("options"), given("text"), given("skip")) {
+        (Some(n), None, None, None) => Ok(Answer::Option(number(n).ok_or_else(|| err("bad_request", "option must be a number from 1"))?)),
+        (None, Some(o), None, None) => {
+            let bad = || err("bad_request", "options must be an array of numbers from 1");
+            *picked = o.as_array().ok_or_else(bad)?.iter().map(number).collect::<Option<Vec<_>>>().ok_or_else(bad)?;
+            Ok(Answer::Options(picked))
+        }
+        (None, None, Some(t), None) => Ok(Answer::Text(t.as_str().ok_or_else(|| err("bad_request", "text must be a string"))?)),
+        (None, None, None, Some(Value::Bool(true))) => Ok(Answer::Skip),
+        _ => Err(err("bad_request", "give one of option, options, text or skip")),
     }
 }
+
+/// `agent.answer`'s `index`: which question of the call the answer is for, from 1. Absent (or
+/// null) is 0.1.40's request, for a call's only question.
+fn answer_index(p: &Value) -> std::result::Result<Option<usize>, RpcError> {
+    match p.get("index").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some).ok_or_else(|| err("bad_request", "index must be a number from 1")),
+    }
+}
+
+/// How long a pane's output must rest before the screen is read for the picker's page.
+const QUESTION_SETTLE: Duration = Duration::from_millis(80);
+
+/// The longest that read waits for the output to rest: an animating screen can't starve it.
+const QUESTION_SETTLE_MAX: Duration = Duration::from_millis(300);
+
+/// How long after typed input reached a pane `agent.answer {index}` says `busy`: agy takes
+/// about 40 ms to redraw after a key, and until then the screen shows the page before it.
+const ANSWER_AFTER_TYPING: Duration = Duration::from_millis(150);
 
 /// Whether `id` can name a question: 1-64 of `[A-Za-z0-9_-]`, as the hook checks it too. It is
 /// printed in the log.
@@ -610,12 +665,12 @@ impl Agent {
     }
 
     /// Whether question `q` of this agent is one a client may answer now (`agent.answer` checks
-    /// more, at the moment of sending): it waits because its own `blocked` said so, and nothing
-    /// was sent for `q` yet. That wait lasts through `ask_question`'s own PreToolUse and through
+    /// more, at the moment of sending, and so does `json_base` for what was answered already):
+    /// it waits because its own `blocked` said so. That wait lasts through `ask_question`'s own PreToolUse and through
     /// another tool's events while a question is held (`agent_report_with_turn`), so a question
     /// whose hook report comes after the `blocked` is offered too.
-    fn answerable(&self, q: &PendingQuestion) -> bool {
-        self.state == "waiting" && self.osc_blocked && !q.answered
+    fn answerable(&self, _q: &PendingQuestion) -> bool {
+        self.state == "waiting" && self.osc_blocked
     }
 
     /// Whether Antigravity's question picker may be on this agent's screen: a hooked agy that
@@ -628,9 +683,59 @@ impl Agent {
         self.kind == "antigravity" && self.source == "hook" && !self.pane_bound && !self.questions.is_empty()
     }
 
-    /// The ways `q`'s picker can be answered (`picker::ways`).
+    /// The ways `q`'s picker can be answered without naming a question (`picker::ways`):
+    /// 0.1.40's offer, for a call of one single-select question.
     fn answer_ways(&self, q: &PendingQuestion) -> Vec<&'static str> {
         crate::picker::ways(q.count, q.options, self.questions.first().is_some_and(|f| f.multi_select))
+    }
+
+    /// Question `index` (from 1) of `q` as its page takes keys. A call of one question whose
+    /// report had no `steps` is described by what 0.1.40 kept of it.
+    fn step_of(&self, q: &PendingQuestion, index: usize) -> Option<Step> {
+        if q.steps.is_empty() {
+            return (q.count == 1 && index == 1).then(|| Step { options: q.options, multi: self.questions.first().is_some_and(|f| f.multi_select) });
+        }
+        index.checked_sub(1).and_then(|i| q.steps.get(i)).copied()
+    }
+
+    /// The ways question `index` of `q` can be answered (`agent.answer {index}`) on a page
+    /// showing `boxes`. None: `index` is not on the screen as far as anyone read it, and then
+    /// only a call's single-select only question is offered, by 0.1.40's ways. Empty (view
+    /// only) when it was answered from here already, is past the questions clients list, has
+    /// no step, or is a multi-select kept from before `steps` (0.1.40 never answered one).
+    fn step_ways(&self, q: &PendingQuestion, index: usize, boxes: Option<crate::picker::Boxes>) -> Vec<&'static str> {
+        let Some(step) = self.step_of(q, index).filter(|s| !(s.multi && q.steps.is_empty())) else { return Vec::new() };
+        if q.answered.contains(&index) || index > self.questions.len() {
+            return Vec::new();
+        }
+        match boxes {
+            Some(b) => crate::picker::step_ways(step.options, step.multi, b),
+            None if q.count == 1 && !step.multi => crate::picker::ways(1, step.options, false),
+            None => Vec::new(),
+        }
+    }
+
+    /// The page of `q`'s picker that `screen` shows, when it proves one of this very call: which
+    /// question, and its boxes.
+    fn page_on(&self, q: &PendingQuestion, screen: &[String]) -> Option<(usize, crate::picker::Boxes)> {
+        let options = |i: usize| self.step_of(q, i).map_or(0, |s| s.options);
+        // The page's own question says how many option lines to read the boxes from.
+        let first = crate::picker::page(screen, options(1)).filter(|p| p.count == q.count)?;
+        let page = if options(first.index) == options(1) { first } else { crate::picker::page(screen, options(first.index)).filter(|p| p.count == q.count && p.index == first.index)? };
+        Some((page.index, page.boxes))
+    }
+
+    /// `question.step` for clients: the page the screen shows, and how it can be answered. A
+    /// call's only question needs no screen to be known as question 1.
+    fn step_json(&self, q: &PendingQuestion) -> Option<Value> {
+        let index = if q.count == 1 { 1 } else { q.shown?.0 };
+        let boxes = q.shown.filter(|s| s.0 == index).map(|s| s.1);
+        let listed = index.checked_sub(1).and_then(|i| self.questions.get(i));
+        let (options, multi) = match self.step_of(q, index) {
+            Some(s) => (s.options, s.multi),
+            None => (listed.map_or(0, |l| l.options.len()), listed.is_some_and(|l| l.multi_select)),
+        };
+        Some(json!({"index": index, "multi": multi, "options": options, "answer": self.step_ways(q, index, boxes)}))
     }
 
     /// Who a pane-bound agent ends with.
@@ -761,7 +866,12 @@ impl Agent {
         // As the hook reported it, with whether it was answered: not what clients get, which
         // is there only while it can be answered (`json_base`).
         match &self.question {
-            Some(q) => v["question"] = json!({"id": q.id, "count": q.count, "options": q.options, "answered": q.answered}),
+            Some(q) => {
+                v["question"] = json!({"id": q.id, "count": q.count, "options": q.options, "answered": q.answered});
+                if !q.steps.is_empty() {
+                    v["question"]["steps"] = q.steps.iter().map(|s| json!({"options": s.options, "multi": s.multi})).collect();
+                }
+            }
             None => {
                 v.as_object_mut().unwrap().remove("question");
             }
@@ -839,10 +949,17 @@ impl Agent {
         if !self.questions.is_empty() {
             v["questions"] = json!(self.questions);
         }
-        // Only while `agent.answer` would take it: the agent waits on its own `blocked`, and no
-        // answer was sent. `answer` lists the ways it can be answered (none: view only).
-        if let Some(q) = self.question.as_ref().filter(|q| self.answerable(q)) {
-            v["question"] = json!({"id": q.id, "answer": self.answer_ways(q), "options": q.options});
+        // Only while `agent.answer` would take it: the agent waits on its own `blocked`.
+        // `answer` lists the ways it can be answered without naming a question, as 0.1.40
+        // offered them (none: view only, which a call of several questions always is there).
+        // A call of one question is gone once that was answered; a call of several stays for
+        // the whole wait, and `step` says which question the screen shows and how that one
+        // can be answered (feature `agent.answer.steps`).
+        if let Some(q) = self.question.as_ref().filter(|q| self.answerable(q) && (q.count > 1 || !q.answered.contains(&1))) {
+            v["question"] = json!({"id": q.id, "answer": self.answer_ways(q), "options": q.options, "count": q.count});
+            if let Some(step) = self.step_json(q) {
+                v["question"]["step"] = step;
+            }
         }
         if self.stalled {
             v["stalled"] = json!(true);
@@ -967,6 +1084,13 @@ struct Pane {
     last_input_at: Option<Instant>,
     /// When `agent.answer` last sent keys to the pane: the next waits `answer_gap()`.
     last_answer_at: Option<Instant>,
+    /// When typed input (not a focus or mouse report) last reached the pane, from a client or
+    /// from `agent.answer`: the screen may not show what it did yet (`ANSWER_AFTER_TYPING`).
+    last_typed_at: Option<Instant>,
+    /// Since when the screen may show another page of the picker than the agent's question
+    /// says (`PendingQuestion::shown`): read again once the output rests (`question_settle`).
+    /// None for every pane whose agent holds no question.
+    question_dirty: Option<Instant>,
     /// The hooks waiting on this pane's agent's permission requests, by request id.
     pending: HashMap<String, Pending>,
     snap_seq: u64,
@@ -1388,6 +1512,8 @@ impl Pane {
             colors_client: None,
             last_input_at: None,
             last_answer_at: None,
+            last_typed_at: None,
+            question_dirty: None,
             pending: HashMap::new(),
             snap_seq: 0,
             snap_at: Instant::now(),
@@ -2697,6 +2823,10 @@ impl Daemon {
                         if a.attention && a.tier == AlertTier::Action {
                             self.push.set_action_pane(p.id, true);
                         }
+                        // Which page its picker shows was not stored: read from the screen.
+                        if a.question.is_some() {
+                            p.question_dirty = Some(Instant::now());
+                        }
                         p.agent = Some(a);
                     }
                 }
@@ -3014,6 +3144,10 @@ impl Daemon {
         let now = Instant::now();
         p.last_output = now;
         p.agent_last_activity = now;
+        // The picker may have turned its page (an answer typed in the terminal, say).
+        if p.question_dirty.is_none() && p.agent.as_ref().is_some_and(|a| a.question.is_some()) {
+            p.question_dirty = Some(now);
+        }
         if self.live.load(Ordering::Relaxed) && !data.is_empty() {
             if let Some(mut a) = p.agent.clone().filter(|a| a.stalled) {
                 a.state = "running".into();
@@ -3748,6 +3882,9 @@ impl Daemon {
         p.rows = rows;
         p.vt.resize(cols, rows);
         p.peek_resized = true;
+        if p.agent.as_ref().is_some_and(|a| a.question.is_some()) {
+            p.question_dirty.get_or_insert_with(Instant::now);
+        }
         let seq = p.vt_seq;
         self.to_holder(&ToHolder::Resize { pane: p.id, cols, rows, seq });
         let frame = Frame::Json(json!({"event": "pane.resized", "data": {"pane": p.id, "cols": cols, "rows": rows, "seq": seq}})).encode();
@@ -3805,6 +3942,7 @@ impl Daemon {
         // Typing in the pane: they have seen what it wanted (a held push is dropped).
         if typed(&data) {
             self.push.seen(pane);
+            p.last_typed_at = Some(Instant::now());
         }
         let client = client.id;
         // Input never clears an agent's attention: opening a pane alone sends focus reports and
@@ -4343,6 +4481,18 @@ impl Daemon {
             }
         } else {
             p.rewrite_rx = None;
+        }
+        // A question that can be answered from now on (it arrived, or the agent's own `blocked`
+        // did): what an earlier screen showed says nothing about it, so it is read again.
+        let offered = |a: &Agent| a.question.as_ref().filter(|q| a.answerable(q)).map(|q| q.id.clone());
+        if let Some(a) = new.as_mut() {
+            let id = offered(a);
+            if id.is_some() && id != old.as_ref().and_then(offered) {
+                if let Some(q) = a.question.as_mut() {
+                    q.shown = None;
+                }
+                p.question_dirty = Some(Instant::now());
+            }
         }
         if new == old {
             return;
@@ -4993,26 +5143,39 @@ impl Daemon {
         Ok(json!({}))
     }
 
-    /// `agent.answer {pane, question, option: N | text | skip: true}`: answer Antigravity's
-    /// `ask_question` picker by its keys (`crate::picker`). The keys are sent only while that
-    /// very question is provably still up, all of it checked under the pane's lock at the moment
-    /// of sending, and only once per question:
+    /// `agent.answer {pane, question, index?, option: N | options: [N] | text | skip: true}`:
+    /// answer one question of Antigravity's `ask_question` picker by its keys (`crate::picker`).
+    /// The keys are sent only while that very question is provably the one on the screen, all
+    /// of it checked under the pane's lock at the moment of sending, and only once per
+    /// question. Without `index` it is 0.1.40's request, for a call's only, single-select
+    /// question; with it (feature `agent.answer.steps`) the answer is for question `index` of
+    /// the call, which the screen's heading must show:
+    /// - `bad_request`: `index` is not one of the call's questions;
     /// - `not_found`: no such pane, or it has exited or is closing;
-    /// - `stale`: the pane's agent is not a hooked Antigravity asking `question`, it was
-    ///   answered already, or the agent no longer waits on its own `blocked`;
+    /// - `stale`: the pane's agent is not a hooked Antigravity asking `question`, that question
+    ///   was answered from here already, the agent no longer waits on its own `blocked`, or
+    ///   the picker shows another question than `index`;
     /// - `not_showing`: its `blocked` is still held by the pane's limits, Antigravity is not the
-    ///   terminal's foreground program, or the screen does not show the picker's list (the
-    ///   Write-in field is open, say). The options are never read from the screen;
-    /// - `unsupported`: the picker can't be answered that way (several questions, multi-select,
-    ///   an option that isn't there, text that is empty or too long);
-    /// - `busy`: another answer went to the pane within `answer_gap()`.
+    ///   terminal's foreground program, the screen does not show the picker's list for this
+    ///   call (the Write-in field is open, say), or a multi-select's boxes are not all there
+    ///   and empty. The options are never read from the screen;
+    /// - `unsupported`: the question can't be answered that way (without `index`: several
+    ///   questions, multi-select; `option` or `text` for a multi-select, `options` for a
+    ///   single-select; a question past the ones listed for clients; an option that isn't
+    ///   there, text that is empty or too long);
+    /// - `busy`: another answer went to the pane within `answer_gap()`, or (with `index`)
+    ///   something was typed into it within `ANSWER_AFTER_TYPING`, so the screen may not have
+    ///   caught up.
     fn agent_answer(&self, client: &Client, p: &Value) -> RpcResult {
         use crate::picker::{self, Answer};
         let pane = param_u64(p, "pane")?;
         let id = p.get("question").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing question"))?;
-        let answer = answer_given(p)?;
+        let mut picked = Vec::new();
+        let answer = answer_given(p, &mut picked)?;
+        let index = answer_index(p)?;
         let way = match answer {
             Answer::Option(_) => "option",
+            Answer::Options(_) => "options",
             Answer::Text(_) => "text",
             Answer::Skip => "skip",
         };
@@ -5023,8 +5186,16 @@ impl Daemon {
         }
         let stale = || err("stale", "that question was already answered or is gone");
         let not_showing = || err("not_showing", "the question is not on the pane's screen");
+        let unsupported = || err("unsupported", "this question can't be answered that way from here");
         let mut a = pp.agent.clone().filter(|a| a.kind == "antigravity" && a.source == "hook" && !a.pane_bound).ok_or_else(stale)?;
-        let q = a.question.clone().filter(|q| q.id == id && !q.answered).ok_or_else(stale)?;
+        let q = a.question.clone().filter(|q| q.id == id).ok_or_else(stale)?;
+        if let Some(i) = index.filter(|i| !(1..=q.count).contains(i)) {
+            return Err(err("bad_request", format!("the call has no question {i}")));
+        }
+        // Without `index` the answer is for the call's only question.
+        if q.answered.contains(&index.unwrap_or(1)) {
+            return Err(stale());
+        }
         // Its `blocked` has not been applied yet: the picker may not be drawn.
         if pp.osc.held.is_some() {
             return Err(not_showing());
@@ -5033,23 +5204,58 @@ impl Daemon {
             return Err(stale());
         }
         let front = platform::foreground(pp.pid).filter(|f| a.pid == Some(f.pgrp) && agent_kind(&f.names) == Some("antigravity"));
-        if front.is_none() || !picker::showing(&pp.vt.screen_text()) {
+        if front.is_none() {
             return Err(not_showing());
         }
-        if !a.answer_ways(&q).contains(&way) {
-            return Err(err("unsupported", "this question can't be answered that way from here"));
+        let screen = pp.vt.screen_text();
+        let options = match index {
+            // 0.1.40's request, as 0.1.40 took it.
+            None => {
+                if !picker::showing(&screen) {
+                    return Err(not_showing());
+                }
+                if !a.answer_ways(&q).contains(&way) {
+                    return Err(unsupported());
+                }
+                q.options
+            }
+            Some(i) => {
+                // No step: a call of several questions reported without `steps`.
+                let step = a.step_of(&q, i).ok_or_else(unsupported)?;
+                // The page as the screen shows it now, not as it was when it last settled.
+                let (shown, boxes) = a.page_on(&q, &screen).ok_or_else(not_showing)?;
+                if shown != i {
+                    return Err(stale());
+                }
+                if !a.step_ways(&q, i, Some(boxes)).contains(&way) {
+                    // A multi-select that would take `options` from empty boxes, but whose boxes
+                    // are checked or not all on screen: the digits would toggle from a start
+                    // nobody knows.
+                    let boxes_unknown = way == "options" && a.step_ways(&q, i, Some(picker::Boxes::Clear)).contains(&way) && boxes != picker::Boxes::None;
+                    return Err(if boxes_unknown { not_showing() } else { unsupported() });
+                }
+                step.options
+            }
+        };
+        let keys = picker::keys(pp.vt.input_modes(), options, &answer).map_err(|why| err("unsupported", why))?;
+        // A key typed a moment ago (in the terminal, or by a client) may have turned the page
+        // and the screen not shown it yet: the heading read above could be the one before.
+        if index.is_some() && pp.last_typed_at.is_some_and(|at| at.elapsed() < ANSWER_AFTER_TYPING) {
+            return Err(err("busy", "something was just typed into this pane"));
         }
-        let keys = picker::keys(pp.vt.input_modes(), q.options, &answer).map_err(|why| err("unsupported", why))?;
         if pp.last_answer_at.is_some_and(|at| at.elapsed() < answer_gap()) {
             return Err(err("busy", "an answer was just sent to this pane"));
         }
-        // Marked before the keys go: whatever follows, no second answer is sent for it.
+        // Marked before the keys go: whatever follows, no second answer is sent for it. The
+        // page is about to turn: nothing is known to show until the screen is read again.
         if let Some(q) = a.question.as_mut() {
-            q.answered = true;
+            q.answered.insert(index.unwrap_or(1));
+            q.shown = None;
         }
         pp.last_answer_at = Some(Instant::now());
         let state = a.state.clone();
         self.set_agent(&mut pp, Some(a));
+        pp.question_dirty = Some(Instant::now());
         let seen = self.input_locked(&mut pp, client, keys);
         // `set_agent` sends `agent` only for a new state: this one tells clients the question
         // is no longer theirs to answer.
@@ -5059,6 +5265,37 @@ impl Daemon {
             self.persist();
         }
         Ok(json!({}))
+    }
+
+    /// A tick's look at the picker of a pane whose agent holds an Antigravity question: once
+    /// the pane's output has rested for `QUESTION_SETTLE` (or has not for `QUESTION_SETTLE_MAX`:
+    /// an animating screen must not starve it), read which page the screen shows and tell
+    /// clients when that changed. This is how an answer typed in the terminal moves the apps
+    /// on to the next question. Nothing is read for a pane with no such question, or before
+    /// the agent waits on its own `blocked`; nothing of it is stored.
+    fn question_settle(&self, p: &mut Pane) {
+        let Some(since) = p.question_dirty else { return };
+        // Rested: no output for a while, and the mark is that old too (an answer's keys mark it
+        // as they go, and agy has not redrawn yet: the page read at once would be the old one).
+        let rested = p.last_output.elapsed() >= QUESTION_SETTLE && since.elapsed() >= QUESTION_SETTLE;
+        if !rested && since.elapsed() < QUESTION_SETTLE_MAX {
+            return;
+        }
+        p.question_dirty = None;
+        // Not offered yet: `set_agent` asks for the look once it is.
+        let Some(mut a) = p.agent.clone().filter(|a| a.question.as_ref().is_some_and(|q| a.answerable(q))) else { return };
+        let Some(q) = a.question.clone() else { return };
+        let shown = a.page_on(&q, &p.vt.screen_text());
+        if shown == q.shown {
+            return;
+        }
+        if let Some(q) = a.question.as_mut() {
+            q.shown = shown;
+        }
+        let state = a.state.clone();
+        self.set_agent(p, Some(a));
+        // `set_agent` sends `agent` only for a new state.
+        self.broadcast("agent", json!({"pane": p.id, "agent": p.agent.as_ref().map(Agent::json), "from": state}));
     }
 
     /// A client went away: requests whose hook waited on it can't be answered any more.
@@ -5256,7 +5493,7 @@ impl Daemon {
             ),
         };
         // Antigravity's question: from its `ask_question` PreToolUse alone (always a new call,
-        // so `answered` is false, whatever was stored), kept through another tool's events while
+        // so nothing of it is answered or shown yet, whatever the report says), kept through another tool's events while
         // it is open (`asking`) and through a `waiting` report that names no tool, like
         // `questions`. Any other report (the answer's PostToolUse, the next model call, a new
         // turn, the turn's end) leaves none. Clients are offered it while the agent waits on
@@ -5264,7 +5501,7 @@ impl Daemon {
         // reports that keep or bring the question.
         let question = match text("tool", AGENT_TOOL_NAME_MAX) {
             Some(_) if asking.is_some() => asking.and_then(|a| a.question.clone()),
-            Some(t) if !t.is_empty() => p.get("question").filter(|_| antigravity && tool_event == Some("pre") && !questions.is_empty()).and_then(PendingQuestion::parse).map(|q| PendingQuestion { answered: false, ..q }),
+            Some(t) if !t.is_empty() => p.get("question").filter(|_| antigravity && tool_event == Some("pre") && !questions.is_empty()).and_then(PendingQuestion::parse).map(|q| PendingQuestion { answered: BTreeSet::new(), shown: None, ..q }),
             None if !new_turn && state == "waiting" && antigravity && !questions.is_empty() => prev.as_ref().and_then(|a| a.question.clone()),
             _ => None,
         };
@@ -5526,6 +5763,7 @@ impl Daemon {
             }
             if self.live.load(Ordering::Relaxed) {
                 self.check_stall(&mut p);
+                self.question_settle(&mut p);
             }
             if snapshot_check && self.live.load(Ordering::Relaxed) {
                 self.detect_agent(&mut p);
@@ -6229,7 +6467,7 @@ impl Daemon {
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health", "agent.questions", "pane.paste", "agent.answer"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health", "agent.questions", "pane.paste", "agent.answer", "agent.answer.steps"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -6290,14 +6528,18 @@ impl Daemon {
                 let r = self.agent_answer(client, p);
                 // The answer as `agent_answer` read it (a null field is one not given). Never
                 // the text: its length.
-                let how = match answer_given(p) {
+                let mut picked = Vec::new();
+                let how = match answer_given(p, &mut picked) {
                     Ok(crate::picker::Answer::Option(n)) => format!("option {n}"),
+                    Ok(crate::picker::Answer::Options(o)) => format!("options ({})", o.len()),
                     Ok(crate::picker::Answer::Text(t)) => format!("text ({} chars)", t.chars().count()),
                     Ok(crate::picker::Answer::Skip) => "skip".into(),
                     Err(_) => "?".into(),
                 };
                 let id = p.get("question").and_then(Value::as_str).filter(|i| question_id(i)).unwrap_or("?");
-                let what = format!("pane {} question {id} {how}", p["pane"].as_u64().map_or("?".into(), |n| n.to_string()));
+                // Which of the call's questions, when the request named one.
+                let index = p.get("index").and_then(Value::as_u64).map(|n| format!(" index {n}")).unwrap_or_default();
+                let what = format!("pane {} question {id}{index} {how}", p["pane"].as_u64().map_or("?".into(), |n| n.to_string()));
                 match &r {
                     Ok(_) => log(format_args!("{} answered {what}", client.label())),
                     Err(e) => log(format_args!("{} could not answer {what}: {}", client.label(), e.code)),
@@ -8431,7 +8673,27 @@ mod tests {
             multi_select,
             options: (1..=options).map(|i| crate::agents::QuestionOption { label: format!("Option {i}"), description: None }).collect(),
         }];
-        a.question = Some(PendingQuestion { id: "t1".into(), count: 1, options, answered: false });
+        a.question = Some(held("t1", 1, options, &[]));
+        a
+    }
+
+    /// A held question nothing was answered or shown of, with these `steps` as `(options, multi)`.
+    fn held(id: &str, count: usize, options: usize, steps: &[(usize, bool)]) -> PendingQuestion {
+        PendingQuestion { id: id.into(), count, options, steps: steps.iter().map(|&(options, multi)| Step { options, multi }).collect(), answered: BTreeSet::new(), shown: None }
+    }
+
+    /// A hooked Antigravity agent waiting on its own `blocked` with a call of these questions,
+    /// as `(options, multi)`, of which clients are listed the first `listed`.
+    fn asking_steps(steps: &[(usize, bool)], listed: usize) -> Agent {
+        let mut a = asking(steps[0].0, steps[0].1);
+        (a.state, a.osc_blocked) = ("waiting".into(), true);
+        a.questions = steps.iter().take(listed).map(|&(options, multi_select)| crate::agents::AgentQuestion {
+            question: "Which?".into(),
+            header: None,
+            multi_select,
+            options: (1..=options).map(|i| crate::agents::QuestionOption { label: format!("Option {i}"), description: None }).collect(),
+        }).collect();
+        a.question = Some(held("t1", steps.len(), steps[0].0, steps));
         a
     }
 
@@ -8442,32 +8704,34 @@ mod tests {
     fn question_is_offered_only_while_it_waits_unanswered_and_is_stored_throughout() {
         let mut a = asking(3, false);
         assert_eq!(a.json().get("question"), None, "before its blocked: {}", a.json());
-        assert_eq!(a.saved()["question"], json!({"id": "t1", "count": 1, "options": 3, "answered": false}));
+        assert_eq!(a.saved()["question"], json!({"id": "t1", "count": 1, "options": 3, "answered": []}));
         a.state = "waiting".into();
         assert_eq!(a.json().get("question"), None, "a wait that is not its own blocked");
         a.osc_blocked = true;
-        assert_eq!(a.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 3}));
+        let step = |multi: bool, options: usize, answer: Value| json!({"index": 1, "multi": multi, "options": options, "answer": answer});
+        assert_eq!(a.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 3, "count": 1, "step": step(false, 3, json!(["option", "text", "skip"]))}));
         assert!(a.json().get("choices").is_none());
         let back = Agent::from_saved(&a.saved()).unwrap();
         assert_eq!((back.question.clone(), back.osc_blocked), (a.question.clone(), true));
         assert_eq!(back.json()["question"], a.json()["question"]);
         // Answered: no longer offered, still stored.
-        a.question.as_mut().unwrap().answered = true;
+        a.question.as_mut().unwrap().answered.insert(1);
         assert_eq!(a.json().get("question"), None);
-        assert_eq!(a.saved()["question"]["answered"], true);
+        assert_eq!(a.saved()["question"]["answered"], json!([1]));
         assert_eq!(Agent::from_saved(&a.saved()).unwrap().question, a.question);
-        // View only: multi-select, and several questions.
+        // View only, reported without `steps` (0.1.40's hook): multi-select, and several
+        // questions.
         let mut multi = asking(4, true);
         (multi.state, multi.osc_blocked) = ("waiting".into(), true);
-        assert_eq!(multi.json()["question"], json!({"id": "t1", "answer": [], "options": 4}));
+        assert_eq!(multi.json()["question"], json!({"id": "t1", "answer": [], "options": 4, "count": 1, "step": step(true, 4, json!([]))}));
         let mut three = asking(3, false);
         (three.state, three.osc_blocked) = ("waiting".into(), true);
         three.question.as_mut().unwrap().count = 3;
-        assert_eq!(three.json()["question"]["answer"], json!([]));
+        assert_eq!(three.json()["question"], json!({"id": "t1", "answer": [], "options": 3, "count": 3}));
         // The uncut count, past the listed options.
         let mut eleven = asking(11, false);
         (eleven.state, eleven.osc_blocked) = ("waiting".into(), true);
-        assert_eq!(eleven.json()["question"], json!({"id": "t1", "answer": ["option", "skip"], "options": 11}));
+        assert_eq!(eleven.json()["question"], json!({"id": "t1", "answer": ["option", "skip"], "options": 11, "count": 1, "step": step(false, 11, json!(["option", "skip"]))}));
         // Never restored for another kind, a bad id, or what clients get (no `count`).
         let mut stored = a.saved();
         stored["kind"] = json!("claude");
@@ -8477,6 +8741,269 @@ mod tests {
         assert_eq!(Agent::from_saved(&stored).unwrap().question, None);
         assert_eq!(Agent::from_saved(&asking(3, false).json()).unwrap().question, None);
         assert_eq!(Agent::blank("antigravity", "waiting", "hook").saved().get("question"), None);
+    }
+
+    /// `question.step` (feature `agent.answer.steps`): which question the screen shows and how
+    /// that one can be answered, beside 0.1.40's `id`, `answer` and `options`, which stay as
+    /// they were (so `answer` is empty for every call 0.1.40 only showed).
+    #[test]
+    fn question_step_says_what_the_shown_page_takes() {
+        use crate::picker::Boxes;
+        let q = |a: &Agent| a.json()["question"].clone();
+        let shown = |a: &mut Agent, s: Option<(usize, Boxes)>| a.question.as_mut().unwrap().shown = s;
+        // One single-select question: 0.1.40's three keys, to the byte, then the new ones.
+        let mut one = asking_steps(&[(3, false)], 1);
+        assert_eq!(q(&one).to_string(), r#"{"id":"t1","answer":["option","text","skip"],"options":3,"count":1,"step":{"index":1,"multi":false,"options":3,"answer":["option","text","skip"]}}"#);
+        // The same once its page was read from the screen.
+        let before = q(&one);
+        shown(&mut one, Some((1, Boxes::None)));
+        assert_eq!(q(&one), before);
+        // A page with boxes is not the single-select page the report described.
+        shown(&mut one, Some((1, Boxes::Clear)));
+        assert_eq!(q(&one)["step"]["answer"], json!([]));
+        assert_eq!(q(&one)["answer"], json!(["option", "text", "skip"]), "0.1.40's offer never reads the screen");
+        // One multi-select question: nothing until its boxes were read.
+        let mut multi = asking_steps(&[(4, true)], 1);
+        assert_eq!(q(&multi), json!({"id": "t1", "answer": [], "options": 4, "count": 1, "step": {"index": 1, "multi": true, "options": 4, "answer": []}}));
+        shown(&mut multi, Some((1, Boxes::Clear)));
+        assert_eq!(q(&multi)["step"], json!({"index": 1, "multi": true, "options": 4, "answer": ["options", "skip"]}));
+        assert_eq!(q(&multi)["answer"], json!([]));
+        // Two questions with nothing shown: no step.
+        let mut two = asking_steps(&[(3, false), (2, true)], 2);
+        assert_eq!(q(&two), json!({"id": "t1", "answer": [], "options": 3, "count": 2}));
+        shown(&mut two, Some((1, Boxes::None)));
+        assert_eq!(q(&two), json!({"id": "t1", "answer": [], "options": 3, "count": 2, "step": {"index": 1, "multi": false, "options": 3, "answer": ["option", "text", "skip"]}}));
+        // The multi-select second question, by its boxes.
+        shown(&mut two, Some((2, Boxes::Clear)));
+        assert_eq!(q(&two)["step"], json!({"index": 2, "multi": true, "options": 2, "answer": ["options", "skip"]}));
+        for boxes in [Boxes::Checked, Boxes::Unclear] {
+            shown(&mut two, Some((2, boxes)));
+            assert_eq!(q(&two)["step"]["answer"], json!(["skip"]), "{boxes:?}");
+        }
+        shown(&mut two, Some((2, Boxes::None)));
+        assert_eq!(q(&two)["step"]["answer"], json!([]));
+        // Answered from here: view only, even when the user goes back to it. The call stays
+        // offered for the whole wait, for its other questions.
+        shown(&mut two, Some((1, Boxes::None)));
+        two.question.as_mut().unwrap().answered.insert(1);
+        assert_eq!(q(&two), json!({"id": "t1", "answer": [], "options": 3, "count": 2, "step": {"index": 1, "multi": false, "options": 3, "answer": []}}));
+        shown(&mut two, Some((2, Boxes::Clear)));
+        assert_eq!(q(&two)["step"]["answer"], json!(["options", "skip"]));
+        two.question.as_mut().unwrap().answered.insert(2);
+        assert_eq!(q(&two)["step"]["answer"], json!([]));
+        assert_eq!(q(&two)["count"], 2);
+        // Six questions of which clients are listed four: the fifth is the terminal's.
+        let mut six = asking_steps(&[(2, false); 6], 4);
+        shown(&mut six, Some((4, Boxes::None)));
+        assert_eq!(q(&six)["step"], json!({"index": 4, "multi": false, "options": 2, "answer": ["option", "text", "skip"]}));
+        shown(&mut six, Some((5, Boxes::None)));
+        assert_eq!(q(&six), json!({"id": "t1", "answer": [], "options": 2, "count": 6, "step": {"index": 5, "multi": false, "options": 2, "answer": []}}));
+        // Several questions reported without `steps`: the page is named, and view only.
+        let mut bare = asking_steps(&[(3, false), (2, false)], 2);
+        bare.question.as_mut().unwrap().steps.clear();
+        shown(&mut bare, Some((2, Boxes::None)));
+        assert_eq!(q(&bare)["step"], json!({"index": 2, "multi": false, "options": 2, "answer": []}));
+        // Never before its own `blocked`, as before.
+        two.osc_blocked = false;
+        assert_eq!(two.json().get("question"), None);
+    }
+
+    /// The stored question keeps `steps` and which questions were answered, never what the
+    /// screen showed. What 0.1.40 stored still parses: its one answered flag is question 1,
+    /// and without `steps` only a call of one single-select question is answered.
+    #[test]
+    fn stored_question_keeps_steps_and_answers_and_reads_what_0_1_40_stored() {
+        use crate::picker::Boxes;
+        let mut a = asking_steps(&[(3, false), (2, true)], 2);
+        a.question.as_mut().unwrap().answered.insert(1);
+        a.question.as_mut().unwrap().shown = Some((2, Boxes::Clear));
+        let stored = a.saved();
+        assert_eq!(stored["question"], json!({"id": "t1", "count": 2, "options": 3, "answered": [1], "steps": [{"options": 3, "multi": false}, {"options": 2, "multi": true}]}));
+        let back = Agent::from_saved(&stored).unwrap();
+        assert_eq!(back.question, Some(PendingQuestion { answered: BTreeSet::from([1]), ..held("t1", 2, 3, &[(3, false), (2, true)]) }));
+        assert_eq!(back.saved()["question"], stored["question"]);
+        assert_eq!(back.json()["question"], json!({"id": "t1", "answer": [], "options": 3, "count": 2}), "what the screen shows is read again");
+        // 0.1.40's record of an answered question.
+        let old = PendingQuestion::parse(&json!({"id": "t1", "count": 1, "options": 3, "answered": true})).unwrap();
+        assert_eq!(old, PendingQuestion { answered: BTreeSet::from([1]), ..held("t1", 1, 3, &[]) });
+        let mut stored = asking_steps(&[(3, false)], 1).saved();
+        stored["question"] = json!({"id": "t1", "count": 1, "options": 3, "answered": true});
+        assert_eq!(Agent::from_saved(&stored).unwrap().json().get("question"), None);
+        // Unanswered, it is offered as 0.1.40 offered it.
+        stored["question"]["answered"] = json!(false);
+        let back = Agent::from_saved(&stored).unwrap();
+        assert_eq!(back.question, Some(held("t1", 1, 3, &[])));
+        assert_eq!(back.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 3, "count": 1, "step": {"index": 1, "multi": false, "options": 3, "answer": ["option", "text", "skip"]}}));
+        // Several questions without `steps`: view only, whatever the screen shows.
+        let mut two = PendingQuestion::parse(&json!({"id": "t1", "count": 2, "options": 3})).unwrap();
+        assert_eq!(two, held("t1", 2, 3, &[]));
+        let mut a = asking_steps(&[(3, false), (2, false)], 2);
+        for index in [1, 2] {
+            two.shown = Some((index, Boxes::None));
+            a.question = Some(two.clone());
+            assert_eq!((a.step_of(&two, index), &a.json()["question"]["step"]["answer"], &a.json()["question"]["answer"]), (None, &json!([]), &json!([])), "{index}");
+        }
+        // A multi-select kept from before `steps`: boxes or not, view only.
+        let mut multi = asking_steps(&[(4, true)], 1);
+        multi.question = Some(PendingQuestion { shown: Some((1, Boxes::Clear)), ..held("t1", 1, 4, &[]) });
+        assert_eq!(multi.json()["question"]["step"], json!({"index": 1, "multi": true, "options": 4, "answer": []}));
+        // `steps` counts only when it describes every question, each in full.
+        let parse = |steps: Value| PendingQuestion::parse(&json!({"id": "t1", "count": 2, "options": 3, "steps": steps})).unwrap().steps;
+        assert_eq!(parse(json!([{"options": 3, "multi": false}, {"options": 2, "multi": true}])), [Step { options: 3, multi: false }, Step { options: 2, multi: true }]);
+        for bad in [json!([{"options": 3, "multi": false}]), json!([{"options": 3, "multi": false}, {"options": 2}]), json!([{"options": 3, "multi": false}, {"options": "2", "multi": true}, {"options": 1, "multi": false}]), json!({"options": 3}), json!(null)] {
+            assert!(parse(bad.clone()).is_empty(), "{bad}");
+        }
+        // Answered questions outside the call are not kept.
+        assert_eq!(PendingQuestion::parse(&json!({"id": "t1", "count": 2, "options": 3, "answered": [2, 0, 3, "1", 2]})).unwrap().answered, BTreeSet::from([2]));
+    }
+
+    /// `agent.answer` takes exactly one of `option`, `options`, `text` and `skip`; a null field
+    /// is one not given. `index` is a number when given.
+    #[test]
+    fn answer_given_takes_one_of_four() {
+        use crate::picker::Answer;
+        let given = |v: Value| {
+            let mut picked = Vec::new();
+            answer_given(&v, &mut picked).map(|a| format!("{a:?}")).map_err(|e| e.code)
+        };
+        assert_eq!(given(json!({"option": 2})), Ok(format!("{:?}", Answer::Option(2))));
+        assert_eq!(given(json!({"options": [3, 1]})), Ok(format!("{:?}", Answer::Options(&[3, 1]))));
+        assert_eq!(given(json!({"options": []})), Ok(format!("{:?}", Answer::Options(&[]))), "refused by the picker's keys, not here");
+        assert_eq!(given(json!({"text": "hi"})), Ok(format!("{:?}", Answer::Text("hi"))));
+        assert_eq!(given(json!({"skip": true})), Ok(format!("{:?}", Answer::Skip)));
+        assert_eq!(given(json!({"options": [1], "option": null, "text": null, "skip": null})), Ok(format!("{:?}", Answer::Options(&[1]))));
+        for bad in [
+            json!({}),
+            json!({"options": null}),
+            json!({"option": 1, "options": [1]}),
+            json!({"options": [1], "text": "hi"}),
+            json!({"options": [1], "skip": true}),
+            json!({"option": 1, "text": "hi"}),
+            json!({"options": 1}),
+            json!({"options": [1, "2"]}),
+            json!({"options": [-1]}),
+            json!({"options": [1.5]}),
+            json!({"skip": false}),
+        ] {
+            assert_eq!(given(bad.clone()), Err("bad_request".into()), "{bad}");
+        }
+        assert_eq!(answer_index(&json!({})).map_err(|e| e.code), Ok(None));
+        assert_eq!(answer_index(&json!({"index": null})).map_err(|e| e.code), Ok(None));
+        assert_eq!(answer_index(&json!({"index": 2})).map_err(|e| e.code), Ok(Some(2)));
+        for bad in [json!("2"), json!(-1), json!(1.5), json!([1])] {
+            assert_eq!(answer_index(&json!({"index": bad})).map_err(|e| e.code), Err("bad_request".into()), "{bad}");
+        }
+    }
+
+    /// The settle check: while a held question is offered, a tick reads which page the pane's
+    /// screen shows once its output has rested, stores it on the question (not in what is
+    /// saved) and so tells clients. An answer typed in the terminal moves the apps on this
+    /// way. Nothing is read for a pane whose agent holds no question, or before its `blocked`.
+    #[test]
+    fn settle_check_reads_the_shown_page_once_the_output_rests() {
+        use crate::picker::Boxes;
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+            let draw = |d: &Daemon, p: &mut Pane, lines: &[&str]| {
+                let end = p.ring.end();
+                d.on_output(p, end, format!("\x1b[2J\x1b[H{}", lines.join("\r\n")).as_bytes());
+            };
+            let rested = |p: &mut Pane| {
+                p.last_output = Instant::now() - QUESTION_SETTLE;
+                p.question_dirty = p.question_dirty.map(|_| Instant::now() - QUESTION_SETTLE);
+            };
+            let footer = "  \u{2191}/\u{2193} Navigate \u{b7} enter Select \u{b7} esc Skip";
+            let first = ["Question 1/2: Which?", "", "> 1. Option 1", "  2. Option 2", "  3. Option 3", "  4. Write-in...", "", footer];
+            let second = ["Question 2/2: Which?", "", "> 1. [ ] Option 1", "  2. [ ] Option 2", "  3. Write-in...", "", footer];
+            let shown = |p: &Pane| p.agent.as_ref().and_then(|a| a.question.as_ref()).and_then(|q| q.shown);
+            // No agent, and an agent with no question: output marks nothing.
+            draw(&d, &mut p, &first);
+            assert_eq!(p.question_dirty, None);
+            d.set_agent(&mut p, Some(Agent::blank("antigravity", "running", "hook")));
+            draw(&d, &mut p, &first);
+            assert_eq!(p.question_dirty, None);
+            // Held but not offered yet (before its `blocked`): marked by output, not read.
+            let mut a = asking_steps(&[(3, false), (2, true)], 2);
+            (a.state, a.osc_blocked) = ("running".into(), false);
+            d.set_agent(&mut p, Some(a.clone()));
+            assert_eq!(p.question_dirty, None);
+            draw(&d, &mut p, &first);
+            assert!(p.question_dirty.is_some());
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((p.question_dirty, shown(&p)), (None, None));
+            // Its `blocked`: marked, and read once the output has rested.
+            (a.state, a.osc_blocked) = ("waiting".into(), true);
+            d.set_agent(&mut p, Some(a));
+            assert!(p.question_dirty.is_some());
+            p.last_output = Instant::now();
+            d.question_settle(&mut p);
+            assert!(p.question_dirty.is_some() && shown(&p).is_none(), "the output has not rested");
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((p.question_dirty, shown(&p)), (None, Some((1, Boxes::None))));
+            let agent = p.agent.clone().unwrap();
+            assert_eq!(agent.json()["question"]["step"], json!({"index": 1, "multi": false, "options": 3, "answer": ["option", "text", "skip"]}));
+            assert_eq!(agent.saved()["question"].get("shown"), None);
+            // Nothing marked: nothing read, whatever the screen.
+            d.question_settle(&mut p);
+            assert_eq!(shown(&p), Some((1, Boxes::None)));
+            // The page turns (an answer typed in the terminal).
+            draw(&d, &mut p, &second);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!(shown(&p), Some((2, Boxes::Clear)));
+            assert_eq!(p.agent.as_ref().unwrap().json()["question"]["step"], json!({"index": 2, "multi": true, "options": 2, "answer": ["options", "skip"]}));
+            // A box checked in the terminal.
+            draw(&d, &mut p, &["Question 2/2: Which?", "", "> 1. [x] Option 1", "  2. [ ] Option 2", "  3. Write-in...", "", footer]);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!(shown(&p), Some((2, Boxes::Checked)));
+            // A screen that never rests is read all the same, after `QUESTION_SETTLE_MAX`.
+            draw(&d, &mut p, &second);
+            d.question_settle(&mut p);
+            assert_eq!(shown(&p), Some((2, Boxes::Checked)), "not yet");
+            p.question_dirty = Some(Instant::now() - QUESTION_SETTLE_MAX);
+            p.last_output = Instant::now();
+            d.question_settle(&mut p);
+            assert_eq!((p.question_dirty, shown(&p)), (None, Some((2, Boxes::Clear))));
+            // Another call's picker (its count differs), the Write-in field, no picker: unknown.
+            for other in [
+                vec!["Question 2/3: Which?", "", "> 1. [ ] Option 1", "  2. [ ] Option 2", "", footer],
+                vec!["Question 2/2: Which?", "", "  3. Write-in...", "", "  Your answer:", "", "  enter Submit \u{b7} esc Back"],
+                vec!["> ok"],
+            ] {
+                draw(&d, &mut p, &second);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_eq!(shown(&p), Some((2, Boxes::Clear)));
+                draw(&d, &mut p, &other);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_eq!(shown(&p), None, "{other:?}");
+                assert_eq!(p.agent.as_ref().unwrap().json()["question"], json!({"id": "t1", "answer": [], "options": 3, "count": 2}));
+            }
+            // A resize marks it too; so does a question offered anew, which starts unread.
+            draw(&d, &mut p, &second);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            p.question_dirty = None;
+            d.resize(&mut p, 60, 20);
+            assert!(p.question_dirty.is_some());
+            let mut next = p.agent.clone().unwrap();
+            assert_eq!(next.question.as_ref().unwrap().shown, Some((2, Boxes::Clear)));
+            next.question.as_mut().unwrap().id = "t2".into();
+            p.question_dirty = None;
+            d.set_agent(&mut p, Some(next));
+            assert!(p.question_dirty.is_some() && shown(&p).is_none());
+            // The agent went away with the mark up: dropped without a read.
+            d.set_agent(&mut p, None);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!(p.question_dirty, None);
+        });
     }
 
     /// Another tool's events while `ask_question` is open (a call of the same model turn) leave
@@ -8503,7 +9030,7 @@ mod tests {
                     "questions": [{"question": "Which?", "multi_select": false, "options": [{"label": "a"}, {"label": "b"}]}],
                     "question": {"id": "t1", "count": 1, "options": 2},
                 }));
-                assert!(a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.id == "t1" && !q.answered), "{}", a.saved());
+                assert!(a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.id == "t1" && q.answered.is_empty()), "{}", a.saved());
                 a
             };
             let other = |event: &str| json!({"tool": "run_command", "tool_input": "touch x", "tool_event": event});
@@ -8536,9 +9063,9 @@ mod tests {
                 assert_eq!(a.json()["question"]["id"], "t1", "{event}: {}", a.json());
             }
             // An answer already sent stays sent.
-            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
+            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered.insert(1);
             let a = report(other("post"));
-            assert!(a.state == "waiting" && a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.answered), "{}", a.saved());
+            assert!(a.state == "waiting" && a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.answered.contains(&1)), "{}", a.saved());
             assert_eq!(a.json().get("question"), None);
             // A stalled agent's next tool event is not a turn's start for the question. Its wait
             // is the stall check's, not its `blocked`'s: not kept.
@@ -8607,14 +9134,15 @@ mod tests {
             let a = report(pre("t1"));
             assert_eq!((a.state.as_str(), a.osc_blocked, a.attention, a.message.as_deref()), ("waiting", true, true, Some("Which?")), "{}", a.saved());
             assert_eq!((a.since, a.attention_id, a.message_from_output, a.silent), (blocked.since, blocked.attention_id, true, false));
-            assert_eq!(a.question, Some(PendingQuestion { id: "t1".into(), count: 1, options: 2, answered: false }));
-            assert_eq!(a.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 2}));
+            assert_eq!(a.question, Some(held("t1", 1, 2, &[])));
+            let q = a.json()["question"].clone();
+            assert_eq!((&q["id"], &q["answer"], &q["options"]), (&json!("t1"), &json!(["option", "text", "skip"]), &json!(2)));
             assert_eq!(p.lock().unwrap().turns.active.as_ref().map(|t| t.state.as_str()), Some("waiting"));
             // A later call over a stored, answered one: the new call, unanswered.
-            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
+            p.lock().unwrap().agent.as_mut().unwrap().question.as_mut().unwrap().answered.insert(1);
             let a = report(pre("t2"));
             assert_eq!((a.state.as_str(), a.osc_blocked, a.attention_id), ("waiting", true, blocked.attention_id), "{}", a.saved());
-            assert_eq!(a.question, Some(PendingQuestion { id: "t2".into(), count: 1, options: 2, answered: false }));
+            assert_eq!(a.question, Some(held("t2", 1, 2, &[])));
             assert_eq!(a.json()["question"]["id"], "t2");
             // Its own PostToolUse: answered, the wait and the question are over.
             let a = report(json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "post"}));
