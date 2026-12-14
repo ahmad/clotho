@@ -8754,6 +8754,17 @@ echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/
         code
     }
 
+    /// `pane.keys` with text (a reply chip's label and Enter, and text alone) is refused with
+    /// `question_pending`, and sent nothing: what agy got is what it had.
+    async fn keys_text_refused(&self, what: &str) {
+        let before = self.keys();
+        for keys in [json!({"text": "PostgreSQL", "keys": ["enter"]}), json!({"text": "PostgreSQL"})] {
+            assert_eq!(err_code(&self.c, "pane.keys", with(json!({"pane": self.p}), keys)).await, "question_pending", "{what}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(self.keys(), before, "{what}: refused text reached agy");
+    }
+
     async fn agent(&self) -> Value {
         pane_agent(&self.c, self.p).await
     }
@@ -9209,7 +9220,8 @@ async fn antigravity_answer_picks_an_option_once() {
     let asked = t.ask().await;
     t.pick("pick").await;
     t.events();
-    assert_eq!(t.answer(json!({"option": 2})).await.unwrap(), json!({}));
+    // A null field is one not given, to the request and to its log line alike.
+    assert_eq!(t.answer(json!({"option": 2, "text": null, "skip": null})).await.unwrap(), json!({}));
     t.wait_keys(b"2").await;
     let a = t.agent().await;
     assert!(a.get("question").is_none(), "answered: {a}");
@@ -9234,8 +9246,10 @@ async fn antigravity_answer_picks_an_option_once() {
     t.wait("gone with agy", |a| a.is_null()).await;
 }
 
-/// A written answer: the Write-in line's digit, the text as a paste (bracketed when agy asked
-/// for that), and Enter, in one write. The log has its length, never the text.
+/// A written answer: the Write-in line's digit, the text as a bracketed paste, and Enter, in one
+/// write, under the keyboard modes agy sets (kitty flags 5, bracketed paste). The log has its
+/// length, never the text. An agy with bracketed paste off gets no written answer: it is
+/// refused as `unsupported`, nothing is sent, and the question stays to be answered.
 #[tokio::test]
 async fn antigravity_answer_writes_in() {
     let t = Agy::new(&AGY_VARS).await;
@@ -9243,8 +9257,9 @@ async fn antigravity_answer_writes_in() {
     t.ask_hooks();
     t.start("1").await;
     t.ask().await;
-    t.pick("pick paste").await;
-    t.answer(json!({"text": "hello there"})).await.unwrap();
+    t.pick("pick kitty paste").await;
+    // Control characters in it press no key of their own.
+    t.answer(json!({"text": " hello\nthere\x1b "})).await.unwrap();
     let bracketed = b"4\x1b[200~hello there\x1b[201~\r".to_vec();
     t.wait_keys(&bracketed).await;
     assert_eq!(t.reads(), [bracketed.len()], "one write");
@@ -9252,16 +9267,21 @@ async fn antigravity_answer_writes_in() {
     t.end_pick("pick").await;
     // Asked again, by an agy that takes no bracketed paste. (Past the pane's answer gap.)
     tokio::time::sleep(Duration::from_millis(600)).await;
-    t.ask().await;
+    let a = t.ask().await;
+    assert_eq!(a["question"]["answer"], json!(["option", "text", "skip"]), "the agent does not know the pane's modes: {a}");
+    for flags in ["pick", "pick kitty"] {
+        t.pick(flags).await;
+        assert_eq!(t.refused(ASK_ID, json!({"text": "hello there"})).await, "unsupported", "{flags}");
+        assert!(t.agent().await["question"].is_object(), "a refusal leaves it to be answered");
+        t.end_pick("pick").await;
+    }
+    // An option still goes.
     t.pick("pick").await;
-    // Control characters in it press no key of their own.
-    t.answer(json!({"text": " hello\nthere\x1b "})).await.unwrap();
-    let plain = b"4hello there\r".to_vec();
-    t.wait_keys(&[bracketed.clone(), b"\x18".to_vec(), plain.clone()].concat()).await;
-    assert_eq!(t.reads(), [bracketed.len(), 1, plain.len()], "one write");
+    t.answer(json!({"option": 3})).await.unwrap();
+    t.wait_keys(&[bracketed.clone(), b"\x18\x18\x183".to_vec()].concat()).await;
     let log = t.env.log();
-    assert!(log.contains(&format!("answered pane {p} question {ASK_ID} text (11 chars)")), "{log}");
     assert!(log.contains(&format!("answered pane {p} question {ASK_ID} text (14 chars)")), "{log}");
+    assert_eq!(log.matches(&format!("could not answer pane {p} question {ASK_ID} text (11 chars): unsupported")).count(), 2, "{log}");
     assert!(!log.contains("hello"), "the answer is in the log: {log}");
     t.end_pick("pick").await;
     t.end("1").await;
@@ -9414,6 +9434,8 @@ async fn antigravity_answer_waits_for_a_held_blocked() {
     let a = t.agent().await;
     assert!(a["state"] == "running" && a.get("question").is_none() && a["questions"].is_array(), "the blocked is held: {a}");
     assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "not_showing");
+    // The picker is up all the same, and the apps have the options to tap: no text for it.
+    t.keys_text_refused("the blocked is held").await;
     // The refill: the report is applied, and the question can be answered.
     let a = t.wait("waiting, after the refill", |a| a["state"] == "waiting").await;
     assert_eq!(a["question"]["id"], ASK_ID, "{a}");
@@ -9449,7 +9471,9 @@ async fn antigravity_answer_is_rate_limited_per_pane() {
 
 /// While agy's question is up, `pane.keys` with text is refused and sends nothing: the apps'
 /// quick replies type a label and Enter, and Enter would pick the highlighted option. Keys
-/// alone pass, and so does text once the question is over.
+/// alone pass, and so does text once the question is over. It holds for as long as the agent
+/// lists `questions` (the apps make reply chips from those alone): from the hook's report,
+/// before agy's `blocked`, and for a question with no `question` to answer it by.
 #[tokio::test]
 async fn pane_keys_text_is_refused_while_antigravity_asks() {
     let t = Agy::new(&AGY_VARS).await;
@@ -9477,6 +9501,42 @@ async fn pane_keys_text_is_refused_while_antigravity_asks() {
     t.pick("plain").await;
     t.c.request("pane.keys", json!({"pane": p, "text": "hello", "keys": ["enter"]})).await.unwrap();
     t.wait_keys(b"\x1b[B\x1b[A2\x18hello\r").await;
+    t.end_pick("plain").await;
+
+    // Between the PreToolUse hook and agy's `blocked`: the agent runs, with the questions, and
+    // agy draws the picker.
+    t.send("!ask");
+    let a = t.wait("the question, from the hook", |a| a["state"] == "running" && a["tool"] == "ask_question" && a["questions"].is_array()).await;
+    assert!(a.get("question").is_none(), "{a}");
+    t.pick("pick").await;
+    t.keys_text_refused("before the blocked").await;
+    t.end_pick("pick").await;
+
+    // Questions with no `question`: of 8 options the 2nd is empty, so what is listed does not
+    // line up with the picker and nothing answers it from a client. Text is refused all the
+    // same, running and waiting.
+    t.hook("shifted", "PreToolUse", json!({"toolCall": {"id": "t-shifted", "name": "ask_question", "args": {"questions": [{"question": "Which one?", "options": ["a", "", "c", "d", "e", "f", "g", "h"]}]}}}));
+    t.send("!shifted");
+    let a = t.wait("the shifted question", |a| a["questions"][0]["question"] == "Which one?").await;
+    assert_eq!(option_labels(&a), [["a", "c", "d", "e", "f", "g"]], "{a}");
+    t.pick("pick").await;
+    t.keys_text_refused("no question, running").await;
+    t.end_pick("pick").await;
+    t.send(AGY_QUESTION);
+    let a = t.wait("waiting", |a| a["state"] == "waiting").await;
+    assert!(a["questions"].is_array() && a.get("question").is_none(), "view-only: {a}");
+    t.pick("pick").await;
+    t.keys_text_refused("no question, waiting").await;
+    assert_eq!(t.refused("t-shifted", json!({"option": 2})).await, "stale");
+    t.end_pick("pick").await;
+    // Over: text passes again.
+    t.send(AGY_WORKING);
+    let a = t.wait("working", |a| a["state"] == "running").await;
+    no_question(&a, "working");
+    let before = t.keys();
+    t.pick("plain").await;
+    t.c.request("pane.keys", json!({"pane": p, "text": "ok", "keys": ["enter"]})).await.unwrap();
+    t.wait_keys(&[before, b"ok\r".to_vec()].concat()).await;
     t.end_pick("plain").await;
     t.end("1").await;
     t.wait("gone with agy", |a| a.is_null()).await;

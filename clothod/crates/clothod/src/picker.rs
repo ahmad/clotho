@@ -55,10 +55,12 @@ pub fn showing(screen: &[String]) -> bool {
 
 /// The bytes that give answer `a` to a picker listing `options` options, for an application in
 /// `modes`. An option is its digit alone; a skip is Escape; a Write-in is the Write-in line's
-/// digit, the text, then Enter. The text has its control characters turned into spaces (after
-/// any bracketed-paste markers are stripped) and is trimmed. Err says why an answer can't be
-/// keyed: an option that isn't listed or is past 9, a Write-in line past 9, or text that is
-/// empty or longer than [`TEXT_MAX`].
+/// digit, the text as a bracketed paste, then Enter. Each key is encoded for `modes`, as
+/// `pane.keys` does it. The text has its control characters turned into spaces (after any
+/// bracketed-paste markers are stripped) and is trimmed. Err says why an answer can't be
+/// keyed: an option that isn't listed or is past 9, a Write-in line past 9, text that is empty
+/// or longer than [`TEXT_MAX`], or a Write-in for an application that has bracketed paste off
+/// (only the bracketed path was checked against agy itself; typed text is not sent).
 pub fn keys(modes: InputModes, options: usize, a: &Answer) -> Result<Vec<u8>, &'static str> {
     match *a {
         Answer::Option(n) => {
@@ -68,7 +70,7 @@ pub fn keys(modes: InputModes, options: usize, a: &Answer) -> Result<Vec<u8>, &'
             if n > MAX_DIGIT {
                 return Err("only options 1 to 9 can be picked");
             }
-            Ok(vec![digit(n)])
+            digit(modes, n)
         }
         Answer::Skip => encode_key(modes, "escape").map_err(|_| "no escape key"),
         Answer::Text(text) => {
@@ -84,7 +86,10 @@ pub fn keys(modes: InputModes, options: usize, a: &Answer) -> Result<Vec<u8>, &'
             if clean.chars().count() > TEXT_MAX {
                 return Err("the answer is too long");
             }
-            let mut out = vec![digit(line)];
+            if !modes.bracketed_paste {
+                return Err("a written answer needs bracketed paste, which the application has off");
+            }
+            let mut out = digit(modes, line)?;
             out.extend(encode_text(modes, clean, true));
             out.extend(encode_key(modes, "enter").map_err(|_| "no enter key")?);
             Ok(out)
@@ -92,10 +97,12 @@ pub fn keys(modes: InputModes, options: usize, a: &Answer) -> Result<Vec<u8>, &'
     }
 }
 
-/// The ASCII digit for a picker line, 1 to 9.
-fn digit(n: usize) -> u8 {
-    debug_assert!((1..=MAX_DIGIT).contains(&n));
-    b'0' + n as u8
+/// The digit key for a picker line, 1 to 9, as the application's keyboard modes want it.
+fn digit(modes: InputModes, n: usize) -> Result<Vec<u8>, &'static str> {
+    if !(1..=MAX_DIGIT).contains(&n) {
+        return Err("only lines 1 to 9 have a digit");
+    }
+    encode_key(modes, &n.to_string()).map_err(|_| "no digit key")
 }
 
 #[cfg(test)]
@@ -117,34 +124,52 @@ mod tests {
 
     #[test]
     fn keys_exact_bytes() {
-        let plain = InputModes::default();
+        let plain = InputModes { bracketed_paste: true, ..InputModes::default() };
         let kitty = InputModes { kitty: 1, ..plain };
-        let paste = InputModes { bracketed_paste: true, ..plain };
         assert_eq!(keys(plain, 3, &Answer::Option(2)).unwrap(), b"2");
         assert_eq!(keys(kitty, 3, &Answer::Option(2)).unwrap(), b"2");
         assert_eq!(keys(plain, 11, &Answer::Option(9)).unwrap(), b"9");
         assert_eq!(keys(plain, 3, &Answer::Skip).unwrap(), b"\x1b");
         assert_eq!(keys(kitty, 3, &Answer::Skip).unwrap(), b"\x1b[27u");
-        assert_eq!(keys(paste, 3, &Answer::Text("hi")).unwrap(), b"4\x1b[200~hi\x1b[201~\r");
-        assert_eq!(keys(plain, 3, &Answer::Text("hi")).unwrap(), b"4hi\r");
-        assert_eq!(keys(plain, 0, &Answer::Text("hi")).unwrap(), b"1hi\r");
-        assert_eq!(keys(plain, 8, &Answer::Text("hi")).unwrap(), b"9hi\r");
+        // Options and skips don't need bracketed paste.
+        assert_eq!(keys(InputModes::default(), 3, &Answer::Option(3)).unwrap(), b"3");
+        assert_eq!(keys(InputModes::default(), 3, &Answer::Skip).unwrap(), b"\x1b");
+        assert_eq!(keys(plain, 3, &Answer::Text("hi")).unwrap(), b"4\x1b[200~hi\x1b[201~\r");
+        assert_eq!(keys(plain, 0, &Answer::Text("hi")).unwrap(), b"1\x1b[200~hi\x1b[201~\r");
+        assert_eq!(keys(plain, 8, &Answer::Text("hi")).unwrap(), b"9\x1b[200~hi\x1b[201~\r");
         // Control characters become spaces, and the ends are trimmed: nothing in the text can
         // press a key of its own.
-        assert_eq!(keys(plain, 3, &Answer::Text("  a\nb\tc\x1b \r\n")).unwrap(), b"4a b c\r");
-        assert_eq!(keys(plain, 3, &Answer::Text("caf\u{e9} \u{2713}")).unwrap(), "4caf\u{e9} \u{2713}\r".as_bytes());
-        // Embedded paste markers are stripped, nested ones too, with or without bracketed paste.
-        assert_eq!(keys(paste, 3, &Answer::Text("a\x1b[201~b\x1b[200~c")).unwrap(), b"4\x1b[200~abc\x1b[201~\r");
-        assert_eq!(keys(paste, 3, &Answer::Text("a\x1b[20\x1b[201~1~b")).unwrap(), b"4\x1b[200~ab\x1b[201~\r");
-        assert_eq!(keys(paste, 3, &Answer::Text("a\u{9b}201~b")).unwrap(), b"4\x1b[200~ab\x1b[201~\r");
-        assert_eq!(keys(plain, 3, &Answer::Text("a\x1b[201~b")).unwrap(), b"4ab\r");
+        assert_eq!(keys(plain, 3, &Answer::Text("  a\nb\tc\x1b \r\n")).unwrap(), b"4\x1b[200~a b c\x1b[201~\r");
+        assert_eq!(keys(plain, 3, &Answer::Text("caf\u{e9} \u{2713}")).unwrap(), "4\x1b[200~caf\u{e9} \u{2713}\x1b[201~\r".as_bytes());
+        // Embedded paste markers are stripped, nested ones too.
+        assert_eq!(keys(plain, 3, &Answer::Text("a\x1b[201~b\x1b[200~c")).unwrap(), b"4\x1b[200~abc\x1b[201~\r");
+        assert_eq!(keys(plain, 3, &Answer::Text("a\x1b[20\x1b[201~1~b")).unwrap(), b"4\x1b[200~ab\x1b[201~\r");
+        assert_eq!(keys(plain, 3, &Answer::Text("a\u{9b}201~b")).unwrap(), b"4\x1b[200~ab\x1b[201~\r");
         let long = "x".repeat(TEXT_MAX);
-        assert_eq!(keys(plain, 3, &Answer::Text(&long)).unwrap().len(), TEXT_MAX + 2);
+        assert_eq!(keys(plain, 3, &Answer::Text(&long)).unwrap().len(), 1 + 6 + TEXT_MAX + 6 + 1);
+    }
+
+    /// Every key is encoded for the kitty keyboard flags the application set: under the flags
+    /// agy sets (5: disambiguate, alternate keys) a digit and Enter are their plain bytes and
+    /// Escape is `CSI 27 u`; under "report all keys as escape codes" (8) each is a `CSI u`.
+    #[test]
+    fn keys_exact_bytes_under_kitty_flags() {
+        let agy = InputModes { kitty: 5, bracketed_paste: true, ..InputModes::default() };
+        assert_eq!(keys(agy, 3, &Answer::Option(2)).unwrap(), b"2");
+        assert_eq!(keys(agy, 11, &Answer::Option(9)).unwrap(), b"9");
+        assert_eq!(keys(agy, 3, &Answer::Skip).unwrap(), b"\x1b[27u");
+        assert_eq!(keys(agy, 3, &Answer::Text("hi")).unwrap(), b"4\x1b[200~hi\x1b[201~\r");
+        let all = InputModes { kitty: 8, ..agy };
+        assert_eq!(keys(all, 3, &Answer::Option(2)).unwrap(), b"\x1b[50u");
+        assert_eq!(keys(all, 11, &Answer::Option(9)).unwrap(), b"\x1b[57u");
+        assert_eq!(keys(all, 3, &Answer::Skip).unwrap(), b"\x1b[27u");
+        assert_eq!(keys(all, 3, &Answer::Text("hi")).unwrap(), b"\x1b[52u\x1b[200~hi\x1b[201~\x1b[13u");
+        assert_eq!(keys(InputModes { kitty: 13, ..agy }, 3, &Answer::Option(1)).unwrap(), b"\x1b[49u");
     }
 
     #[test]
     fn keys_refusals() {
-        let m = InputModes::default();
+        let m = InputModes { bracketed_paste: true, ..InputModes::default() };
         assert!(keys(m, 11, &Answer::Option(10)).is_err());
         assert!(keys(m, 3, &Answer::Option(0)).is_err());
         assert!(keys(m, 3, &Answer::Option(4)).is_err());
@@ -155,6 +180,13 @@ mod tests {
         assert!(keys(m, 3, &Answer::Text(" \n\t\x1b")).is_err());
         assert!(keys(m, 3, &Answer::Text("\x1b[200~\x1b[201~")).is_err());
         assert!(keys(m, 3, &Answer::Text(&"x".repeat(TEXT_MAX + 1))).is_err());
+        // A Write-in without bracketed paste: the text would be typed key by key, which was
+        // never checked against agy.
+        for kitty in [0, 5, 8] {
+            let off = InputModes { kitty, ..InputModes::default() };
+            assert!(keys(off, 3, &Answer::Text("hi")).is_err(), "kitty {kitty}");
+            assert!(keys(off, 3, &Answer::Option(1)).is_ok(), "kitty {kitty}");
+        }
     }
 
     fn screen(lines: &[&str]) -> Vec<String> {

@@ -494,6 +494,22 @@ pub fn parse_req_kind(v: &Value, tool: &str) -> &'static str {
     }
 }
 
+/// A raw question's options: its `options` array, else its `choices` array.
+fn raw_options(q: &Value) -> &[Value] {
+    q.get("options").and_then(Value::as_array).or_else(|| q.get("choices").and_then(Value::as_array)).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// A raw option's label (the option itself when it is a string, else its `label`, `title` or
+/// `value`), one line and printable. None when nothing of it is left: the option is unusable.
+fn option_label(opt: &Value) -> Option<String> {
+    let raw = opt
+        .as_str()
+        .or_else(|| opt.get("label").and_then(Value::as_str))
+        .or_else(|| opt.get("title").and_then(Value::as_str))
+        .or_else(|| opt.get("value").and_then(Value::as_str))?;
+    Some(clotho_vt::printable(&one_line(raw, OPTION_LABEL_MAX), OPTION_LABEL_MAX)).filter(|l| !l.is_empty())
+}
+
 fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
     let raw_q = q.get("question").and_then(Value::as_str)?;
     let question = clotho_vt::printable(&one_line(raw_q, QUESTION_MAX), QUESTION_MAX);
@@ -511,33 +527,19 @@ fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
         .or_else(|| q.get("is_multi_select"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let options = q
-        .get("options")
-        .and_then(Value::as_array)
-        .or_else(|| q.get("choices").and_then(Value::as_array))
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|opt| {
-                    let raw_label = opt
-                        .as_str()
-                        .or_else(|| opt.get("label").and_then(Value::as_str))
-                        .or_else(|| opt.get("title").and_then(Value::as_str))
-                        .or_else(|| opt.get("value").and_then(Value::as_str))?;
-                    let label = clotho_vt::printable(&one_line(raw_label, OPTION_LABEL_MAX), OPTION_LABEL_MAX);
-                    if label.is_empty() {
-                        return None;
-                    }
-                    let description = opt
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(|d| clotho_vt::printable(&one_line(d, OPTION_DESC_MAX), OPTION_DESC_MAX))
-                        .filter(|d| !d.is_empty());
-                    Some(QuestionOption { label, description })
-                })
-                .take(MAX_QUESTION_OPTIONS)
-                .collect()
+    let options = raw_options(q)
+        .iter()
+        .filter_map(|opt| {
+            let label = option_label(opt)?;
+            let description = opt
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|d| clotho_vt::printable(&one_line(d, OPTION_DESC_MAX), OPTION_DESC_MAX))
+                .filter(|d| !d.is_empty());
+            Some(QuestionOption { label, description })
         })
-        .unwrap_or_default();
+        .take(MAX_QUESTION_OPTIONS)
+        .collect();
     Some(AgentQuestion { question, header, multi_select, options })
 }
 
@@ -926,16 +928,19 @@ const ANTIGRAVITY_ASK: &str = "ask_question";
 /// agent.report's `question` for it: `{"id", "count", "options"}`, where `count` is how many
 /// questions the call has and `options` how many the first one has, both uncut, since they say
 /// which keys the picker takes. No `question` (the questions are for viewing only) when the id
-/// is missing or not 1-64 of `[A-Za-z0-9_-]`, or when a question or one of the first question's
-/// options was dropped as unusable: what is listed would then not line up with the picker.
+/// is missing or not 1-64 of `[A-Za-z0-9_-]`, or when any question of the call, or any option
+/// of its first question, is unusable. That is counted over the whole raw arrays, past the
+/// caps too: an unusable entry is dropped from what is listed, and every one after it would
+/// then sit one line above its place in the picker.
 fn antigravity_question(call: &Value) -> (Vec<AgentQuestion>, Option<Value>) {
     let questions = parse_questions(&call["args"]);
     let raw = call["args"]["questions"].as_array().map(Vec::as_slice).unwrap_or_default();
     let count = raw.len();
-    let options = raw.first().and_then(|q| q.get("options").or_else(|| q.get("choices"))).and_then(Value::as_array).map_or(0, Vec::len);
+    let first = raw.first().map(raw_options).unwrap_or_default();
+    let options = first.len();
     let id = call["id"].as_str().filter(|i| (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
-    let whole = questions.len() == count.min(MAX_QUESTIONS) && questions.first().is_some_and(|q| q.options.len() == options.min(MAX_QUESTION_OPTIONS));
-    let question = id.filter(|_| whole).map(|id| json!({"id": id, "count": count, "options": options}));
+    let whole = raw.iter().all(|q| parse_question_item(q).is_some()) && first.iter().all(|o| option_label(o).is_some());
+    let question = id.filter(|_| whole && !questions.is_empty()).map(|id| json!({"id": id, "count": count, "options": options}));
     (questions, question)
 }
 
@@ -2302,6 +2307,19 @@ mod tests {
         assert!(ask(json!("A-z_09"), one(3)).question.is_some());
         // A dropped question or option would shift the picker's numbers: view-only.
         assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "", "c"]}])).question, None);
+        // Past the cap too: of 8 options the 2nd is empty, and 6 usable ones are still listed.
+        // Button 2 would be the picker's line 3.
+        let shifted = ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "", "c", "d", "e", "f", "g", "h"]}]));
+        assert_eq!(labels(&shifted.questions[0]), ["a", "c", "d", "e", "f", "g"]);
+        assert_eq!(shifted.question, None);
+        // So is one unusable past the 6 that are listed, and an option that is no label at all.
+        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "b", "c", "d", "e", "f", "g", " "]}])).question, None);
+        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", {"description": "no label"}, 3]}])).question, None);
+        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "b", "c", "d", "e", "f", "g", "h"]}])).question, Some(json!({"id": "t1", "count": 1, "options": 8})));
+        // A question past the 4 listed that is unusable: view-only as well.
+        let mut five: Vec<Value> = (1..=5).map(|i| json!({"question": format!("Q{i}?"), "options": ["a"]})).collect();
+        five[4] = json!({"options": ["a"]});
+        assert_eq!(ask(json!("t1"), json!(five)).question, None);
         let dropped = ask(json!("t1"), json!([{"options": ["a"]}, {"question": "Second?", "options": ["b"]}]));
         assert_eq!((dropped.questions.len(), dropped.question), (1, None));
         // Nothing to ask is nothing sent.

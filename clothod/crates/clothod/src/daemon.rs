@@ -407,6 +407,19 @@ impl PendingQuestion {
     }
 }
 
+/// `agent.answer`'s answer: exactly one of `option` (a number from 1), `text` (a string) and
+/// `skip` (`true`). A field that is null is one not given.
+fn answer_given(p: &Value) -> std::result::Result<crate::picker::Answer<'_>, RpcError> {
+    use crate::picker::Answer;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    match (given("option"), given("text"), given("skip")) {
+        (Some(n), None, None) => Ok(Answer::Option(n.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err("bad_request", "option must be a number from 1"))?)),
+        (None, Some(t), None) => Ok(Answer::Text(t.as_str().ok_or_else(|| err("bad_request", "text must be a string"))?)),
+        (None, None, Some(Value::Bool(true))) => Ok(Answer::Skip),
+        _ => Err(err("bad_request", "give one of option, text or skip")),
+    }
+}
+
 /// Whether `id` can name a question: 1-64 of `[A-Za-z0-9_-]`, as the hook checks it too. It is
 /// printed in the log.
 fn question_id(id: &str) -> bool {
@@ -601,6 +614,16 @@ impl Agent {
     /// was sent for `q` yet.
     fn answerable(&self, q: &PendingQuestion) -> bool {
         self.state == "waiting" && self.osc_blocked && !q.answered
+    }
+
+    /// Whether Antigravity's question picker may be on this agent's screen: a hooked agy that
+    /// holds `questions`, in any state. They are there from the `ask_question` PreToolUse (the
+    /// picker is drawn right after it, before agy's `blocked`, and that `blocked` may be held
+    /// back by the pane's limits) until something says the question is over, with or without a
+    /// `question` to answer it by. The apps build reply chips from `questions` alone, so text
+    /// from a client must not reach the pane for as long as they are listed.
+    fn asks_in_picker(&self) -> bool {
+        self.kind == "antigravity" && self.source == "hook" && !self.pane_bound && !self.questions.is_empty()
     }
 
     /// The ways `q`'s picker can be answered (`picker::ways`).
@@ -4985,14 +5008,7 @@ impl Daemon {
         use crate::picker::{self, Answer};
         let pane = param_u64(p, "pane")?;
         let id = p.get("question").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing question"))?;
-        let one = || err("bad_request", "give one of option, text or skip");
-        let given = |k: &str| p.get(k).filter(|v| !v.is_null());
-        let answer = match (given("option"), given("text"), given("skip")) {
-            (Some(n), None, None) => Answer::Option(n.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err("bad_request", "option must be a number from 1"))?),
-            (None, Some(t), None) => Answer::Text(t.as_str().ok_or_else(|| err("bad_request", "text must be a string"))?),
-            (None, None, Some(Value::Bool(true))) => Answer::Skip,
-            _ => return Err(one()),
-        };
+        let answer = answer_given(p)?;
         let way = match answer {
             Answer::Option(_) => "option",
             Answer::Text(_) => "text",
@@ -6210,12 +6226,13 @@ impl Daemon {
             }
             "agent.answer" => {
                 let r = self.agent_answer(client, p);
-                // Never the text: its length.
-                let how = match (p.get("option"), p.get("text").and_then(Value::as_str), p.get("skip")) {
-                    (Some(n), None, None) if n.is_u64() => format!("option {n}"),
-                    (None, Some(t), None) => format!("text ({} chars)", t.chars().count()),
-                    (None, None, Some(Value::Bool(true))) => "skip".into(),
-                    _ => "?".into(),
+                // The answer as `agent_answer` read it (a null field is one not given). Never
+                // the text: its length.
+                let how = match answer_given(p) {
+                    Ok(crate::picker::Answer::Option(n)) => format!("option {n}"),
+                    Ok(crate::picker::Answer::Text(t)) => format!("text ({} chars)", t.chars().count()),
+                    Ok(crate::picker::Answer::Skip) => "skip".into(),
+                    Err(_) => "?".into(),
                 };
                 let id = p.get("question").and_then(Value::as_str).filter(|i| question_id(i)).unwrap_or("?");
                 let what = format!("pane {} question {id} {how}", p["pane"].as_u64().map_or("?".into(), |n| n.to_string()));
@@ -6599,11 +6616,10 @@ impl Daemon {
                 let text = p.get("text").and_then(Value::as_str);
                 let modes = {
                     let pp = pp.lock().unwrap();
-                    // Antigravity's question picker is (or is about to be) up: text typed with
-                    // Enter would pick whatever option is highlighted. `agent.answer` answers
-                    // it; keys alone pass.
-                    let asking = pp.agent.as_ref().is_some_and(|a| a.kind == "antigravity" && a.source == "hook" && a.state == "waiting" && a.osc_blocked && a.question.is_some());
-                    if asking && text.is_some_and(|t| !t.is_empty()) {
+                    // Antigravity's question picker is up, about to be, or not yet known to be
+                    // gone: text typed with Enter would pick whatever option is highlighted.
+                    // `agent.answer` answers it; keys alone pass.
+                    if pp.agent.as_ref().is_some_and(Agent::asks_in_picker) && text.is_some_and(|t| !t.is_empty()) {
                         return Err(err("question_pending", "the agent is asking a question: answer it with agent.answer"));
                     }
                     pp.vt.input_modes()
