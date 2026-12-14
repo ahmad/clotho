@@ -344,7 +344,9 @@ struct GitDiffView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.accentColor, in: Capsule())
+                    .multilineTextAlignment(.center)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 14)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -708,11 +710,16 @@ struct GitDiffView: View {
     }
 
     private func sendCommentToAgent(_ formatted: String) {
-        connection.reply(to: paneID, text: formatted, keys: ["enter"])
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation { sentToast = "Comment sent to agent" }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            withAnimation { sentToast = nil }
+        Task { @MainActor in
+            // Said only once the daemon took it: an agent asking with its picker refuses typed text.
+            let failure = await connection.sendReply(to: paneID, text: formatted, keys: ["enter"])
+            let message = failure?.message ?? "Comment sent to agent"
+            withAnimation { sentToast = message }
+            // A refusal is a sentence, not two words: it stays up long enough to read.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (failure == nil ? 2.0 : 4.0)) {
+                withAnimation { if sentToast == message { sentToast = nil } }
+            }
         }
     }
 }

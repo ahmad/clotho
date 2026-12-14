@@ -1,0 +1,15 @@
+? Which database should the notes app use?
+
+Question
+────
+
+Question 1/1: Which database should the notes app use?
+
+> 1. (Recommended) SQLite
+  2. PostgreSQL
+  3. Plain JSON files
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel          Gemini 3.1 Pro · low
+screen-pick

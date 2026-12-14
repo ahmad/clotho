@@ -145,8 +145,10 @@ struct PaneScreen: View {
             if let prompt = largePastePrompt, let pane {
                 largePasteBar(prompt: prompt, pane: pane)
             }
-            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode.
-            if displayMode == .terminal, let pane, let agent = pane.agent, agent.needsAttention, !store.isSaved {
+            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode, or
+            // holds a picker question (also while it runs or is muted: its options stay readable there).
+            if displayMode == .terminal, let pane, let agent = connection.shownAgent(pane),
+               agent.needsAttention || agent.holdsPickerQuestion, !store.isSaved {
                 InPaneAgentBar(
                     pane: pane,
                     agent: agent,
@@ -910,11 +912,15 @@ struct PaneScreen: View {
 /// Slim pinned In-Pane Agent Action Bar shown at the bottom of `PaneScreen` (and `PaneBriefingView`) whenever
 /// the open pane's agent needs attention. Supports structured `AskUserQuestion` pickers, `ExitPlanMode` plan
 /// approval + inline feedback, and standard Allow/Deny permission prompts, all protected by `DecisionGuard` (0.5s).
+/// For an agent that `holdsPickerQuestion` it draws `AgentAnswerPanel` in place of the headline, the choices and
+/// Reply: nothing may be typed to that agent, and the panel says how its question may be answered.
 struct InPaneAgentBar: View {
     let pane: Pane
     let agent: AgentInfo
     @ObservedObject var connection: MachineConnection
     let onReply: () -> Void
+    /// Shows the Pane's live terminal, for the answer panel's "Open Pane". Nil where the terminal is already in view.
+    var onOpenPane: (() -> Void)? = nil
 
     @StateObject private var guardModel = DecisionGuardModel()
     @State private var denyingWithReason: PermissionRequest?
@@ -948,8 +954,73 @@ struct InPaneAgentBar: View {
         (agent.state == .waiting || agent.state == .done) && agent.acceptsReplies && connection.canReply
     }
 
+    /// Whether the bar is the answer panel: the agent asks with its picker, and no permission request of its
+    /// own (or its just-given answer) is up to show first.
+    private var showsAnswerPanel: Bool {
+        agent.holdsPickerQuestion && activeRequest == nil && connection.answered[pane.id] == nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if showsAnswerPanel {
+                AgentAnswerPanel(info: agent, pane: pane.id, connection: connection, scopeKey: scopeKey,
+                                 style: .bar, onOpenPane: onOpenPane)
+                if agent.needsAttention {
+                    Button { connection.ackAgent(pane.id) } label: {
+                        Label("Resolve", systemImage: "checkmark")
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .primary))
+                    .accessibilityIdentifier("paneBarResolve")
+                }
+            } else {
+                standardContent
+            }
+
+            if let note {
+                Text(note).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("paneAgentBar")
+        .onAppear { guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey) }
+        .onChange(of: "\(scopeKey)|\(activeRequest?.id ?? "")") { _, _ in
+            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guardModel.becameActive()
+        }
+        .sheet(item: $expandedQuestionTarget) { target in
+            QuestionAnswerSheet(target: target, connection: connection, onOpenPane: { _ in
+                expandedQuestionTarget = nil
+            })
+        }
+        .alert("Deny with Reason", isPresented: Binding(
+            get: { denyingWithReason != nil },
+            set: { if !$0 { denyingWithReason = nil } }
+        )) {
+            TextField("Tell the agent why", text: $denyReasonText)
+            Button("Deny", role: .destructive) {
+                if let req = denyingWithReason {
+                    let trimmed = denyReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    denyingWithReason = nil
+                    answer(req, .deny, reason: trimmed.isEmpty ? nil : trimmed)
+                }
+            }
+            Button("Cancel", role: .cancel) { denyingWithReason = nil }
+        } message: {
+            if let req = denyingWithReason { Text(DiffText.display(req.question)) }
+        }
+    }
+
+    /// The bar for every agent that doesn't ask with a picker: headline, choices, then the request's controls
+    /// or Reply and Resolve.
+    @ViewBuilder private var standardContent: some View {
             if !isStructuredQuestion {
                 HStack(spacing: 6) {
                     Image(systemName: agent.state == .error ? "exclamationmark.triangle.fill" : "hand.raised.fill")
@@ -1086,46 +1157,6 @@ struct InPaneAgentBar: View {
                     .accessibilityIdentifier("paneBarResolve")
                 }
             }
-
-            if let note {
-                Text(note).font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("paneAgentBar")
-        .onAppear { guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey) }
-        .onChange(of: "\(scopeKey)|\(activeRequest?.id ?? "")") { _, _ in
-            guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            guardModel.becameActive()
-        }
-        .sheet(item: $expandedQuestionTarget) { target in
-            QuestionAnswerSheet(target: target, connection: connection, onOpenPane: { _ in
-                expandedQuestionTarget = nil
-            })
-        }
-        .alert("Deny with Reason", isPresented: Binding(
-            get: { denyingWithReason != nil },
-            set: { if !$0 { denyingWithReason = nil } }
-        )) {
-            TextField("Tell the agent why", text: $denyReasonText)
-            Button("Deny", role: .destructive) {
-                if let req = denyingWithReason {
-                    let trimmed = denyReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    denyingWithReason = nil
-                    answer(req, .deny, reason: trimmed.isEmpty ? nil : trimmed)
-                }
-            }
-            Button("Cancel", role: .cancel) { denyingWithReason = nil }
-        } message: {
-            if let req = denyingWithReason { Text(DiffText.display(req.question)) }
-        }
     }
 
     private func answer(_ request: PermissionRequest, _ decision: PermissionDecision, reason: String? = nil,

@@ -13,6 +13,8 @@ struct PromptComposerBar: View {
     var onResolve: (() -> Void)? = nil
 
     @State private var text = ""
+    /// Why the last message or choice didn't go through.
+    @State private var failure: String?
     @FocusState private var focused: Bool
 
     private var choices: [QuickReplyChoices.Chip] {
@@ -20,19 +22,30 @@ struct PromptComposerBar: View {
         return QuickReplyChoices.extract(from: agent)
     }
 
+    /// The agent asks with its picker: nothing may be typed to it (the Briefing shows the answer bar instead
+    /// of this one; this keeps the composer shut wherever else it is drawn).
+    private var holdsPickerQuestion: Bool { agent?.holdsPickerQuestion == true }
+
+    private var canType: Bool { connection.canReply && !holdsPickerQuestion }
+
     private var canSend: Bool {
-        connection.canReply && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        canType && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The line above the field: why nothing can be typed, or why the last send was refused.
+    private var note: String? {
+        holdsPickerQuestion ? AgentAnswerFailure.questionPending.message : failure
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !choices.isEmpty && connection.canReply {
+            if !choices.isEmpty && canType {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(choices) { chip in
                             Button(DiffText.display(chip.label)) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                connection.reply(to: paneID, text: chip.text, keys: chip.keys)
+                                send(text: chip.text, keys: chip.keys)
                             }
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12)
@@ -77,6 +90,15 @@ struct PromptComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
+            if let note {
+                Label(note, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12)
+                    .accessibilityIdentifier("briefingComposerNote")
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 if let onPastePhoto {
                     Button(action: onPastePhoto) {
@@ -97,7 +119,7 @@ struct PromptComposerBar: View {
                     axis: .vertical
                 )
                 .focused($focused)
-                .disabled(!connection.canReply)
+                .disabled(!canType)
                 .lineLimit(1...5)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -127,10 +149,22 @@ struct PromptComposerBar: View {
 
     private func sendCurrentText() {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, connection.canReply else { return }
+        guard !trimmed.isEmpty, canType else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        connection.reply(to: paneID, text: trimmed, keys: ["enter"])
         text = ""
         focused = false
+        send(text: trimmed, keys: ["enter"], restoring: trimmed)
+    }
+
+    /// Sends once and shows a refusal instead of dropping it (an agent that began asking with its picker
+    /// answers `question_pending`). A refused message goes back into the field unless something new was typed.
+    private func send(text sent: String?, keys: [String], restoring typed: String? = nil) {
+        guard canType else { return }
+        failure = nil
+        Task { @MainActor in
+            let refused = await connection.sendReply(to: paneID, text: sent, keys: keys)
+            failure = refused?.message
+            if refused != nil, let typed, text.isEmpty { text = typed }
+        }
     }
 }

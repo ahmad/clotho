@@ -78,6 +78,10 @@ enum AlertActionRunner {
             do {
                 try await connection.store.backend.sendKeys(action.pane, text: message, keys: ["enter"])
                 succeeded = true
+            } catch let error as BackendError where error.isQuestionPending {
+                // An alert delivered before the question (or one without `qs`) can still carry Reply. The
+                // daemon typed nothing; the question is answered in the Pane, never from a notification.
+                report(machine.displayName, AgentAnswerFailure.questionPending.message)
             } catch {
                 report(machine.displayName, "The reply didn't go through (\(error.localizedDescription)). Open Clotho to reply.")
             }

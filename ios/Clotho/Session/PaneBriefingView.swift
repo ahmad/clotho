@@ -51,7 +51,8 @@ struct PaneBriefingView: View {
     }
 
     private var pane: Pane? { store.state.pane(paneID) }
-    private var agent: AgentInfo? { pane?.agent }
+    /// The Pane's agent as the Pane screen shows it (`shownAgent`: the debug answer scenarios reach it too).
+    private var agent: AgentInfo? { pane.flatMap { connection.shownAgent($0) } }
 
     private var changesTarget: ChangesStore.Target {
         ChangesStore.Target(
@@ -131,6 +132,11 @@ struct PaneBriefingView: View {
         return (connection.canDecide && agent.pendingRequests.first != nil) || connection.answered[paneID] != nil
     }
 
+    /// The agent asks with its picker: the bottom bar is the answer panel, never the composer.
+    private var holdsPickerQuestion: Bool {
+        agent?.holdsPickerQuestion == true && !store.isSaved
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
@@ -182,13 +188,15 @@ struct PaneBriefingView: View {
             .background(Color(.systemGroupedBackground))
             .refreshable { await loadTurns() }
 
-            // Sticky bottom bar: DecisionGuard-protected Allow/Deny when blocked, else PromptComposerBar.
-            if let pane, let agent, isBlockedOnPermission {
+            // Sticky bottom bar: DecisionGuard-protected Allow/Deny when blocked, the answer panel when the agent
+            // asks with its picker (a typed message would be refused with `question_pending`), else PromptComposerBar.
+            if let pane, let agent, isBlockedOnPermission || holdsPickerQuestion {
                 InPaneAgentBar(
                     pane: pane,
                     agent: agent,
                     connection: connection,
-                    onReply: { onReplySheet?() }
+                    onReply: { onReplySheet?() },
+                    onOpenPane: onSwitchToTerminal
                 )
             } else if !store.isSaved {
                 PromptComposerBar(
@@ -207,15 +215,21 @@ struct PaneBriefingView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.accentColor, in: Capsule())
+                    .multilineTextAlignment(.center)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.horizontal, 16)
                     .padding(.bottom, 76)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .sheet(item: $commentTarget) { target in
             DiffCommentSheet(target: target) { formatted in
-                connection.reply(to: paneID, text: formatted, keys: ["enter"])
-                showToast("Comment sent to agent")
+                Task { @MainActor in
+                    // Said only once the daemon took it: an agent asking with its picker refuses typed text.
+                    let failure = await connection.sendReply(to: paneID, text: formatted, keys: ["enter"])
+                    // A refusal is a sentence, not two words: it stays up long enough to read.
+                    showToast(failure?.message ?? "Comment sent to agent", for: failure == nil ? 2.0 : 4.0)
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -437,9 +451,9 @@ struct PaneBriefingView: View {
         }
     }
 
-    private func showToast(_ message: String) {
+    private func showToast(_ message: String, for seconds: Double = 2.0) {
         withAnimation { toast = message }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
             withAnimation { if toast == message { toast = nil } }
         }
     }

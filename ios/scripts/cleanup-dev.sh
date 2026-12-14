@@ -3,8 +3,9 @@
 # machine. Run after any test session, pass or fail (build.sh test runs it). Touches only the iOS test
 # instances:
 #   Mac: the "Local Mac (dev)" daemon (/tmp/cki-ios, binary /tmp/cki-ios-bin, its shell /tmp/cki-ios.sh), the
-#        dev install dirs the SSH tests use against the local test sshd, that sshd, and the offline test tailnet
-#        (scripts/tailnet-test-net.sh: testctl and the test peer in /tmp/cki-tailnet)
+#        stand-in agy (/tmp/cki-ios-agy), the dev install dirs the SSH tests use against the local test sshd,
+#        that sshd, and the offline test tailnet (scripts/tailnet-test-net.sh: testctl and the test peer in
+#        /tmp/cki-tailnet)
 #   remote machines named in /tmp/clotho-ios-sshtest/{host,ui-host}: the dev install dirs only
 set -u
 T=/tmp/clotho-ios-sshtest
@@ -35,7 +36,7 @@ rm -rf "$HOME/.local/share/clotho-ios-dev" "$rt" "$old"
 # With them, what UI tests leave in /tmp when they fail before their own cleanup: the git repo of
 # Phase23UITests.testBriefingModeAndGitChange and the go files of IdleAgentUITests.
 [ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin /tmp/cki-ios.sh /tmp/cki-ios.sh.* \
-  /tmp/cki-ios-p2-diff /tmp/cki-ios-idle-go-*
+  /tmp/cki-ios-agy /tmp/cki-ios-p2-diff /tmp/cki-ios-idle-go-*
 if mine; then echo "!! iOS test daemons still running"; else echo "no iOS test daemons"; fi
 echo "all clothod:"
 all

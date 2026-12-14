@@ -344,7 +344,8 @@ private struct WorkingPeekTail: View {
 
 /// Scannable 44pt+ triage card for `Needs you` and `Done` rows: expandable command/summary (up to 6 lines),
 /// compact git-delta pill, `DecisionGuard`-protected Allow / Deny / Deny with Reason…, Reply (waiting + done),
-/// Resolve, and quick Snooze/Mute overflow menu.
+/// Resolve, and quick Snooze/Mute overflow menu. An agent that `holdsPickerQuestion` gets its
+/// `AgentAnswerPanel` above Resolve.
 private struct TriageCardRow: View {
     let row: AgentRow
     let pinned: Bool
@@ -376,7 +377,8 @@ private struct TriageCardRow: View {
                 openID: openID
             )
 
-            if isLongSummary {
+            // Not above the answer panel: it has the question and every option in full.
+            if isLongSummary, !showsAnswerPanel {
                 Button(expanded ? "Show less" : "Show more") {
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }
@@ -390,10 +392,28 @@ private struct TriageCardRow: View {
                 if hasPermissionRequest || connection.answered[row.pane] != nil {
                     PermissionButtons(row: row, connection: connection)
                 } else {
+                    if showsAnswerPanel {
+                        // Antigravity asking with its picker: the question and what may be sent for it, from
+                        // the policy alone. Resolve and the menu below stay as they are; Reply is already
+                        // gone (`acceptsReplies` is false while the picker is up).
+                        AgentAnswerPanel(info: row.info, pane: row.pane, connection: connection,
+                                         scopeKey: scopeKey, style: .card, onOpenPane: onOpen)
+                    }
                     triageActionsBar(connection: connection)
                 }
             }
         }
+    }
+
+    private var scopeKey: String {
+        "\(row.machineID.uuidString)/\(row.pane)"
+    }
+
+    /// The card holds the answer panel: the agent asks with its picker and no permission request (or its
+    /// just-given answer) takes the slot first.
+    private var showsAnswerPanel: Bool {
+        guard let connection, row.info.holdsPickerQuestion else { return false }
+        return !(hasPermissionRequest || connection.answered[row.pane] != nil)
     }
 
     private func triageActionsBar(connection: MachineConnection) -> some View {

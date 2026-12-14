@@ -169,6 +169,12 @@ private struct TriageDeckCardView: View {
         "\(row.machineID.uuidString)/\(row.pane)"
     }
 
+    /// The agent asks with its picker and no request is waiting to be decided: the card shows the
+    /// `AgentAnswerPanel` where the ask goes.
+    private var holdsPickerQuestion: Bool {
+        activeRequest == nil && row.info.holdsPickerQuestion
+    }
+
     private var requestSectionTitle: String {
         guard let req = activeRequest else { return row.info.stateLabel }
         switch req.reqKind {
@@ -241,6 +247,18 @@ private struct TriageDeckCardView: View {
                                     answer(req, .allow, answers: answers)
                                 }
                             )
+                        }
+                    } else if holdsPickerQuestion {
+                        // Antigravity asking with its picker: the panel carries the question, its options,
+                        // the Write-in and "Skip Question". The dock below keeps Resolve, Snooze and the
+                        // deck's own Skip (next card), and no Reply. No "Quick Choices" here: a typed label
+                        // would pick whichever line the picker has selected.
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Question")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            AgentAnswerPanel(info: row.info, pane: row.pane, connection: connection,
+                                             scopeKey: scopeKey, style: .deck, onOpenPane: onOpenPane)
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 6) {

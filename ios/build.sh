@@ -4,6 +4,8 @@
 # `test` starts the "Local Mac (dev)" clothod first and always runs scripts/cleanup-dev.sh afterwards, so no
 # test daemon outlives the run. Test daemons get a fixed PATH and a SHELL with no rc files, and the run stops
 # before any test if agy, claude, codex or copilot resolves in their shell.
+# `test` also puts a stand-in for Antigravity's agy in /tmp/cki-ios-agy (scripts/fake-agy), for
+# ClothoUITests/AgentAnswerUITests; its end-to-end tests run only when the tested clothod has agent.answer.
 # CLOTHO_TAILNET=1 also links Clotho's own tailnet node (tailnet.yml) and its debug-only Tailnet Test screen; it
 # needs ../ClothoKit/Tailnet/build/ClothoTailnet.xcframework (ClothoKit/scripts/build-tailnet.sh). With `test` it
 # also starts the offline test tailnet (scripts/tailnet-test-net.sh). Every other build checks that the app
@@ -62,6 +64,26 @@ if [ "$action" = test ]; then
   fi
   trap 'scripts/cleanup-dev.sh' EXIT
   mkdir -p /tmp/cki-ios-bin && rm -f /tmp/cki-ios-bin/clothod && cp "$CLOTHOD_DIST/macos-aarch64/clothod" /tmp/cki-ios-bin/clothod
+  # The stand-in for Antigravity's agy (scripts/fake-agy; ClothoUITests/AgentAnswerUITests types its absolute
+  # path in a Pane). It is not named on any PATH, so the agent check below stays as it is. Each file is written
+  # under another name first, like the shell file below, and the folder is made new for every run.
+  # scripts/cleanup-dev.sh removes it. The marker has-answer is there only when this clothod has agent.answer
+  # (0.1.40): without it the end-to-end tests skip, and the tests on made-up agents still run.
+  agy_dir=/tmp/cki-ios-agy
+  rm -rf $agy_dir && mkdir -p $agy_dir || exit 1
+  for f in scripts/fake-agy/*(.N); do
+    cp $f $agy_dir/.${f:t}.$$ && chmod 755 $agy_dir/.${f:t}.$$ && mv -f $agy_dir/.${f:t}.$$ $agy_dir/${f:t} || exit 1
+  done
+  if [ ! -x $agy_dir/agy ]; then
+    echo "error: the stand-in agy ($agy_dir/agy) is missing or not executable" >&2
+    exit 1
+  fi
+  if grep -a -q agent.answer /tmp/cki-ios-bin/clothod; then
+    : > $agy_dir/has-answer
+    echo "stand-in agy: in $agy_dir; this clothod has agent.answer, so the end-to-end answer tests run"
+  else
+    echo "stand-in agy: in $agy_dir; this clothod has no agent.answer, so the end-to-end answer tests skip"
+  fi
   # Its own config file, so settings tests never write the user's ~/.config/clothod/config.toml.
   # Notification summaries come from a fake (scripts/fake-summarizer.sh), never a real claude.
   # CLOTHOD_TEST_SETTLE_MS=300: a done report raises attention after about 0.4 s instead of 30 s, so tests can

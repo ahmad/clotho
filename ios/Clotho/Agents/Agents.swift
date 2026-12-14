@@ -195,8 +195,16 @@ extension MachineConnection {
         run("Reply") { try await $0.sendKeys(pane, text: text?.isEmpty == true ? nil : text, keys: keys) }
     }
 
-    private func fakeAgent(for pane: Pane) -> AgentInfo? {
+    /// The made-up agent of a Pane that has none (`-FakeAgents YES`); under `-FakeAgentAnswer` (DEBUG) the
+    /// scenario's Antigravity picker agent. `shownAgent` is what a surface asks.
+    func fakeAgent(for pane: Pane) -> AgentInfo? {
         guard FakeAgents.enabled, pane.exited == nil else { return nil }
+        #if DEBUG
+        if let scenario = FakeAgents.answerScenario {
+            return FakeAgents.answerAgent(scenario, pane: pane.id, answered: fakeAnswered.contains(pane.id),
+                                          acked: fakeAcked.contains(pane.id), muted: fakeMuted.contains(pane.id))
+        }
+        #endif
         let states: [AgentInfo.State] = [.waiting, .running, .done, .error, .starting]
         let state = states[Int((pane.id + UInt64(states.count) - 1) % UInt64(states.count))]
         let messages: [AgentInfo.State: String] = [
@@ -218,6 +226,28 @@ extension MachineConnection {
                             && !fakeMuted.contains(pane.id),
                          muted: fakeMuted.contains(pane.id), needsUser: needsUser)
     }
+
+    #if DEBUG
+    /// The made-up `agent.answer` under `-FakeAgentAnswer`, like ClothoKit's `FakeBackend.answer` (which
+    /// is macOS-only): `stale` unless `question` is the id the Pane's made-up agent holds; otherwise the
+    /// answer is taken and the `question` leaves the agent (its `questions` stay). `refuse-<code>` throws
+    /// that code and changes nothing; `slow` takes the question back first and replies 2 s later, as the
+    /// daemon's event can come before its reply. Every call is counted in `fakeAnswerLog`, refused or not.
+    func fakeAnswer(_ scenario: String, pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        fakeAnswerCount += 1
+        fakeAnswerLog = "sent \(fakeAnswerCount): \(FakeAgents.answerLogText(answer))"
+        objectWillChange.send()
+        if let code = FakeAgents.refusalCode(scenario) {
+            throw BackendError(code: code, message: "made-up refusal: \(code)")
+        }
+        guard let held = store.state.pane(pane).flatMap({ fakeAgent(for: $0) })?.question, held.id == question else {
+            throw BackendError(code: "stale", message: "question \(question) was already answered or is gone")
+        }
+        fakeAnswered.insert(pane)
+        objectWillChange.send()
+        if scenario == "slow" { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+    }
+    #endif
 
     /// Made-up change counts for a made-up agent: on the waiting and the finished ones.
     private static func fakeChanges(_ info: AgentInfo) -> PaneGit.Changes? {
@@ -251,6 +281,120 @@ enum FakeAgents {
         #else
         return nil
         #endif
+    }
+
+    /// With `-FakeAgentAnswer <scenario>` (DEBUG builds), every made-up agent is a hook-reported Antigravity
+    /// that asks with its picker (`answerAgent`), and answers go to a made-up sender
+    /// (`MachineConnection.fakeAnswer`), so every answer surface can be looked at and tested without
+    /// Antigravity. See `answerScenarios`.
+    static var answerScenario: String? {
+        #if DEBUG
+        guard enabled, let name = UserDefaults.standard.string(forKey: "FakeAgentAnswer"), !name.isEmpty else { return nil }
+        return name
+        #else
+        return nil
+        #endif
+    }
+
+    /// With `-AnswerSettle <seconds>` (DEBUG builds), how long a newly shown picker question takes no
+    /// press, in place of `DecisionGuard.defaultSettleDelay` (the settle test).
+    static var answerSettle: TimeInterval? {
+        #if DEBUG
+        let seconds = UserDefaults.standard.double(forKey: "AnswerSettle")
+        return seconds > 0 ? seconds : nil
+        #else
+        return nil
+        #endif
+    }
+
+    /// The `-FakeAgentAnswer` scenarios. A name not listed here is `options`.
+    /// - `options`: one question, three options, answerable by option, Write-in and Skip.
+    /// - `long`: a 300-character question and six 120-character options of the picker's eight.
+    /// - `viewonly`: the question without `question` (the picker isn't up, or the daemon can't offer it).
+    /// - `multi`: a multi-select question; `several`: two questions. Both view-only.
+    /// - `running`: the agent runs another tool while it still holds the question, without `question`.
+    /// - `offline`: `options`, on a machine that can't take `agent.answer`.
+    /// - `slow`: `options`; the reply comes 2 s after the question was taken back.
+    /// - `refuse-stale`, `refuse-not_showing`, `refuse-unsupported`, `refuse-busy`: `options`; every
+    ///   answer is refused with that code.
+    static let answerScenarios = ["options", "long", "viewonly", "multi", "several", "running", "offline", "slow",
+                                  "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy"]
+
+    /// The error code every answer is refused with in a `refuse-<code>` scenario; nil in any other.
+    static func refusalCode(_ scenario: String) -> String? {
+        let prefix = "refuse-"
+        guard scenario.hasPrefix(prefix), scenario.count > prefix.count else { return nil }
+        return String(scenario.dropFirst(prefix.count))
+    }
+
+    /// Whether the scenario's machine takes `agent.answer` (`MachineConnection.canAnswerQuestions`).
+    static func canAnswer(_ scenario: String) -> Bool { scenario != "offline" }
+
+    /// What the made-up sender was told, for `fakeAnswerLog`: the answer itself, a Write-in's text included
+    /// (made-up agents only; the real log keeps a Write-in's length).
+    static func answerLogText(_ answer: AgentAnswer) -> String {
+        switch answer {
+        case .option(let index): return "option \(index)"
+        case .text(let text): return "text \(text)"
+        case .skip: return "skip"
+        }
+    }
+
+    static let answerQuestionText = "Which test option would you like to pick?"
+    static let answerLabels = ["(Recommended) Option A – everything looks good", "Option B – testing another choice",
+                               "Option C – just checking the layout"]
+
+    /// A text of exactly `count` characters that starts with `start`, in whole words, so it wraps, and ends in
+    /// "(end)", so a screenshot shows whether all of it is drawn.
+    static func padded(_ start: String, to count: Int) -> String {
+        let tail = " (end)"
+        var text = start
+        var word = 0
+        let words = ["and", "then", "some", "more", "words", "that", "keep", "going", "until", "the", "limit"]
+        while text.count + 1 + words[word % words.count].count + tail.count <= count {
+            text += " " + words[word % words.count]
+            word += 1
+        }
+        return text + String(repeating: ".", count: max(0, count - text.count - tail.count)) + tail
+    }
+
+    /// The scenario's agent for `pane`: a hook-reported Antigravity with `questions`, and the `question`
+    /// its picker would be answered by unless the scenario has none or it was `answered` from here.
+    static func answerAgent(_ scenario: String, pane: PaneID, answered: Bool = false, acked: Bool = false,
+                            muted: Bool = false) -> AgentInfo {
+        let all = ["option", "text", "skip"]
+        func ask(_ text: String, _ labels: [String], multiSelect: Bool = false) -> AskQuestion {
+            AskQuestion(question: text, multiSelect: multiSelect, options: labels.map { AskQuestionOption(label: $0) })
+        }
+        var questions = [ask(answerQuestionText, answerLabels)]
+        var question: AgentQuestion? = AgentQuestion(id: "fake-question-\(pane)", answer: all, options: answerLabels.count)
+        var state = AgentInfo.State.waiting
+        var tool: String?
+        switch scenario {
+        case "long":
+            let labels = (1...6).map { padded($0 == 1 ? "(Recommended) Option 1 is a long one" : "Option \($0) is a long one", to: 120) }
+            questions = [ask(padded("Which of these rather long ways should the notes app take to keep its data", to: 300), labels)]
+            question?.options = 8
+        case "viewonly":
+            question = nil
+        case "multi":
+            questions = [ask("Which checks should run before a release?", ["Unit tests", "Lint", "A full build"], multiSelect: true)]
+            question?.answer = []
+        case "several":
+            questions.append(ask("Which language should it be written in?", ["(Recommended) Rust", "Go", "Python"]))
+            question?.answer = []
+        case "running":
+            state = .running
+            tool = "run_command"
+            question = nil
+        default:
+            break
+        }
+        if answered { question = nil }
+        return AgentInfo(kind: "antigravity", state: state, source: "hook", message: questions[0].question,
+                         since: started - Double(pane) * 90,
+                         attention: state == .waiting && !acked && !muted, muted: muted, tool: tool,
+                         needsUser: state == .waiting ? true : nil, questions: questions, question: question)
     }
 
     static let made: [(kind: String, source: String, message: String?)] = [

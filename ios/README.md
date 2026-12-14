@@ -157,6 +157,23 @@ So what a UI test types in a pane runs in `/bin/sh`, not zsh: write it for a POS
 that bit: `a && cd dir && job &` puts the whole list in a background subshell, `cd` included, so the pane's
 shell never changes directory (zsh backgrounds only `job`). Put the job after a `;`.
 
+**The stand-in for Antigravity's `agy`** (`scripts/fake-agy`). `build.sh test` copies it to `/tmp/cki-ios-agy`
+(made new for every run; `scripts/cleanup-dev.sh` removes it). It is a `/bin/sh` file that starts nothing and
+answers nothing real: `ClothoUITests/AgentAnswerUITests` types its absolute path in a Pane (it is on no
+`PATH`, so the check above stays as it is), then the lines it takes. `!ask` reports the question in `ask.json`
+through `clothod report --antigravity-hook` to the test daemon, so nothing is installed into `~/.gemini`;
+`?pick kitty paste` draws the picker's list (`pick.screen`, again whenever the Pane changes size) and appends
+every byte it is sent to `agy.keys`; any other line is printed as an OSC sequence (the test sends agy's own
+`7501;state=blocked:…`). A UI test can't read a Pane's text, so the stand-in notes each step in `agy.log`, and
+the test reads that and `agy.keys` from the Mac's `/tmp`. `build.sh` writes `/tmp/cki-ios-agy/has-answer` only
+when the tested clothod has `agent.answer` (0.1.40); without it the two end-to-end tests skip and the tests on
+made-up agents still run. To run them against a clothod built from the checkout, on the build Mac:
+
+```sh
+(cd clothod && DIST_DIR=target/dist-dev scripts/dist.sh --dev)
+CLOTHOD_DIST=$PWD/clothod/target/dist-dev ios/build.sh test "" -only-testing:ClothoUITests/AgentAnswerUITests
+```
+
 To aim the tests at another machine, write its host and port to `/tmp/clotho-ios-sshtest/host` and
 `port`, and `user@host` to `ui-host` for the UI test.
 
@@ -184,14 +201,26 @@ skips on the dev box.
 - The Agents list (top of the home screen) reads each pane's `agent` field. Launch with
   `-FakeAgents YES` to give agent-less panes made-up states for UI work. With `-FakeAgentKinds YES` as well they
   are of every kind (the other coding agents, a script's report, a program's notification) and the running
-  ones show a progress. Pull to refresh connects to
-  every machine. Agents that start needing you post a local notification while the app runs.
+  ones show a progress. With `-FakeAgentKind <kind>` (DEBUG builds) every made-up agent is that kind. Pull to
+  refresh connects to every machine. Agents that start needing you post a local notification while the app runs.
 - Quick replies: swipe or long-press a waiting agent for Reply (1/2/3/Enter/Esc for permission prompts, or
   text plus Enter). They go through clothod's `pane.keys`, which encodes keys for the pane's modes (a
   bare CR doesn't submit under the kitty keyboard protocol). Daemons without the `pane.keys` feature in
   hello get "Update clothod to reply" and never a raw-CR fallback. `ClothoUITests/QuickReplyUITests`
   replies to a real Claude Code in a dev pane; start it with `--setting-sources project,local` so
   user-level permission hooks (AgentHQ) don't answer the prompt first.
+- An Antigravity agent that asks with its picker shows the question and its options in the Pane's bar, the
+  Briefing, the Agents card (the iPad's sidebar shares it) and the triage deck, and they can be answered there
+  through clothod's `agent.answer` (0.1.40): an option, a Write-in of up to 512 characters, or Skip Question.
+  One tap is one send and nothing is sent again by itself. Where it can't be answered from the app (an older
+  daemon, a multi-select question, several questions, the picker not up yet) the options are plain text with
+  "Answer in the terminal". To look at every state without Antigravity, launch a DEBUG build with
+  `-FakeAgents YES -FakeAgentAnswer <scenario>`: every Pane without an agent gets a made-up Antigravity that
+  asks, and answers go to a made-up sender that shows what it was told ("sent 2: option 1", identifier
+  `fakeAnswerLog`). The scenarios are `options`, `long`, `viewonly`, `multi`, `several`, `running`, `offline`,
+  `slow`, and `refuse-stale`, `refuse-not_showing`, `refuse-unsupported`, `refuse-busy`
+  (`FakeAgents.answerScenarios` says what each is). `-AnswerSettle <seconds>` (DEBUG) makes a newly shown
+  question take no tap for that long, in place of the usual half second.
 - Not built yet: CloudKit sync of the machine list.
 
 ## Push alerts

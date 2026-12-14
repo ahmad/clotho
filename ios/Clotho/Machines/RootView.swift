@@ -452,6 +452,22 @@ struct DeepLinkStagingSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.top, 2)
                         }
+                        if let policy = Self.pickerPolicy(for: preview) {
+                            // Antigravity's picker question, to read only: nothing here answers. The sheet
+                            // hands off to the Pane once connected, where the answer bar is.
+                            VStack(alignment: .leading, spacing: 6) {
+                                AgentAnswerOptionsList(policy: policy)
+                                if let text = policy.viewOnlyText {
+                                    Text(text)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityIdentifier("answerNote")
+                                }
+                            }
+                            .padding(.top, 4)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("stagingAnswerOptions")
+                        }
                         stagingQuickActions(for: preview)
                     }
                     .padding(14)
@@ -525,6 +541,15 @@ struct DeepLinkStagingSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    /// The first question of an Antigravity picker question in `preview`, as a view-only policy
+    /// (`.notOffered`: "Answer in the terminal"); nil for anything else. A preview has no `question` id,
+    /// so nothing can be sent for it from here, whatever the daemon offers.
+    static func pickerPolicy(for preview: AlertPreview) -> AgentAnswerPolicy? {
+        guard (preview.requestID ?? "").isEmpty, preview.kind == "antigravity", !preview.questions.isEmpty else { return nil }
+        return AgentInfo(kind: "antigravity", state: .waiting, source: "hook", questions: preview.questions)
+            .answerPolicy(canAnswer: true)
     }
 
     @ViewBuilder

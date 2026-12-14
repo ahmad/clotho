@@ -196,6 +196,18 @@ final class MachineConnection: ObservableObject, Identifiable {
     /// connection open until they finish (AlertActionRunner suspends it after).
     var answeringActions = 0
     var fakeMuted: Set<PaneID> = []
+    #if DEBUG
+    /// Made-up picker agents (`FakeAgents.answerScenario`) whose question was answered from here: their
+    /// `question` is gone, as after a real `agent.answer`.
+    var fakeAnswered: Set<PaneID> = []
+    /// What the made-up sender was last told, and how many times it was called (`fakeAnswerLog`).
+    var fakeAnswerLog: String?
+    var fakeAnswerCount = 0
+    #endif
+
+    /// What is known about answering each Pane's picker question (`agent.answer`): every surface that
+    /// shows the question draws from it and sends through it.
+    let answers: AgentAnswerCenter
 
     /// Fired when this machine becomes live so `Connections` can immediately sync `client.presence`.
     var onBecameConnected: (() -> Void)?
@@ -222,6 +234,19 @@ final class MachineConnection: ObservableObject, Identifiable {
         backend = ClothodBackend(configuration: configuration)
         store = ModelStore(backend: backend)
         peeks = PeekStore(store: store)
+        // The center's closures reach this connection through a link set once `self` exists.
+        let link = AnswerLink()
+        answers = AgentAnswerCenter(
+            send: { pane, question, answer in
+                guard let connection = link.connection else {
+                    throw BackendError(code: "not_found", message: "The machine is gone.")
+                }
+                try await connection.sendAnswer(pane: pane, question: question, answer)
+            },
+            agent: { link.connection?.answerAgent($0) },
+            canAnswer: { link.connection?.canAnswerQuestions ?? false }
+        )
+        link.connection = self
         if let cached = SavedState.shared.load(machine.id) {
             store.restore(cached)
             lastSeen = cached.lastSeen
@@ -247,10 +272,15 @@ final class MachineConnection: ObservableObject, Identifiable {
             } else if !self.store.isConnected {
                 self.lastConnectedInstance = nil
             }
+            // A resync or a closed Pane brings no `agent` event: what is known about its question goes here.
+            for pane in Array(self.answers.trackers.keys) {
+                self.answers.sync(pane, with: self.answerAgent(pane))
+            }
         }
         store.onAgentChange = { [weak self] pane, before, after in
             guard let self else { return }
             if after?.state != .waiting || after?.pendingRequests.isEmpty == false { self.answered[pane] = nil }
+            self.answers.sync(pane, with: after ?? self.answerAgent(pane))
             let location = self.store.state.location(of: pane)
             let paneModel = self.store.state.pane(pane)
             let place = AgentNotifier.Place(
@@ -601,6 +631,60 @@ final class MachineConnection: ObservableObject, Identifiable {
         }
     }
 
+    // MARK: Answering a picker question
+
+    /// Whether `agent.answer` can go to this machine now: it is connected, and its daemon said so in this
+    /// connection's hello (never a remembered feature list, and never its version). What `answers.answer`
+    /// itself requires, so a surface shows a button only where a press can send.
+    var canAnswerQuestions: Bool {
+        #if DEBUG
+        if let scenario = FakeAgents.answerScenario { return FakeAgents.canAnswer(scenario) }
+        #endif
+        return store.isConnected && !store.isSaved && store.hello?.features.contains(.agentAnswer) == true
+    }
+
+    /// The agent a surface shows for `pane`: its own, or the made-up picker agent under
+    /// `-FakeAgentAnswer` (DEBUG) when it has none.
+    func shownAgent(_ pane: Pane) -> AgentInfo? {
+        pane.agent ?? (FakeAgents.answerScenario != nil ? fakeAgent(for: pane) : nil)
+    }
+
+    /// `shownAgent` by id, nil when the Pane is gone: what the answer trackers are kept up to date with.
+    fileprivate func answerAgent(_ pane: PaneID) -> AgentInfo? {
+        store.state.pane(pane).flatMap { shownAgent($0) }
+    }
+
+    /// One `agent.answer` (the made-up sender under `-FakeAgentAnswer`).
+    fileprivate func sendAnswer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        #if DEBUG
+        if let scenario = FakeAgents.answerScenario {
+            return try await fakeAnswer(scenario, pane: pane, question: question, answer)
+        }
+        #endif
+        try await store.backend.answer(pane: pane, question: question, answer)
+    }
+
+    /// `reply` with its outcome: nil when the text and keys went, or why they didn't (`question_pending`
+    /// when the agent asks with its picker, in the user's words). Nothing is retried, and `lastError`
+    /// stays as it was: the caller shows the outcome.
+    func sendReply(to pane: PaneID, text: String?, keys: [String]) async -> AgentAnswerFailure? {
+        guard canReply else { return .other("This machine's clothod can't take a reply.") }
+        do {
+            try await store.backend.sendKeys(pane, text: text?.isEmpty == true ? nil : text, keys: keys)
+            return nil
+        } catch {
+            log("[\(machine.displayName)] Reply failed: \(error.localizedDescription)")
+            return AgentAnswerFailure(error)
+        }
+    }
+
+    /// Gives the keyboard back to the Pane's terminal after a field in its bar had it (the Write-in).
+    /// Nothing for a Pane that isn't on screen, is only glanced at, or is read-only.
+    func returnKeyboard(to pane: PaneID) {
+        guard let host = panes[pane], host.window != nil, !host.glanceMode, !host.readOnly else { return }
+        _ = host.terminal.becomeFirstResponder()
+    }
+
     // MARK: Commands
 
     func run(_ what: String, _ body: @escaping (SessionBackend) async throws -> Void) {
@@ -614,6 +698,12 @@ final class MachineConnection: ObservableObject, Identifiable {
             }
         }
     }
+}
+
+/// How a connection's `AgentAnswerCenter` reaches it: its closures are made before `self` exists.
+@MainActor
+private final class AnswerLink {
+    weak var connection: MachineConnection?
 }
 
 /// Every machine's connection, created on first use and kept for the app's life.

@@ -1,0 +1,58 @@
+#!/bin/sh
+# A stand-in for Antigravity's `agy`, for the iOS UI tests (ClothoUITests/AgentAnswerUITests): a port of the
+# one the Mac's AgentAnswerDaemonTests writes, with fixed paths. build.sh test copies this folder to
+# /tmp/cki-ios-agy; a test starts it in a Pane by its absolute path (it is not on the test daemon's PATH).
+# It answers nothing real and starts no agent.
+#
+# Usage: /tmp/cki-ios-agy/agy [tag]
+# It asks `OSC 7501 ; ?` as agy 1.5.27 does, says `agy-ready`, then takes lines until Ctrl-D:
+#   !name                 runs the hook script /tmp/cki-ios-agy/name (`!ask` reports the question)
+#   ?name [kitty] [paste] goes raw, switches the named keyboard modes on, draws name.screen (again whenever
+#                         the Pane changes size, so the list stays whole) and appends every byte it is sent
+#                         to agy.keys, until a read holds Ctrl-X
+#   anything else         is printed as a BEL-terminated OSC sequence
+# A UI test can't read a Pane's text, so each step is also noted in agy.log, as "<tag> <step>": `ready`
+# (agy.keys is empty from then on), `line <the line>` once that line was carried out, `pick <name>` once
+# the screen is drawn and `done <name>` after Ctrl-X.
+dir=/tmp/cki-ios-agy
+tag=${1:-agy}
+note() { echo "$tag $*" >> "$dir/agy.log"; }
+
+saved=$(stty -g)
+stty raw -echo min 0 time 15
+printf '\033]11;?\007\033]7501;?\007\033]11;?\007'
+dd bs=1 count=200 2>/dev/null > "$dir/agy.reply"
+stty "$saved"
+
+draw() { printf '\033[2J\033[H'; cat "$dir/$1.screen"; }
+
+pick() {
+  n=$1; shift
+  # A read comes back empty after half a second, to look at the Pane's size again.
+  was=$(stty -g); stty raw -echo opost onlcr min 0 time 5
+  for f; do case "$f" in kitty) printf '\033[>5u';; paste) printf '\033[?2004h';; esac; done
+  size=$(stty size 2>/dev/null); draw "$n"
+  note "pick $n"
+  while now=$(stty size 2>/dev/null); do
+    if [ "$now" != "$size" ]; then size=$now; draw "$n"; fi
+    dd bs=4096 count=1 2>/dev/null > "$dir/agy.chunk"
+    [ -s "$dir/agy.chunk" ] || continue
+    cat "$dir/agy.chunk" >> "$dir/agy.keys"
+    case "$(od -An -tx1 "$dir/agy.chunk")" in *18*) break;; esac
+  done
+  stty "$was"; printf '\033[<u\033[?2004l\033[2J\033[H'; echo "agy-keys-done-$n"
+  note "done $n"
+}
+
+: > "$dir/agy.keys"
+echo agy-ready
+note ready
+while IFS= read -r s; do
+  case "$s" in
+    '!'*) /bin/sh "$dir/${s#!}";;
+    '?'*) pick ${s#?};;
+    *) printf '\033]%s\007' "$s";;
+  esac
+  note "line $s"
+done
+echo agy-ended

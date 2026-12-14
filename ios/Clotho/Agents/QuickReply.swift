@@ -6,6 +6,8 @@ import SwiftUI
 /// - Else when waiting and the message/summary clearly presents numbered choices (`1.`/`2.` or `1)`/`2)`),
 ///   returns compact `1`, `2`, `3`, `Enter`, `Esc` chips.
 /// - Otherwise returns empty — never clutters freeform questions or finished turns with bogus `1/2/3` buttons.
+/// - Always empty for an agent that `holdsPickerQuestion`: a key or a label would pick whichever line its
+///   picker highlights, and the question and its options aren't shown here.
 enum QuickReplyChoices {
     struct Chip: Identifiable, Equatable {
         let id: String
@@ -18,6 +20,7 @@ enum QuickReplyChoices {
     static let promptChips: [String] = ["/compact", "Continue", "Run tests"]
 
     static func extract(from info: AgentInfo) -> [Chip] {
+        guard !info.holdsPickerQuestion else { return [] }
         let structured = info.pendingChoices.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !structured.isEmpty {
             return structured.enumerated().map { index, label in
@@ -52,6 +55,9 @@ struct QuickReplySheet: View {
     let connection: MachineConnection
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    /// Why the last send didn't go through; the sheet stays open with it.
+    @State private var failure: String?
+    @State private var sending = false
     @FocusState private var focused: Bool
 
     private var choices: [QuickReplyChoices.Chip] {
@@ -75,6 +81,7 @@ struct QuickReplySheet: View {
                                 FlowChips(chips: choices) { chip in
                                     send(text: chip.text, keys: chip.keys)
                                 }
+                                .disabled(sending)
                             }
                             .accessibilityIdentifier("quickReplyChoices")
                         }
@@ -86,6 +93,15 @@ struct QuickReplySheet: View {
 
                 // Quick prompt chips + auto-focused bottom composer.
                 VStack(alignment: .leading, spacing: 8) {
+                    if let failure {
+                        Label(failure, systemImage: "exclamationmark.circle")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 14)
+                            .accessibilityIdentifier("quickReplyNote")
+                    }
+
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(QuickReplyChoices.promptChips, id: \.self) { chip in
@@ -120,7 +136,7 @@ struct QuickReplySheet: View {
                                 .font(.system(size: 32))
                                 .frame(minWidth: 44, minHeight: 44)
                         }
-                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityLabel("Send")
                         .accessibilityIdentifier("quickReplySend")
                     }
@@ -145,9 +161,20 @@ struct QuickReplySheet: View {
         .presentationDetents([.medium, .large])
     }
 
+    /// Sends once and closes only when the daemon took it. A refusal (an agent that began asking with its
+    /// picker answers `question_pending`) keeps the sheet, and what was typed, with the reason shown.
     private func send(text: String?, keys: [String]) {
-        connection.reply(to: row.pane, text: text, keys: keys)
-        dismiss()
+        guard !sending else { return }
+        sending = true
+        Task { @MainActor in
+            let refused = await connection.sendReply(to: row.pane, text: text, keys: keys)
+            sending = false
+            if let refused {
+                failure = refused.message
+            } else {
+                dismiss()
+            }
+        }
     }
 }
 
