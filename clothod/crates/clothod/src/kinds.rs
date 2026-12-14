@@ -76,6 +76,13 @@ pub fn known(kind: &str) -> bool {
     matches!(kind, "claude" | "codex") || NAMED.iter().any(|(_, k)| *k == kind)
 }
 
+/// The kinds whose own hooks, as clothod installs or once installed them, report the start of
+/// a session (`clothod report`'s `session_start`). Codex is not one: its notify program only
+/// says a turn ended.
+pub fn hooks_report_session_start(kind: &str) -> bool {
+    matches!(kind, "claude" | "copilot" | "antigravity" | "gemini")
+}
+
 /// The kinds that speak the terminal's agent-state protocol: clothod answers their
 /// `OSC 7501;?` query, and trusts the state their own `OSC 7501` reports over what it detects.
 pub fn speaks_psp(kind: &str) -> bool {

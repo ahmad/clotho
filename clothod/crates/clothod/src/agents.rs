@@ -291,6 +291,14 @@ fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> 
     }
     let Some(state) = state else { return Ok(None) };
     let mut params = json!({"pane": pane, "state": state, "pid": std::process::id()});
+    // A `starting` in a hook's form is the agent's own word that a session began (Claude
+    // Code's, Antigravity's and Gemini's `SessionStart`, Copilot's `sessionStart`): the one
+    // `starting` nothing may ever follow, since no hook says "at the prompt, with nothing
+    // asked". The daemon lets that one come to rest (agent.report's `session_start`). A
+    // `--state starting`, a script's or a person's, is theirs to end, and is not marked.
+    if state == "starting" && !by_hand {
+        params["session_start"] = json!(true);
+    }
     for (k, v) in [("kind", kind), ("message", message), ("session", session), ("tail", tail)] {
         if let Some(v) = v {
             params[k] = json!(v);
@@ -2517,6 +2525,45 @@ mod tests {
         // No hook input, or an event that reports nothing: nothing to send.
         assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || None), Ok(None));
         assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || Some(json!({"hookEventName": "PostInvocation"}))), Ok(None));
+    }
+
+    /// A hook's `starting` is marked as the agent's session start (`session_start`), in every
+    /// hook form; a `--state starting` (a script's, a person's) is not, and nor is any other
+    /// state.
+    #[test]
+    fn a_hooks_starting_is_marked_as_a_session_start() {
+        let sent = |args: &[&str], stdin: Option<Value>| report_params(&strings(args), Some("7".into()), || stdin).unwrap();
+        let marked = |args: &[&str], stdin: Option<Value>| {
+            let (p, by_hand) = sent(args, stdin).unwrap();
+            assert_eq!(p["state"], "starting", "{args:?}: {p}");
+            (p.get("session_start").cloned(), by_hand)
+        };
+        // Claude Code: every session start it reports (compaction is not one).
+        for source in ["startup", "resume", "clear", "fork"] {
+            let v = json!({"hook_event_name": "SessionStart", "source": source, "session_id": "s1"});
+            assert_eq!(marked(&["--claude-hook"], Some(v)), (Some(json!(true)), false), "{source}");
+        }
+        assert_eq!(sent(&["--claude-hook"], Some(json!({"hook_event_name": "SessionStart", "source": "compact"}))), None);
+        // Antigravity, the retired Gemini hook, and Copilot's bare word.
+        assert_eq!(marked(&["--antigravity-hook"], Some(json!({"hookEventName": "SessionStart", "conversationId": "c1"}))), (Some(json!(true)), false));
+        assert_eq!(marked(&["--gemini-hook"], Some(json!({"hook_event_name": "SessionStart", "source": "startup"}))), (Some(json!(true)), false));
+        assert_eq!(marked(&["starting", "--agent", "copilot"], None), (Some(json!(true)), false));
+        // By hand: never, whatever kind it names.
+        assert_eq!(marked(&["--state", "starting"], None), (None, true));
+        assert_eq!(marked(&["--state", "starting", "--kind", "claude"], None), (None, true));
+        assert_eq!(marked(&["--kind", "copilot", "--state", "starting"], None), (None, true));
+        // No other state is one.
+        for (args, stdin) in [
+            (&["running", "--agent", "copilot"][..], None),
+            (&["done", "--agent", "copilot"], None),
+            (&["--claude-hook"], Some(json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}))),
+            (&["--claude-hook"], Some(json!({"hook_event_name": "Stop"}))),
+            (&["--antigravity-hook"], Some(json!({"hookEventName": "PreInvocation", "conversationId": "c1"}))),
+            (&["--codex-notify", r#"{"type":"agent-turn-complete"}"#], None),
+        ] {
+            let (p, _) = sent(args, stdin).unwrap();
+            assert!(p.get("session_start").is_none(), "{args:?}: {p}");
+        }
     }
 
     #[test]

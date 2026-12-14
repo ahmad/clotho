@@ -978,7 +978,7 @@ frame.
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars), `answers?` (object `{"<question>": "<answer>"}`, `<= 8` entries, string values only, `<= 300` char keys, `<= 512` char values; passed back to `AskUserQuestion` hooks on `"allow"` as `updatedInput`) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
 | `agent.answer` | `pane`, `question` (the `id` of the agent's `question`), `index?` (which question of the call, from 1: the agent's `question.step.index`; required when `question.count` is more than 1 or the step is multi-select; since 0.1.41), and exactly one of `option` (a number from 1), `options` (a non-empty list of numbers from 1, for a multi-select step; since 0.1.41), `text` (a string) or `skip` (`true`) | `{}`: the keys for that answer went to Antigravity's question picker, as one write. Errors, on any of which nothing is sent: `bad_request` (also an `index` that is 0 or past `question.count`); `not_found`; `stale` (the question is gone or was answered; since 0.1.41 also: `index` is not the question showing, or that question was already answered from a client); `not_showing` (the picker's list page for that question is not provably on the pane's screen, which is also what a request without `index` gets for a call with several questions; since 0.1.41 also: a multi-select step has a box already checked or not all its option lines visible); `unsupported` (not a way this question takes); `busy` (another answer went to the pane less than 500 ms ago; since 0.1.41 also, with or without `index`: input was written to the pane, by anyone, and its screen has not caught up with it yet, for at most 2 s after that input). Since 0.1.40, feature `agent.answer`; `index` and `options` since 0.1.41, feature `agent.answer.steps`. See [Answering an Antigravity question](#answering-an-antigravity-question) |
 | `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `req_kind?` (`"question" \| "plan" \| "permission"`), `choices?` (`[string]`, at most 6, 80 chars each), `questions?` (`[{question, header?, multi_select, options: [{label, description?}]}]`, at most 4 questions, 6 options each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?, "answers"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options", "steps"?}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`; `steps` (`[{"options", "multi"}]`, one per question) since 0.1.41, feature `agent.answer.steps`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options", "steps"?}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`; `steps` (`[{"options", "multi"}]`, one per question) since 0.1.41, feature `agent.answer.steps`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`), `session_start?` (a bool, with `state: "starting"`: this `starting` is the agent's own hook saying a session began, which comes to rest when nothing follows it; see `starting` under [Agents](#agents). `clothod report` sets it; believed only for the kinds `claude`, `copilot`, `antigravity` and `gemini`; since 0.1.41). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
@@ -1301,9 +1301,9 @@ otherwise:
 | field | |
 |---|---|
 | `kind` | which agent it is: `"claude"`, `"codex"`, `"antigravity"` (since 0.1.38), `"opencode"`, `"gemini"`, `"copilot"`, `"aider"`, `"amp"`, `"cursor"`, `"other"`, **or any name a reporter gave** (`clothod report --kind deploy`, OSC 7501's `app`): lowercase, 1 to 32 of `a-z 0-9 . _ -`, anything else becomes `"other"`. `"other"` is also a program that only sent a notification. **Clients show a kind they don't know by its name** (as text, with a generic icon), never hide it or fail on it. Before the `agent.kinds` feature (since 0.1.33) only `claude`, `codex` and `other` occur |
-| `state` | `"starting"`, `"running"`, `"waiting"` (needs the user: a permission prompt, a question, idle after being asked something), `"done"` (the turn finished), `"error"`. Clients treat unknown values as unknown |
+| `state` | `"starting"`, `"running"`, `"waiting"` (needs the user: a permission prompt, a question, idle after being asked something), `"done"` (the turn finished), `"error"`. Clients treat unknown values as unknown. **`starting` is short-lived for an agent's own session start** (since 0.1.41): see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing) |
 | `source` | `"hook"` (the agent reports through `clothod report`), `"detected"` (inferred from the pane's processes and output) or `"osc"` (a program in the pane sent a terminal notification or status sequence: OSC 9, 99, 777 or 7501; since 0.1.33, feature `agent.osc`, see [Notifications from any program](#notifications-from-any-program)). Since 0.1.22 a hook-reported agent, with its session, state and turn, is kept across serve restarts and upgrades while its process lives, without new events; before, it reappeared only with its next hook report. Its `requests` are not kept: their hooks were connected to the previous process |
-| `idle` | `true` when the agent is idle: its program runs, has nothing going on and has nothing to tell (an OSC 7501 `idle`, or a `done` read as one; see [OSC 7501](#osc-7501)). `state` is `"done"` and `attention` is false then. **Left out when false.** Clients draw such an agent as idle: never as "is done", no Resolve, no badge. Without the key (and on older daemons) a `done` is a finished turn, as before. Since 0.1.39 |
+| `idle` | `true` when the agent is idle: its program runs, has nothing going on and has nothing to tell (an OSC 7501 `idle`, or a `done` read as one; see [OSC 7501](#osc-7501); since 0.1.41 also a hook-reported agent whose session started and was asked nothing, see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)). `state` is `"done"` and `attention` is false then. **Left out when false.** Clients draw such an agent as idle: never as "is done", no Resolve, no badge. Without the key (and on older daemons) a `done` is a finished turn, as before. Since 0.1.39 |
 | `plain_text` | `true` when `message` and `summary` are the pane's output and are drawn as typed: no Markdown, no links, whatever `source` and `kind` are (every `osc` agent's text, and text a hook-reported or detected agent took from the pane's output: the wait of a hook-reported Antigravity that came from OSC 7501, a detected agent's notification). **Left out when false.** Clients draw the text plain when `plain_text == true || source == "osc"`; the second half is for daemons before 0.1.39, which have no key. Since 0.1.39 |
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
@@ -1472,6 +1472,44 @@ not to a process:
   printed and exited), and the same agent with `attention` false while it still runs; a
   client must not assume `null`, or remove the row itself. There is no flag for it on the
   agent object.
+
+### A session that starts and is asked nothing
+
+Since 0.1.41. **The rule: a hook-reported agent whose `starting` is its own hook's session
+start comes to rest (`done` with `idle: true`) when no other report has followed it for about
+5 s, unless its attention is up, a permission request is open, or (Claude Code) the pane's
+title shows its spinner.** The hooks say when a session starts, when a prompt or a tool does,
+and when a turn ends, but none says "at the prompt, with nothing asked": a local slash command
+(`/mcp`, `/config`) fires no hook, and nor does sitting there. Before 0.1.41 such an agent
+read `starting` until it exited, which clients draw as working.
+
+- **What starts a session**, and so may rest: Claude Code's `SessionStart` (`startup`,
+  `resume`, `clear`; `compact` is not a start and reports nothing), Antigravity's
+  `SessionStart`, Copilot CLI's `sessionStart`, and the retired Gemini hook's
+  `SessionStart`. `clothod report` sends these with `session_start: true` (see
+  `agent.report`), in the hooks' forms only (`--claude-hook`, `--antigravity-hook`,
+  `--gemini-hook`, a bare `starting`). The daemon believes it only for the kinds `claude`,
+  `copilot`, `antigravity` and `gemini`.
+- **What never rests here:** `clothod report --state starting` (the form for people and
+  scripts, whatever `--kind` it names), an `agent.report` without `session_start`, a
+  `starting` under a kind that is not a known agent's (it ends with its program, as
+  [Reporting from your own scripts](#reporting-from-your-own-scripts) says), a detected
+  agent, and an agent in any other state.
+- **At rest it is the idle shape:** `state: "done"`, `idle: true`, `attention` false,
+  `settling` false, `needs_user` false, `tier` `"passive"`, `message` null, the same
+  `session`. It arrives as an `agent` event with `from: "starting"`. Nothing rises, nothing
+  is pushed (no push decision at all), no text is rewritten and no turn is recorded.
+- **The next report starts a turn as from any `done`:** a prompt or a tool makes it
+  `running`, with no `idle` left on it, and that turn ends, settles and rises as ever.
+  `/clear` (`SessionEnd`, then `SessionStart` with `clear`) clears the agent and starts
+  another, which rests in its turn.
+- **A prompt within the time** (`claude "fix it"`, a resumed session with a turn queued) is
+  an ordinary turn: it never rests.
+- **Across a restart or upgrade** the mark is stored with the agent, and a `starting` that
+  nothing followed gets the whole time again from the restart. A `starting` stored by 0.1.40
+  (no mark) of one of the four kinds is taken for a session start.
+- **Claude Code's title.** While its title shows the spinner (`⠋`..., Claude at work, whatever
+  the hooks did not say), it does not rest; it does once the title stops spinning.
 
 ### Notifications from any program
 
@@ -2169,7 +2207,7 @@ clothod report --codex-notify JSON # Codex's notify payload (agent-turn-complete
 
 Claude Code hook mapping (the installed hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
 `PostToolUse`, `PermissionRequest`, `Notification`, `Stop`, `SessionEnd`): `PermissionRequest` →
-a permission request (above); `SessionStart` → starting, `UserPromptSubmit`, `PreToolUse` and
+a permission request (above); `SessionStart` → starting (a session start: it rests when nothing follows; see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)), `UserPromptSubmit`, `PreToolUse` and
 `PostToolUse` → running, `Notification` → waiting (with its message), `Stop` → done,
 `SessionEnd` → clear. Events that say nothing new about whether the agent needs the user are
 ignored (the state and `attention` stay as they are), decided by `clothod report` from the hook's
@@ -2225,7 +2263,7 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
   --antigravity-hook` with a 5 s timeout (the hooks block the agent's loop) and prints
   nothing, which Antigravity reads as "go on". It reads Antigravity's hook JSON on stdin
   and goes by its `hookEventName`:
-  - `SessionStart` → starting;
+  - `SessionStart` → starting (a session start: it rests when nothing follows; see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing));
   - `PreInvocation` → running. It fires before every model call: only the first of a turn
     (`invocationNum` 0 or absent) starts the turn, with `lastUserInput` as the `prompt`;
   - `PreToolUse` → running, with the tool (`toolCall.name`) and its input (for
@@ -2285,7 +2323,7 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
   `~/.gemini/settings.json`, and `clothod report --gemini-hook` still reads Gemini's hook
   JSON, so entries left by an older clothod keep working until they are removed.
 - **Copilot CLI.** Each hook runs `clothod report <state> --agent copilot` and reads nothing
-  from stdin: `sessionStart` → starting; `userPromptSubmitted`, `preToolUse` and `postToolUse`
+  from stdin: `sessionStart` → starting (a session start: it rests when nothing follows; see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)); `userPromptSubmitted`, `preToolUse` and `postToolUse`
   → running; `notification` of type `permission_prompt` or `elicitation_dialog` → waiting;
   `agentStop` → done; `sessionEnd` → clear. `errorOccurred` is not installed: nothing says the
   error ended the turn. So a Copilot agent has no `message`, `prompt` or `tool`. Each command
@@ -3535,6 +3573,12 @@ Also in 0.1.41, with nothing for a client to opt into:
 - **`clothod report` asks again when a daemon does not know its pane yet** (no daemon took
   the report and at least one said `not_found`): up to 4 rounds, 25 ms apart. See `clothod report` under
   [Hooks RPC](#hooks-rpc).
+- **A hook-reported agent that started and was asked nothing comes to rest**: after about
+  5 s its `starting` becomes `done` with `idle: true`, with no attention and no push (see
+  [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)).
+  Clients that know `idle` (since 0.1.39) need nothing: they already draw it as idle, not as
+  working or "is done". Before, a Claude Code started (or `/clear`ed, or resumed) with no
+  prompt read `starting`, drawn as working, until it exited.
 
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 

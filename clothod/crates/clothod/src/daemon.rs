@@ -383,6 +383,11 @@ struct Agent {
     stalled_alerted: bool,
     /// Most recent finalized `Turn::turn_id` for this agent, so async rewrites/settling update it.
     last_turn_id: Option<u64>,
+    /// Its `starting` is the agent's own hook saying a session began (agent.report's
+    /// `session_start`): no hook says "at the prompt, with nothing asked", so when nothing
+    /// follows it the agent comes to rest (`rest_after_start`). Never for a pane-bound agent,
+    /// and it means nothing in any other state.
+    session_start: bool,
 }
 
 /// An Antigravity `ask_question` call whose picker is, or is about to be, on the pane's screen.
@@ -708,6 +713,7 @@ impl Agent {
             stalled: false,
             stalled_alerted: false,
             last_turn_id: None,
+            session_start: false,
         }
     }
 
@@ -866,6 +872,13 @@ impl Agent {
         // 7501, waiting with text from the pane's output, waits because of its own `blocked`.
         let hooked = a.source == "hook" && !a.pane_bound;
         a.osc_blocked = hooked && (flag("osc_blocked") || (crate::kinds::speaks_psp(&a.kind) && a.state == "waiting" && a.message_from_output));
+        // A session's start that nothing has followed yet still comes to rest after a restart.
+        // 0.1.40 stored no `session_start`: there, a `starting` of a kind whose hooks report
+        // one was that hook's, as far as anyone can tell now (a script that named such a kind
+        // by hand is taken for it too, once).
+        a.session_start = hooked
+            && a.state == "starting"
+            && v.get("session_start").and_then(Value::as_bool).unwrap_or_else(|| crate::kinds::hooks_report_session_start(&a.kind));
         // An in-place upgrade during the wait keeps the question, answered or not.
         a.question = v.get("question").filter(|_| hooked && a.kind == "antigravity" && !a.questions.is_empty()).and_then(PendingQuestion::parse);
         // 0.1.38 did not store `worked`, and took every `done` as a turn's end. What it stored
@@ -915,6 +928,11 @@ impl Agent {
         }
         if self.osc_blocked {
             v["osc_blocked"] = json!(true);
+        }
+        // Always for a hooked agent that is starting: a record without it is 0.1.40's
+        // (`from_saved`).
+        if self.source == "hook" && !self.pane_bound && self.state == "starting" {
+            v["session_start"] = json!(self.session_start);
         }
         // As the hook reported it, with whether it was answered: not what clients get, which
         // is there only while it can be answered (`json_base`).
@@ -1143,6 +1161,11 @@ struct Pane {
     /// followed it and rested, the screen may show what was there before it
     /// (`input_unsettled`).
     last_written_at: Option<Instant>,
+    /// Since when the agent's `starting` has been its session's start with nothing following
+    /// (`Agent::session_start`): set by the report, and by the first look at one that was
+    /// restored (`rest_after_start`), so a restart gives it the whole time again. On this
+    /// clock, not the agent's `since`: a step of the wall clock must not keep it starting.
+    session_start_at: Option<Instant>,
     /// A reading of the picker's page that offers less than the one clients have (no page, or
     /// the same question with boxes that are not all there), seen once: `question_settle` takes it only when the next
     /// read says the same, so a frame caught half-drawn does not take the step away and bring
@@ -1358,6 +1381,16 @@ const SETTLE: Duration = Duration::from_secs(30);
 
 fn settle() -> Duration {
     std::env::var("CLOTHOD_TEST_SETTLE_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(SETTLE)
+}
+
+/// How long a hook-reported agent stays `starting` after its session began, with no other
+/// report following, before it comes to rest (`rest_after_start`). Long enough for the prompt
+/// a session was started with (`claude "fix it"`, a resumed turn) to bring its own hook first,
+/// so that an agent about to work is not shown as idle in between.
+const START_REST: Duration = Duration::from_secs(5);
+
+fn start_rest() -> Duration {
+    std::env::var("CLOTHOD_TEST_START_REST_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(START_REST)
 }
 
 /// Focused Mac on the same pane: Tier-1 `action` holds remote iOS push this long before escalating.
@@ -1588,6 +1621,7 @@ impl Pane {
             last_input_at: None,
             last_answer_at: None,
             last_written_at: None,
+            session_start_at: None,
             question_doubt: None,
             question_dirty: None,
             pending: HashMap::new(),
@@ -4973,6 +5007,48 @@ impl Daemon {
         self.set_agent(p, Some(stalled));
     }
 
+    /// A session that began and was asked nothing comes to rest. The agents' hooks say when a
+    /// session starts (`starting`), when a prompt or a tool does, and when a turn ends, but
+    /// none says "at the prompt, with nothing asked": a local slash command fires no hook, and
+    /// nor does sitting there. So a hook-reported agent whose `starting` is its own hook's
+    /// session start (`Agent::session_start`), and that no other report has followed for
+    /// `start_rest()`, becomes what it is: at rest, as an OSC 7501 `idle` is (`done` and
+    /// `silent`, `idle` for clients). Nothing ended, so nothing rises, settles, is rewritten or
+    /// pushed, and no turn is recorded. The next hook report starts a turn as it does from any
+    /// `done` (`agent_report_with_turn`), and nothing of the rest is left on that agent.
+    ///
+    /// Left alone: a script's or a person's `starting` (not marked, or pane-bound: it ends
+    /// with its owner), an agent with attention up or a permission request open, and a Claude
+    /// Code whose title shows its spinner (it works, whatever its hooks did not say: looked at
+    /// again at every tick, so it rests once the title does).
+    fn rest_after_start(&self, p: &mut Pane) {
+        let starting = |a: &Agent| a.session_start && a.state == "starting" && a.source == "hook" && !a.pane_bound;
+        let Some(a) = p.agent.as_ref().filter(|a| starting(a)) else {
+            p.session_start_at = None;
+            return;
+        };
+        if p.exited.is_some() {
+            return;
+        }
+        // Restored with the pane: the time starts with the first look.
+        if p.session_start_at.get_or_insert_with(Instant::now).elapsed() < start_rest() {
+            return;
+        }
+        if a.attention || !a.requests.is_empty() || (a.kind == "claude" && title_activity(p.title.as_deref()) == Some(true)) {
+            return;
+        }
+        let mut rest = a.clone();
+        rest.state = "done".into();
+        rest.silent = true;
+        rest.needs_user_fixed = Some(false);
+        rest.session_start = false;
+        rest.settling = false;
+        rest.message = None;
+        rest.message_from_output = false;
+        p.session_start_at = None;
+        self.set_agent(p, Some(rest));
+    }
+
     fn agent_report_fast(&self, p: &Value) -> RpcResult {
         let (res, work) = self.agent_report_with_turn(p, None)?;
         if let (Some(work), Some(me)) = (work, self.me.get().and_then(std::sync::Weak::upgrade)) {
@@ -5719,6 +5795,12 @@ impl Daemon {
             }
         }
 
+        // The agent's own hook said a session began (`clothod report` marks it): the one
+        // `starting` that may never be followed, and so comes to rest. Only for the kinds whose
+        // hooks clothod installs that report it, so that nothing else's `starting` (a script's,
+        // a client's) is ever taken for one.
+        let session_start =
+            fresh && !pane_bound && crate::kinds::hooks_report_session_start(&kind) && p.get("session_start").and_then(Value::as_bool) == Some(true);
         let a = Agent {
             kind,
             state: state.into(),
@@ -5756,12 +5838,15 @@ impl Daemon {
             stalled: false,
             stalled_alerted: false,
             last_turn_id,
+            session_start,
             // A kept wait is still its own `blocked`'s, with text that may be the pane's output.
             osc_blocked: keeps_wait,
             message_from_output: keeps_wait && prev.as_ref().is_some_and(|a| a.message_from_output),
             ..Agent::blank("", "", "hook")
         };
         let before = keeps_wait.then(|| pp.agent.clone());
+        // Each report of a session's start gives it the whole time before it rests.
+        pp.session_start_at = a.session_start.then(Instant::now);
         self.set_agent(&mut pp, Some(a));
         // `set_agent` sends `agent` only for a new state: a kept wait has none, and what
         // clients show of it changed (the question to answer, the tool).
@@ -5868,6 +5953,7 @@ impl Daemon {
             }
             if self.live.load(Ordering::Relaxed) {
                 self.check_stall(&mut p);
+                self.rest_after_start(&mut p);
                 self.question_settle(&mut p);
             }
             if snapshot_check && self.live.load(Ordering::Relaxed) {
@@ -9327,6 +9413,220 @@ mod tests {
             p.last_written_at = None;
             d.input_locked(&mut p, &client, click);
             assert_eq!(p.last_written_at, None);
+        });
+    }
+
+    /// A session's start that nothing follows comes to rest: the agent's own hook said
+    /// `starting`, no hook says "at the prompt", and after `start_rest()` it is idle (`done`
+    /// and `silent`), with nothing raised and no turn. The next report starts a turn as from
+    /// any `done`, with nothing of the rest left on it.
+    #[test]
+    fn a_session_start_that_nothing_follows_comes_to_rest() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = Arc::new(Mutex::new(test_pane()));
+            d.panes.lock().unwrap().insert(7, p.clone());
+            let report = |more: Value| {
+                let mut v = json!({"pane": 7});
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                assert!(d.agent_report_with_turn(&v, None).is_ok(), "{v}");
+                p.lock().unwrap().agent.clone().unwrap()
+            };
+            let start = |kind: &str| report(json!({"state": "starting", "kind": kind, "session": "s1", "session_start": true}));
+            // One tick's look, and the agent after it.
+            let look = || {
+                let mut g = p.lock().unwrap();
+                d.rest_after_start(&mut g);
+                g.agent.clone().unwrap()
+            };
+            // The time has passed (for a start that is being timed).
+            let waited = || {
+                let mut g = p.lock().unwrap();
+                g.session_start_at = g.session_start_at.map(|_| Instant::now() - start_rest());
+            };
+            let title = |t: Option<&str>| p.lock().unwrap().title = t.map(String::from);
+            let rested = |a: &Agent, what: &str| {
+                assert_eq!((a.state.as_str(), a.source, a.silent, a.attention, a.attention_id, a.settling, a.session_start), ("done", "hook", true, false, None, false, false), "{what}: {}", a.saved());
+                assert_eq!((a.tier, a.needs_user, a.session.as_deref(), a.message.as_deref(), a.turn_started), (AlertTier::Passive, Some(false), Some("s1"), None, None), "{what}");
+                assert_eq!(a.json()["idle"], true, "{what}");
+            };
+
+            // Claude Code's session start: `starting`, marked, and timed from the report.
+            let a = start("claude");
+            assert_eq!((a.state.as_str(), a.session_start, a.pane_bound), ("starting", true, false));
+            assert_eq!((a.saved()["session_start"].clone(), a.json().get("session_start")), (json!(true), None), "stored, and not for clients");
+            assert!(p.lock().unwrap().session_start_at.is_some());
+            // Not before the time has passed.
+            assert!(look() == a);
+            // Nor while Claude's title shows its spinner: it works. It rests once that ends.
+            waited();
+            title(Some("\u{280b} Fixing the build"));
+            assert!(look() == a, "the spinner");
+            title(Some("\u{2733} Claude Code"));
+            let idle = look();
+            rested(&idle, "claude");
+            {
+                let g = p.lock().unwrap();
+                let last = g.history.back().unwrap();
+                assert_eq!((last["event"].clone(), last["state"].clone(), last["from"].clone(), last["idle"].clone()), (json!("state"), json!("done"), json!("starting"), json!(true)), "{last}");
+                assert!(g.turns.active.is_none() && g.turns.last_finalized().is_none(), "no turn was made of it");
+                assert_eq!(g.session_start_at, None);
+            }
+            assert!(idle.saved().get("session_start").is_none() && idle.saved()["silent"] == true, "{}", idle.saved());
+            // At rest it stays as it is.
+            assert!(look() == idle);
+
+            // A prompt starts a turn, as from any `done`: nothing of the rest is left on it.
+            let a = report(json!({"state": "running", "kind": "claude", "prompt": "fix the build"}));
+            assert_eq!((a.state.as_str(), a.silent, a.needs_user_fixed, a.needs_user, a.session_start), ("running", false, None, None, false), "{}", a.saved());
+            assert!(a.turn_started.is_some() && a.json().get("idle").is_none() && a.session.as_deref() == Some("s1"), "{}", a.json());
+            assert!(p.lock().unwrap().turns.active.is_some());
+            // And its end is a turn's end (it settles, to rise): not idle.
+            let a = report(json!({"state": "done", "kind": "claude", "message": "Fixed."}));
+            assert!(a.state == "done" && !a.silent && (a.settling || a.attention) && a.json().get("idle").is_none(), "{}", a.saved());
+            assert!(p.lock().unwrap().turns.last_finalized().is_some());
+
+            // `/clear`: the session ends and another starts, which rests in its turn.
+            assert!(d.agent_report_with_turn(&json!({"pane": 7, "state": "clear"}), None).is_ok());
+            assert!(p.lock().unwrap().agent.is_none());
+            look_none(&d, &p);
+            let a = start("claude");
+            assert!(look() == a);
+            waited();
+            rested(&look(), "after /clear");
+
+            // A prompt before the time has passed: an ordinary turn, and nothing to rest later.
+            start("claude");
+            let a = report(json!({"state": "running", "kind": "claude", "prompt": "go"}));
+            waited();
+            assert!(look() == a && a.state == "running");
+            assert_eq!(p.lock().unwrap().session_start_at, None);
+
+            // The other kinds have no title to go by: a spinner in it holds nothing.
+            title(Some("\u{280b} busy"));
+            for kind in ["copilot", "antigravity", "gemini"] {
+                d.set_agent(&mut p.lock().unwrap(), None);
+                let a = start(kind);
+                assert!(a.session_start && look() == a, "{kind}");
+                waited();
+                rested(&look(), kind);
+            }
+            title(None);
+
+            // Not a session start: a `starting` nobody marked (a script's `--state starting
+            // --kind claude`, a client's own agent.report) stays until its reporter says more.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            let a = report(json!({"state": "starting", "kind": "claude"}));
+            assert_eq!((a.session_start, a.saved()["session_start"].clone()), (false, json!(false)));
+            assert_eq!(p.lock().unwrap().session_start_at, None);
+            p.lock().unwrap().session_start_at = Some(Instant::now() - start_rest());
+            assert!(look() == a, "an unmarked starting rested");
+            assert_eq!(p.lock().unwrap().session_start_at, None, "nothing is timed for it");
+            // Nor a pane-bound one (no agent's, of no known kind): it ends with its owner.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            let a = report(json!({"state": "starting", "kind": "mytool", "session_start": true}));
+            assert!(a.pane_bound && !a.session_start && a.saved().get("session_start").is_none(), "{}", a.saved());
+            // Nor a kind whose hooks report no session start (Codex's notify says only a
+            // turn's end): a mark on it is not believed.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            let a = report(json!({"state": "starting", "kind": "codex", "session_start": true}));
+            assert!(!a.pane_bound && !a.session_start && a.saved()["session_start"] == false, "{}", a.saved());
+            assert_eq!(p.lock().unwrap().session_start_at, None);
+            // Nor any other state, whatever the report says.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            let a = report(json!({"state": "running", "kind": "claude", "session_start": true}));
+            assert!(!a.session_start);
+
+            // Held back while something is up on it: attention, or a permission request.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            let a = start("claude");
+            for held in ["attention", "request"] {
+                let mut odd = a.clone();
+                match held {
+                    "attention" => odd.attention = true,
+                    _ => odd.requests.push(Request { id: "r1".into(), tool: "Bash".into(), summary: None, req_kind: "permission", key: "k".into(), choices: Vec::new(), questions: Vec::new() }),
+                }
+                p.lock().unwrap().agent = Some(odd.clone());
+                waited();
+                assert!(look() == odd, "{held}");
+            }
+            p.lock().unwrap().agent = Some(a);
+            rested(&look(), "once nothing is up");
+
+            // Antigravity asks at its start (its own `blocked`): it waits, and that is not a
+            // start to rest from any more. Its `idle` then ends the wait as before.
+            d.set_agent(&mut p.lock().unwrap(), None);
+            start("antigravity");
+            d.osc_state(&mut p.lock().unwrap(), psp("antigravity", "waiting", Some("Trust this folder?")));
+            waited();
+            let a = look();
+            assert!(a.state == "waiting" && a.attention && a.osc_blocked, "{}", a.saved());
+            assert_eq!(p.lock().unwrap().session_start_at, None);
+        });
+    }
+
+    /// One tick's look at a pane with no agent: nothing happens, and nothing is timed.
+    fn look_none(d: &Daemon, p: &Arc<Mutex<Pane>>) {
+        let mut g = p.lock().unwrap();
+        g.session_start_at = Some(Instant::now());
+        d.rest_after_start(&mut g);
+        assert!(g.agent.is_none() && g.session_start_at.is_none());
+    }
+
+    /// A session's start is stored with the agent, so that one nothing followed still rests
+    /// after a restart, timed from the restart. 0.1.40 stored no mark: its `starting` of a kind
+    /// whose hooks report a session's start is taken for one.
+    #[test]
+    fn a_stored_session_start_rests_after_a_restart() {
+        let saved = |more: Value| {
+            let mut v = json!({"kind": "claude", "state": "starting", "source": "hook", "session": "s1"});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            Agent::from_saved(&v).unwrap()
+        };
+        // As 0.1.41 stores it.
+        assert!(saved(json!({"session_start": true})).session_start);
+        assert!(!saved(json!({"session_start": false})).session_start);
+        // As 0.1.40 stored it: by the kind.
+        for (kind, start) in [("claude", true), ("copilot", true), ("antigravity", true), ("gemini", true), ("codex", false), ("aider", false), ("other", false), ("mytool", false)] {
+            assert_eq!(saved(json!({"kind": kind})).session_start, start, "{kind}");
+        }
+        // Never in another state, or for a pane-bound agent.
+        assert!(!saved(json!({"state": "running", "session_start": true})).session_start);
+        assert!(!saved(json!({"state": "done", "silent": true})).session_start);
+        assert!(!saved(json!({"pane_bound": true, "session_start": true})).session_start);
+        assert!(!saved(json!({"pane_bound": true})).session_start);
+        // What is stored comes back as it was.
+        let mut a = Agent::blank("copilot", "starting", "hook");
+        for mark in [true, false] {
+            a.session_start = mark;
+            assert_eq!(Agent::from_saved(&a.saved()).unwrap().session_start, mark);
+        }
+
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            // Restored with its pane: nothing is timed yet. The first look starts the time,
+            // and the agent rests once that has passed.
+            let mut p = test_pane();
+            p.agent = Some(saved(json!({})));
+            assert_eq!(p.session_start_at, None);
+            d.rest_after_start(&mut p);
+            assert!(p.session_start_at.is_some() && p.agent.as_ref().is_some_and(|a| a.state == "starting"));
+            p.session_start_at = Some(Instant::now() - start_rest());
+            d.rest_after_start(&mut p);
+            let a = p.agent.clone().unwrap();
+            assert!(a.is_idle() && a.session.as_deref() == Some("s1") && !a.session_start, "{}", a.saved());
+            // And an agent that had come to rest before the restart is idle after it.
+            let back = Agent::from_saved(&a.saved()).unwrap();
+            assert!(back.is_idle() && back.json()["idle"] == true && !back.session_start, "{}", back.saved());
+            // A pane whose process has exited is left alone.
+            let mut p = test_pane();
+            p.agent = Some(saved(json!({})));
+            p.exited = Some(ExitStatus::Code(0));
+            p.session_start_at = Some(Instant::now() - start_rest());
+            d.rest_after_start(&mut p);
+            assert!(p.agent.as_ref().is_some_and(|a| a.state == "starting"));
         });
     }
 

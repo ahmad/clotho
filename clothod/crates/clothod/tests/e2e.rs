@@ -10833,13 +10833,15 @@ async fn a_notification_after_antigravity_exited_is_not_ignored() {
 }
 
 /// The hooked kinds get no "a first done is idle" rule, and need none. A Claude `SessionStart`
-/// and a Copilot `sessionStart` are `starting`: no attention, no push decision. Codex has no
-/// other hook than its notify, so its turn's end comes with no `running` before it, and still
-/// alerts (as it does for the agents `RestoreEnv::agent` starts). A Claude without hooks rises
-/// only on a BEL: `detects_an_agent_without_hooks`.
+/// and a Copilot `sessionStart` are `starting`, and once nothing has followed them for the
+/// start's grace (`CLOTHOD_TEST_START_REST_MS`) they rest: `done` with `idle`, with no
+/// attention and no push decision at any point. Codex has no other hook than its notify, so its
+/// turn's end comes with no `running` before it, and still alerts (as it does for the agents
+/// `RestoreEnv::agent` starts). A Claude without hooks rises only on a BEL:
+/// `detects_an_agent_without_hooks`.
 #[tokio::test]
 async fn fresh_starts_of_hooked_agents() {
-    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300"), ("CLOTHOD_TEST_START_REST_MS", "800")]).await;
     let dir = t.env.dir.path().to_path_buf();
     let b = test_bin();
     let claude = hook_line(&dir, "session-start", "--claude-hook", &json!({"session_id": "s1", "transcript_path": "/t.jsonl", "cwd": "/p", "hook_event_name": "SessionStart", "source": "startup"}).to_string(), None);
@@ -10850,15 +10852,22 @@ async fn fresh_starts_of_hooked_agents() {
         run_script(&t.env, &t.c, p, &format!("fresh-{}", started.len()), &format!("{line}\nsleep 60"));
         let a = wait_agent(&t.c, p, "starting", |a| a["kind"] == kind).await;
         assert_eq!((a["state"].clone(), a["source"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("starting"), json!("hook"), json!(false), json!(false)), "{kind}: {a}");
-        started.push((kind, p));
-    }
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let seen = t.events();
-    for (kind, p) in &started {
-        let a = pane_agent(&t.c, *p).await;
-        assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("starting"), json!(false)), "{kind}: {a}");
         not_idle(&a, kind);
+        started.push((kind, p, Instant::now()));
+    }
+    for (kind, p, at) in &started {
+        let a = wait_agent(&t.c, *p, "at rest", |a| a["idle"] == true).await;
+        assert!(at.elapsed() >= Duration::from_millis(700), "{kind} rested after {:?}", at.elapsed());
+        assert_eq!(
+            (a["state"].clone(), a["source"].clone(), a["kind"].clone(), a["attention"].clone(), a["settling"].clone(), a["tier"].clone()),
+            (json!("done"), json!("hook"), json!(*kind), json!(false), json!(false), json!("passive")),
+            "{kind}: {a}"
+        );
+    }
+    let seen = t.events();
+    for (kind, p, _) in &started {
         assert!(rises(&seen, *p).is_empty(), "{kind}: {seen:?}");
+        assert!(resolved(&seen, *p).is_empty(), "{kind}: {seen:?}");
     }
     t.relay.none_for(Duration::from_millis(300));
     assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
@@ -10872,6 +10881,118 @@ async fn fresh_starts_of_hooked_agents() {
     not_idle(&a, "codex");
     assert_eq!(opened(&t.relay.next().1)["s"], "done");
     assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
+}
+
+/// Claude Code started and asked nothing (a local slash command like `/mcp` fires no hook, and
+/// nor does sitting at the prompt) comes to rest after the start's grace, with nothing raised
+/// and no push decision. A prompt after that starts a turn as from any `done`, with no `idle`
+/// left on it, and that turn's end rises and pushes as ever. `/clear` (SessionEnd, then
+/// SessionStart) rests again. A prompt within the grace is an ordinary turn that never rests.
+/// A script's own `--state starting --kind claude` is not a session start, and stays.
+#[tokio::test]
+async fn a_claude_session_start_that_nothing_follows_comes_to_rest() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300"), ("CLOTHOD_TEST_START_REST_MS", "800")]).await;
+    let (p, dir) = (t.p, t.env.dir.path().to_path_buf());
+    let hook = |name: &str, v: Value| {
+        let mut payload = json!({"session_id": "s1", "transcript_path": "/t.jsonl", "cwd": "/p"});
+        payload.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+        hook_line(&dir, name, "--claude-hook", &payload.to_string(), None)
+    };
+    let start = hook("start", json!({"hook_event_name": "SessionStart", "source": "startup"}));
+    let prompt = hook("prompt", json!({"hook_event_name": "UserPromptSubmit", "prompt": "fix the build"}));
+    let stop = hook("stop", json!({"hook_event_name": "Stop", "last_assistant_message": "The build is fixed."}));
+    let end = hook("end", json!({"hook_event_name": "SessionEnd", "reason": "clear"}));
+    let cleared = hook("cleared", json!({"hook_event_name": "SessionStart", "source": "clear"}));
+    run_script(&t.env, &t.c, p, "claude", &format!("{start}\nread a\n{prompt}\nread b\n{stop}\nread c\n{end}\n{cleared}\nread d\n{start}\n{prompt}\nsleep 60"));
+
+    // Started, then nothing: `starting`, and at rest once the grace has passed.
+    let a = wait_agent(&t.c, p, "starting", |a| a["state"] == "starting").await;
+    let at = Instant::now();
+    assert_eq!((a["kind"].clone(), a["source"].clone(), a["attention"].clone()), (json!("claude"), json!("hook"), json!(false)), "{a}");
+    not_idle(&a, "starting");
+    let a = wait_agent(&t.c, p, "at rest", |a| a["idle"] == true).await;
+    assert!(at.elapsed() >= Duration::from_millis(600), "rested after {:?}", at.elapsed());
+    assert_eq!(
+        (a["state"].clone(), a["attention"].clone(), a["settling"].clone(), a["session"].clone(), a["needs_user"].clone()),
+        (json!("done"), json!(false), json!(false), json!("s1"), json!(false)),
+        "{a}"
+    );
+    let rested = named(&t.events(), "agent", p).into_iter().filter(|e| e["agent"]["idle"] == true).cloned().collect::<Vec<_>>();
+    assert_eq!(rested.len(), 1, "{rested:?}");
+    assert_eq!((rested[0]["from"].clone(), rested[0]["agent"]["attention"].clone()), (json!("starting"), json!(false)), "{rested:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+
+    // A prompt: a turn, with nothing of the rest left on it. Its end settles and rises.
+    t.c.input(p, b"a\r");
+    let a = wait_agent(&t.c, p, "the turn", |a| a["state"] == "running").await;
+    not_idle(&a, "the turn");
+    assert_eq!((a["attention"].clone(), a["prompt"].clone()), (json!(false), json!("fix the build")), "{a}");
+    t.c.input(p, b"b\r");
+    let a = wait_agent(&t.c, p, "the turn's end", |a| a["state"] == "done" && a["attention"] == true).await;
+    not_idle(&a, "the turn's end");
+    assert_eq!(opened(&t.relay.next().1)["s"], "done");
+    assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
+    let _ = t.events();
+
+    // `/clear`: the session ends, another starts, and it rests in its turn.
+    t.c.input(p, b"c\r");
+    let a = wait_agent(&t.c, p, "at rest after /clear", |a| a["idle"] == true).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("done"), json!(false), json!(false)), "{a}");
+    let seen = t.events();
+    assert!(named(&seen, "agent", p).iter().any(|e| e["agent"]["state"] == "starting"), "{seen:?}");
+    assert!(rises(&seen, p).is_empty(), "{seen:?}");
+
+    // A prompt within the grace: an ordinary turn, which does not rest.
+    t.c.input(p, b"d\r");
+    let a = wait_agent(&t.c, p, "the second turn", |a| a["state"] == "running").await;
+    not_idle(&a, "the second turn");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let a = pane_agent(&t.c, p).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("running"), json!(false)), "{a}");
+    not_idle(&a, "the second turn, past the grace");
+
+    // A script's `starting`, even naming Claude, is its own to end.
+    let q = new_pane(&t.c, sh()).await;
+    run_script(&t.env, &t.c, q, "by-hand", &format!("'{}' report --state starting --kind claude --session s9\nsleep 60", test_bin()));
+    wait_agent(&t.c, q, "the script's starting", |a| a["state"] == "starting").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let a = pane_agent(&t.c, q).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("starting"), json!(false)), "{a}");
+    not_idle(&a, "a script's starting");
+
+    t.relay.none_for(Duration::from_millis(300));
+    assert_eq!(push_lines(&t.env).len(), 1, "only the turn's end: {}", t.env.log());
+}
+
+/// A session's start that nothing followed is stored as one: after a serve restart it is still
+/// `starting`, gets the whole grace again from the restart, and then rests, with no push.
+#[tokio::test]
+async fn a_session_start_rests_after_a_serve_restart() {
+    let relay = FakeRelay::start();
+    let vars = [("CLOTHOD_TEST_START_REST_MS", "3000")];
+    let mut env = alerts_env(&vars);
+    let c = env.client().await;
+    register(&c, "phone", &relay.url).await;
+    let p = new_pane(&c, sh()).await;
+    let start = hook_line(env.dir.path(), "start", "--claude-hook", &json!({"session_id": "s1", "transcript_path": "/t.jsonl", "cwd": "/p", "hook_event_name": "SessionStart", "source": "startup"}).to_string(), None);
+    run_script(&env, &c, p, "claude", &format!("{start}\nsleep 60"));
+    wait_agent(&c, p, "starting", |a| a["state"] == "starting").await;
+    // Long enough for the periodic store (once a second) to have it, well within the grace.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    drop(c);
+    env.kill();
+    start_alerts(&mut env, &vars);
+    let back = Instant::now();
+    let c = env.client().await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["state"].clone(), a["source"].clone(), a["session"].clone()), (json!("starting"), json!("hook"), json!("s1")), "restored as it was left: {a}");
+    let a = wait_agent(&c, p, "at rest", |a| a["idle"] == true).await;
+    // Timed from the restart, not from the report (which would have left about 1.7 s).
+    assert!(back.elapsed() >= Duration::from_millis(2500), "rested {:?} after the restart", back.elapsed());
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["session"].clone()), (json!("done"), json!(false), json!("s1")), "{a}");
+    relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&env).is_empty(), "{}", env.log());
 }
 
 /// `clothod report` by hand, from a script or a prompt: what calls the user outlives the script
