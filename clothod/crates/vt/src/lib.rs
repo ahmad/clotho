@@ -1005,6 +1005,12 @@ impl Vt {
         }
     }
 
+    /// Whether the application asked for mouse reports (mode 1000, 1002 or 1003): only then
+    /// does a mouse report written to it mean anything to it.
+    pub fn mouse_reporting(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     /// Visible screen as text, one string per row, trailing spaces trimmed.
     pub fn screen_text(&self) -> Vec<String> {
         let grid = self.term.grid();

@@ -8702,10 +8702,10 @@ quiz_draw() {
 }
 quiz() {
   was=$(stty -g); stty raw -echo opost onlcr
-  qN=0; qi=1; qend=; qslow=
+  qN=0; qi=1; qend=; qheld=
   for f; do
     case "$f" in
-      slow) qslow=0.4;;
+      held) qheld=1; rm -f "$d/agy.go";;
       kitty) printf '\033[>5u';;
       paste) printf '\033[?2004h';;
       [sm][1-9]) qN=$((qN + 1)); eval "qk_$qN=${f%?} qn_$qN=${f#?} qa_$qN="
@@ -8719,7 +8719,10 @@ quiz() {
     cat "$d/agy.chunk" >> "$d/agy.keys"
     echo $(wc -c < "$d/agy.chunk") >> "$d/agy.reads"
     quiz_bytes $(od -An -tx1 -v "$d/agy.chunk")
-    [ -z "$qslow" ] || sleep $qslow
+    if [ -n "$qheld" ] && [ -z "$qend" ]; then
+      qw=0; while [ ! -e "$d/agy.go" ] && [ $qw -lt 3000 ]; do sleep 0.02; qw=$((qw + 1)); done
+      rm -f "$d/agy.go"
+    fi
     [ -n "$qend" ] || quiz_draw
   done
   stty "$was"; printf '\033[<u\033[?2004l\033[2J\033[H'
@@ -8765,8 +8768,9 @@ impl Agy {
     /// terminal is as it was, and the screen is clear.
     ///
     /// `?quiz`: the picker of a call with one question per spec, `s<n>` (single-select) or
-    /// `m<n>` (multi-select) with n options, 1 to 8 (and `slow`: it takes 400 ms over each
-    /// read before it redraws, as a loaded machine would). It keeps what agy keeps (the page, each
+    /// `m<n>` (multi-select) with n options, 1 to 8 (and `held`: after each read it redraws
+    /// only once the test lets it, `release`: an agy as slow as the test wants, with no timer
+    /// of its own to race). It keeps what agy keeps (the page, each
     /// answer, each box, the highlight, the Write-in field) and takes each read byte by byte:
     /// a digit selects its line on a single-select page (and moves on) and toggles its box on
     /// a multi-select one, taking the highlight to its line wherever it was (agy 1.5.27 does:
@@ -8925,6 +8929,25 @@ echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/
     /// `agent.answer` reads nothing from the screen and says `busy`.
     async fn caught_up() {
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    /// Lets a `?quiz held` picker draw the page its last read turned to.
+    fn release(&self) {
+        std::fs::write(self.env.dir.path().join("agy.go"), "").unwrap();
+    }
+
+    /// `agent.answer` as a client sends it: again for as long as it is refused as `busy` (the
+    /// screen has not caught up with what was written to the pane), then what it says.
+    async fn answer_past_busy(&self, params: Value) -> Result<Value> {
+        let deadline = Instant::now() + T;
+        loop {
+            let r = self.c.request("agent.answer", params.clone()).await;
+            let busy = r.as_ref().err().is_some_and(|e| e.to_string().ends_with("(busy)"));
+            if !busy || Instant::now() >= deadline {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
 
     /// The pane's screen has a line starting with `start`.
@@ -10211,7 +10234,8 @@ async fn antigravity_step_follows_an_answer_typed_in_the_pane() {
 }
 
 /// A key typed in the terminal that agy is slow to draw: the user answers question 1 of 2 with
-/// `1`, and for 400 ms the screen still says `Question 1/2`. A client's answer for question 1
+/// `1`, and the screen still says `Question 1/2` (the stand-in holds its redraw until the test
+/// lets it go). A client's answer for question 1
 /// in that time is `busy`, whatever the heading says, and types nothing: its digit would have
 /// landed on question 2, the last, and submitted the call with an answer nobody chose. Once
 /// the page has turned, the answer is taken for the new question only.
@@ -10220,26 +10244,31 @@ async fn antigravity_step_answer_waits_for_the_screen_after_a_key_typed_in_the_p
     let mut t = Agy::new(&AGY_VARS).await;
     t.ask_hooks();
     t.start("1").await;
-    let a = t.quiz("!two", ASK_TWO_ID, "slow s3 s2").await;
+    let a = t.quiz("!two", ASK_TWO_ID, "held s3 s2").await;
     assert_eq!(Agy::step(&a), single_step(1, 3), "{a}");
-    Agy::caught_up().await;
     let p = t.p;
     let answer = |index: u64, option: u64| json!({"pane": p, "question": ASK_TWO_ID, "index": index, "option": option});
     t.c.input(t.p, b"1");
-    // Well past agy's usual 40 ms, and before the stand-in's redraw.
+    // Well past agy's usual 40 ms. The stand-in has not redrawn, and will not before
+    // `release`: the answers are `busy` for as long as the daemon waits for a redraw at all
+    // (2 s from the key), not for as long as a sleep of the stand-in's happens to last.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(err_code(&t.c, "agent.answer", answer(1, 2)).await, "busy");
     // The request without `index` waits the same way.
     assert_eq!(err_code(&t.c, "agent.answer", json!({"pane": t.p, "question": ASK_TWO_ID, "option": 2})).await, "busy");
     let a = t.agent().await;
     assert_eq!(Agy::step(&a), single_step(1, 3), "the client still had question 1: {a}");
+    t.wait_keys(b"1").await;
+    t.release();
     let a = t.wait_step(2).await;
     assert_eq!(Agy::step(&a), single_step(2, 2), "{a}");
     assert_eq!(t.keys(), b"1", "only what the user typed");
-    // The new page, with the new index only.
-    Agy::caught_up().await;
-    assert_eq!(t.refused(ASK_TWO_ID, json!({"index": 1, "option": 2})).await, "stale", "the picker moved on");
-    assert_eq!(t.c.request("agent.answer", answer(2, 2)).await.unwrap(), json!({}));
+    // The new page, with the new index only. A client sends again after `busy`: the redraw
+    // has to rest before anything is read from it.
+    let e = t.answer_past_busy(answer(1, 2)).await.unwrap_err().to_string();
+    assert!(e.ends_with("(stale)"), "the picker moved on: {e}");
+    assert_eq!(t.keys(), b"1", "a refused answer sent keys");
+    assert_eq!(t.answer_past_busy(answer(2, 2)).await.unwrap(), json!({}));
     assert_eq!(t.quiz_done().await, "A1: 1\nA2: 2");
     assert_eq!((t.keys(), t.reads()), (b"12".to_vec(), vec![1, 1]));
     let log = t.env.log();
@@ -10255,20 +10284,22 @@ async fn antigravity_step_answer_waits_for_the_page_its_own_keys_turned() {
     let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700"), ("CLOTHOD_TEST_ANSWER_GAP_MS", "0")]).await;
     t.ask_hooks();
     t.start("1").await;
-    t.quiz("!two", ASK_TWO_ID, "slow s3 s2").await;
-    Agy::caught_up().await;
+    t.quiz("!two", ASK_TWO_ID, "held s3 s2").await;
     let p = t.p;
     let answer = |index: u64, option: u64| json!({"pane": p, "question": ASK_TWO_ID, "index": index, "option": option});
-    assert_eq!(t.c.request("agent.answer", answer(1, 3)).await.unwrap(), json!({}));
-    // At once, and 200 ms on: the screen has not shown question 2 yet.
+    // (Past the `busy` that follows the `?quiz` line typed into the pane.)
+    assert_eq!(t.answer_past_busy(answer(1, 3)).await.unwrap(), json!({}));
+    // At once, and 200 ms on: the screen has not shown question 2 yet, and the stand-in
+    // holds its redraw until `release`.
     for wait in [0, 200] {
         tokio::time::sleep(Duration::from_millis(wait)).await;
         assert_eq!(err_code(&t.c, "agent.answer", answer(2, 1)).await, "busy", "after {wait} ms");
     }
+    t.wait_keys(b"3").await;
+    t.release();
     t.wait_step(2).await;
-    Agy::caught_up().await;
     assert_eq!(t.keys(), b"3");
-    assert_eq!(t.c.request("agent.answer", answer(2, 1)).await.unwrap(), json!({}));
+    assert_eq!(t.answer_past_busy(answer(2, 1)).await.unwrap(), json!({}));
     assert_eq!(t.quiz_done().await, "A1: 3\nA2: 1");
     assert_eq!((t.keys(), t.reads()), (b"31".to_vec(), vec![1, 1]));
     t.end("1").await;

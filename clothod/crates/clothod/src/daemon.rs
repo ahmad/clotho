@@ -480,10 +480,52 @@ const QUESTION_SETTLE_MAX: Duration = Duration::from_millis(300);
 const ANSWER_AFTER_INPUT_MAX: Duration = Duration::from_secs(2);
 
 /// Whether `data`, written to a pane, can mean something to the program in it: everything but
-/// the two focus reports, which a client sends by itself when its window gains or loses focus.
-/// Mouse reports count: a click can pick a line.
-fn acts_on_program(data: &[u8]) -> bool {
-    !(data.is_empty() || data == b"\x1b[I" || data == b"\x1b[O")
+/// what a client sends by itself. That is the two focus reports (its window gained or lost
+/// focus) and mouse motion: with any-motion reporting on, a pointer drifting over the pane on
+/// its way to an answer button writes a report per cell. A button's press or release counts (a
+/// click can pick a line), and so does the wheel, but only while the program has mouse
+/// reporting on (`mouse_on`, `Vt::mouse_reporting`): one it never asked for means nothing to
+/// it. Input that is anything else besides mouse reports (keys, a paste) always counts.
+fn acts_on_program(data: &[u8], mouse_on: bool) -> bool {
+    if data.is_empty() || data == b"\x1b[I" || data == b"\x1b[O" {
+        return false;
+    }
+    let mut rest = data;
+    let mut button = false;
+    while !rest.is_empty() {
+        // Not a mouse report: keys.
+        let Some((len, motion)) = mouse_report(rest) else { return true };
+        button |= !motion;
+        rest = &rest[len..];
+    }
+    button && mouse_on
+}
+
+/// The mouse report `data` starts with: its length, and whether it reports motion (the
+/// pointer moved, with or without a button held) rather than a button or the wheel.
+/// - SGR (mode 1006): `CSI < b ; x ; y M`, or `m` for a release.
+/// - X10 and normal: `CSI M` and three bytes, the first `32 + b`; each coordinate is one byte,
+///   or two as UTF-8 (mode 1005).
+///
+/// In both, `b` has 32 added for motion.
+fn mouse_report(data: &[u8]) -> Option<(usize, bool)> {
+    const MOTION: u32 = 32;
+    if let Some(rest) = data.strip_prefix(b"\x1b[<") {
+        let end = rest.iter().position(|c| !(c.is_ascii_digit() || *c == b';'))?;
+        if !matches!(rest[end], b'M' | b'm') {
+            return None;
+        }
+        let b: u32 = std::str::from_utf8(&rest[..end]).ok()?.split(';').next()?.parse().ok()?;
+        return Some((3 + end + 1, b & MOTION != 0));
+    }
+    let rest = data.strip_prefix(b"\x1b[M")?;
+    let b = u32::from(*rest.first()?).checked_sub(32)?;
+    let mut len = 1;
+    for _ in 0..2 {
+        let c = *rest.get(len)?;
+        len += if c >= 0xc0 && rest.get(len + 1).is_some_and(|n| (0x80..0xc0).contains(n)) { 2 } else { 1 };
+    }
+    Some((3 + len, b & MOTION != 0))
 }
 
 /// Whether `id` can name a question: 1-64 of `[A-Za-z0-9_-]`, as the hook checks it too. It is
@@ -1095,13 +1137,14 @@ struct Pane {
     last_input_at: Option<Instant>,
     /// When `agent.answer` last sent keys to the pane: the next waits `answer_gap()`.
     last_answer_at: Option<Instant>,
-    /// When input (anything but a focus report: keys, a paste, mouse reports) was last written
+    /// When input the program can act on (`acts_on_program`: keys, a paste, a mouse button's
+    /// report; not a focus report or mouse motion) was last written
     /// to the pane, by a client or by `agent.answer` itself: until the pane's output has
     /// followed it and rested, the screen may show what was there before it
     /// (`input_unsettled`).
     last_written_at: Option<Instant>,
     /// A reading of the picker's page that offers less than the one clients have (no page, or
-    /// boxes that are not all there), seen once: `question_settle` takes it only when the next
+    /// the same question with boxes that are not all there), seen once: `question_settle` takes it only when the next
     /// read says the same, so a frame caught half-drawn does not take the step away and bring
     /// it back.
     question_doubt: Option<Option<(usize, crate::picker::Boxes)>>,
@@ -3976,7 +4019,7 @@ impl Daemon {
         if typed(&data) {
             self.push.seen(pane);
         }
-        if acts_on_program(&data) {
+        if acts_on_program(&data, p.vt.mouse_reporting()) {
             p.last_written_at = Some(Instant::now());
         }
         let client = client.id;
@@ -5316,10 +5359,13 @@ impl Daemon {
     /// on to the next question. Nothing is read for a pane with no such question, or before
     /// the agent waits on its own `blocked`; nothing of it is stored.
     ///
-    /// A reading that offers less than the one clients have (no page at all, or boxes that are
-    /// not all on screen) counts only when the next read, a settle later, says the same: a
-    /// frame caught half-drawn would take the step away and the next read bring it back. A
-    /// proven page (another question, boxes read in full) counts at once.
+    /// A reading that offers less than the one clients have (no page at all, or the same
+    /// question with boxes that are not all on screen) counts only when the next read, a
+    /// settle later, says the same: a frame caught half-drawn would take the step away and the
+    /// next read bring it back. Every other reading counts at once: the same question with its
+    /// boxes read in full, and another question whatever was read of its boxes (its heading
+    /// proves the page turned, so the step clients have is over either way, and the read that
+    /// follows the rest of the frame brings the boxes).
     ///
     /// The page is the screen's, not the agent's history: clients get an `agent` event, and no
     /// `pane` event or history entry is made of it (`set_agent` is not used).
@@ -5340,7 +5386,11 @@ impl Daemon {
         if shown == q.shown {
             return;
         }
-        let less = q.shown.is_some() && matches!(shown, None | Some((_, Boxes::Unclear)));
+        let less = match (q.shown, shown) {
+            (Some(_), None) => true,
+            (Some((had, _)), Some((index, Boxes::Unclear))) => had == index,
+            _ => false,
+        };
         if less && doubt != Some(shown) {
             p.question_doubt = Some(shown);
             p.question_dirty = Some(Instant::now());
@@ -7945,6 +7995,34 @@ mod tests {
         Pane::new(&info, 100, false, 64 << 10)
     }
 
+    /// A client nothing is connected to: what it is sent goes nowhere.
+    fn test_client() -> Client {
+        let (tx, _rx) = mpsc::unbounded_channel::<Msg>();
+        let (file_tx, _file_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        Client {
+            id: 1,
+            tx,
+            file_tx,
+            queued: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+            control_queued: AtomicUsize::new(0),
+            events: AtomicBool::new(false),
+            real: AtomicBool::new(false),
+            fs: Default::default(),
+            dropped: AtomicBool::new(false),
+            kill: tokio::sync::Notify::new(),
+            control_max: CONTROL_MAX,
+            name: Mutex::new(String::new()),
+            mac: AtomicBool::new(false),
+            peer_pid: None,
+            colors: Mutex::new(None),
+            peek: Mutex::new(None),
+            presence: Mutex::new(None),
+            snapshot_zstd: AtomicBool::new(false),
+            sync_delta: AtomicBool::new(false),
+        }
+    }
+
     /// An OSC 7501 state report naming its program.
     fn psp(app: &str, state: &'static str, message: Option<&str>) -> OscReport {
         OscReport { state, message: message.map(String::from), kind: Some(app.into()), exit_clears: state == "waiting", ..OscReport::default() }
@@ -9084,6 +9162,21 @@ mod tests {
                 d.question_settle(&mut p);
                 assert_ne!(shown(&p), Some((2, Boxes::Clear)), "{half:?}");
             }
+            // Another question counts at once, whatever was read of its boxes: its heading
+            // says the page turned, and the frame's other lines are read when they come.
+            draw(&d, &mut p, &first);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!(shown(&p), Some((1, Boxes::None)));
+            draw(&d, &mut p, &short);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((shown(&p), p.question_dirty, p.question_doubt), (Some((2, Boxes::Unclear)), None, None), "question 2, half-drawn, after question 1");
+            assert_eq!(p.agent.as_ref().unwrap().json()["question"]["step"]["index"], 2);
+            draw(&d, &mut p, &second);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((shown(&p), p.question_doubt), (Some((2, Boxes::Clear)), None));
             // A proven page counts at once, from a doubt too: the other question, a checked box.
             draw(&d, &mut p, &second);
             rested(&mut p);
@@ -9153,10 +9246,133 @@ mod tests {
         // Output that never rests is bounded the same way.
         p.last_output = Instant::now();
         assert!(!p.input_unsettled());
-        // Focus reports are not input the program acts on; keys, pastes and mouse reports are.
-        for (data, acts) in [(&b"\x1b[I"[..], false), (b"\x1b[O", false), (b"", false), (b"1", true), (b"\r", true), (b"\x1b[<0;10;5M", true), (b"\x1b[200~x\x1b[201~", true), (b"\x1b[B", true)] {
-            assert_eq!(acts_on_program(data), acts, "{data:?}");
+        // Focus reports are not input the program acts on; keys and pastes are, whatever the
+        // mouse mode.
+        for (data, acts) in [(&b"\x1b[I"[..], false), (b"\x1b[O", false), (b"", false), (b"1", true), (b"\r", true), (b"\x1b[200~x\x1b[201~", true), (b"\x1b[B", true), (b"\x1b", true), (b"\x1b[<", true)] {
+            for mouse_on in [false, true] {
+                assert_eq!(acts_on_program(data, mouse_on), acts, "{data:?}, mouse reporting {mouse_on}");
+            }
         }
+    }
+
+    /// Of the mouse reports a client writes, only a button's press or release (and the wheel)
+    /// is input the program acts on, and only while it has mouse reporting on. Motion never is:
+    /// a pointer drifting over a pane with any-motion reporting must not make every answer
+    /// `busy`.
+    #[test]
+    fn mouse_motion_is_not_input_the_program_acts_on() {
+        // (the report, whether it is motion)
+        let reports: [(&[u8], bool); 12] = [
+            // SGR: press, release, the wheel; motion with no button, and a drag.
+            (b"\x1b[<0;10;5M", false),
+            (b"\x1b[<0;10;5m", false),
+            (b"\x1b[<2;200;50M", false),
+            (b"\x1b[<64;10;5M", false),
+            (b"\x1b[<35;10;5M", true),
+            (b"\x1b[<32;11;5M", true),
+            (b"\x1b[<51;11;5M", true),
+            // X10 and normal: press, release (button 3), motion, a drag; UTF-8 coordinates.
+            (b"\x1b[M +%", false),
+            (b"\x1b[M#+%", false),
+            (b"\x1b[MC+%", true),
+            (b"\x1b[M@+%", true),
+            (b"\x1b[MC\xc3\x88\xc2\xa0", true),
+        ];
+        for (data, motion) in reports {
+            assert_eq!(mouse_report(data), Some((data.len(), motion)), "{data:?}");
+            assert_eq!(acts_on_program(data, true), !motion, "{data:?}, mouse reporting on");
+            assert!(!acts_on_program(data, false), "{data:?}: the program has mouse reporting off");
+        }
+        // Several reports in one write: motion alone is nothing, a click among it counts.
+        assert!(!acts_on_program(b"\x1b[<35;10;5M\x1b[<35;11;5M\x1b[<35;12;5M", true));
+        assert!(acts_on_program(b"\x1b[<35;10;5M\x1b[<0;11;5M\x1b[<35;12;5M", true));
+        assert!(!acts_on_program(b"\x1b[<35;10;5M\x1b[<0;11;5M", false));
+        // A key with them is a key, whatever the mode.
+        for mouse_on in [false, true] {
+            assert!(acts_on_program(b"\x1b[<35;10;5M1", mouse_on));
+            assert!(acts_on_program(b"2\x1b[<35;10;5M", mouse_on));
+        }
+        // What only starts like a report is not one.
+        for data in [&b"\x1b[<35;10;5"[..], b"\x1b[<35;10;5x", b"\x1b[<x;10;5M", b"\x1b[M +", b"\x1b[M"] {
+            assert_eq!(mouse_report(data), None, "{data:?}");
+            assert!(acts_on_program(data, false), "{data:?}");
+        }
+
+        // The pane's own terminal says whether the program asked for reports, and input written
+        // to it marks the screen unread only when it can act on it.
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let client = test_client();
+            let mut p = test_pane();
+            assert!(!p.vt.mouse_reporting());
+            let (motion, click) = (b"\x1b[<35;10;5M".to_vec(), b"\x1b[<0;10;5M".to_vec());
+            // Reporting off: neither a click nor motion is anything to the program.
+            for data in [&motion, &click] {
+                d.input_locked(&mut p, &client, data.clone());
+                assert_eq!(p.last_written_at, None, "{data:?}");
+            }
+            // Any-motion reporting on: the drift leaves the screen as read as it was, a click
+            // does not.
+            p.vt.feed(b"\x1b[?1003h\x1b[?1006h");
+            assert!(p.vt.mouse_reporting());
+            d.input_locked(&mut p, &client, motion.clone());
+            assert_eq!(p.last_written_at, None);
+            assert!(!p.input_unsettled());
+            d.input_locked(&mut p, &client, click.clone());
+            assert!(p.last_written_at.is_some() && p.input_unsettled());
+            // And off again (the program left the mode).
+            p.vt.feed(b"\x1b[?1003l");
+            assert!(!p.vt.mouse_reporting());
+            p.last_written_at = None;
+            d.input_locked(&mut p, &client, click);
+            assert_eq!(p.last_written_at, None);
+        });
+    }
+
+    /// A paste longer than one chunk goes to the pane chunk by chunk, and each chunk is input
+    /// the screen has yet to show: the mark `input_unsettled` goes by is the last chunk's, not
+    /// the moment the paste was queued.
+    #[test]
+    fn each_chunk_of_a_long_paste_is_input_written_to_the_pane() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let d = Arc::new(test_daemon(dir.path()));
+            let pane = Arc::new(Mutex::new(test_pane()));
+            let id = pane.lock().unwrap().id;
+            d.panes.lock().unwrap().insert(id, pane.clone());
+            let (holder_tx, mut to_holder) = mpsc::unbounded_channel::<Vec<u8>>();
+            let holder = HolderTx { tx: holder_tx, queued: Arc::new(AtomicUsize::new(0)) };
+            let (tx, rx) = mpsc::channel(crate::paste::PASTE_QUEUE_CAP);
+            {
+                let mut p = pane.lock().unwrap();
+                p.paste_tx = Some(tx.clone());
+                p.paste_pending = 1;
+                p.last_output = Instant::now() - Duration::from_secs(10);
+                assert!(!p.input_unsettled());
+            }
+            let chunk = crate::paste::PASTE_CHUNK_SIZE;
+            tx.send(vec![b'x'; 2 * chunk + 10]).await.unwrap();
+            let worker = tokio::spawn(run_paste_worker(Arc::downgrade(&d), holder, id, Arc::downgrade(&pane), rx));
+            // On this one thread the worker has marked the pane by the time its frame is read
+            // here: it does both between two of its own waits.
+            let mut marks: Vec<Instant> = Vec::new();
+            for (n, size) in [chunk, chunk, 10].into_iter().enumerate() {
+                let frame = to_holder.recv().await.unwrap();
+                assert_eq!(frame, Frame::Input { pane: id, data: vec![b'x'; size] }.encode(), "chunk {n}");
+                let p = pane.lock().unwrap();
+                let mark = p.last_written_at.unwrap_or_else(|| panic!("chunk {n} left no mark"));
+                assert!(marks.last().is_none_or(|last| mark > *last), "chunk {n} did not move the mark");
+                assert!(p.input_unsettled(), "after chunk {n}");
+                marks.push(mark);
+            }
+            drop(tx);
+            pane.lock().unwrap().paste_tx = None;
+            worker.await.unwrap();
+            let p = pane.lock().unwrap();
+            assert_eq!((p.paste_pending, p.last_written_at), (0, marks.last().copied()));
+        });
     }
 
     /// Another tool's events while `ask_question` is open (a call of the same model turn) leave

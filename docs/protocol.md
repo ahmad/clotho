@@ -2497,13 +2497,16 @@ else: no `pane` event is sent for it and no entry is added to the agent's histor
 last read.
 
 A reading that offers less than the step clients have is not taken on one read's word: when
-the screen shows no provable page, or a multi-select page with an option line missing,
-where the read before it gave a step, the daemon reads the screen once more after another
-80 ms of rest, and only when that read says the same does the `step` go (or lose
-`"options"`). A frame caught half-drawn would otherwise take the step away and the next
-read bring it back. A proven page (another question, a checked box, the boxes read in full)
-counts at once. The check at the moment of sending is not softened by this: it reads the
-screen as it is.
+the screen shows no provable page, or the same question's multi-select page with an option
+line missing, where the read before it gave a step, the daemon reads the screen once more
+after another 80 ms of rest, and only when that read says the same does the `step` go (or
+lose `"options"`). A frame caught half-drawn would otherwise take the step away and the next
+read bring it back. Every other reading counts at once: the same question with a checked box
+or with its boxes read in full, and another question whatever was read of its boxes. Its
+heading proves the page turned, so the step clients had is over either way; a multi-select
+page caught with an option line missing is then offered with `answer: ["skip"]`, and gains
+`"options"` at the read that follows the rest of the frame. The check at the moment of
+sending is not softened by this: it reads the screen as it is.
 
 The order of the hook's report and the `blocked` does not matter. Usually the report comes
 first and the `blocked` then offers `question`. An `ask_question` `PreToolUse` that arrives
@@ -2593,9 +2596,11 @@ this order, and a failed check sends nothing:
    group must be the agent's own, named `agy` or `antigravity`).
 9. `busy`, with or without `index`: input was written to the pane and its screen has not
    caught up with it. Input is anything any client sent to the pane (keys typed in the
-   terminal as `INPUT` frames, `pane.input`, `pane.keys`, `pane.paste`, mouse reports) and
-   the keys of an earlier `agent.answer`; the two focus reports (`ESC[I`, `ESC[O`), which a
-   client sends by itself, are not. The screen has caught up when the pane has produced
+   terminal as `INPUT` frames, `pane.input`, `pane.keys`, `pane.paste`, a mouse button's
+   or the wheel's report while the program has mouse reporting on) and
+   the keys of an earlier `agent.answer`; the two focus reports (`ESC[I`, `ESC[O`) and
+   mouse motion reports, which a client sends by itself, are not (see "The race with a key
+   typed in the terminal" below). The screen has caught up when the pane has produced
    output after the last such input and that output has rested for 80 ms (the same rest
    the step check waits for). A key Antigravity has no use for draws nothing, so 2 s after
    the last input the screen is taken as it stands, output or not. This check comes before
@@ -2704,8 +2709,14 @@ next: a digit picking a line of the next question (and, on the last question, su
 the call), or typed into the Write-in field. Every key into a pane goes through the daemon,
 so it knows when one is unanswered by the screen: from any input written to the pane until
 the pane's output has followed it and rested for 80 ms, `agent.answer` is refused with
-`busy` and reads nothing (check 9). 0.1.41 before this waited a fixed 150 ms, and only for
-a request with `index`: a redraw slower than that let the answer through.
+`busy` and reads nothing (check 9).
+
+Input here is what the program can act on. A client's focus reports (`ESC[I`, `ESC[O`) are
+not, and neither is mouse motion (a report with 32 added to its button, with or without a
+button held): with any-motion reporting on, a pointer drifting over the Pane on its way to
+an answer button writes a report per cell, and would make every answer `busy`. A mouse
+button's press or release, and the wheel, count while the pane's program has mouse
+reporting on (mode 1000, 1002 or 1003), and not at all while it has not.
 
 What bounds the wait is a key that draws nothing: Antigravity ignores a letter or a digit
 past the lines on its list page and sends no output at all (measured on 1.5.27), so after 2
