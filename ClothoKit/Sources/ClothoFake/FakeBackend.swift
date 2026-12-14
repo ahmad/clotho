@@ -908,7 +908,18 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
             continuation.yield(.agent(pane, state.panes[p].agent))
             publishPane(at: p)
         }
+        // The daemon's `agent` event can reach a client before its reply does.
+        let delay = locked { answerReplyDelaySeconds }
+        if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
     }
+
+    /// How long a taken `answer` waits before it returns, after its `agent` event went out (tests of
+    /// the event arriving before the reply). 0 by default.
+    public var answerReplyDelay: TimeInterval {
+        get { locked { answerReplyDelaySeconds } }
+        set { locked { answerReplyDelaySeconds = newValue } }
+    }
+    private var answerReplyDelaySeconds: TimeInterval = 0
 
     /// Every `sendKeys` call, in order, refused ones included (tests).
     public var keysCalls: [(pane: PaneID, text: String?, keys: [String])] { locked { recordedKeys } }

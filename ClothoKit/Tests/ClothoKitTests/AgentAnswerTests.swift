@@ -262,7 +262,10 @@ final class AgentAnswerTests: XCTestCase {
 
         let all: [AgentAnswerFailure] = [.changed, .notShowing, .unsupported, .busy, .questionPending, .other("the daemon's words"), .other(" ")]
         XCTAssertEqual(all.map(\.offersOpenPane), [true, true, true, false, true, false, false])
-        XCTAssertEqual(all.map(\.canRetry), [false, false, false, true, false, false, false])
+        // The same answer may be pressed again unless the daemon would refuse it again; only `stale` ends the question.
+        XCTAssertEqual(all.map(\.canRetry), [false, true, false, true, false, true, true])
+        XCTAssertEqual(all.map(\.locksQuestion), [true, false, false, false, false, false, false])
+        XCTAssertTrue(AgentAnswerFailure.notShowing.message.contains("Try again"))
         for one in all {
             XCTAssertFalse(one.message.trimmingCharacters(in: .whitespaces).isEmpty, "\(one)")
         }
@@ -281,11 +284,11 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertEqual(tracker.phase, .idle)
         XCTAssertFalse(tracker.isAnswered(asking))
 
-        XCTAssertTrue(tracker.begin(questionID: "q-1"))
+        XCTAssertTrue(tracker.begin(questionID: "q-1", .option(1)))
         XCTAssertTrue(tracker.isSending)
         XCTAssertEqual(tracker.phase, .sending(questionID: "q-1"))
-        XCTAssertFalse(tracker.begin(questionID: "q-1"), "one at a time")
-        XCTAssertFalse(tracker.begin(questionID: "q-2"), "whatever the question")
+        XCTAssertFalse(tracker.begin(questionID: "q-1", .option(1)), "one at a time")
+        XCTAssertFalse(tracker.begin(questionID: "q-2", .option(1)), "whatever the question")
 
         // A result for another question isn't this one's.
         tracker.finish(questionID: "q-2", error: nil, questions: asking.questions ?? [])
@@ -295,21 +298,21 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertEqual(tracker.phase, .idle)
         XCTAssertNil(tracker.failure)
         XCTAssertTrue(tracker.isAnswered(asking), "before the daemon's event takes `question` away")
-        XCTAssertFalse(tracker.begin(questionID: "q-1"), "answered: no second answer")
+        XCTAssertFalse(tracker.begin(questionID: "q-1", .option(1)), "answered: no second answer")
 
         // The daemon's event: `question` is gone, `questions` stay.
         let answered = Self.agy()
         tracker.sync(with: answered)
         XCTAssertTrue(tracker.isAnswered(answered))
         XCTAssertEqual(answered.answerPolicy(canAnswer: true, answered: tracker.isAnswered(answered))?.viewOnly, .answered)
-        XCTAssertFalse(tracker.begin(questionID: "q-1"))
+        XCTAssertFalse(tracker.begin(questionID: "q-1", .option(1)))
     }
 
     func testTrackerForgetsWhenTheQuestionChanges() {
         let asking = Self.agy(question: Self.allWays)
         func answeredTracker() -> AgentAnswerTracker {
             var tracker = AgentAnswerTracker()
-            XCTAssertTrue(tracker.begin(questionID: "q-1"))
+            XCTAssertTrue(tracker.begin(questionID: "q-1", .option(1)))
             tracker.finish(questionID: "q-1", error: nil, questions: asking.questions ?? [])
             return tracker
         }
@@ -320,7 +323,7 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertFalse(tracker.isAnswered(next), "even before a sync")
         tracker.sync(with: next)
         XCTAssertFalse(tracker.isAnswered(next))
-        XCTAssertTrue(tracker.begin(questionID: "q-2"))
+        XCTAssertTrue(tracker.begin(questionID: "q-2", .option(1)))
 
         // The same words asked again, by a new call.
         tracker = answeredTracker()
@@ -328,7 +331,7 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertFalse(tracker.isAnswered(again))
         tracker.sync(with: again)
         XCTAssertFalse(tracker.isAnswered(again))
-        XCTAssertTrue(tracker.begin(questionID: "q-9"))
+        XCTAssertTrue(tracker.begin(questionID: "q-9", .option(1)))
 
         // Antigravity moved on: no questions, then the agent gone.
         tracker = answeredTracker()
@@ -348,46 +351,118 @@ final class AgentAnswerTests: XCTestCase {
     func testTrackerAfterARefusal() {
         let asking = Self.agy(question: Self.allWays)
         let questions = asking.questions ?? []
-        func refused(_ code: String) -> AgentAnswerTracker {
+        func refused(_ code: String, _ answer: AgentAnswer = .option(1)) -> AgentAnswerTracker {
             var tracker = AgentAnswerTracker()
-            XCTAssertTrue(tracker.begin(questionID: "q-1"))
+            XCTAssertTrue(tracker.begin(questionID: "q-1", answer))
             tracker.finish(questionID: "q-1", error: BackendError(code: code, message: code), questions: questions)
             return tracker
         }
+        let everyAnswer: [AgentAnswer] = [.option(1), .option(2), .text("Redis"), .skip]
 
-        // busy: the user may try again (nothing does it for them).
-        var busy = refused("busy")
-        XCTAssertEqual(busy.failure, .busy)
-        XCTAssertEqual(busy.phase, .failed(questionID: "q-1", .busy))
-        XCTAssertFalse(busy.isAnswered(asking), "a refusal answers nothing")
-        busy.sync(with: asking)
-        XCTAssertEqual(busy.failure, .busy, "kept while the question is the same")
-        XCTAssertTrue(busy.begin(questionID: "q-1"))
-        XCTAssertNil(busy.failure)
-        busy.finish(questionID: "q-1", error: nil, questions: questions)
-        XCTAssertTrue(busy.isAnswered(asking))
-
-        // Everything else: no second answer for that question.
-        let others: [(code: String, failure: AgentAnswerFailure)] = [
-            ("stale", .changed), ("not_showing", .notShowing), ("unsupported", .unsupported), ("not_found", .other("not_found")),
+        // busy, not_showing and anything the client doesn't know (a lost connection too): the daemon
+        // marked nothing, so every way still goes when the user presses again. Nothing does it for them.
+        let again: [(code: String, failure: AgentAnswerFailure)] = [
+            ("busy", .busy), ("not_showing", .notShowing), ("not_found", .other("not_found")), ("disconnected", .other("disconnected")),
         ]
-        for (code, failure) in others {
-            var tracker = refused(code)
-            XCTAssertEqual(tracker.failure, failure, code)
-            XCTAssertFalse(tracker.begin(questionID: "q-1"), code)
-            XCTAssertEqual(tracker.failure, failure, "a refused begin changes nothing: \(code)")
-            // `question` gone (answered in the terminal), the questions still shown: the failure stays.
-            tracker.sync(with: Self.agy())
-            XCTAssertEqual(tracker.failure, failure, code)
-            // A new call: the failure is forgotten and that one can be answered.
-            let next = Self.agy(question: AgentQuestion(id: "q-2", answer: ["option"], options: 3))
-            tracker.sync(with: next)
-            XCTAssertNil(tracker.failure, code)
-            XCTAssertEqual(tracker.phase, .idle, code)
-            XCTAssertTrue(tracker.begin(questionID: "q-2"), code)
+        for (code, failure) in again {
+            for answer in everyAnswer {
+                var tracker = refused(code, .text("a draft"))
+                XCTAssertEqual(tracker.failure, failure, code)
+                XCTAssertEqual(tracker.phase, .failed(questionID: "q-1", failure), code)
+                XCTAssertFalse(tracker.isSending, "nothing is sent again on its own: \(code)")
+                XCTAssertFalse(tracker.isAnswered(asking), "a refusal answers nothing: \(code)")
+                XCTAssertEqual(tracker.refusedWays(for: "q-1"), [], code)
+                tracker.sync(with: asking)
+                XCTAssertEqual(tracker.failure, failure, "kept while the question is the same: \(code)")
+                let policy = tracker.policy(for: asking, canAnswer: true)
+                XCTAssertEqual(policy?.options.map(\.canPick), [true, true, true], code)
+                XCTAssertEqual(policy?.canSendWriteIn, true, code)
+                XCTAssertEqual(policy?.canSkip, true, code)
+                XCTAssertTrue(tracker.begin(questionID: "q-1", answer), "\(code): \(answer)")
+                XCTAssertNil(tracker.failure, code)
+                XCTAssertFalse(tracker.begin(questionID: "q-1", answer), "one press, one send: \(code)")
+                tracker.finish(questionID: "q-1", error: nil, questions: questions)
+                XCTAssertTrue(tracker.isAnswered(asking), code)
+            }
         }
 
-        // Other questions, or none, clear it too.
+        // unsupported from a Write-in (too long for the daemon, or bracketed paste off): only the Write-in
+        // is off for that question. The options and Skip still go.
+        var writeIn = refused("unsupported", .text("Redis"))
+        XCTAssertEqual(writeIn.failure, .unsupported)
+        XCTAssertEqual(writeIn.refusedWays(for: "q-1"), [.text])
+        XCTAssertEqual(writeIn.refusedWays(for: "q-2"), [])
+        XCTAssertEqual(writeIn.refusedWays(for: nil), [])
+        writeIn.sync(with: asking)
+        XCTAssertEqual(writeIn.refusedWays(for: "q-1"), [.text], "kept while the question is the same")
+        var policy = writeIn.policy(for: asking, canAnswer: true)
+        XCTAssertEqual(policy?.canAnswer, true)
+        XCTAssertEqual(policy?.options.map(\.canPick), [true, true, true])
+        XCTAssertEqual(policy?.allowsWriteIn, true, "the field stays in sight")
+        XCTAssertEqual(policy?.canSendWriteIn, false)
+        XCTAssertEqual(policy?.canSkip, true)
+        XCTAssertEqual(policy?.failureText(.unsupported), "The Write-in can't be sent from here. Type it in the terminal.")
+        XCTAssertEqual(policy?.failureText(.busy), AgentAnswerFailure.busy.message)
+        XCTAssertFalse(writeIn.begin(questionID: "q-1", .text("Redis, again")), "the daemon would refuse it again")
+        XCTAssertEqual(writeIn.failure, .unsupported, "a refused begin changes nothing")
+        for answer in [AgentAnswer.option(2), .skip] {
+            var tracker = writeIn
+            XCTAssertTrue(tracker.begin(questionID: "q-1", answer), "\(answer)")
+            XCTAssertNil(tracker.failure)
+            // The Write-in stays off whatever comes of the other answer.
+            tracker.finish(questionID: "q-1", error: BackendError(code: "not_showing", message: ""), questions: questions)
+            XCTAssertEqual(tracker.failure, .notShowing)
+            XCTAssertEqual(tracker.refusedWays(for: "q-1"), [.text])
+            XCTAssertFalse(tracker.begin(questionID: "q-1", .text("Redis")))
+            XCTAssertTrue(tracker.begin(questionID: "q-1", answer), "and that one may be pressed again")
+            tracker.finish(questionID: "q-1", error: nil, questions: questions)
+            XCTAssertTrue(tracker.isAnswered(asking))
+        }
+        // An option or Skip refused that way is off alone, too.
+        var option = refused("unsupported", .option(3))
+        XCTAssertEqual(option.refusedWays(for: "q-1"), [.option])
+        policy = option.policy(for: asking, canAnswer: true)
+        XCTAssertEqual(policy?.options.map(\.canPick), [false, false, false])
+        XCTAssertEqual(policy?.canSendWriteIn, true)
+        XCTAssertEqual(policy?.failureText(.unsupported), AgentAnswerFailure.unsupported.message)
+        XCTAssertFalse(option.begin(questionID: "q-1", .option(1)))
+        XCTAssertTrue(option.begin(questionID: "q-1", .skip))
+        option.finish(questionID: "q-1", error: BackendError(code: "unsupported", message: ""), questions: questions)
+        XCTAssertEqual(option.refusedWays(for: "q-1"), [.option, .skip])
+        XCTAssertTrue(option.begin(questionID: "q-1", .text("Redis")))
+        // A new call forgets the refused ways.
+        let next = Self.agy(question: AgentQuestion(id: "q-2", answer: ["option", "text", "skip"], options: 3))
+        writeIn.sync(with: next)
+        XCTAssertNil(writeIn.failure)
+        XCTAssertEqual(writeIn.refusedWays(for: "q-1"), [])
+        XCTAssertEqual(writeIn.policy(for: next, canAnswer: true)?.canSendWriteIn, true)
+        XCTAssertTrue(writeIn.begin(questionID: "q-2", .text("Redis")))
+        // So do other questions, and none.
+        var otherQuestions = refused("unsupported", .text("Redis"))
+        otherQuestions.sync(with: Self.agy(questions: [Self.ask(["Yes", "No"], "Add tags?")], question: Self.allWays))
+        XCTAssertEqual(otherQuestions.refusedWays(for: "q-1"), [])
+        var noQuestions = refused("unsupported", .text("Redis"))
+        noQuestions.sync(with: nil)
+        XCTAssertEqual(noQuestions.refusedWays(for: "q-1"), [])
+
+        // stale: the question was answered or is gone. Nothing more goes for it, whichever way.
+        for answer in everyAnswer {
+            var tracker = refused("stale")
+            XCTAssertEqual(tracker.failure, .changed)
+            XCTAssertFalse(tracker.begin(questionID: "q-1", answer), "\(answer)")
+            XCTAssertEqual(tracker.failure, .changed, "a refused begin changes nothing")
+            // `question` gone (answered in the terminal), the questions still shown: the failure stays.
+            tracker.sync(with: Self.agy())
+            XCTAssertEqual(tracker.failure, .changed)
+            XCTAssertFalse(tracker.begin(questionID: "q-1", answer))
+            // A new call: the failure is forgotten and that one can be answered.
+            tracker.sync(with: next)
+            XCTAssertNil(tracker.failure)
+            XCTAssertEqual(tracker.phase, .idle)
+            XCTAssertTrue(tracker.begin(questionID: "q-2", answer))
+        }
+
+        // Other questions, or none, clear a failure too.
         var changed = refused("stale")
         changed.sync(with: Self.agy(questions: [Self.ask(["Yes", "No"], "Add tags?")]))
         XCTAssertNil(changed.failure)
@@ -401,6 +476,101 @@ final class AgentAnswerTests: XCTestCase {
         var reset = refused("stale")
         reset.reset()
         XCTAssertEqual(reset, AgentAnswerTracker())
+    }
+
+    /// The daemon's `agent` event (the `question` taken back) can come before its reply to
+    /// `agent.answer`: the question reads as on its way, never as "Answer in the terminal".
+    func testAnAnswerOnItsWayIsShownWhenTheQuestionLeavesBeforeTheReply() throws {
+        let asking = Self.agy(question: Self.allWays)
+        let questions = asking.questions ?? []
+        var tracker = AgentAnswerTracker()
+        XCTAssertFalse(tracker.isSending(to: asking))
+        XCTAssertTrue(tracker.begin(questionID: "q-1", .option(2)))
+        XCTAssertTrue(tracker.isSending(to: asking))
+        // Still offered: the controls stay (a surface turns them off while `isSending`).
+        XCTAssertNil(tracker.policy(for: asking, canAnswer: true)?.viewOnly)
+
+        // The event first: `question` is gone, `questions` stay.
+        let taken = Self.agy()
+        tracker.sync(with: taken)
+        XCTAssertTrue(tracker.isSending(to: taken))
+        let sending = try XCTUnwrap(tracker.policy(for: taken, canAnswer: true))
+        XCTAssertEqual(sending.viewOnly, .sending)
+        XCTAssertEqual(sending.viewOnlyText, "Sending your answer…")
+        XCTAssertFalse(sending.canAnswer)
+        XCTAssertEqual(sending.options.map(\.canPick), [false, false, false])
+        XCTAssertFalse(sending.allowsWriteIn)
+        XCTAssertFalse(sending.allowsSkip)
+
+        // Then the reply.
+        tracker.finish(questionID: "q-1", error: nil, questions: questions)
+        XCTAssertFalse(tracker.isSending(to: taken))
+        XCTAssertEqual(tracker.policy(for: taken, canAnswer: true)?.viewOnly, .answered)
+
+        // A refusal instead (answered in the terminal in the same instant): its words, on a read-only question.
+        var refused = AgentAnswerTracker()
+        XCTAssertTrue(refused.begin(questionID: "q-1", .skip))
+        refused.sync(with: taken)
+        XCTAssertEqual(refused.policy(for: taken, canAnswer: true)?.viewOnly, .sending)
+        refused.finish(questionID: "q-1", error: BackendError(code: "stale", message: ""), questions: questions)
+        XCTAssertEqual(refused.policy(for: taken, canAnswer: true)?.viewOnly, .notOffered)
+        XCTAssertEqual(refused.failure, .changed)
+
+        // Not for another question, another agent, or without a send.
+        var other = AgentAnswerTracker()
+        XCTAssertTrue(other.begin(questionID: "q-1", .skip))
+        let next = Self.agy(question: AgentQuestion(id: "q-2", answer: ["option"], options: 3))
+        XCTAssertFalse(other.isSending(to: next))
+        XCTAssertNil(other.policy(for: next, canAnswer: true)?.viewOnly)
+        XCTAssertFalse(other.isSending(to: Self.agy(kind: "claude")))
+        XCTAssertEqual(AgentAnswerTracker().policy(for: taken, canAnswer: true)?.viewOnly, .notOffered)
+        XCTAssertEqual(taken.answerPolicy(canAnswer: false, sending: true)?.viewOnly, .daemonTooOld)
+    }
+
+    // MARK: The Write-in's length
+
+    func testAWriteInStopsAtTheDaemonsLimit() {
+        XCTAssertEqual(AgentAnswer.writeInLimit, 512, "clothod's TEXT_MAX")
+        XCTAssertEqual(AgentAnswer.option(2).way, .option)
+        XCTAssertEqual(AgentAnswer.text("x").way, .text)
+        XCTAssertEqual(AgentAnswer.skip.way, .skip)
+
+        // What fits is kept as it is, with its caret.
+        let fits = String(repeating: "a", count: 512)
+        XCTAssertEqual(AgentAnswer.clampedWriteIn(fits).text, fits)
+        XCTAssertEqual(AgentAnswer.clampedWriteIn(fits).caret, 512)
+        XCTAssertEqual(AgentAnswer.clampedWriteIn("hello", caret: 2).caret, 2)
+        XCTAssertEqual(AgentAnswer.clampedWriteIn("").text, "")
+
+        // Typed at the end: the last character doesn't go in.
+        let typed = AgentAnswer.clampedWriteIn(fits + "b")
+        XCTAssertEqual(typed.text, fits)
+        XCTAssertEqual(typed.caret, 512)
+
+        // Pasted in the middle: the paste's end is cut, what stood after the caret stays.
+        let head = String(repeating: "a", count: 300), tail = String(repeating: "z", count: 200)
+        let pasted = AgentAnswer.clampedWriteIn(head + String(repeating: "P", count: 40) + tail, caret: 340)
+        XCTAssertEqual(pasted.text, head + String(repeating: "P", count: 12) + tail)
+        XCTAssertEqual(pasted.caret, 312)
+        XCTAssertEqual(AgentAnswer.writeInLength(pasted.text), 512)
+
+        // The daemon counts Unicode scalars: a character of several is kept whole or not at all.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        XCTAssertEqual(family.count, 1)
+        XCTAssertEqual(AgentAnswer.writeInLength(family), 5)
+        let emoji = AgentAnswer.clampedWriteIn(String(repeating: "a", count: 509) + family)
+        XCTAssertEqual(emoji.text, String(repeating: "a", count: 509))
+        XCTAssertEqual(emoji.caret, 509)
+        let accents = AgentAnswer.clampedWriteIn(String(repeating: "e\u{301}", count: 300))
+        XCTAssertEqual(accents.text, String(repeating: "e\u{301}", count: 256))
+        XCTAssertLessThanOrEqual(AgentAnswer.writeInLength(accents.text), 512)
+
+        // A caret too near the start to give up enough: the rest comes off the end.
+        let early = AgentAnswer.clampedWriteIn("ab" + String(repeating: "c", count: 600), caret: 2)
+        XCTAssertEqual(AgentAnswer.writeInLength(early.text), 512)
+        XCTAssertEqual(early.caret, 0)
+        // A caret past the end is the end.
+        XCTAssertEqual(AgentAnswer.clampedWriteIn(fits + "bcd", caret: 9999).text, fits)
     }
 
     // MARK: Notifications
