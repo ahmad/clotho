@@ -172,8 +172,12 @@ public enum AlertCoordinator {
     ///   - Tier-1 `action` -> `.question` (Reply…, Snooze 15m, Mute)
     ///   - Tier-2 `review` -> `.review` (Resolve, Reply…, Mute)
     /// - OSC notifications, non-coding scripts, or panes that don't accept replies -> `nil`.
+    /// - An agent that `holdsPickerQuestion` (Antigravity asking with its picker) -> `nil`: a typed reply
+    ///   can't go to it, and a banner can neither wait out the settle time before an answer nor show a
+    ///   refusal where the user acted. It is answered in the app.
     public static func notificationCategory(for agent: AgentInfo, canReply: Bool,
                                             hasRequest: Bool) -> AlertNotificationCategory? {
+        if agent.holdsPickerQuestion { return nil }
         if hasRequest {
             switch agent.pendingRequests.first?.reqKind ?? .permission {
             case .plan: return .plan

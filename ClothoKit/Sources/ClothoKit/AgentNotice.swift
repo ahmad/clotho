@@ -454,8 +454,10 @@ extension AgentInfo {
     public var isDetected: Bool { source == nil || source == "detected" }
 
     /// Whether a reply typed in an app can go to it: a coding agent that reports through its hooks. A
-    /// script's report or a program's notification has nobody to answer.
-    public var acceptsReplies: Bool { isHookSourced && AgentKind.of(kind).isCodingAgent }
+    /// script's report or a program's notification has nobody to answer. Never an agent that
+    /// `holdsPickerQuestion` (Antigravity asking with its picker): typed text would pick whichever line
+    /// is highlighted there, so it is answered through `answerPolicy` and `agent.answer` only.
+    public var acceptsReplies: Bool { isHookSourced && AgentKind.of(kind).isCodingAgent && !holdsPickerQuestion }
 
     /// What the agent came to (see `AgentNotice.result`): tool-aware ask for a waiting permission/question/plan,
     /// else its cleaned message. A plain-text agent's message (`drawsPlainText`) stays plain text

@@ -892,6 +892,38 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
         }
     }
 
+    /// `agent.answer`, like clothod: `stale` unless `question` is the id of the `question` the pane's
+    /// agent holds; otherwise the answer is taken, `question` leaves the agent (`questions` stay, as
+    /// they do until Antigravity moves on) and an `agent` event says so. `answerError`, when set, is
+    /// thrown instead and changes nothing. Every call is recorded in `answers`, refused or not.
+    public func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        try locked {
+            recordedAnswers.append((pane, question, answer))
+            if let refusal = injectedAnswerError { throw refusal }
+            guard let p = state.panes.firstIndex(where: { $0.id == pane }),
+                  let held = state.panes[p].agent?.question, held.id == question else {
+                throw BackendError(code: "stale", message: "question \(question) was already answered or is gone")
+            }
+            state.panes[p].agent?.question = nil
+            continuation.yield(.agent(pane, state.panes[p].agent))
+            publishPane(at: p)
+        }
+    }
+
+    /// Every `sendKeys` call, in order, refused ones included (tests).
+    public var keysCalls: [(pane: PaneID, text: String?, keys: [String])] { locked { recordedKeys } }
+    private var recordedKeys: [(pane: PaneID, text: String?, keys: [String])] = []
+
+    /// What `answer` was told, in order, refused calls included (tests).
+    public var answers: [(pane: PaneID, question: String, answer: AgentAnswer)] { locked { recordedAnswers } }
+    private var recordedAnswers: [(pane: PaneID, question: String, answer: AgentAnswer)] = []
+    /// A refusal for every `answer` from now on (`not_showing`, `busy`, …); nil answers as clothod would.
+    public var answerError: BackendError? {
+        get { locked { injectedAnswerError } }
+        set { locked { injectedAnswerError = newValue } }
+    }
+    private var injectedAnswerError: BackendError?
+
     public struct DecisionRecord: Equatable, Sendable {
         public var pane: PaneID
         public var request: String
@@ -1058,7 +1090,13 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     }
 
     /// `pane.keys`, simply: text as is, then each key as the bytes a terminal sends in normal modes.
+    /// Like clothod (0.1.40): a non-empty `text` for a pane whose agent `holdsPickerQuestion` is
+    /// refused with `question_pending`, and nothing is sent, its `keys` included.
     public func sendKeys(_ pane: PaneID, text: String?, keys: [String]) async throws {
+        locked { recordedKeys.append((pane, text, keys)) }
+        if text?.isEmpty == false, locked({ state.panes.first { $0.id == pane }?.agent?.holdsPickerQuestion == true }) {
+            throw BackendError(code: "question_pending", message: "the agent is asking a question: answer it with agent.answer")
+        }
         var bytes = Data((text ?? "").utf8)
         for key in keys {
             switch key {

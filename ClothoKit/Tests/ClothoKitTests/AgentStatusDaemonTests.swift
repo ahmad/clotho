@@ -156,8 +156,15 @@ final class AgentStatusDaemonTests: XCTestCase {
     /// Antigravity. It asks as agy 1.5.27 does at its start (`OSC 7501 ; ?` between two colour queries,
     /// BEL-terminated), reads what the terminal answers into `agy.reply` (for up to 1.5 s after the
     /// last byte), says `agy-ready`, then takes lines until Ctrl-D: `!name` runs the hook script `name`
-    /// from its directory (as agy runs its hooks, from its own process), any other line is printed as a
-    /// BEL-terminated OSC sequence. Returns its path.
+    /// from its directory (as agy runs its hooks, from its own process), `?name [kitty] [paste]` shows a
+    /// screen and takes keys (`pick`), any other line is printed as a BEL-terminated OSC sequence.
+    /// Returns its path.
+    ///
+    /// `?name` (as in clothod's own tests): the terminal goes raw, the keyboard modes named are switched
+    /// on (kitty flags 5, bracketed paste, as agy 1.5.27 sets them), and `<name>.screen` from its
+    /// directory is printed on a cleared screen. What then arrives is appended to `agy.keys`, until a
+    /// read holds Ctrl-X. Then the terminal is as it was, the screen is clear, and it says
+    /// `agy-keys-done-<name>`.
     func makeStandIn() throws -> String {
         let dir = runtimeDir! + "-agy"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -170,8 +177,21 @@ final class AgentStatusDaemonTests: XCTestCase {
             printf '\\033]11;?\\007\\033]7501;?\\007\\033]11;?\\007'
             dd bs=1 count=200 2>/dev/null > '\(dir)/agy.reply'
             stty "$saved"
+            pick() {
+              n=$1; shift
+              was=$(stty -g); stty raw -echo opost onlcr; printf '\\033[2J\\033[H'
+              for f; do case "$f" in kitty) printf '\\033[>5u';; paste) printf '\\033[?2004h';; esac; done
+              cat '\(dir)'/"$n.screen"
+              while :; do
+                dd bs=4096 count=1 2>/dev/null > '\(dir)/agy.chunk'
+                [ -s '\(dir)/agy.chunk' ] || break
+                cat '\(dir)/agy.chunk' >> '\(dir)/agy.keys'
+                case "$(od -An -tx1 '\(dir)/agy.chunk')" in *18*) break;; esac
+              done
+              stty "$was"; printf '\\033[<u\\033[?2004l\\033[2J\\033[H'; echo agy-keys-done-$n
+            }
             echo agy-ready
-            while IFS= read -r s; do case "$s" in '!'*) /bin/sh '\(dir)'/"${s#!}";; *) printf '\\033]%s\\007' "$s";; esac; done
+            while IFS= read -r s; do case "$s" in '!'*) /bin/sh '\(dir)'/"${s#!}";; '?'*) pick ${s#?};; *) printf '\\033]%s\\007' "$s";; esac; done
             echo agy-ended
 
             """)
@@ -202,6 +222,29 @@ final class AgentStatusDaemonTests: XCTestCase {
         let reply = (try? Data(contentsOf: URL(fileURLWithPath: standInDir! + "/agy.reply"))) ?? Data()
         XCTAssertTrue(String(decoding: reply, as: UTF8.self).contains("]7501;?:states="),
                       "clothod answers Antigravity's query; the stand-in read \(String(decoding: reply, as: UTF8.self).debugDescription)")
+    }
+
+    /// The tool call id of clothod's recorded `ask_question` event (its `pre_ask_single` fixture).
+    static let askID = "4502bbef-09dc-4edf-b808-60d790733f0c"
+    static let askText = "Which database should the notes app use?"
+    static let askLabels = ["(Recommended) SQLite", "PostgreSQL", "Plain JSON files"]
+
+    /// The picker's list page for the stand-in's `?pick`, as agy 1.5.27 drew it (from clothod's tests):
+    /// the heading and footer are what the daemon looks for before it sends an answer's keys.
+    func makePickerScreen() throws {
+        let dir = try XCTUnwrap(standInDir)
+        let lines = [
+            "? \(Self.askText)", "", "Question", "\u{2500}\u{2500}\u{2500}\u{2500}", "", "Question 1/1: \(Self.askText)", "",
+            "> 1. (Recommended) SQLite", "  2. PostgreSQL", "  3. Plain JSON files", "  4. Write-in...", "",
+            "  \u{2191}/\u{2193} Navigate \u{b7} enter Select \u{b7} esc Skip",
+            "esc to cancel                                    Gemini 3.1 Pro \u{b7} low",
+        ]
+        try Data((lines.joined(separator: "\n") + "\nscreen-pick\n").utf8).write(to: URL(fileURLWithPath: "\(dir)/pick.screen"))
+    }
+
+    /// Every byte the stand-in's `?name` runs were sent.
+    func pickerKeys() -> Data {
+        (try? Data(contentsOf: URL(fileURLWithPath: (standInDir ?? "") + "/agy.keys"))) ?? Data()
     }
 
     /// The pane's agent as each `agent` and `pane` event had it, in order, with the event's index.
@@ -342,6 +385,115 @@ final class AgentStatusDaemonTests: XCTestCase {
         XCTAssertNil(idle.toolInput)
         try await waitFor("agent.resolved for the wait") { Self.resolved(attentionId, of: pane, in: collector) }
         // Ctrl-D ends the stand-in.
+        backend.sendInput(pane, Data([0x04]))
+    }
+
+    /// (8) A hooked Antigravity asks with `ask_question` (clothod 0.1.40, feature `agent.answer`): the
+    /// hook brings `questions`, and from then on typed text is refused. Its own `blocked` brings
+    /// `question` with the ways to answer; `agent.answer` sends the picker's key, once.
+    func testAHookedAntigravitysQuestionIsAnsweredThroughItsPicker() async throws {
+        let (backend, collector, reader, pane) = try await connect(needing: .agentAnswer, environment: Self.antigravityEnvironment)
+        defer { backend.stop(); reader.cancel() }
+        let current = { Self.agent(pane, in: collector).flatMap { $0 } }
+
+        let agy = try makeStandIn()
+        try makePickerScreen()
+        // The toolCall of clothod's recorded PreToolUse event for `ask_question` (pre_ask_single).
+        try makeHook("ask", event: "PreToolUse", more: ["toolCall": [
+            "id": Self.askID,
+            "name": "ask_question",
+            "args": ["questions": [["is_multi_select": false, "options": Self.askLabels, "question": Self.askText] as [String: Any]]],
+        ] as [String: Any]])
+        try await startStandIn(agy, in: pane, of: backend, collector: collector)
+
+        // The hook: what it asks, before the picker draws. No `question` yet, so nothing to press.
+        typeLine("!ask", into: pane, of: backend)
+        try await waitFor("the questions, from the hook") { current()?.questions?.isEmpty == false }
+        let asked = try XCTUnwrap(current())
+        XCTAssertEqual(asked.kind, "antigravity")
+        XCTAssertEqual(asked.source, "hook")
+        XCTAssertEqual(asked.tool, "ask_question")
+        XCTAssertEqual(asked.questions?.count, 1)
+        XCTAssertEqual(asked.questions?.first?.question, Self.askText)
+        XCTAssertEqual(asked.questions?.first?.multiSelect, false)
+        XCTAssertEqual(asked.questions?.first?.options.map(\.label), Self.askLabels)
+        XCTAssertNil(asked.question, "offered only once its own blocked says the picker is up")
+        XCTAssertNil(asked.choices, "an Antigravity agent never has choices")
+        XCTAssertTrue(asked.holdsPickerQuestion)
+        XCTAssertEqual(asked.pendingChoices, [])
+        XCTAssertFalse(asked.acceptsReplies)
+        XCTAssertEqual(asked.answerPolicy(canAnswer: true)?.viewOnly, .notOffered)
+
+        // No typed reply reaches it, from the hook's report on.
+        do {
+            try await backend.sendKeys(pane, text: "PostgreSQL", keys: ["enter"])
+            XCTFail("text for an agent that asks with its picker")
+        } catch {
+            XCTAssertEqual((error as? BackendError)?.code, "question_pending")
+            XCTAssertEqual(AgentAnswerFailure(error), .questionPending)
+        }
+
+        // agy's own blocked: waiting, and the question is offered with its three ways.
+        typeLine(Self.agyBlocked(Self.askText), into: pane, of: backend)
+        try await waitFor("waiting, with the question") { current()?.state == .waiting && current()?.question != nil }
+        let waiting = try XCTUnwrap(current())
+        XCTAssertEqual(waiting.question, AgentQuestion(id: Self.askID, answer: ["option", "text", "skip"], options: 3))
+        XCTAssertEqual(waiting.questions, asked.questions)
+        XCTAssertTrue(waiting.needsAttention)
+        XCTAssertFalse(waiting.acceptsReplies)
+        let policy = try XCTUnwrap(waiting.answerPolicy(canAnswer: true))
+        XCTAssertNil(policy.viewOnly)
+        XCTAssertEqual(policy.questionID, Self.askID)
+        XCTAssertEqual(policy.options.map(\.canPick), [true, true, true])
+        XCTAssertEqual(policy.options.map(\.title), ["SQLite", "PostgreSQL", "Plain JSON files"])
+        XCTAssertEqual(policy.options.first?.tag, "Recommended")
+        XCTAssertTrue(policy.allowsWriteIn)
+        XCTAssertTrue(policy.allowsSkip)
+        XCTAssertEqual(policy.unlistedOptions, 0)
+
+        // Another question's id answers nothing.
+        do {
+            try await backend.answer(pane: pane, question: "not-this-one", .option(2))
+            XCTFail("a wrong id")
+        } catch { XCTAssertEqual(AgentAnswerFailure(error), .changed, "\(error)") }
+
+        // The picker is up (the stand-in shows its list, with agy's keyboard modes): option 2 is the
+        // digit, and nothing else.
+        typeLine("?pick kitty paste", into: pane, of: backend)
+        try await waitFor("the picker's screen") { collector.output(of: pane).contains("screen-pick") }
+        // The daemon reads its own screen for the check; give the list a moment to be on it.
+        var sent = false
+        for _ in 0 ..< 20 where !sent {
+            do {
+                try await backend.answer(pane: pane, question: Self.askID, .option(2))
+                sent = true
+            } catch {
+                // Only "not on the screen yet" is worth another look; anything else is the test's failure.
+                guard AgentAnswerFailure(error) == .notShowing else { throw error }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        XCTAssertTrue(sent, "agent.answer went")
+        try await waitFor("the key at the picker") { !self.pickerKeys().isEmpty }
+        try await waitFor("question to leave the agent") { current()?.question == nil }
+        let answered = try XCTUnwrap(current())
+        XCTAssertNil(answered.question, "answered")
+        XCTAssertEqual(answered.questions, asked.questions, "the questions stay until Antigravity moves on")
+        XCTAssertEqual(answered.state, .waiting)
+        XCTAssertTrue(answered.holdsPickerQuestion)
+        XCTAssertEqual(answered.answerPolicy(canAnswer: true)?.viewOnly, .notOffered)
+
+        // One answer per question.
+        do {
+            try await backend.answer(pane: pane, question: Self.askID, .skip)
+            XCTFail("a second answer")
+        } catch { XCTAssertEqual(AgentAnswerFailure(error), .changed, "\(error)") }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(String(decoding: pickerKeys(), as: UTF8.self), "2", "exactly the digit: no Enter, no second write")
+
+        // Ctrl-X ends the picker, Ctrl-D the stand-in.
+        backend.sendInput(pane, Data([0x18]))
+        try await waitFor("the picker to end") { collector.output(of: pane).contains("agy-keys-done-pick") }
         backend.sendInput(pane, Data([0x04]))
     }
 

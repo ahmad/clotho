@@ -286,7 +286,11 @@ public struct PushAlertPayload: Codable, Equatable, Sendable {
     /// osc-sourced (see `AgentInfo.drawsPlainText`). Who can answer (`canReply`) stays on the source.
     public var drawsPlainText: Bool { plainText == true || isOscSourced }
 
+    /// Whether the alert offers Reply…. Never for an Antigravity that asks with its picker (kind
+    /// `antigravity`, not osc-sourced, with `questions`; see `AgentInfo.holdsPickerQuestion`), whatever
+    /// `replyable` says: typed text can't answer it.
     public var canReply: Bool {
+        if kind == "antigravity", !isOscSourced, questions?.isEmpty == false { return false }
         if let replyable { return replyable }
         if isOscSourced { return false }
         return AgentKind.of(kind).isCodingAgent

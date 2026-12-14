@@ -161,6 +161,9 @@ public struct Hello: Codable, Equatable, Sendable {
         case agentQuestions = "agent.questions"
         /// Async chunked `pane.paste` and hardened one-shot `pane.paste_file` (0.1.37).
         case panePaste = "pane.paste"
+        /// An Antigravity agent's `questions` and `question`, `agent.answer` to answer its question
+        /// picker, and `pane.keys` refusing `text` with `question_pending` while it asks (0.1.40).
+        case agentAnswer = "agent.answer"
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -552,6 +555,12 @@ public protocol SessionBackend: AnyObject, Sendable {
     /// `answers` (`{"<question>": "<answer>"}`, feature `agent.questions`, clothod 0.1.37) on allow.
     func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?, answers: [String: String]?) async throws
 
+    /// Answers the question an Antigravity agent's picker shows (`agent.answer`), when hello's `features`
+    /// contains `.agentAnswer`. `question` is the agent's `question.id`. Fails with a `BackendError`
+    /// that `AgentAnswerFailure` reads (`stale`, `not_showing`, `unsupported`, `busy`); on any of them
+    /// nothing was sent. Never retry on your own.
+    func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws
+
     /// Pastes UTF-8 text into `pane` via async chunked `pane.paste` (feature `pane.paste`, clothod 0.1.37).
     /// When `bracketed` is nil, the daemon resolves it from the pane's current `?2004` mode.
     func pasteText(pane: PaneID, text: String, bracketed: Bool?) async throws -> PasteResult
@@ -751,6 +760,10 @@ public extension SessionBackend {
     func decidePermission(pane: PaneID, request: String, decision: PermissionDecision, message: String? = nil,
                           answers: [String: String]? = nil) async throws {
         try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
+    }
+
+    func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        throw BackendError(code: "unknown_method", message: "this backend can't answer an agent's question")
     }
 
     func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {

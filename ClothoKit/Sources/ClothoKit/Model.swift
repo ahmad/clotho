@@ -446,6 +446,10 @@ public struct AgentInfo: Codable, Equatable, Sendable {
     public var choices: [String]?
     /// Structured questions extracted from `AskUserQuestion` (`agent.questions`, clothod 0.1.37).
     public var questions: [AskQuestion]?
+    /// The Antigravity `ask_question` call that `questions` belong to (feature `agent.answer`, clothod
+    /// 0.1.40): present only while its picker is believed to be up and no answer was sent for it. Its
+    /// `id` is what `agent.answer` takes. Absent otherwise; see `holdsPickerQuestion` and `answerPolicy`.
+    public var question: AgentQuestion?
     /// True when a hooked running agent stayed silent beyond `stall_timeout_secs` (`agent.turns`, clothod 0.1.35).
     public var stalled: Bool?
     /// The wire's `idle`: the agent rests at its prompt with nothing for the user (a `done` that isn't a
@@ -474,6 +478,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         case attentionId = "attention_id"
         case choices
         case questions
+        case question
         case stalled
         case idle
         case plainText = "plain_text"
@@ -485,7 +490,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
                 requests: [PermissionRequest]? = nil, summary: String? = nil, summaryPending: Bool? = nil,
                 needsUser: Bool? = nil, settling: Bool? = nil, tier: AlertTier? = nil,
                 attentionId: UInt64? = nil, choices: [String]? = nil, questions: [AskQuestion]? = nil,
-                stalled: Bool? = nil, idle: Bool? = nil, plainText: Bool? = nil) {
+                stalled: Bool? = nil, idle: Bool? = nil, plainText: Bool? = nil, question: AgentQuestion? = nil) {
         self.kind = kind
         self.state = state
         self.source = source
@@ -511,6 +516,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         self.stalled = stalled
         self.idle = idle
         self.plainText = plainText
+        self.question = question
     }
 
     /// Tolerates unknown future `tier` strings without failing to decode the pane/state event.
@@ -538,6 +544,7 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         attentionId = try c.decodeIfPresent(UInt64.self, forKey: .attentionId)
         choices = try c.decodeIfPresent([String].self, forKey: .choices)
         questions = try? c.decodeIfPresent([AskQuestion].self, forKey: .questions)
+        question = try? c.decodeIfPresent(AgentQuestion.self, forKey: .question)
         stalled = try c.decodeIfPresent(Bool.self, forKey: .stalled)
         idle = try c.decodeIfPresent(Bool.self, forKey: .idle)
         plainText = try c.decodeIfPresent(Bool.self, forKey: .plainText)
@@ -553,8 +560,17 @@ public struct AgentInfo: Codable, Equatable, Sendable {
         return []
     }
 
-    /// Choices offered on this agent (or its first pending request); empty when none.
+    /// Whether this agent asks through a picker in its own terminal UI: a hook-reported Antigravity with
+    /// `questions` (feature `agent.answer`, clothod 0.1.40). No typed reply may reach it (the text would
+    /// land on whichever line the picker highlights, and the daemon refuses it with `question_pending`):
+    /// it has no `pendingChoices`, `acceptsReplies` is false, and `answerPolicy` says how it may be
+    /// answered. True in any state, with or without `question`, as the daemon's own rule is.
+    public var holdsPickerQuestion: Bool { kind == "antigravity" && isHookSourced && !(questions ?? []).isEmpty }
+
+    /// Choices offered on this agent (or its first pending request); empty when none. Always empty for an
+    /// agent that `holdsPickerQuestion`: a choice is typed as its label, and nothing may be typed there.
     public var pendingChoices: [String] {
+        if holdsPickerQuestion { return [] }
         if let choices, !choices.isEmpty { return choices }
         if let reqChoices = pendingRequests.first?.choices, !reqChoices.isEmpty { return reqChoices }
         if let firstOptions = pendingQuestions.first?.options, !firstOptions.isEmpty {
@@ -606,6 +622,38 @@ public struct AgentInfo: Codable, Equatable, Sendable {
 
     /// Waiting without attention: detected as quiet, which may only be a slow reply or a long build.
     public var isQuiet: Bool { state == .waiting && !needsAttention }
+}
+
+/// The Antigravity `ask_question` call an agent's `questions` belong to (`AgentInfo.question`, feature
+/// `agent.answer`, clothod 0.1.40).
+public struct AgentQuestion: Codable, Equatable, Hashable, Sendable {
+    /// What `agent.answer` takes as `question`.
+    public var id: String
+    /// The ways `agent.answer` can answer it, from `"option"`, `"text"` (Write-in) and `"skip"`. Empty
+    /// means view-only: the user answers in the terminal. Names this client doesn't know are kept and
+    /// ignored (see `AgentAnswerPolicy`).
+    public var answer: [String]
+    /// How many options the first question has in the picker, uncut: more than `questions[0].options`
+    /// holds when that list was capped.
+    public var options: Int
+
+    public init(id: String, answer: [String] = [], options: Int = 0) {
+        self.id = id
+        self.answer = answer
+        self.options = options
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, answer, options
+    }
+
+    /// A missing `answer` is none (view-only), a missing `options` is 0.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        answer = try c.decodeIfPresent([String].self, forKey: .answer) ?? []
+        options = try c.decodeIfPresent(Int.self, forKey: .options) ?? 0
+    }
 }
 
 /// Semantic classification of a `PermissionRequest` (`agent.questions`, clothod 0.1.37).

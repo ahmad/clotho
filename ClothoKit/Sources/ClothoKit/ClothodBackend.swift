@@ -755,6 +755,17 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
     }
 
+    /// `agent.answer {pane, question, option | text | skip}`: exactly one of the three.
+    public func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        var params: [String: Any] = ["pane": pane, "question": question]
+        switch answer {
+        case .option(let number): params["option"] = number
+        case .text(let text): params["text"] = text
+        case .skip: params["skip"] = true
+        }
+        _ = try await self.request("agent.answer", params)
+    }
+
     public func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {
         guard text.utf8.count <= TerminalPaste.maxPasteTextBytes else {
             throw BackendError(code: "bad_request", message: "paste text exceeds 2 MiB limit")
