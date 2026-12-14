@@ -10,6 +10,12 @@
 //!   The Write-in line's digit opens a text field instead, which Enter submits.
 //! - On a multi-select page each option has a box (`[ ]`, `[x]`) and a digit toggles its
 //!   box. Enter submits the checked boxes and moves on.
+//! - A digit acts on its own line wherever the highlight is, and takes the highlight there.
+//!   So an answer's keys mean the same with the highlight on the Write-in line, where the
+//!   footer reads `enter Write-in`: a single-select's digit selects at once, and a
+//!   multi-select's first digit moves the highlight to its option (the footer reads
+//!   `enter Submit` again) before the Enter that ends the same write. Checked against agy
+//!   1.5.27 (`page_with_the_highlight_on_write_in`).
 //! - Escape skips that question only, and moves on like an answer does.
 //! - There is no review page: the last question's answer (or skip) submits the whole call.
 //!
@@ -492,6 +498,45 @@ mod tests {
         // The legacy check is for a call's only question.
         assert!(!showing(&shot!("user-q1-list")));
         assert!(!showing(&shot!("user-q2-multi-list")));
+    }
+
+    /// The highlight on the Write-in line (moved there with the arrow keys, nothing checked):
+    /// the footer reads `enter Write-in`, and the page is still one whose digits act on their
+    /// own lines. Seen from agy 1.5.27 in a hand run at 80 columns:
+    ///
+    /// - a multi-select (`Question 1/1`), highlight on Write-in, sent `24` and Enter as one
+    ///   write: agy reported `A1: Swift, Python`. The same through `agent.answer {index: 1,
+    ///   options: [3, 1]}`: `A1: Rust, Go`. And on the last of two questions, `13` and Enter:
+    ///   `A2: Rust, Go`;
+    /// - the digit `2` alone from there: the box of line 2 checked, the highlight on line 2,
+    ///   the footer `enter Submit` again (`multi-digit-2-from-writein-highlight`);
+    /// - a single-select (`Question 1/2`), highlight on Write-in, the digit `2`: `A1: Light`,
+    ///   and the picker on question 2 at once.
+    ///
+    /// So `options` is offered on such a page like on any other with empty boxes.
+    #[test]
+    fn page_with_the_highlight_on_write_in() {
+        macro_rules! shot {
+            ($name:literal) => {
+                fixture(include_str!(concat!("../tests/fixtures/antigravity/screens/", $name, ".txt")))
+            };
+        }
+        let on_write_in = |s: &[String], line: usize| s.iter().any(|l| *l == format!("> {line}. Write-in...")) && s.iter().any(|l| l.contains("enter Write-in"));
+        let multi = shot!("multi-writein-highlight-none-checked");
+        assert!(on_write_in(&multi, 5));
+        assert_eq!(page(&multi, 4), at(1, 1, Boxes::Clear));
+        assert_eq!(step_ways(4, true, page(&multi, 4).unwrap().boxes), ["options", "skip"]);
+        let last = shot!("user-q2-multi-writein-highlight-none-checked");
+        assert!(on_write_in(&last, 5));
+        assert_eq!(page(&last, 4), at(2, 2, Boxes::Clear));
+        // One digit from there: its box is checked and the highlight is on its line.
+        let toggled = shot!("multi-digit-2-from-writein-highlight");
+        assert!(!on_write_in(&toggled, 5) && toggled.iter().any(|l| l == "> 2. [x] Swift") && toggled.iter().any(|l| l.contains("enter Submit")));
+        assert_eq!(page(&toggled, 4), at(1, 1, Boxes::Checked));
+        let single = shot!("single-q1-writein-highlight");
+        assert!(on_write_in(&single, 4));
+        assert_eq!(page(&single, 3), at(1, 2, Boxes::None));
+        assert_eq!(step_ways(3, false, page(&single, 3).unwrap().boxes), ["option", "text", "skip"]);
     }
 
     /// Every list footer seen from agy 1.5.27: in the captured screens and in the hand run

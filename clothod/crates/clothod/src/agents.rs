@@ -168,8 +168,8 @@ fn stdin_json() -> Option<Value> {
     serde_json::from_str(&input).ok()
 }
 
-/// How many times a report goes round the daemons when none of them knows the pane yet, and how
-/// long it waits between two rounds.
+/// How many times a report goes round the daemons while none of them takes it and one of them
+/// doesn't know the pane yet, and how long it waits between two rounds.
 const REPORT_ROUNDS: usize = 4;
 const REPORT_ROUND_GAP: Duration = Duration::from_millis(25);
 
@@ -181,8 +181,8 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
     for round in 1..=REPORT_ROUNDS {
-        // Whether a daemon answered this round, and whether every one that did said `not_found`.
-        let (mut answered, mut unknown) = (false, true);
+        // Whether a daemon said `not_found` this round.
+        let mut unknown = false;
         for sock in &sockets {
             match send_report(sock, "agent.report", &params, Some(Duration::from_millis(500))) {
                 Ok(Ok(_)) => return Ok(()),
@@ -194,8 +194,7 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
                     if by_hand && !elsewhere {
                         return Err(failed(text));
                     }
-                    answered = true;
-                    unknown &= e["code"] == "not_found";
+                    unknown |= e["code"] == "not_found";
                     refused = Some(text);
                 }
                 Err(_) => {}
@@ -203,10 +202,12 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
         }
         // A report can come before its pane exists in the daemon: the holder forks the pane's
         // command before serve registers the pane on `Spawned`, so a program that reports as it
-        // starts is told `not_found`. When that is all any daemon said, go round again shortly.
-        // `wrong_pane` is a daemon that has the pane, and a daemon that didn't answer says
-        // nothing about it: neither is waited for.
-        if !(answered && unknown) || round == REPORT_ROUNDS {
+        // starts is told `not_found`. While a daemon says that (and none took the report), go
+        // round again shortly. Another daemon's `wrong_pane` does not end it: with two daemons
+        // on a machine the other one can have a pane of the same small id, with other processes
+        // in it, while the right daemon has not registered its own yet. A daemon that didn't
+        // answer says nothing, and when `wrong_pane` is all that was said nothing is waited for.
+        if !unknown || round == REPORT_ROUNDS {
             break;
         }
         std::thread::sleep(REPORT_ROUND_GAP);
@@ -2198,7 +2199,7 @@ mod tests {
     }
 
     /// A program that reports as it starts can be ahead of the daemon registering its pane:
-    /// `not_found` from every daemon that answers is asked again, a few times.
+    /// while no daemon takes the report and one says `not_found`, it is asked again, a few times.
     #[test]
     fn report_goes_round_again_while_the_pane_is_unknown() {
         use std::sync::atomic::Ordering;
@@ -2219,9 +2220,19 @@ mod tests {
         let (wrong, wrong_seen) = fake_daemon(dir.path(), "wrong.sock", |_| Err("wrong_pane"));
         assert_eq!(report(&["--state", "running"], vec![wrong.clone()]), Err(failed("refused: wrong_pane")));
         assert_eq!(wrong_seen.load(Ordering::SeqCst), 1);
-        // So is every daemon when one of them says that.
-        assert_eq!(report(&["--state", "running"], vec![never.clone(), wrong]), Err(failed("refused: wrong_pane")));
-        assert_eq!((seen.load(Ordering::SeqCst), wrong_seen.load(Ordering::SeqCst)), (2 * REPORT_ROUNDS + 1, 2));
+        // Beside a daemon that doesn't know the pane, it does not end the rounds: two daemons
+        // can each have a pane 7, and the right one may not have registered its own yet.
+        assert_eq!(report(&["--state", "running"], vec![never.clone(), wrong.clone()]), Err(failed("refused: wrong_pane")));
+        assert_eq!((seen.load(Ordering::SeqCst), wrong_seen.load(Ordering::SeqCst)), (3 * REPORT_ROUNDS, 1 + REPORT_ROUNDS));
+        // The right daemon registers the pane on the third round, and takes the report, in
+        // either order of the two.
+        for (n, right_first) in [true, false].into_iter().enumerate() {
+            let (right, right_seen) = fake_daemon(dir.path(), &format!("right{n}.sock"), |n| if n < 2 { Err("not_found") } else { Ok(()) });
+            let (other, other_seen) = fake_daemon(dir.path(), &format!("other{n}.sock"), |_| Err("wrong_pane"));
+            let socks = if right_first { vec![right, other] } else { vec![other, right] };
+            assert_eq!(report(&["running"], socks), Ok(()), "right first: {right_first}");
+            assert_eq!((right_seen.load(Ordering::SeqCst), other_seen.load(Ordering::SeqCst)), (3, if right_first { 2 } else { 3 }));
+        }
         // Any other refusal is that daemon's answer at once (by hand).
         let (bad, bad_seen) = fake_daemon(dir.path(), "bad.sock", |_| Err("invalid_params"));
         assert_eq!(report(&["--state", "running"], vec![bad]), Err(failed("refused: invalid_params")));

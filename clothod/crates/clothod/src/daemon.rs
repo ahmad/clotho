@@ -471,9 +471,20 @@ const QUESTION_SETTLE: Duration = Duration::from_millis(80);
 /// The longest that read waits for the output to rest: an animating screen can't starve it.
 const QUESTION_SETTLE_MAX: Duration = Duration::from_millis(300);
 
-/// How long after typed input reached a pane `agent.answer {index}` says `busy`: agy takes
-/// about 40 ms to redraw after a key, and until then the screen shows the page before it.
-const ANSWER_AFTER_TYPING: Duration = Duration::from_millis(150);
+/// The longest `agent.answer` says `busy` after input was written to a pane without the
+/// screen having caught up with it (`Pane::input_unsettled`): output after the input, rested
+/// for `QUESTION_SETTLE`. Past it the screen is taken as it stands: a key agy has no use for
+/// (a letter on the picker's list, a digit past its lines) draws nothing at all, measured on
+/// agy 1.5.27, and must not hold the question for ever. agy redrew within 26 to 34 ms of a key
+/// there, so this allows for a machine some sixty times slower.
+const ANSWER_AFTER_INPUT_MAX: Duration = Duration::from_secs(2);
+
+/// Whether `data`, written to a pane, can mean something to the program in it: everything but
+/// the two focus reports, which a client sends by itself when its window gains or loses focus.
+/// Mouse reports count: a click can pick a line.
+fn acts_on_program(data: &[u8]) -> bool {
+    !(data.is_empty() || data == b"\x1b[I" || data == b"\x1b[O")
+}
 
 /// Whether `id` can name a question: 1-64 of `[A-Za-z0-9_-]`, as the hook checks it too. It is
 /// printed in the log.
@@ -1084,9 +1095,16 @@ struct Pane {
     last_input_at: Option<Instant>,
     /// When `agent.answer` last sent keys to the pane: the next waits `answer_gap()`.
     last_answer_at: Option<Instant>,
-    /// When typed input (not a focus or mouse report) last reached the pane, from a client or
-    /// from `agent.answer`: the screen may not show what it did yet (`ANSWER_AFTER_TYPING`).
-    last_typed_at: Option<Instant>,
+    /// When input (anything but a focus report: keys, a paste, mouse reports) was last written
+    /// to the pane, by a client or by `agent.answer` itself: until the pane's output has
+    /// followed it and rested, the screen may show what was there before it
+    /// (`input_unsettled`).
+    last_written_at: Option<Instant>,
+    /// A reading of the picker's page that offers less than the one clients have (no page, or
+    /// boxes that are not all there), seen once: `question_settle` takes it only when the next
+    /// read says the same, so a frame caught half-drawn does not take the step away and bring
+    /// it back.
+    question_doubt: Option<Option<(usize, crate::picker::Boxes)>>,
     /// Since when the screen may show another page of the picker than the agent's question
     /// says (`PendingQuestion::shown`): read again once the output rests (`question_settle`).
     /// None for every pane whose agent holds no question.
@@ -1476,6 +1494,20 @@ impl Pane {
         a.requests.len() != before
     }
 
+    /// Whether input was written to the pane that its screen may not show yet: `agent.answer`
+    /// reads nothing from such a screen (a key typed in the terminal may have turned the
+    /// picker's page, and the heading read would be the one before). It has caught up once
+    /// output came after the last input and has rested for `QUESTION_SETTLE`, as the step check
+    /// wants it (`question_settle`). A key the program ignores draws nothing, so past
+    /// `ANSWER_AFTER_INPUT_MAX` the screen counts as it stands.
+    fn input_unsettled(&self) -> bool {
+        let Some(at) = self.last_written_at else { return false };
+        if at.elapsed() >= ANSWER_AFTER_INPUT_MAX {
+            return false;
+        }
+        !(self.last_output > at && self.last_output.elapsed() >= QUESTION_SETTLE)
+    }
+
     /// A client showing this pane sent it input within `presence()`.
     fn user_present(&self) -> bool {
         self.last_input_at.is_some_and(|at| at.elapsed() < presence()) && self.last_input_client.is_some_and(|c| self.subs.contains_key(&c))
@@ -1512,7 +1544,8 @@ impl Pane {
             colors_client: None,
             last_input_at: None,
             last_answer_at: None,
-            last_typed_at: None,
+            last_written_at: None,
+            question_doubt: None,
             question_dirty: None,
             pending: HashMap::new(),
             snap_seq: 0,
@@ -3942,7 +3975,9 @@ impl Daemon {
         // Typing in the pane: they have seen what it wanted (a held push is dropped).
         if typed(&data) {
             self.push.seen(pane);
-            p.last_typed_at = Some(Instant::now());
+        }
+        if acts_on_program(&data) {
+            p.last_written_at = Some(Instant::now());
         }
         let client = client.id;
         // Input never clears an agent's attention: opening a pane alone sends focus reports and
@@ -3988,6 +4023,7 @@ impl Daemon {
                 p.restored = None;
                 self.pane_event(&p);
             }
+            p.last_written_at = Some(Instant::now());
             if p.paste_pending == 0 && payload.len() <= crate::paste::PASTE_CHUNK_SIZE {
                 let _ = self.holder.send(Frame::Input { pane, data: payload }.encode());
             } else {
@@ -4492,6 +4528,7 @@ impl Daemon {
                     q.shown = None;
                 }
                 p.question_dirty = Some(Instant::now());
+                p.question_doubt = None;
             }
         }
         if new == old {
@@ -5163,9 +5200,11 @@ impl Daemon {
     ///   questions, multi-select; `option` or `text` for a multi-select, `options` for a
     ///   single-select; a question past the ones listed for clients; an option that isn't
     ///   there, text that is empty or too long);
-    /// - `busy`: another answer went to the pane within `answer_gap()`, or (with `index`)
-    ///   something was typed into it within `ANSWER_AFTER_TYPING`, so the screen may not have
-    ///   caught up.
+    /// - `busy`: input was written to the pane (keys or a paste from any client, an answer from
+    ///   here) and its screen has not caught up with it (`Pane::input_unsettled`), with or
+    ///   without `index`: nothing is read from that screen, so this comes before `not_showing`
+    ///   and before the `stale` of another page. Or another answer went to the pane within
+    ///   `answer_gap()`.
     fn agent_answer(&self, client: &Client, p: &Value) -> RpcResult {
         use crate::picker::{self, Answer};
         let pane = param_u64(p, "pane")?;
@@ -5207,6 +5246,13 @@ impl Daemon {
         if front.is_none() {
             return Err(not_showing());
         }
+        // A key written a moment ago (typed in the terminal, sent by a client, or an answer's
+        // own) may have turned the page and the screen not show it yet: the heading read below
+        // could be the one before, and a digit sent on its word would land on the next
+        // question. Nothing is read until the output has followed that input and rested.
+        if pp.input_unsettled() {
+            return Err(err("busy", "input was just written to this pane, and its screen has not caught up"));
+        }
         let screen = pp.vt.screen_text();
         let options = match index {
             // 0.1.40's request, as 0.1.40 took it.
@@ -5238,11 +5284,6 @@ impl Daemon {
             }
         };
         let keys = picker::keys(pp.vt.input_modes(), options, &answer).map_err(|why| err("unsupported", why))?;
-        // A key typed a moment ago (in the terminal, or by a client) may have turned the page
-        // and the screen not shown it yet: the heading read above could be the one before.
-        if index.is_some() && pp.last_typed_at.is_some_and(|at| at.elapsed() < ANSWER_AFTER_TYPING) {
-            return Err(err("busy", "something was just typed into this pane"));
-        }
         if pp.last_answer_at.is_some_and(|at| at.elapsed() < answer_gap()) {
             return Err(err("busy", "an answer was just sent to this pane"));
         }
@@ -5256,6 +5297,7 @@ impl Daemon {
         let state = a.state.clone();
         self.set_agent(&mut pp, Some(a));
         pp.question_dirty = Some(Instant::now());
+        pp.question_doubt = None;
         let seen = self.input_locked(&mut pp, client, keys);
         // `set_agent` sends `agent` only for a new state: this one tells clients the question
         // is no longer theirs to answer.
@@ -5273,7 +5315,16 @@ impl Daemon {
     /// clients when that changed. This is how an answer typed in the terminal moves the apps
     /// on to the next question. Nothing is read for a pane with no such question, or before
     /// the agent waits on its own `blocked`; nothing of it is stored.
+    ///
+    /// A reading that offers less than the one clients have (no page at all, or boxes that are
+    /// not all on screen) counts only when the next read, a settle later, says the same: a
+    /// frame caught half-drawn would take the step away and the next read bring it back. A
+    /// proven page (another question, boxes read in full) counts at once.
+    ///
+    /// The page is the screen's, not the agent's history: clients get an `agent` event, and no
+    /// `pane` event or history entry is made of it (`set_agent` is not used).
     fn question_settle(&self, p: &mut Pane) {
+        use crate::picker::Boxes;
         let Some(since) = p.question_dirty else { return };
         // Rested: no output for a while, and the mark is that old too (an answer's keys mark it
         // as they go, and agy has not redrawn yet: the page read at once would be the old one).
@@ -5282,19 +5333,23 @@ impl Daemon {
             return;
         }
         p.question_dirty = None;
+        let doubt = p.question_doubt.take();
         // Not offered yet: `set_agent` asks for the look once it is.
-        let Some(mut a) = p.agent.clone().filter(|a| a.question.as_ref().is_some_and(|q| a.answerable(q))) else { return };
-        let Some(q) = a.question.clone() else { return };
-        let shown = a.page_on(&q, &p.vt.screen_text());
+        let Some((a, q)) = p.agent.as_ref().and_then(|a| a.question.as_ref().filter(|q| a.answerable(q)).map(|q| (a, q))) else { return };
+        let shown = a.page_on(q, &p.vt.screen_text());
         if shown == q.shown {
             return;
         }
-        if let Some(q) = a.question.as_mut() {
-            q.shown = shown;
+        let less = q.shown.is_some() && matches!(shown, None | Some((_, Boxes::Unclear)));
+        if less && doubt != Some(shown) {
+            p.question_doubt = Some(shown);
+            p.question_dirty = Some(Instant::now());
+            return;
         }
         let state = a.state.clone();
-        self.set_agent(p, Some(a));
-        // `set_agent` sends `agent` only for a new state.
+        if let Some(q) = p.agent.as_mut().and_then(|a| a.question.as_mut()) {
+            q.shown = shown;
+        }
         self.broadcast("agent", json!({"pane": p.id, "agent": p.agent.as_ref().map(Agent::json), "from": state}));
     }
 
@@ -7779,6 +7834,10 @@ async fn run_paste_worker(
             if holder.send(Frame::Input { pane: pane_id, data: chunk.to_vec() }.encode()).is_err() {
                 return;
             }
+            // Each chunk is input the screen has yet to show (`Pane::input_unsettled`).
+            if let Some(pane_arc) = pane_weak.upgrade() {
+                pane_arc.lock().unwrap().last_written_at = Some(Instant::now());
+            }
         }
         let Some(pane_arc) = pane_weak.upgrade() else {
             return;
@@ -8982,9 +9041,65 @@ mod tests {
                 draw(&d, &mut p, &other);
                 rested(&mut p);
                 d.question_settle(&mut p);
-                assert_eq!(shown(&p), None, "{other:?}");
+                // Less than clients have: not on one read's word. It is read again.
+                assert_eq!(shown(&p), Some((2, Boxes::Clear)), "{other:?}");
+                assert!(p.question_dirty.is_some() && p.question_doubt == Some(None), "{other:?}");
+                d.question_settle(&mut p);
+                assert_eq!(shown(&p), Some((2, Boxes::Clear)), "the second read waits for its own rest: {other:?}");
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_eq!((shown(&p), p.question_dirty, p.question_doubt), (None, None, None), "{other:?}");
                 assert_eq!(p.agent.as_ref().unwrap().json()["question"], json!({"id": "t1", "answer": [], "options": 3, "count": 2}));
             }
+            // A frame caught half-drawn (the heading and nothing under it yet, or the list still
+            // short of a line) and whole at the next read: the step was never taken away.
+            let short = ["Question 2/2: Which?", "", "> 1. [ ] Option 1", "", footer];
+            for half in [vec!["Question 2/2: Which?"], short.to_vec()] {
+                draw(&d, &mut p, &second);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_eq!(shown(&p), Some((2, Boxes::Clear)));
+                let told = p.agent.clone();
+                draw(&d, &mut p, &half);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert!(p.question_doubt.is_some(), "{half:?}");
+                draw(&d, &mut p, &second);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert!(p.agent == told, "{half:?}");
+                assert_eq!((p.question_dirty, p.question_doubt), (None, None), "{half:?}");
+                // Two different readings that both offer less are not one reading twice.
+                draw(&d, &mut p, &half);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                let other = if half.len() == 1 { short.to_vec() } else { vec!["> ok"] };
+                draw(&d, &mut p, &other);
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_eq!(shown(&p), Some((2, Boxes::Clear)), "{half:?}");
+                rested(&mut p);
+                d.question_settle(&mut p);
+                assert_ne!(shown(&p), Some((2, Boxes::Clear)), "{half:?}");
+            }
+            // A proven page counts at once, from a doubt too: the other question, a checked box.
+            draw(&d, &mut p, &second);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            draw(&d, &mut p, &["> ok"]);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((shown(&p), p.question_doubt), (Some((2, Boxes::Clear)), Some(None)));
+            draw(&d, &mut p, &first);
+            rested(&mut p);
+            d.question_settle(&mut p);
+            assert_eq!((shown(&p), p.question_doubt), (Some((1, Boxes::None)), None));
+            // None of this is the agent's history, or news of the pane: the page turns and box
+            // toggles above left no entry (`set_agent` made the two there are).
+            let events: Vec<String> = p.history.iter().map(|e| format!("{}:{}", e["event"].as_str().unwrap(), e["state"].as_str().unwrap_or("-"))).collect();
+            assert_eq!(events, ["state:running", "state:waiting"], "{:?}", p.history);
             // A resize marks it too; so does a question offered anew, which starts unread.
             draw(&d, &mut p, &second);
             rested(&mut p);
@@ -9004,6 +9119,44 @@ mod tests {
             d.question_settle(&mut p);
             assert_eq!(p.question_dirty, None);
         });
+    }
+
+    /// Input written to a pane leaves its screen unread (`agent.answer` says `busy`) until
+    /// output has come after it and rested, or the bound has passed with the screen as it is.
+    #[test]
+    fn input_is_unsettled_until_output_follows_and_rests() {
+        let ago = |ms: u64| Instant::now() - Duration::from_millis(ms);
+        let mut p = test_pane();
+        p.last_output = ago(10_000);
+        assert!(!p.input_unsettled(), "nothing was written");
+        // Written just now, and nothing since.
+        p.last_written_at = Some(ago(5));
+        assert!(p.input_unsettled());
+        // Output from before the input says nothing, however rested.
+        p.last_output = ago(500);
+        p.last_written_at = Some(ago(400));
+        assert!(p.input_unsettled());
+        // Output after it, not rested yet; then rested.
+        p.last_output = ago(10);
+        assert!(p.input_unsettled());
+        p.last_output = ago(QUESTION_SETTLE.as_millis() as u64 + 5);
+        assert!(!p.input_unsettled());
+        // More input: unread again, though the output is rested.
+        p.last_written_at = Some(ago(1));
+        assert!(p.input_unsettled());
+        // No output at all (a key the program ignores): the bound, then the screen as it is.
+        p.last_output = ago(60_000);
+        p.last_written_at = Some(ago(ANSWER_AFTER_INPUT_MAX.as_millis() as u64 - 200));
+        assert!(p.input_unsettled());
+        p.last_written_at = Some(ago(ANSWER_AFTER_INPUT_MAX.as_millis() as u64 + 5));
+        assert!(!p.input_unsettled());
+        // Output that never rests is bounded the same way.
+        p.last_output = Instant::now();
+        assert!(!p.input_unsettled());
+        // Focus reports are not input the program acts on; keys, pastes and mouse reports are.
+        for (data, acts) in [(&b"\x1b[I"[..], false), (b"\x1b[O", false), (b"", false), (b"1", true), (b"\r", true), (b"\x1b[<0;10;5M", true), (b"\x1b[200~x\x1b[201~", true), (b"\x1b[B", true)] {
+            assert_eq!(acts_on_program(data), acts, "{data:?}");
+        }
     }
 
     /// Another tool's events while `ask_question` is open (a call of the same model turn) leave

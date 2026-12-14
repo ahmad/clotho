@@ -8702,9 +8702,10 @@ quiz_draw() {
 }
 quiz() {
   was=$(stty -g); stty raw -echo opost onlcr
-  qN=0; qi=1; qend=
+  qN=0; qi=1; qend=; qslow=
   for f; do
     case "$f" in
+      slow) qslow=0.4;;
       kitty) printf '\033[>5u';;
       paste) printf '\033[?2004h';;
       [sm][1-9]) qN=$((qN + 1)); eval "qk_$qN=${f%?} qn_$qN=${f#?} qa_$qN="
@@ -8718,6 +8719,7 @@ quiz() {
     cat "$d/agy.chunk" >> "$d/agy.keys"
     echo $(wc -c < "$d/agy.chunk") >> "$d/agy.reads"
     quiz_bytes $(od -An -tx1 -v "$d/agy.chunk")
+    [ -z "$qslow" ] || sleep $qslow
     [ -n "$qend" ] || quiz_draw
   done
   stty "$was"; printf '\033[<u\033[?2004l\033[2J\033[H'
@@ -8763,10 +8765,13 @@ impl Agy {
     /// terminal is as it was, and the screen is clear.
     ///
     /// `?quiz`: the picker of a call with one question per spec, `s<n>` (single-select) or
-    /// `m<n>` (multi-select) with n options, 1 to 8. It keeps what agy keeps (the page, each
+    /// `m<n>` (multi-select) with n options, 1 to 8 (and `slow`: it takes 400 ms over each
+    /// read before it redraws, as a loaded machine would). It keeps what agy keeps (the page, each
     /// answer, each box, the highlight, the Write-in field) and takes each read byte by byte:
     /// a digit selects its line on a single-select page (and moves on) and toggles its box on
-    /// a multi-select one, the Write-in line's digit opens the field, space toggles the
+    /// a multi-select one, taking the highlight to its line wherever it was (agy 1.5.27 does:
+    /// with the highlight on the Write-in line, digits and Enter in one write submit those
+    /// boxes), the Write-in line's digit opens the field, space toggles the
     /// highlighted box, Enter submits (the boxes, the highlighted line, or the field), Escape
     /// (alone or `CSI 27 u`) skips the question and moves on (in the field: back to the list),
     /// Right and Left turn the page (a question left unanswered is skipped), a bracketed paste
@@ -8899,18 +8904,32 @@ echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/
         self.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID && a["message"] == "Which database should the notes app use?").await
     }
 
-    /// `?line`: the stand-in shows that screen and takes keys.
+    /// `?line`: the stand-in shows that screen and takes keys. The line was typed into the
+    /// pane: it waits for the screen to have caught up with it (`caught_up`).
     async fn pick(&self, line: &str) {
         self.send(&format!("?{line}"));
         let shown = format!("screen-{}", line.split(' ').next().unwrap());
         wait_for_text(&self.c, self.p, T, |l| has_line(l, &shown)).await.unwrap();
+        Self::caught_up().await;
     }
 
-    /// Ends `?name`: the stand-in takes lines again.
+    /// Ends `?name`: the stand-in takes lines again, and the screen has caught up.
     async fn end_pick(&self, name: &str) {
         self.c.input(self.p, b"\x18");
         let done = format!("agy-keys-done-{name}");
         wait_for_text(&self.c, self.p, T, |l| has_line(l, &done)).await.unwrap();
+        Self::caught_up().await;
+    }
+
+    /// Waits for the output that followed what was typed into the pane to rest: until then
+    /// `agent.answer` reads nothing from the screen and says `busy`.
+    async fn caught_up() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    /// The pane's screen has a line starting with `start`.
+    async fn wait_line(&self, start: &str) {
+        wait_for_text(&self.c, self.p, T, |l| l.iter().any(|l| l.starts_with(start))).await.unwrap();
     }
 
     /// Every byte the stand-in's `?name` runs were sent (a Ctrl-X ends each run).
@@ -9777,7 +9796,9 @@ async fn pane_keys_text_is_refused_while_antigravity_asks() {
     t.wait_keys(b"\x1b[B").await;
     t.c.request("pane.keys", json!({"pane": p, "text": "", "keys": ["up"]})).await.unwrap();
     t.wait_keys(b"\x1b[B\x1b[A").await;
-    // Answered: still refused until agy says the question is over.
+    // Answered (the stand-in drew nothing for those keys: past the wait for a redraw): still
+    // refused until agy says the question is over.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     t.answer(json!({"option": 2})).await.unwrap();
     t.wait_keys(b"\x1b[B\x1b[A2").await;
     assert_eq!(err_code(&t.c, "pane.keys", json!({"pane": p, "text": "x", "keys": ["enter"]})).await, "question_pending");
@@ -10185,6 +10206,179 @@ async fn antigravity_step_follows_an_answer_typed_in_the_pane() {
     t.answer_step(ASK_TWO_ID, 2, json!({"option": 2})).await.unwrap();
     assert_eq!(t.quiz_done().await, "A1: 1\nA2: 2");
     assert_eq!(t.keys(), b"12");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// A key typed in the terminal that agy is slow to draw: the user answers question 1 of 2 with
+/// `1`, and for 400 ms the screen still says `Question 1/2`. A client's answer for question 1
+/// in that time is `busy`, whatever the heading says, and types nothing: its digit would have
+/// landed on question 2, the last, and submitted the call with an answer nobody chose. Once
+/// the page has turned, the answer is taken for the new question only.
+#[tokio::test]
+async fn antigravity_step_answer_waits_for_the_screen_after_a_key_typed_in_the_pane() {
+    let mut t = Agy::new(&AGY_VARS).await;
+    t.ask_hooks();
+    t.start("1").await;
+    let a = t.quiz("!two", ASK_TWO_ID, "slow s3 s2").await;
+    assert_eq!(Agy::step(&a), single_step(1, 3), "{a}");
+    Agy::caught_up().await;
+    let p = t.p;
+    let answer = |index: u64, option: u64| json!({"pane": p, "question": ASK_TWO_ID, "index": index, "option": option});
+    t.c.input(t.p, b"1");
+    // Well past agy's usual 40 ms, and before the stand-in's redraw.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(err_code(&t.c, "agent.answer", answer(1, 2)).await, "busy");
+    // The request without `index` waits the same way.
+    assert_eq!(err_code(&t.c, "agent.answer", json!({"pane": t.p, "question": ASK_TWO_ID, "option": 2})).await, "busy");
+    let a = t.agent().await;
+    assert_eq!(Agy::step(&a), single_step(1, 3), "the client still had question 1: {a}");
+    let a = t.wait_step(2).await;
+    assert_eq!(Agy::step(&a), single_step(2, 2), "{a}");
+    assert_eq!(t.keys(), b"1", "only what the user typed");
+    // The new page, with the new index only.
+    Agy::caught_up().await;
+    assert_eq!(t.refused(ASK_TWO_ID, json!({"index": 1, "option": 2})).await, "stale", "the picker moved on");
+    assert_eq!(t.c.request("agent.answer", answer(2, 2)).await.unwrap(), json!({}));
+    assert_eq!(t.quiz_done().await, "A1: 1\nA2: 2");
+    assert_eq!((t.keys(), t.reads()), (b"12".to_vec(), vec![1, 1]));
+    let log = t.env.log();
+    assert!(log.contains(&format!("could not answer pane {} question {ASK_TWO_ID} index 1 option 2: busy", t.p)), "{log}");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// An answer's own keys are input like any other: the next answer waits for agy to draw the
+/// page they turned to, even with no answer gap at all, and is then taken on that page.
+#[tokio::test]
+async fn antigravity_step_answer_waits_for_the_page_its_own_keys_turned() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700"), ("CLOTHOD_TEST_ANSWER_GAP_MS", "0")]).await;
+    t.ask_hooks();
+    t.start("1").await;
+    t.quiz("!two", ASK_TWO_ID, "slow s3 s2").await;
+    Agy::caught_up().await;
+    let p = t.p;
+    let answer = |index: u64, option: u64| json!({"pane": p, "question": ASK_TWO_ID, "index": index, "option": option});
+    assert_eq!(t.c.request("agent.answer", answer(1, 3)).await.unwrap(), json!({}));
+    // At once, and 200 ms on: the screen has not shown question 2 yet.
+    for wait in [0, 200] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        assert_eq!(err_code(&t.c, "agent.answer", answer(2, 1)).await, "busy", "after {wait} ms");
+    }
+    t.wait_step(2).await;
+    Agy::caught_up().await;
+    assert_eq!(t.keys(), b"3");
+    assert_eq!(t.c.request("agent.answer", answer(2, 1)).await.unwrap(), json!({}));
+    assert_eq!(t.quiz_done().await, "A1: 3\nA2: 1");
+    assert_eq!((t.keys(), t.reads()), (b"31".to_vec(), vec![1, 1]));
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// A key agy has no use for draws nothing (agy 1.5.27 on its list: a letter, a digit past the
+/// lines). An answer is `busy` for two seconds after it, with or without `index`, and then the
+/// screen is taken as it stands. A focus report is not such input: the app sends one by itself.
+#[tokio::test]
+async fn antigravity_answer_after_a_key_that_draws_nothing_waits_two_seconds() {
+    let t = Agy::new(&AGY_VARS).await;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick").await;
+    t.c.input(t.p, b"\x1b[I");
+    t.wait_keys(b"\x1b[I").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 9})).await, "unsupported", "a focus report holds nothing up");
+    let typed = Instant::now();
+    t.c.input(t.p, b"x");
+    t.wait_keys(b"\x1b[Ix").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "busy");
+    assert_eq!(t.refused(ASK_ID, json!({"index": 1, "option": 2})).await, "busy");
+    // A paste is input too, and so is `pane.keys`: each starts the two seconds again.
+    let mut keys = t.keys();
+    for (method, params, bytes) in [("pane.paste", json!({"pane": t.p, "text": "y", "bracketed": false}), &b"y"[..]), ("pane.keys", json!({"pane": t.p, "keys": ["down"]}), b"\x1b[B")] {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        t.c.request(method, params).await.unwrap();
+        let last = Instant::now();
+        keys.extend_from_slice(bytes);
+        t.wait_keys(&keys).await;
+        tokio::time::sleep(Duration::from_millis(1600).saturating_sub(last.elapsed())).await;
+        assert!(typed.elapsed() > Duration::from_millis(2200), "{:?}", typed.elapsed());
+        assert_eq!(t.refused(ASK_ID, json!({"skip": true})).await, "busy", "{method}: two seconds from the last input, not the first");
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(t.answer(json!({"option": 2})).await.unwrap(), json!({}));
+    keys.push(b'2');
+    t.wait_keys(&keys).await;
+    assert_eq!(keys, b"\x1b[Ixy\x1b[B2");
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// The highlight on the Write-in line, where the footer reads `enter Write-in`: a digit acts
+/// on its own line all the same and takes the highlight with it (agy 1.5.27 does, and the
+/// stand-in as agy), so a multi-select's `options` and a single-select's `option` are offered
+/// and mean what they say.
+#[tokio::test]
+async fn antigravity_step_answers_with_the_highlight_on_write_in() {
+    let mut t = Agy::new(&AGY_VARS).await;
+    t.ask_hooks();
+    t.start("1").await;
+    // A multi-select: down to the Write-in line, nothing checked.
+    t.quiz("!multi", ASK_MULTI_ID, "m4").await;
+    t.c.input(t.p, b"\x1b[B\x1b[B\x1b[B\x1b[B");
+    t.wait_line("> 5. Write-in...").await;
+    let screen = wait_for_text(&t.c, t.p, T, |l| l.iter().any(|l| l.contains("enter Write-in"))).await.unwrap();
+    assert!(screen.iter().any(|l| l.contains("space Toggle \u{b7} enter Write-in \u{b7} esc Skip")), "{screen:?}");
+    Agy::caught_up().await;
+    assert_eq!(Agy::step(&t.agent().await), multi_step(1, 4));
+    assert_eq!(t.answer_step(ASK_MULTI_ID, 1, json!({"options": [4, 2]})).await.unwrap(), json!({}));
+    assert_eq!(t.quiz_done().await, "A1: 2, 4");
+    assert_eq!((t.keys(), t.reads()), (b"\x1b[B\x1b[B\x1b[B\x1b[B24\r".to_vec(), vec![12, 3]), "one write");
+    // A single-select, the first of two: its digit selects at once and moves on.
+    std::fs::remove_file(t.env.dir.path().join("agy.keys")).unwrap();
+    t.send("!post");
+    t.wait("running, from the hook", |a| a["state"] == "running").await;
+    t.quiz("!two", ASK_TWO_ID, "s3 s2").await;
+    t.c.input(t.p, b"\x1b[B\x1b[B\x1b[B");
+    t.wait_line("> 4. Write-in...").await;
+    Agy::caught_up().await;
+    assert_eq!(Agy::step(&t.agent().await), single_step(1, 3));
+    assert_eq!(t.answer_step(ASK_TWO_ID, 1, json!({"option": 2})).await.unwrap(), json!({}));
+    let a = t.wait_step(2).await;
+    assert_eq!(Agy::step(&a), single_step(2, 2), "{a}");
+    assert_eq!(t.answer_step(ASK_TWO_ID, 2, json!({"skip": true})).await.unwrap(), json!({}));
+    assert_eq!(t.quiz_done().await, "A1: 2\nA2: User Skipped");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// What the picker's page shows is not the agent's history, nor news of the pane: a page
+/// turned and a box toggled in the terminal each bring an `agent` event with the step, and
+/// make no `pane` event and no history entry.
+#[tokio::test]
+async fn antigravity_step_changes_are_agent_events_only() {
+    let mut t = Agy::new(&AGY_VARS).await;
+    t.ask_hooks();
+    t.start("1").await;
+    t.quiz("!user", ASK_USER_ID, "s3 m4").await;
+    Agy::caught_up().await;
+    let before = history(&t.c, json!({"pane": t.p})).await;
+    t.events();
+    // Right: on to question 2. Space: its first box. Left: back to question 1.
+    let mut steps = Vec::new();
+    for (key, index, ways) in [(&b"\x1b[C"[..], 2, json!(["options", "skip"])), (b" ", 2, json!(["skip"])), (b"\x1b[D", 1, json!(["option", "text", "skip"]))] {
+        t.c.input(t.p, key);
+        let a = t.wait("the step", |a| Agy::step(a)["index"] == index && Agy::step(a)["answer"] == ways).await;
+        steps.push(Agy::step(&a));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let ev = t.events();
+    let told: Vec<Value> = named(&ev, "agent", t.p).into_iter().map(|d| Agy::step(&d["agent"])).collect();
+    assert_eq!(told, steps, "one `agent` event a step, and never one without it: {ev:?}");
+    assert!(named(&ev, "pane", t.p).is_empty(), "{ev:?}");
+    assert_eq!(history(&t.c, json!({"pane": t.p})).await, before);
+    t.end_pick("quiz").await;
     t.end("1").await;
     t.wait("gone with agy", |a| a.is_null()).await;
 }
