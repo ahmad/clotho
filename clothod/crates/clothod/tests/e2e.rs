@@ -10416,6 +10416,13 @@ async fn owner_matrix(shell_name: &str, shell: Vec<String>) {
     let b = test_bin();
     let dir = env.dir.path().join("m");
     std::fs::create_dir_all(&dir).unwrap();
+    // The panes that are their program (no shell, no line to type) start with the pane, long
+    // before the sampling does: every shell of the matrix has to be at its prompt first, which
+    // takes seconds on a busy machine, and a program that had reported and half run by then
+    // was sampled for too short a time to say anything. So these programs wait for this file,
+    // made when the lines are typed, before they report.
+    let go = dir.join("go");
+    let wait = format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display());
     let has_disown = shell_name != "sh";
     let has_setsid = have("setsid");
     let perl = which("perl");
@@ -10434,13 +10441,13 @@ async fn owner_matrix(shell_name: &str, shell: Vec<String>) {
             // The worker reports, lives on (and reports once more half way), and ends.
             let (w, r, o, d) = (format!("{}.w", pre.display()), format!("{}.r", pre.display()), format!("{}.o", pre.display()), format!("{}.d", pre.display()));
             let rest = if how.stop { "30" } else { "2" };
-            script_file(std::path::Path::new(&w), &format!("#!/bin/sh\n{say}\n: > '{s}'\nsleep 1.5\n{say}\nsleep {rest}\n: > '{e}'\n"));
+            script_file(std::path::Path::new(&w), &format!("#!/bin/sh\n{wait}\n{say}\n: > '{s}'\nsleep 1.5\n{say}\nsleep {rest}\n: > '{e}'\n"));
             // The reporter reports and exits.
             script_file(std::path::Path::new(&r), &format!("#!/bin/sh\n{say}\n: > '{s}'\n"));
             // The leader reports and exits while a process of its group lives on.
             script_file(std::path::Path::new(&o), &format!("#!/bin/sh\n(sleep {OWNER_HOLD}; : > '{e}') &\n{say}\n: > '{s}'\n"));
             // The reader reports and waits for a line, in the shell itself.
-            let read = format!("{say}\n: > '{s}'\nread x\n: > '{e}'\n");
+            let read = format!("{wait}\n{say}\n: > '{s}'\nread x\n: > '{e}'\n");
             script_file(std::path::Path::new(&d), &format!("#!{}\n{read}", script_shell.join(" ")));
             let (line, command) = make(&Parts { w, r, o, d, read, say: say.clone(), s, e });
             let params = match command {
@@ -10492,7 +10499,7 @@ async fn owner_matrix(shell_name: &str, shell: Vec<String>) {
         add("direct-c", Life::WithProgram, &|p| (None, Some(script_shell.iter().cloned().chain(["-c".to_string(), p.read.clone()]).collect())), feed).await;
         if let Some(perl) = &perl {
             let prog = dir.join(format!("direct-{rep:?}.pl"));
-            script_file(&prog, &format!("{}\nopen(F, '>', $ARGV[0] . '.start'); close(F);\nsleep 3; select(undef, undef, undef, 0.5);\nopen(F, '>', $ARGV[0] . '.end'); close(F);\n", rep.perl(&b)));
+            script_file(&prog, &format!("select(undef, undef, undef, 0.05) until -e '{}';\n{}\nopen(F, '>', $ARGV[0] . '.start'); close(F);\nsleep 3; select(undef, undef, undef, 0.5);\nopen(F, '>', $ARGV[0] . '.end'); close(F);\n", go.display(), rep.perl(&b)));
             let pre = dir.join(format!("direct-program-{rep:?}").to_lowercase());
             add("direct-program", Life::WithProgram, &|_| (None, Some(vec![perl.clone(), prog.display().to_string(), pre.display().to_string()])), plain).await;
         }
@@ -10525,6 +10532,7 @@ async fn owner_matrix(shell_name: &str, shell: Vec<String>) {
             }
         }
     }
+    std::fs::write(&go, b"").unwrap();
     for case in &cases {
         if let Some(line) = &case.line {
             c.input(case.pane, format!("{line}\r").as_bytes());
