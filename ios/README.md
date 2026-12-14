@@ -210,7 +210,8 @@ skips on the dev box.
   replies to a real Claude Code in a dev pane; start it with `--setting-sources project,local` so
   user-level permission hooks (AgentHQ) don't answer the prompt first.
 - An Antigravity agent that asks with its picker shows the question and its options in the Pane's bar, the
-  Briefing, the Agents card (the iPad's sidebar shares it) and the triage deck, and they can be answered there
+  Briefing and the triage deck, and they can be answered there. Its row on the Agents tab and in the iPad's
+  sidebar stays a row: the question is its summary, and a tap opens the Pane. Answers go
   through clothod's `agent.answer` (0.1.40): an option, a Write-in of up to 512 characters, or Skip Question.
   One tap is one send and nothing is sent again by itself. Where it can't be answered from the app (an older
   daemon, a multi-select question, several questions, the picker not up yet) the options are plain text with

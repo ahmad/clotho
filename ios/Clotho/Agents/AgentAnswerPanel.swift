@@ -3,8 +3,9 @@ import SwiftUI
 import UIKit
 
 /// The question an Antigravity agent's picker shows, with what can be pressed to answer it
-/// (`agent.answer`, clothod 0.1.40). The same panel on every surface that shows the question: the
-/// Pane's bar, the Briefing's bar, the Agents card and the triage deck.
+/// (`agent.answer`, clothod 0.1.40). The same panel on every surface that answers the question: the
+/// Pane's bar, the Briefing's bar and the triage deck. The Agents rows (the iPad's sidebar too) only show
+/// the question, as their summary, and open the Pane.
 ///
 /// It draws from `connection.answers.policy(for:pane:)` and nothing else: a button or the field only
 /// where the policy allows it, the options as plain text otherwise. One press is one
@@ -16,8 +17,6 @@ struct AgentAnswerPanel: View {
     enum Style {
         /// The Pane's bar and the Briefing's bar: tight, and at most `barMaxHeight` tall.
         case bar
-        /// The Agents card (the iPad sidebar shares it).
-        case card
         /// The triage deck's card.
         case deck
     }
@@ -81,7 +80,7 @@ struct AgentAnswerPanel: View {
 
     private var settleDelay: TimeInterval { FakeAgents.answerSettle ?? DecisionGuard.defaultSettleDelay }
 
-    private var spacing: CGFloat { style == .deck ? 10 : (style == .card ? 8 : 6) }
+    private var spacing: CGFloat { style == .deck ? 10 : 6 }
     private var controlHeight: CGFloat { style == .bar ? 40 : 44 }
 
     var body: some View {
@@ -232,6 +231,8 @@ struct AgentAnswerPanel: View {
             press(.option(option.index), policy: policy)
         } label: {
             AgentAnswerOptionLabel(option: option)
+                // As tall as its wrapped words, whatever its container offers.
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
                 .padding(.vertical, style == .bar ? 8 : 10)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -248,11 +249,11 @@ struct AgentAnswerPanel: View {
     private func writeInRow(_ policy: AgentAnswerPolicy, on: Bool) -> some View {
         let trimmed = writeIn.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: 8) {
-            AnswerWriteInField(text: $writeIn, focused: $writeInFocused, placeholder: policy.writeInPlaceholder) {
+            AnswerWriteInField(text: $writeIn, focused: $writeInFocused, placeholder: policy.writeInPlaceholder,
+                               minHeight: controlHeight) {
                 sendWriteIn(policy)
             }
             .padding(.horizontal, 10)
-            .frame(minHeight: controlHeight)
             .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
             .opacity(on ? 1 : 0.5)
 
@@ -340,6 +341,9 @@ private struct AnswerWriteInField: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
     let placeholder: String
+    /// The row's control height: the field is this tall, so all of it takes the tap, or a line of its font
+    /// where that is taller.
+    let minHeight: CGFloat
     let onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -359,6 +363,14 @@ private struct AnswerWriteInField: UIViewRepresentable {
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
+    }
+
+    /// As wide as offered, and `minHeight` or one line of its font tall, whatever height is offered: a UIKit
+    /// field would otherwise take all the height its container has.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView field: UITextField, context: Context) -> CGSize? {
+        let line = field.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)).height
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 120
+        return CGSize(width: width, height: max(minHeight, ceil(line)))
     }
 
     func updateUIView(_ field: UITextField, context: Context) {

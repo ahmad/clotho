@@ -1,7 +1,7 @@
 import XCTest
 
 /// Answering the question an Antigravity agent's picker shows (`agent.answer`, clothod 0.1.40), from the Pane's
-/// bar, the Agents card, the triage deck and the Briefing.
+/// bar, the triage deck and the Briefing. The Agents row only shows the question and opens the Pane.
 ///
 /// Most tests use made-up agents (`-FakeAgents YES -FakeAgentAnswer <scenario>`, DEBUG builds): every Pane without
 /// an agent gets a hook-reported Antigravity that asks with its picker, and answers go to a made-up sender that
@@ -34,10 +34,12 @@ final class AgentAnswerUITests: XCTestCase {
 
     // MARK: Made-up agents: answering
 
-    /// The Agents card: the three options in the picker's order, the first tagged Recommended, the Write-in field
-    /// and Skip Question, and nothing to Allow, Deny or Reply. A tap on the second option is one send; the card
-    /// then says the answer went and offers nothing more. Screenshots in light and in dark.
-    func testOptionsOnTheAgentsCard() throws {
+    /// The Agents row stays a row: the question is its summary, with nothing to answer it there (no option, no
+    /// Write-in field, no Skip Question) and nothing to Allow, Deny or Reply. A tap on the row opens the Pane,
+    /// whose bar has the three options in the picker's order, the first tagged Recommended, none over another,
+    /// the Write-in field one line tall, and Skip Question. A tap on the second option is one send; the bar then
+    /// says the answer went and offers nothing more. Screenshots in light and in dark.
+    func testAgentsRowOpensThePaneToAnswer() throws {
         executionTimeAllowance = 360
         let app = launch(scenario: "options")
         newPane(app)
@@ -45,45 +47,128 @@ final class AgentAnswerUITests: XCTestCase {
         app.showTab("Agents")
         XCTAssertTrue(app.navigationBars["Agents"].waitForExistence(timeout: 5))
 
-        let panel = element(app, "agentAnswerPanel")
-        XCTAssertTrue(panel.waitForExistence(timeout: 15), "no answer panel on the Agents card")
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15), "no Antigravity row under Needs you")
+        XCTAssertTrue(row.label.contains(Self.question), "the row doesn't ask the question: \(row.label)")
+        XCTAssertEqual(answerParts(app).count, 0, "answer controls in the Agents row")
+        let decide = app.buttons.matching(NSPredicate(format: "identifier IN {'allowRequest', 'denyRequest', 'denyWithReason'}"))
+        XCTAssertEqual(decide.count, 0, "Allow or Deny on a row that asks with the picker")
+        XCTAssertEqual(app.buttons.matching(identifier: "replyAgent").count, 0, "Reply on a row that asks with the picker")
+        cardShots(app, "answer options row", showing: row)
+
+        // The row opens the Pane, where the question is answered.
+        app.revealAgent(row)
+        row.tap()
+        XCTAssertTrue(app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 10), "the row didn't open its Pane")
+        hideKeyboard(app)
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
         let options = (1...3).map { optionButton(app, $0) }
         for (index, option) in options.enumerated() {
-            app.revealAgent(option)
-            XCTAssertTrue(option.exists, "no button for option \(index + 1) on the card")
+            revealInBar(app, option)
+            XCTAssertTrue(option.exists, "no button for option \(index + 1) in the bar")
             XCTAssertTrue(option.label.contains(Self.titles[index]), "option \(index + 1) reads \(option.label)")
             XCTAssertGreaterThanOrEqual(option.frame.height, 43.5, "option \(index + 1) is too small to tap")
         }
         XCTAssertTrue(options[0].label.contains("Recommended"), "option 1 doesn't say Recommended: \(options[0].label)")
         XCTAssertFalse(options[1].label.contains("Recommended"), options[1].label)
-        XCTAssertLessThan(options[0].frame.minY, options[1].frame.minY, "option 2 is above option 1")
-        XCTAssertLessThan(options[1].frame.minY, options[2].frame.minY, "option 3 is above option 2")
+        assertInOrder(app, options: 3)
         let prompt = element(app, "answerPrompt")
-        XCTAssertTrue(prompt.exists && text(of: prompt).contains(Self.question), "the card doesn't ask the question: \(text(of: prompt))")
-        XCTAssertTrue(element(app, "answerWriteInField").exists, "no Write-in field on the card")
+        XCTAssertTrue(prompt.exists && text(of: prompt).contains(Self.question), "the bar doesn't ask the question: \(text(of: prompt))")
+        let field = element(app, "answerWriteInField")
+        revealInBar(app, field)
+        XCTAssertTrue(field.exists, "no Write-in field in the bar")
+        XCTAssertLessThanOrEqual(field.frame.height, 60, "the Write-in field is \(field.frame.height) pt tall")
         let skip = app.buttons.matching(identifier: "answerSkip").firstMatch
-        XCTAssertTrue(skip.exists, "no Skip Question on the card")
+        XCTAssertTrue(skip.exists, "no Skip Question in the bar")
         XCTAssertEqual(skip.label, "Skip Question")
-        let decide = app.buttons.matching(NSPredicate(format: "identifier IN {'allowRequest', 'denyRequest', 'denyWithReason'}"))
-        XCTAssertEqual(decide.count, 0, "Allow or Deny on a card that asks with the picker")
-        XCTAssertEqual(app.buttons.matching(identifier: "replyAgent").count, 0, "Reply on a card that asks with the picker")
+        XCTAssertFalse(app.buttons["paneBarReply"].exists, "Reply in the bar of an agent that asks with its picker")
         XCTAssertNil(sends(app), "something was sent before any tap: \(sends(app)?.last ?? "")")
-
-        cardShots(app, "answer options card", showing: options[0])
+        paneShots(app, "answer options bar")
 
         // One tap, one send.
-        app.revealAgent(options[1])
+        revealInBar(app, options[1])
         XCTAssertTrue(waitEnabled(options[1]), "option 2 never took a tap")
         options[1].tap()
         XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
         XCTAssertEqual(sends(app)?.last, "option 2")
         let note = element(app, "answerNote")
-        XCTAssertTrue(waitForText(note, Self.answered), "the card doesn't say the answer went: \(text(of: note))")
+        XCTAssertTrue(waitForText(note, Self.answered), "the bar doesn't say the answer went: \(text(of: note))")
         XCTAssertEqual(enabledAnswerControls(app), [], "an answered question still takes an answer")
         sleep(1)
         XCTAssertEqual(sends(app)?.count, 1, "more than one send for one tap")
-        attachScreen("answer options card answered")
+        attachScreen("answer options bar answered")
+        closeTab(app)
+    }
 
+    /// At an accessibility text size, on the triage deck's card and in the Pane's bar: every option of the long
+    /// question is as tall as its wrapped words, so none lies over the next or over the question, and the
+    /// Write-in field stays one line tall. The Agents rows hold no answer controls at that size either.
+    /// (The Panes are made and closed at the usual size: the Pane's menu is long at the large one.)
+    func testNothingOverlapsAtALargeTextSize() throws {
+        executionTimeAllowance = 480
+        var app = launch(scenario: "long")
+        newPane(app)
+        // A second Pane: the deck is offered once two agents need the user.
+        openMenu(app, item: "Split right")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH '2 '")).firstMatch.waitForExistence(timeout: 10),
+                      "Split right didn't make a second Pane")
+        app.terminate()
+
+        app = launch(scenario: "long", extra: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
+        // The app may come back on the Pane.
+        if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
+        app.showTab("Agents")
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "no Antigravity row under Needs you at the large size")
+        XCTAssertEqual(answerParts(app).count, 0, "answer controls in the Agents rows")
+        attachScreen("answer long rows, large text")
+
+        let triage = app.buttons["triageDeckButton"]
+        XCTAssertTrue(triage.waitForExistence(timeout: 15), "no Triage button with two agents asking")
+        triage.tap()
+        let deck = element(app, "agentTriageDeck")
+        XCTAssertTrue(deck.waitForExistence(timeout: 5), "the triage deck didn't open")
+        let prompt = deck.descendants(matching: .any).matching(identifier: "answerPrompt").firstMatch
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5), "the deck's card has no question")
+        attachScreen("answer long deck, large text")
+        var above = prompt
+        for index in 1...6 {
+            let option = deck.buttons.matching(identifier: "answerOption-\(index)").firstMatch
+            XCTAssertTrue(option.exists, "no option \(index) on the deck's card")
+            guard option.exists, above.exists else { continue }
+            XCTAssertGreaterThan(option.frame.height, 44.5, "a 120-character option on one line on the deck")
+            XCTAssertGreaterThanOrEqual(option.frame.minY, above.frame.maxY - 0.5,
+                                        "option \(index) on the deck (\(option.frame)) lies over what is above it (\(above.frame))")
+            above = option
+        }
+        let deckField = deck.descendants(matching: .any).matching(identifier: "answerWriteInField").firstMatch
+        XCTAssertTrue(deckField.exists, "no Write-in field on the deck's card")
+        if deckField.exists {
+            XCTAssertLessThanOrEqual(deckField.frame.height, 90, "the deck's Write-in field is \(deckField.frame.height) pt tall")
+            XCTAssertGreaterThanOrEqual(deckField.frame.minY, above.frame.maxY - 0.5, "the Write-in field lies over the last option")
+        }
+        XCTAssertNil(sends(app), "something was sent: \(sends(app)?.last ?? "")")
+        let done = app.buttons["triageDeckDone"]
+        if done.waitForExistence(timeout: 3) { done.tap() }
+        XCTAssertTrue(deck.waitForNonExistence(timeout: 5), "the deck is still open")
+
+        // The row opens the Pane: the same in its bar.
+        app.revealAgent(row)
+        row.tap()
+        XCTAssertTrue(app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 10), "the row didn't open its Pane")
+        hideKeyboard(app)
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
+        assertInOrder(app, options: 6)
+        let field = element(app, "answerWriteInField")
+        revealInBar(app, field)
+        XCTAssertTrue(field.exists, "no Write-in field in the bar")
+        XCTAssertLessThanOrEqual(field.frame.height, 90, "the Write-in field is \(field.frame.height) pt tall")
+        attachScreen("answer long bar, large text")
+        XCTAssertNil(sends(app), "something was sent: \(sends(app)?.last ?? "")")
+        app.terminate()
+
+        app = launch(scenario: "long")
+        if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
         closeNewestWorkspace(app)
     }
 
@@ -202,8 +287,8 @@ final class AgentAnswerUITests: XCTestCase {
 
     /// Questions that can't be answered from here (no `question` from the daemon, multi-select, the agent running
     /// another tool, a machine without `agent.answer`): the options are there to read, the note says where to
-    /// answer, and nothing takes a tap. On the Agents card, Open Pane shows the Pane. Screenshots of the first in
-    /// light and in dark.
+    /// answer, and nothing takes a tap. The Agents row of a waiting one has no answer controls either. Screenshots
+    /// of the first in light and in dark.
     func testViewOnlyQuestions() throws {
         executionTimeAllowance = 600
         for scenario in ["viewonly", "multi", "running", "offline"] {
@@ -234,21 +319,18 @@ final class AgentAnswerUITests: XCTestCase {
                 attachScreen("answer \(scenario) bar")
             }
 
-            // The Agents card of a waiting one: the same, with the way to its Pane.
+            // The Agents row of a waiting one: the question, and nothing of the panel. The row opens the Pane.
             if scenario == "viewonly" || scenario == "multi" {
                 leavePane(app)
                 app.showTab("Agents")
-                let cardNote = element(app, "answerNote")
-                app.revealAgent(cardNote)
-                XCTAssertTrue(waitForText(cardNote, Self.inTheTerminal), "\(scenario): the card's note reads \(text(of: cardNote))")
-                XCTAssertEqual(enabledAnswerControls(app), [], "\(scenario): the card of a view-only question takes an answer")
-                let openPane = app.buttons.matching(identifier: "answerOpenPane").firstMatch
-                app.revealAgent(openPane)
-                XCTAssertTrue(openPane.exists, "\(scenario): no Open Pane on the card")
-                attachScreen("answer \(scenario) card")
-                openPane.tap()
-                XCTAssertTrue(app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 10), "\(scenario): Open Pane didn't show the Pane")
-                XCTAssertNil(sends(app), "\(scenario): Open Pane sent \(sends(app)?.last ?? "")")
+                let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+                XCTAssertTrue(row.waitForExistence(timeout: 15), "\(scenario): no Antigravity row under Needs you")
+                XCTAssertEqual(answerParts(app).count, 0, "\(scenario): answer controls in the Agents row")
+                attachScreen("answer \(scenario) row")
+                app.revealAgent(row)
+                row.tap()
+                XCTAssertTrue(app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 10), "\(scenario): the row didn't open its Pane")
+                XCTAssertNil(sends(app), "\(scenario): opening the Pane sent \(sends(app)?.last ?? "")")
             }
             closeTab(app)
             app.terminate()
@@ -285,6 +367,7 @@ final class AgentAnswerUITests: XCTestCase {
             XCTAssertGreaterThan(option.frame.height, 44.5, "a 120-character option on one line")
             XCTAssertLessThanOrEqual(option.frame.maxX, bar.frame.maxX + 0.5, "option \(index) runs off the bar")
         }
+        assertInOrder(app, options: 6)
         XCTAssertFalse(element(app, "answerOption-7").exists, "an option the agent never listed")
         let more = element(app, "answerMoreOptions")
         revealInBar(app, more)
@@ -297,18 +380,16 @@ final class AgentAnswerUITests: XCTestCase {
 
     // MARK: Made-up agents: refusals
 
-    /// `not_showing`: the card says the question isn't on the Pane's screen and offers the Pane. Nothing is sent
-    /// again by itself; the same button takes a tap again, and that tap is a second send. Screenshots in light
-    /// and in dark.
+    /// `not_showing`: the bar says the question isn't on the Pane's screen. Nothing is sent again by itself; the
+    /// same button takes a tap again, and that tap is a second send. Screenshots in light and in dark.
     func testRefusedWhileThePickerIsNotShowing() throws {
         executionTimeAllowance = 360
         let app = launch(scenario: "refuse-not_showing")
         newPane(app)
-        leavePane(app)
-        app.showTab("Agents")
+        hideKeyboard(app)
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
         let option = optionButton(app, 1)
-        app.revealAgent(option)
-        XCTAssertTrue(option.waitForExistence(timeout: 15), "no option on the Agents card")
+        revealInBar(app, option)
         XCTAssertTrue(waitEnabled(option), "option 1 never took a tap")
         // Nothing goes without a tap.
         sleep(2)
@@ -318,31 +399,25 @@ final class AgentAnswerUITests: XCTestCase {
         XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
         XCTAssertEqual(sends(app)?.last, "option 1")
         let note = element(app, "answerNote")
-        XCTAssertTrue(waitForText(note, Self.notShowing), "the card doesn't say why the answer didn't go: \(text(of: note))")
-        let openPane = app.buttons.matching(identifier: "answerOpenPane").firstMatch
-        XCTAssertTrue(openPane.exists, "no Open Pane beside the refusal")
+        XCTAssertTrue(waitForText(note, Self.notShowing), "the bar doesn't say why the answer didn't go: \(text(of: note))")
         // Not sent again for the user.
         sleep(2)
         XCTAssertEqual(sends(app)?.count, 1, "a refused answer was sent again by itself")
-        app.revealAgent(option)
+        revealInBar(app, option)
         XCTAssertTrue(waitEnabled(option), "the refused option takes no second tap")
         XCTAssertTrue(waitEnabled(app.buttons.matching(identifier: "answerSkip").firstMatch), "Skip Question went off after not_showing")
-        cardShots(app, "answer refused card", showing: note)
+        revealInBar(app, note)
+        paneShots(app, "answer refused bar")
 
         // A second tap is a second send, refused again.
-        app.revealAgent(option)
+        revealInBar(app, option)
+        XCTAssertTrue(waitEnabled(option), "the refused option takes no second tap")
         option.tap()
         XCTAssertTrue(waitForSend(app, count: 2), "the second tap sent nothing")
         XCTAssertEqual(sends(app)?.last, "option 1")
-        XCTAssertTrue(waitForText(note, Self.notShowing), "the card dropped the refusal: \(text(of: note))")
+        XCTAssertTrue(waitForText(note, Self.notShowing), "the bar dropped the refusal: \(text(of: note))")
         sleep(1)
         XCTAssertEqual(sends(app)?.count, 2, "one tap, one send")
-
-        // Open Pane shows the Pane and sends nothing.
-        app.revealAgent(openPane)
-        openPane.tap()
-        XCTAssertTrue(app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 10), "Open Pane didn't show the Pane")
-        XCTAssertEqual(sends(app)?.count, 2, "Open Pane sent an answer")
         closeTab(app)
     }
 
@@ -457,10 +532,7 @@ final class AgentAnswerUITests: XCTestCase {
         app.showTab("Agents")
         let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15), "no Antigravity row under Needs you")
-        let answerParts = app.descendants(matching: .any).matching(NSPredicate(
-            format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'agentAnswerPanel', 'answerPrompt', 'answerWriteInField', "
-                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane', 'fakeAnswerLog'}"))
-        XCTAssertEqual(answerParts.count, 0, "answer controls on the card of an agent that asks nothing")
+        XCTAssertEqual(answerParts(app).count, 0, "answer controls on the card of an agent that asks nothing")
         XCTAssertTrue(app.buttons["resolveAgent"].firstMatch.exists, "the card lost Resolve")
         attachScreen("answer none, card as before")
         closeNewestWorkspace(app)
@@ -748,6 +820,28 @@ final class AgentAnswerUITests: XCTestCase {
         return found
     }
 
+    /// Everything the answer panel draws, wherever it is on screen.
+    private func answerParts(_ app: XCUIApplication) -> XCUIElementQuery {
+        app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'agentAnswerPanel', 'answerPrompt', 'answerWriteInField', "
+                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane', 'fakeAnswerLog'}"))
+    }
+
+    /// In the Pane's bar: the question, then options 1 to `count`, each below the one before with no part of
+    /// one over another (a wrapped option whose button stayed one line tall would spill onto the next).
+    private func assertInOrder(_ app: XCUIApplication, options count: Int) {
+        var above = element(app, "answerPrompt")
+        for index in 1...count {
+            let option = element(app, "answerOption-\(index)")
+            revealInBar(app, option)
+            XCTAssertTrue(option.exists, "no option \(index)")
+            guard option.exists, above.exists else { continue }
+            XCTAssertGreaterThanOrEqual(option.frame.minY, above.frame.maxY - 0.5,
+                                        "option \(index) (\(option.frame)) lies over what is above it (\(above.frame))")
+            above = option
+        }
+    }
+
     /// Whether the element's middle is inside `container`'s frame (the Pane's bar scrolls its panel).
     private func isShown(_ element: XCUIElement, in container: XCUIElement) -> Bool {
         guard element.exists, container.exists, !element.frame.isEmpty else { return false }
@@ -811,7 +905,7 @@ final class AgentAnswerUITests: XCTestCase {
             chooseAppearance(app, choice)
             app.showTab("Agents")
             app.revealAgent(element)
-            XCTAssertTrue(element.exists, "\(name): the card left the list in \(choice.lowercased())")
+            XCTAssertTrue(element.exists, "\(name): the row left the list in \(choice.lowercased())")
             attachScreen("\(name) \(choice.lowercased())")
         }
         app.showTab("Settings")

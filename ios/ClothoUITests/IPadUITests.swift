@@ -201,14 +201,15 @@ final class IPadUITests: XCTestCase {
     }
 
     /// An Antigravity agent that asks with its picker (`-FakeAgentAnswer`: made-up agents and a made-up sender, so
-    /// it runs against any clothod): the sidebar's card lists the options, each wrapped inside the sidebar, and a
-    /// tap on one there is one send. Screenshots in light and in dark, then of a long question and of one that
-    /// can only be read, whose Open Pane shows the Pane.
+    /// it runs against any clothod): its row in the sidebar stays a row, with the question as its summary and
+    /// nothing to answer it with, and opens the Pane. The Pane's bar, beside the sidebar, has the options, none
+    /// over another, and a tap on one there is one send. Screenshots in light and in dark, then of a long
+    /// question and of one that can only be read.
     /// (Named to run after testSidebarShowsAntigravity, which ends with no agents listed.)
     func testSidebarShowsPickerQuestion() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("needs an iPad simulator") }
         XCUIDevice.shared.orientation = .landscapeLeft
-        // Three launches, and the appearance changed four times.
+        // Three launches, and the appearance changed six times.
         executionTimeAllowance = 600
         let app = XCUIApplication()
         app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", "options"]
@@ -229,106 +230,110 @@ final class IPadUITests: XCTestCase {
         XCTAssertTrue(actions.waitForExistence(timeout: 30), "the new tab didn't open beside the sidebar")
         hideKeyboard(app)
 
-        // The Pane's bar, beside the sidebar, offers the options too.
-        XCTAssertTrue(app.descendants(matching: .any)["paneAgentBar"].waitForExistence(timeout: 15), "no bar under the Pane for the question")
+        let bar = app.descendants(matching: .any)["paneAgentBar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 15), "no bar under the Pane for the question")
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        let log = app.descendants(matching: .any).matching(identifier: "fakeAnswerLog").firstMatch
 
-        // The sidebar's card: the three options in order, each inside the sidebar however long its words.
-        let width = sidebarWidth(app)
-        var options: [XCUIElement] = []
+        // The sidebar's row: the question, and nothing of the answer panel.
+        scrollSidebar(app, to: row)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Antigravity row in the sidebar")
+        XCTAssertTrue(row.label.contains("Which test option would you like to pick?"), "the sidebar's row doesn't ask the question: \(row.label)")
+        XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "answer controls in the sidebar")
+
+        // The Pane's bar: the three options in order, each a button, none over another, and a Write-in field
+        // one line tall.
+        var above = revealInBar(app, "answerPrompt")
+        XCTAssertNotNil(above, "no question in the Pane's bar")
         for index in 1...3 {
-            guard let option = revealInSidebar(app, "answerOption-\(index)") else {
-                XCTFail("no option \(index) on the sidebar's card")
+            guard let option = revealInBar(app, "answerOption-\(index)") else {
+                XCTFail("no option \(index) in the Pane's bar")
                 continue
             }
-            XCTAssertEqual(option.elementType, .button, "option \(index) in the sidebar isn't a button")
-            XCTAssertLessThanOrEqual(option.frame.maxX, width + 0.5, "option \(index) runs out of the sidebar")
-            XCTAssertGreaterThanOrEqual(option.frame.minX, 0, "option \(index) runs out of the sidebar")
-            XCTAssertGreaterThanOrEqual(option.frame.height, 43.5, "option \(index) is too small to tap")
-            options.append(option)
+            XCTAssertEqual(option.elementType, .button, "option \(index) in the bar isn't a button")
+            XCTAssertGreaterThanOrEqual(option.frame.height, 39.5, "option \(index) is too small to tap")
+            if let above, above.exists {
+                XCTAssertGreaterThanOrEqual(option.frame.minY, above.frame.maxY - 0.5,
+                                            "option \(index) (\(option.frame)) lies over what is above it (\(above.frame))")
+            }
+            if index == 1 { XCTAssertTrue(option.label.contains("Recommended"), "option 1 doesn't say Recommended: \(option.label)") }
+            above = option
         }
-        if options.count == 3 {
-            XCTAssertTrue(options[0].label.contains("Recommended"), "option 1 doesn't say Recommended: \(options[0].label)")
-            XCTAssertLessThan(options[0].frame.minY, options[1].frame.minY, "option 2 is above option 1")
-            XCTAssertLessThan(options[1].frame.minY, options[2].frame.minY, "option 3 is above option 2")
+        XCTAssertNotNil(revealInBar(app, "answerSkip"), "no Skip Question in the Pane's bar")
+        if let field = revealInBar(app, "answerWriteInField") {
+            XCTAssertLessThanOrEqual(field.frame.height, 60, "the Write-in field is \(field.frame.height) pt tall")
+        } else {
+            XCTFail("no Write-in field in the Pane's bar")
         }
-        XCTAssertNotNil(revealInSidebar(app, "answerSkip"), "no Skip Question on the sidebar's card")
-        XCTAssertNotNil(revealInSidebar(app, "answerWriteInField"), "no Write-in field on the sidebar's card")
         for choice in ["Light", "Dark"] {
             appearance(app, choice)
             hideKeyboard(app)
-            _ = revealInSidebar(app, "answerOption-1")
+            _ = revealInBar(app, "answerOption-1")
             attach(app, "ipad answer options \(choice.lowercased())")
-            _ = revealInSidebar(app, "answerSkip")
-            attach(app, "ipad answer options, end \(choice.lowercased())")
         }
 
-        // One tap in the sidebar, one send; the card and the Pane's bar both say the answer went.
-        let log = app.descendants(matching: .any).matching(identifier: "fakeAnswerLog").firstMatch
+        // One tap in the bar, one send; the bar says the answer went, and the sidebar still has no controls.
         XCTAssertFalse(log.exists, "something was sent before any tap: \(log.exists ? log.label : "")")
-        if let second = revealInSidebar(app, "answerOption-2") {
+        if let second = revealInBar(app, "answerOption-2") {
             wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: second)], timeout: 10)
             second.tap()
             XCTAssertTrue(log.waitForExistence(timeout: 10), "the tap sent nothing")
             XCTAssertEqual(log.label, "sent 1: option 2")
-            let note = revealInSidebar(app, "answerNote")
-            XCTAssertEqual(note?.label, "Answered. Waiting for Antigravity.", "the sidebar's card doesn't say the answer went")
+            XCTAssertEqual(revealInBar(app, "answerNote")?.label, "Answered. Waiting for Antigravity.", "the bar doesn't say the answer went")
             let stillOn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'answerOption-' OR identifier == 'answerSkip'"))
                 .allElementsBoundByIndex.filter { $0.exists && $0.isEnabled }.map(\.identifier)
             XCTAssertEqual(stillOn, [], "an answered question still takes an answer")
             sleep(1)
             XCTAssertEqual(log.label, "sent 1: option 2", "more than one send for one tap")
+            XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "answer controls in the sidebar after an answer")
             attach(app, "ipad answer options answered dark")
         }
         appearance(app, "System")
 
         // A long question with six long options, and one that can only be read: the same Pane, launched again
-        // with another scenario. Its row in the sidebar opens the Pane, for the Appearance menu.
+        // with another scenario. Its row in the sidebar opens the Pane.
         for scenario in ["long", "viewonly"] {
             app.terminate()
             app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", scenario]
             app.launch()
-            // The app comes back on the same Pane. The sidebar's card can be tall enough to push Overview out of
-            // the list, so the wait is for the question itself.
-            XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "answerPrompt").firstMatch.waitForExistence(timeout: 30),
-                          "\(scenario): the question isn't shown after a relaunch")
+            XCTAssertTrue(overview.waitForExistence(timeout: 30), "\(scenario): no sidebar after a relaunch")
             hideKeyboard(app)
-            guard let first = revealInSidebar(app, "answerOption-1") else {
-                XCTFail("\(scenario): no option on the sidebar's card")
+            scrollSidebar(app, to: row)
+            XCTAssertTrue(row.waitForExistence(timeout: 15), "\(scenario): no Antigravity row in the sidebar")
+            // A row, however long the question: about the height of any other agent's.
+            XCTAssertLessThanOrEqual(row.frame.height, 140, "\(scenario): the sidebar's row is \(row.frame.height) pt tall")
+            row.tap()
+            XCTAssertTrue(actions.waitForExistence(timeout: 15), "\(scenario): the row didn't open the Pane beside the sidebar")
+            hideKeyboard(app)
+            XCTAssertTrue(bar.waitForExistence(timeout: 15), "\(scenario): no bar under the Pane for the question")
+            XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "\(scenario): answer controls in the sidebar")
+            guard let first = revealInBar(app, "answerOption-1") else {
+                XCTFail("\(scenario): no option in the Pane's bar")
                 continue
             }
-            XCTAssertLessThanOrEqual(first.frame.maxX, width + 0.5, "\(scenario): option 1 runs out of the sidebar")
             if scenario == "long" {
                 XCTAssertGreaterThanOrEqual(first.label.count, 100, "the long option was cut: \(first.label)")
-                XCTAssertGreaterThan(first.frame.height, 44.5, "a 120-character option on one line in the sidebar")
+                var above: XCUIElement? = first
                 for index in 2...6 {
-                    let option = revealInSidebar(app, "answerOption-\(index)")
-                    XCTAssertNotNil(option, "long: no option \(index) on the sidebar's card")
-                    if let option { XCTAssertLessThanOrEqual(option.frame.maxX, width + 0.5, "long: option \(index) runs out of the sidebar") }
+                    let option = revealInBar(app, "answerOption-\(index)")
+                    XCTAssertNotNil(option, "long: no option \(index) in the Pane's bar")
+                    if let option, let above, above.exists {
+                        XCTAssertGreaterThanOrEqual(option.frame.minY, above.frame.maxY - 0.5,
+                                                    "long: option \(index) (\(option.frame)) lies over option \(index - 1) (\(above.frame))")
+                    }
+                    above = option
                 }
-                XCTAssertEqual(revealInSidebar(app, "answerMoreOptions")?.label, "2 more options in the terminal")
+                XCTAssertEqual(revealInBar(app, "answerMoreOptions")?.label, "2 more options in the terminal")
                 attach(app, "ipad answer long, end")
-                // The Pane, from the agent's row.
-                let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
-                scrollSidebar(app, to: row, up: false)
-                XCTAssertTrue(row.waitForExistence(timeout: 10), "long: no Antigravity row in the sidebar")
-                row.tap()
             } else {
                 XCTAssertNotEqual(first.elementType, .button, "a view-only option is a button")
-                XCTAssertEqual(revealInSidebar(app, "answerNote")?.label, "Answer in the terminal")
+                XCTAssertEqual(revealInBar(app, "answerNote")?.label, "Answer in the terminal")
                 XCTAssertEqual(app.buttons.matching(identifier: "answerSkip").count, 0, "Skip Question on a question that can only be read")
-                // The Pane, from the card's own button.
-                guard let openPane = revealInSidebar(app, "answerOpenPane") else {
-                    XCTFail("viewonly: no Open Pane on the sidebar's card")
-                    continue
-                }
-                openPane.tap()
             }
-            XCTAssertTrue(actions.waitForExistence(timeout: 15), "\(scenario): the Pane didn't open beside the sidebar")
-            hideKeyboard(app)
             for choice in ["Light", "Dark"] {
                 appearance(app, choice)
                 hideKeyboard(app)
-                _ = revealInSidebar(app, "answerOption-1")
+                _ = revealInBar(app, "answerOption-1")
                 attach(app, "ipad answer \(scenario) \(choice.lowercased())")
             }
             appearance(app, "System")
@@ -355,32 +360,37 @@ final class IPadUITests: XCTestCase {
         sleep(1)
     }
 
-    /// Where the sidebar ends: the Overview row spans it, less the list's own margins.
-    private func sidebarWidth(_ app: XCUIApplication) -> CGFloat {
-        let overview = app.buttons.containing(.staticText, identifier: "Overview").firstMatch
-        let window = app.windows.firstMatch.frame.width
-        return overview.exists ? min(overview.frame.maxX + 40, window * 0.4) : window * 0.4
+    /// The identifiers of everything the answer panel draws that isn't inside the Pane's bar: the sidebar's rows
+    /// show the question and hold none of it.
+    private func answerPartsOutsideTheBar(_ app: XCUIApplication, _ bar: XCUIElement) -> [String] {
+        let parts = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'agentAnswerPanel', 'answerPrompt', 'answerWriteInField', "
+                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane'}"))
+        let area = bar.exists ? bar.frame : .zero
+        return parts.allElementsBoundByIndex
+            .filter { $0.exists && !$0.frame.isEmpty && ($0.frame.midX < area.minX || $0.frame.midX > area.maxX) }
+            .map(\.identifier)
     }
 
-    /// The element with this identifier that is in the sidebar, scrolled until its middle is on screen; nil when
-    /// the sidebar has none. The Pane's bar in the detail column shows the same panel, with the same identifiers.
-    private func revealInSidebar(_ app: XCUIApplication, _ identifier: String) -> XCUIElement? {
-        let window = app.windows.firstMatch.frame
-        let edge = window.width * 0.3
-        let found = { () -> XCUIElement? in
-            app.descendants(matching: .any).matching(identifier: identifier).allElementsBoundByIndex
-                .first { $0.exists && !$0.frame.isEmpty && $0.frame.midX < edge }
+    /// The element with this identifier in the Pane's bar, with the bar's panel scrolled until the element's
+    /// middle is in it; nil when there is none. Short, slow drags held at their end, so the panel doesn't coast,
+    /// and none for an element already in view.
+    private func revealInBar(_ app: XCUIApplication, _ identifier: String) -> XCUIElement? {
+        let target = app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+        guard target.waitForExistence(timeout: 5) else { return nil }
+        let panel = app.descendants(matching: .any).matching(identifier: "agentAnswerPanel").firstMatch
+        let bar = app.descendants(matching: .any)["paneAgentBar"]
+        for _ in 0..<24 {
+            let area = panel.exists ? panel : bar
+            guard area.exists, !target.frame.isEmpty else { return target }
+            if area.frame.contains(CGPoint(x: target.frame.midX, y: target.frame.midY)) { return target }
+            let step = max(-100, min(100, target.frame.midY - area.frame.midY))
+            let middle = area.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            middle.withOffset(CGVector(dx: 0, dy: step / 2))
+                .press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -step / 2)),
+                       withVelocity: .slow, thenHoldForDuration: 0.3)
         }
-        let shown = { (element: XCUIElement) -> Bool in
-            element.frame.midY > window.minY + 80 && element.frame.midY < window.maxY - 20
-        }
-        for up in [true, false] {
-            for _ in 0..<(up ? 6 : 12) {
-                if let element = found(), shown(element) { return element }
-                swipeSidebar(app, up: up)
-            }
-        }
-        return found().flatMap { shown($0) ? $0 : nil }
+        return target
     }
 
     /// Splits the pane on screen and waits for the tab's strip to count `panes`. A menu tap that didn't take (the
