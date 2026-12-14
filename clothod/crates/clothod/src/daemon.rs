@@ -368,8 +368,8 @@ struct Agent {
     /// Structured questions from `AskUserQuestion` (feature `agent.questions`).
     questions: Vec<crate::agents::AgentQuestion>,
     /// The Antigravity `ask_question` call that `questions` belong to, from its PreToolUse hook:
-    /// what `agent.answer` answers by the picker's keys. Gone with the next hook report, the
-    /// agent's own `working` or `idle`, and the agent.
+    /// what `agent.answer` answers by the picker's keys. Gone with the next hook report that
+    /// is not another tool's event, the agent's own `working` or `idle`, and the agent.
     question: Option<PendingQuestion>,
     /// Snapshot of `git.changes.token` taken when the current turn started, for diff-delta gating.
     turn_git_token: Option<String>,
@@ -1305,7 +1305,7 @@ impl Pane {
         if gone.is_none() && a.is_idle() {
             e["idle"] = json!(true);
         }
-        if a.untrusted_text() {
+        if gone.is_none() && a.untrusted_text() {
             e["plain_text"] = json!(true);
         }
         if self.history.back().is_some_and(|last| history_key(last) == history_key(&e)) {
@@ -5187,9 +5187,25 @@ impl Daemon {
         let raw_tool_input = text("tool_input", AGENT_TOOL_MAX).filter(|t| !t.is_empty());
         // A tool report brings both (the input may be absent); otherwise the turn's last stays.
         // An empty tool clears it (a wait that isn't about a tool).
+        let antigravity = kind == "antigravity" && !pane_bound;
+        // Antigravity's `ask_question` is still open (its picker is up, or about to be) and
+        // this is another tool's event: a call made in the same model turn. It says nothing
+        // about the question, so `questions` and `question` stay as they are, and with them the
+        // `question_pending` guard. Not by `new_turn`: a tool event is never a turn's start for
+        // the question, even when it resumes a stalled agent. They end with `ask_question`'s
+        // own PostToolUse, any hook report that names no tool (the next model call, a prompt,
+        // Stop), agy's `working` or `idle`, or the agent.
+        let asking = prev.as_ref().filter(|a| {
+            antigravity
+                && a.asks_in_picker()
+                && p.get("prompt").and_then(Value::as_str).is_none()
+                && raw_state == "running"
+                && matches!(tool_event, Some("pre" | "post" | "fail"))
+                && raw_tool_name.as_deref().is_some_and(|t| t != crate::agents::ANTIGRAVITY_ASK)
+        });
         let (mut tool, mut tool_input, mut choices, mut questions) = match text("tool", AGENT_TOOL_NAME_MAX) {
             Some(t) if t.is_empty() => (None, None, Vec::new(), Vec::new()),
-            Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p), crate::agents::parse_questions(p)),
+            Some(t) => (Some(t), raw_tool_input.clone(), parse_choices(p), asking.map_or_else(|| crate::agents::parse_questions(p), |a| a.questions.clone())),
             None if new_turn => (None, None, Vec::new(), Vec::new()),
             None => (
                 prev.as_ref().and_then(|a| a.tool.clone()),
@@ -5208,11 +5224,12 @@ impl Daemon {
                 },
             ),
         };
-        // Antigravity's question: from its `ask_question` PreToolUse alone, kept through a
-        // `waiting` report that names no tool, like `questions`. Any other report (the answer's
-        // PostToolUse, a new turn, the turn's end) leaves none.
-        let antigravity = kind == "antigravity" && !pane_bound;
+        // Antigravity's question: from its `ask_question` PreToolUse alone, kept through
+        // another tool's events while it is open (`asking`) and through a `waiting` report that
+        // names no tool, like `questions`. Any other report (the answer's PostToolUse, the next
+        // model call, a new turn, the turn's end) leaves none.
         let question = match text("tool", AGENT_TOOL_NAME_MAX) {
+            Some(_) if asking.is_some() => asking.and_then(|a| a.question.clone()),
             Some(t) if !t.is_empty() => p.get("question").filter(|_| antigravity && tool_event == Some("pre") && !questions.is_empty()).and_then(PendingQuestion::parse).map(|q| PendingQuestion { answered: false, ..q }),
             None if !new_turn && state == "waiting" && antigravity && !questions.is_empty() => prev.as_ref().and_then(|a| a.question.clone()),
             _ => None,
@@ -8417,6 +8434,77 @@ mod tests {
         assert_eq!(Agent::blank("antigravity", "waiting", "hook").saved().get("question"), None);
     }
 
+    /// Another tool's events while `ask_question` is open (a call of the same model turn) leave
+    /// `questions` and `question` as they are, and so the `question_pending` guard. Its own
+    /// PostToolUse (or failure), the next model call, the turn's end and a new prompt end them.
+    #[test]
+    fn another_tools_events_keep_an_open_question() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = Arc::new(Mutex::new(test_pane()));
+            d.panes.lock().unwrap().insert(7, p.clone());
+            let report = |more: Value| {
+                let mut v = json!({"pane": 7, "state": "running", "kind": "antigravity"});
+                v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                assert!(d.agent_report_with_turn(&v, None).is_ok(), "{v}");
+                p.lock().unwrap().agent.clone().unwrap()
+            };
+            let ask = || {
+                report(json!({"prompt": "pick a database", "session": "s1"}));
+                let a = report(json!({
+                    "tool": "ask_question", "tool_input": "Which?", "tool_event": "pre",
+                    "questions": [{"question": "Which?", "multi_select": false, "options": [{"label": "a"}, {"label": "b"}]}],
+                    "question": {"id": "t1", "count": 1, "options": 2},
+                }));
+                assert!(a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.id == "t1" && !q.answered), "{}", a.saved());
+                a
+            };
+            let other = |event: &str| json!({"tool": "run_command", "tool_input": "touch x", "tool_event": event});
+            let asked = ask();
+            // The open question is not the other tool's to replace, whatever its report carries.
+            let mut pre = other("pre");
+            pre["questions"] = json!([{"question": "Other?", "multi_select": false, "options": [{"label": "z"}]}]);
+            pre["question"] = json!({"id": "t2", "count": 1, "options": 1});
+            // Three failures in a row make it `error`: the question is still open then, and
+            // after the tool event that follows.
+            for (what, more) in [("pre", pre), ("post", other("post")), ("fail 1", other("fail")), ("fail 2", other("fail")), ("fail 3", other("fail")), ("after the error", other("pre"))] {
+                let a = report(more);
+                assert_eq!((a.tool.as_deref(), &a.questions, &a.question), (Some("run_command"), &asked.questions, &asked.question), "{what}");
+                assert!(a.asks_in_picker() && a.choices.is_empty(), "{what}");
+            }
+            // Kept as it was: agy's `blocked` still offers it, and an answer already sent stays sent.
+            let mut p1 = p.lock().unwrap();
+            d.osc_state(&mut p1, psp("antigravity", "waiting", Some("Which?")));
+            assert_eq!(p1.agent.as_ref().unwrap().json()["question"]["id"], "t1");
+            p1.agent.as_mut().unwrap().question.as_mut().unwrap().answered = true;
+            drop(p1);
+            let a = report(other("post"));
+            assert!(a.asks_in_picker() && a.question.as_ref().is_some_and(|q| q.answered), "{}", a.saved());
+            // A stalled agent's next tool event is not a turn's start for the question.
+            p.lock().unwrap().agent.as_mut().unwrap().stalled = true;
+            assert!(report(other("post")).asks_in_picker());
+            // What ends it: its own post or fail, the next model call, Stop, a prompt, no tool.
+            let ends = [
+                json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "post"}),
+                json!({"tool": "ask_question", "tool_input": "Which?", "tool_event": "fail"}),
+                json!({}),
+                json!({"state": "done"}),
+                json!({"prompt": "next"}),
+                json!({"tool": ""}),
+            ];
+            for end in ends {
+                ask();
+                assert!(report(other("pre")).asks_in_picker());
+                let a = report(end.clone());
+                assert!(!a.asks_in_picker() && a.questions.is_empty() && a.question.is_none(), "{end}: {}", a.saved());
+            }
+            // With no question open, another tool's event brings none.
+            let a = report(other("pre"));
+            assert!(a.questions.is_empty() && a.question.is_none());
+        });
+    }
+
     /// agy's own `working` and `idle` end the wait its `blocked` began, and the question with it.
     #[test]
     fn working_and_idle_clear_the_question() {
@@ -8456,12 +8544,13 @@ mod tests {
         a.message_from_output = true;
         p.agent = Some(a.clone());
         p.record("update", Some("done"), None);
-        // Gone: never idle.
+        // Gone: never idle, and it has no message for `plain_text` to be about.
         a.silent = true;
         p.agent = None;
         p.record("gone", Some("done"), Some(&a));
         let flags: Vec<_> = p.history.iter().map(|e| (e.get("idle").cloned(), e.get("plain_text").cloned())).collect();
-        assert_eq!(flags, [(None, None), (Some(json!(true)), None), (None, None), (None, Some(json!(true))), (None, Some(json!(true)))], "{:#?}", p.history);
+        assert_eq!(flags, [(None, None), (Some(json!(true)), None), (None, None), (None, Some(json!(true))), (None, None)], "{:#?}", p.history);
+        assert_eq!(p.history.back().map(|e| (e["event"].clone(), e["message"].clone())), Some((json!("gone"), Value::Null)));
     }
 
     #[test]

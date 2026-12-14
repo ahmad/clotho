@@ -2233,7 +2233,9 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
     entry is dropped from what is listed, so every button after it would be one line off
     the picker's numbers.
     `choices` is never sent. Every other event sends neither `questions` nor `question`,
-    which clears them. `PostToolUse`'s result strings (what was picked, or that it was
+    which clears them, except another tool's `PreToolUse` and `PostToolUse` while the
+    question is open: the daemon keeps them through those (see "What ends it" under
+    [Answering an Antigravity question](#answering-an-antigravity-question)). `PostToolUse`'s result strings (what was picked, or that it was
     skipped) are not used: the event only ends the question;
   - `Stop` → done, or error (with its `error`) when `terminationReason` is `ERROR`, or
     still running when `fullyIdle` is false (background tasks go on). A `USER_CANCELED`
@@ -2374,11 +2376,27 @@ the state.
 
 **What ends it.** `questions` and `question` are removed by:
 
-- any later hook report: the answer's `PostToolUse` (picked or skipped), another tool's
-  `PreToolUse`, the next model call, a new turn's prompt, the turn's end (`Stop`). Only a
-  `waiting` report that names no tool keeps them, and Antigravity's hooks send none;
+- `ask_question`'s own `PostToolUse` (picked, skipped or failed), or a new `ask_question`
+  call's `PreToolUse`, which replaces them with its own;
+- any hook report that names no tool: the next model call, a new turn's prompt, the turn's
+  end (`Stop`). Only a `waiting` report that names no tool keeps them, and Antigravity's
+  hooks send none;
 - Antigravity's own `working` or `idle` that ends the wait its `blocked` began;
 - the agent going away (its process exits).
+
+**Another tool's events do not end it.** Antigravity can call `ask_question` together with
+other tools in one model turn. While the agent holds `questions`, a report with `tool_event`
+`pre`, `post` or `fail` for a tool other than `ask_question` (and no `prompt`) leaves
+`questions` and the stored `question` exactly as they were, an answer already sent included;
+the agent's `tool` and `tool_input` become that tool's, so `tool` is not always
+`ask_question` while `questions` is there. The picker is still up, and
+`question_pending` (under `pane.keys`) still refuses text. Such a report makes the agent `running`
+like any hook report: when it comes after Antigravity's `blocked`, `question` is no longer
+offered (`agent.answer` answers `stale`) and the question is view-only until it is answered
+in the terminal. When it comes before the `blocked`, the `blocked` offers `question` as usual.
+The question cannot outlive its turn: the next model call comes only after every tool call
+of the turn has returned, and it, the turn's `Stop`, the next prompt and the process's exit
+each remove it whatever came before.
 
 A hook-reported agent's question, answered or not, is kept across serve restarts and in-place
 upgrades with the rest of the agent.
@@ -2507,7 +2525,8 @@ holder's pane state), and gone with the pane.
 - Since 0.1.40 an entry also has the agent's `idle` and `plain_text`, each **left out when
   false**, as on the agent: `idle: true` when the agent was idle after the change (a `done`
   entry with it is not a finished turn; a `gone` entry never has it), and `plain_text: true`
-  when `message` is the pane's output and is drawn as typed. Either one changing is a new
+  when `message` is the pane's output and is drawn as typed (a `gone` entry never has it
+  either: its `message` is null). Either one changing is a new
   entry. On older daemons, and in entries recorded before the upgrade, neither key is there:
   draw the text plain when `plain_text == true || source == "osc"`, as for the agent.
 - An entry is only added when something other than `at` and `event` differs from the last one.

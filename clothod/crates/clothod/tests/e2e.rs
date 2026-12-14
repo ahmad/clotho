@@ -9542,6 +9542,56 @@ async fn pane_keys_text_is_refused_while_antigravity_asks() {
     t.wait("gone with agy", |a| a.is_null()).await;
 }
 
+/// agy calls `ask_question` together with another tool in one model turn: the other tool's
+/// PreToolUse and PostToolUse say nothing about the question, so `questions` stay, the picker
+/// can still be answered once agy's `blocked` comes, and `pane.keys` text is refused all the
+/// while. The question's own PostToolUse ends it.
+#[tokio::test]
+async fn another_tools_hooks_keep_antigravitys_question_and_its_guard() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.hook("ran", "PostToolUse", json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "touch x", "Cwd": "/p"}}}));
+    t.start("1").await;
+    t.send("!prompt");
+    t.send("!ask");
+    let asked = t.wait("the question, from the hook", |a| a["tool"] == "ask_question" && a["questions"].is_array()).await;
+    assert!(asked["questions"][0]["options"].as_array().is_some_and(|o| o.len() == 3), "{asked}");
+    // The other tool's PreToolUse, before agy's `blocked`.
+    t.send("!pre");
+    let a = t.wait("the other tool's PreToolUse", |a| a["tool"] == "run_command").await;
+    assert_eq!((a["state"].clone(), a["questions"].clone(), a.get("question")), (json!("running"), asked["questions"].clone(), None), "{a}");
+    t.pick("pick").await;
+    t.keys_text_refused("after another tool's PreToolUse").await;
+    t.end_pick("pick").await;
+    // The call it belongs to was kept too: agy's `blocked` offers it for answering.
+    t.send(AGY_QUESTION);
+    let a = t.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID).await;
+    assert_eq!((a["questions"].clone(), a["question"]["answer"].clone()), (asked["questions"].clone(), json!(["option", "text", "skip"])), "{a}");
+    // The other tool's PostToolUse: the agent runs again, as after any hook report, and the
+    // question stays. `agent.answer` answers only a wait of agy's own, as ever.
+    t.send("!ran");
+    let a = t.wait("the other tool's PostToolUse", |a| a["state"] == "running").await;
+    assert_eq!((a["tool"].clone(), a["questions"].clone(), a.get("question")), (json!("run_command"), asked["questions"].clone(), None), "{a}");
+    t.pick("pick").await;
+    t.keys_text_refused("after another tool's PostToolUse").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale");
+    t.end_pick("pick").await;
+    // Its own PostToolUse: over, and text passes again.
+    t.send("!post");
+    let a = t.wait("its own PostToolUse", |a| a.get("questions").is_none()).await;
+    agy_hooked(&a, "PostToolUse");
+    no_question(&a, "PostToolUse");
+    let before = t.keys();
+    t.pick("plain").await;
+    t.c.request("pane.keys", json!({"pane": p, "text": "ok", "keys": ["enter"]})).await.unwrap();
+    t.wait_keys(&[before, b"ok\r".to_vec()].concat()).await;
+    t.end_pick("plain").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
 /// What ends the question: its PostToolUse, a new prompt, the turn's end, agy's `idle`, and
 /// agy's exit. Each leaves no `questions` and no `question`.
 #[tokio::test]

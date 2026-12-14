@@ -849,7 +849,8 @@ struct AntigravityReport {
 /// the user is `ask_question`: its PreToolUse comes before the picker is drawn and carries what
 /// it asks, which goes out as `questions`, with `question` (the call's id, how many questions,
 /// and how many options the first has, both uncut) when the id is usable. Every other event
-/// sends neither, which clears them in the daemon.
+/// sends neither, which clears them in the daemon, except another tool's events while the
+/// question is open: the daemon keeps them through those.
 ///
 /// `choices` is never sent: the apps answer a choice by typing its label and Enter, and in
 /// Antigravity's picker Enter takes the highlighted option, whichever label was typed.
@@ -922,7 +923,7 @@ fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
 
 /// Antigravity's tool that asks the user: its arguments are `questions`, each with `question`,
 /// `options` and `is_multi_select`.
-const ANTIGRAVITY_ASK: &str = "ask_question";
+pub(crate) const ANTIGRAVITY_ASK: &str = "ask_question";
 
 /// An `ask_question` call's questions (cut to [`MAX_QUESTIONS`] and [`MAX_QUESTION_OPTIONS`]) and
 /// agent.report's `question` for it: `{"id", "count", "options"}`, where `count` is how many
