@@ -212,8 +212,8 @@ extension AppDelegate {
         host.onChoose = { [weak self] choice in
             self?.reply(machine: key.machine, pane: key.pane, text: choice, keys: ["enter"])
         }
-        host.onAnswerQuestion = { [weak self] question, answer in
-            self?.answerQuestion(machine: key.machine, pane: key.pane, question: question, answer)
+        host.onAnswerQuestion = { [weak self] target, answer in
+            self?.answerQuestion(machine: key.machine, pane: key.pane, target: target, answer)
         }
         if let cachedScreen = launchCache.screenSnapshot(machine: session.key, pane: pane.id) {
             host.seedCachedScreen(cachedScreen)

@@ -6,6 +6,11 @@ import ClothoKit
 // nothing else: a button or the Write-in field only where the policy allows one, the options as plain
 // text otherwise. There is no Allow or Deny here: a picker question is answered, not permitted.
 //
+// With `agent.answer.steps` it draws the step the picker shows: a single-select step as buttons, a
+// multi-select step as boxes to tick and a Submit button, and a step to finish in the terminal as plain
+// text with Skip (where it may) and Open Pane. Ticks and a Write-in draft belong to one step: they go
+// when the step changes.
+//
 // The view sends nothing itself and never retries. A press calls `onAnswer` once; whether it goes, and
 // what comes of it, is the host's (`AppDelegate.answerQuestion`), which configures the view again.
 //
@@ -14,6 +19,7 @@ import ClothoKit
 
 /// One option of a picker question, to press: a button whose title wraps where it is too long for one
 /// line (a system bezel draws one line only). It draws itself: a rounded fill and border in its tint.
+/// Checkable (an option of a multi-select step), it draws a box before its title, and a press ticks it.
 final class AnswerOptionButton: NSButton {
     /// The most lines an option's label takes before its last one ends in "…" (the tooltip has it all).
     static let maxLines = 3
@@ -24,6 +30,20 @@ final class AnswerOptionButton: NSButton {
     private var lineHeight: CGFloat = 15
     private var hInset: CGFloat = 8
     private var vInset: CGFloat = 3
+    private var scale: CGFloat = 1
+
+    /// Whether the option is ticked rather than sent by a press: it draws a box before its title, and is
+    /// a checkbox to accessibility.
+    private(set) var isCheckable = false
+
+    /// Whether the box is ticked (checkable only).
+    var isChecked = false {
+        didSet {
+            guard isChecked != oldValue else { return }
+            needsDisplay = true
+            if isCheckable { setAccessibilityValue(NSNumber(value: isChecked)) }
+        }
+    }
 
     /// The width the button may take, told by `AgentAnswerView` before it is measured; 0 until then.
     var wrapWidth: CGFloat = 0 {
@@ -34,11 +54,16 @@ final class AnswerOptionButton: NSButton {
         }
     }
 
-    init(title: NSAttributedString, tint: NSColor, lineHeight: CGFloat, scale: CGFloat) {
+    init(title: NSAttributedString, tint: NSColor, lineHeight: CGFloat, scale: CGFloat, checkable: Bool = false) {
         super.init(frame: .zero)
         isBordered = false
         setButtonType(.momentaryPushIn)
         focusRingType = .exterior
+        isCheckable = checkable
+        if checkable {
+            setAccessibilityRole(.checkBox)
+            setAccessibilityValue(NSNumber(value: false))
+        }
         show(title: title, tint: tint, lineHeight: lineHeight, scale: scale)
     }
 
@@ -51,6 +76,7 @@ final class AnswerOptionButton: NSButton {
         self.lineHeight = lineHeight
         hInset = (8 * scale).rounded()
         vInset = (3 * scale).rounded()
+        self.scale = scale
         invalidateIntrinsicContentSize()
         needsDisplay = true
     }
@@ -64,12 +90,19 @@ final class AnswerOptionButton: NSButton {
         return ceil(min(max(wanted, lineHeight), lineHeight * CGFloat(Self.maxLines)))
     }
 
+    /// The box's side, when checkable.
+    private var boxSide: CGFloat { min(lineHeight, (12 * scale).rounded()) }
+
+    /// What the box takes before the title, with the gap after it: 0 unless checkable.
+    private var boxWidth: CGFloat { isCheckable ? boxSide + (6 * scale).rounded() : 0 }
+
     /// The size the button takes when it may be `limit` wide: its title's own width where that fits on
-    /// one line, `limit` and as many lines as the title needs (to `maxLines`) where it doesn't.
+    /// one line, `limit` and as many lines as the title needs (to `maxLines`) where it doesn't. A
+    /// checkable button's box is in it.
     func size(forWidth limit: CGFloat) -> NSSize {
         let natural = ceil(shownTitle.size().width) + 1
-        let textWidth = max(1, min(natural, limit - hInset * 2))
-        return NSSize(width: ceil(textWidth + hInset * 2), height: titleHeight(forWidth: textWidth) + vInset * 2)
+        let textWidth = max(1, min(natural, limit - hInset * 2 - boxWidth))
+        return NSSize(width: ceil(textWidth + hInset * 2 + boxWidth), height: titleHeight(forWidth: textWidth) + vInset * 2)
     }
 
     /// How many lines the title takes in the button as it is laid out now.
@@ -88,7 +121,46 @@ final class AnswerOptionButton: NSButton {
         tint.withAlphaComponent(isEnabled ? 0.28 : 0.10).setStroke()
         shape.lineWidth = 1
         shape.stroke()
-        shownTitle.draw(with: bounds.insetBy(dx: hInset, dy: vInset), options: Self.drawing)
+        var textRect = bounds.insetBy(dx: hInset, dy: vInset)
+        if isCheckable {
+            drawBox()
+            textRect.origin.x += boxWidth
+            textRect.size.width = max(0, textRect.width - boxWidth)
+        }
+        shownTitle.draw(with: textRect, options: Self.drawing)
+    }
+
+    /// The box before a checkable option's title, on its first line: ticked, it is filled in the accent
+    /// color with a check mark.
+    private func drawBox() {
+        let side = boxSide
+        let lineTop = isFlipped ? vInset : bounds.height - vInset - lineHeight
+        let box = NSRect(x: hInset, y: (lineTop + (lineHeight - side) / 2).rounded(), width: side, height: side)
+        let shape = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 3, yRadius: 3)
+        let alpha: CGFloat = isEnabled ? 1 : 0.4
+        if isChecked {
+            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
+            shape.fill()
+            let mark = NSBezierPath()
+            let (x, y, w, h) = (box.minX, box.minY, box.width, box.height)
+            // Drawn the same way up in a flipped view and in one that isn't.
+            let flipped = isFlipped
+            func point(_ fx: CGFloat, _ fy: CGFloat) -> NSPoint {
+                NSPoint(x: x + w * fx, y: flipped ? y + h * fy : y + h * (1 - fy))
+            }
+            mark.move(to: point(0.25, 0.52))
+            mark.line(to: point(0.43, 0.70))
+            mark.line(to: point(0.76, 0.30))
+            mark.lineWidth = max(1.5, 1.5 * scale)
+            mark.lineCapStyle = .round
+            mark.lineJoinStyle = .round
+            NSColor.white.withAlphaComponent(alpha).setStroke()
+            mark.stroke()
+        } else {
+            tint.withAlphaComponent(isEnabled ? 0.55 : 0.2).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+        }
     }
 
     override var focusRingMaskBounds: NSRect { bounds }
@@ -154,13 +226,15 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         var isThemed: Bool { self != .card }
     }
 
-    /// The question's id and the answer the user pressed. Called once per press.
-    var onAnswer: ((String, AgentAnswer) -> Void)?
+    /// What the press answers (the question, and its step with `agent.answer.steps`) and the answer the
+    /// user pressed. Called once per press.
+    var onAnswer: ((AgentAnswerTarget, AgentAnswer) -> Void)?
     var onOpenPane: (() -> Void)?
     /// Esc in the Write-in field, for a host that gives the keyboard back (the Pane's answer bar).
     var onEscape: (() -> Void)?
 
-    /// One per option, in the policy's order; empty when the question is view-only.
+    /// One per option, in the policy's order; empty when the question is view-only. Checkable (a box to
+    /// tick) on a multi-select step.
     private(set) var optionButtons: [AnswerOptionButton] = []
     /// The options as plain text, one per option, when the question is view-only.
     private(set) var optionLabels: [NSTextField] = []
@@ -171,6 +245,16 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     private(set) var writeInCountLabel: NSTextField?
     private(set) var sendButton: NSButton?
     private(set) var skipButton: NSButton?
+    /// Submit ("Submit All Answers" on the last step of several): sends the ticked options of a
+    /// multi-select step.
+    private(set) var submitButton: NSButton?
+    /// "Last question: your answer submits all answers.", above the controls of the last step of several.
+    private(set) var submitsAllLabel: NSTextField?
+    /// "To write your own answer, type it in the terminal.", where a step takes no Write-in from here.
+    private(set) var writeInTerminalLabel: NSTextField?
+    /// Why a step's options can only be read here (an option is already ticked in the terminal, or the
+    /// Pane is too short to show them all), with Skip where it may.
+    private(set) var skipOnlyLabel: NSTextField?
     /// "Answer in the terminal", "Sending your answer…" or "Answered. Waiting for Antigravity."
     private(set) var viewOnlyLabel: NSTextField?
     private(set) var failureLabel: NSTextField?
@@ -187,6 +271,10 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     private(set) var style: Style = .card
     private(set) var agentName = ""
 
+    /// The options of a multi-select step ticked here, by their place in the picker (from 1). Kept across
+    /// redraws (`rebuild` makes every control again) while the step is the same, dropped when it changes.
+    private(set) var ticked: Set<Int> = []
+
     private let stack = NSStackView()
     private var options: [AgentAnswerPolicy.Option] = []
     /// The wrapping lines (the notes, and a view-only question's options), measured at the view's width.
@@ -202,7 +290,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     /// isn't over (`stale`). After any other refusal the user may press again. Which controls take a
     /// press is the policy's: a way the daemon refused for this question is off, the others stay on.
     var acceptsAnswers: Bool {
-        isEnabled && !isSending && failure?.locksQuestion != true && policy?.canAnswer == true && policy?.questionID != nil
+        isEnabled && !isSending && failure?.locksQuestion != true && policy?.canAnswer == true && policy?.answerTarget != nil
     }
 
     /// How near the limit the Write-in's count shows.
@@ -241,19 +329,21 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     /// Draws `policy`. `enabled` false or `sending` true turns every answer control off; so does a
-    /// `stale` failure. A Write-in draft and the keyboard stay while the question is the same: a field
-    /// that is turned off while it is typed in takes the keyboard again when it is back on.
+    /// `stale` failure. A Write-in draft, the ticks and the keyboard stay while the question (and its
+    /// step) is the same, and go when it changes: a field that is turned off while it is typed in takes
+    /// the keyboard again when it is back on.
     func configure(policy: AgentAnswerPolicy, enabled: Bool, sending: Bool, failure: AgentAnswerFailure?, style: Style,
                    agentName: String) {
         if self.policy == policy, isEnabled == enabled, isSending == sending, self.failure == failure, self.style == style,
            self.agentName == agentName {
             return
         }
-        let sameQuestion = self.policy != nil && self.policy?.questionID == policy.questionID
+        let sameQuestion = self.policy != nil && self.policy?.answerTarget == policy.answerTarget
         let draft = sameQuestion ? writeInText : ""
         if !sameQuestion {
             keyboardOwed = false
             writeInSelection = nil
+            ticked = []
         }
         let wantsKeyboard = sameQuestion && claimKeyboard()
 
@@ -267,7 +357,8 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
 
         writeInText = draft
         giveKeyboardBack(wantsKeyboard)
-        setAccessibilityLabel("\(DiffText.display(agentName)) asks: \(DiffText.display(policy.prompt))")
+        let position = policy.positionText.map { ", \($0)" } ?? ""
+        setAccessibilityLabel("\(DiffText.display(agentName)) asks\(position): \(DiffText.display(policy.prompt))")
         invalidateIntrinsicContentSize()
     }
 
@@ -398,6 +489,10 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         writeInRefusedLabel = nil
         sendButton = nil
         skipButton = nil
+        submitButton = nil
+        submitsAllLabel = nil
+        writeInTerminalLabel = nil
+        skipOnlyLabel = nil
         viewOnlyLabel = nil
         failureLabel = nil
         openPaneButton = nil
@@ -405,18 +500,28 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         guard let policy else { return }
         options = policy.options
         let live = acceptsAnswers
+        // A multi-select step (`agent.answer.steps`) is answered with boxes and Submit; one whose options
+        // can only be read here (skip-only) and one with no way to submit shows them as text.
+        let checkable = policy.isMultiSelect && policy.target != nil
+        let pressable = policy.canAnswer && !policy.optionsReadOnly && (!checkable || policy.allowsSubmit)
+        ticked = ticked.filter { index in options.contains { $0.index == index && $0.canPick } }
 
-        if policy.canAnswer {
+        if policy.canAnswer, policy.submitsAll, let text = policy.submitsAllText {
+            submitsAllLabel = addNote(text, color: secondaryColor)
+        }
+
+        if pressable {
             for (offset, option) in policy.options.enumerated() {
                 let pickable = live && option.canPick
                 let button = AnswerOptionButton(title: optionTitle(option, enabled: pickable), tint: primaryColor,
-                                                lineHeight: lineHeight, scale: style.isThemed ? s(1) : 1)
+                                                lineHeight: lineHeight, scale: style.isThemed ? s(1) : 1, checkable: checkable)
                 button.target = self
                 button.action = #selector(optionPressed(_:))
                 button.tag = offset
                 button.isEnabled = pickable
+                button.isChecked = checkable && ticked.contains(option.index)
                 button.toolTip = DiffText.display(option.label)
-                button.setAccessibilityLabel("Answer: \(DiffText.display(option.label))")
+                button.setAccessibilityLabel(checkable ? DiffText.display(option.label) : "Answer: \(DiffText.display(option.label))")
                 button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 if bounds.width > 0 { button.wrapWidth = bounds.width }
                 add(button)
@@ -443,7 +548,21 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             moreOptionsLabel = addNote(more, color: secondaryColor)
         }
 
-        if policy.allowsWriteIn {
+        if pressable, checkable {
+            let submit = NSButton(title: policy.submitTitle, target: self, action: #selector(submitPressed))
+            submit.bezelStyle = .rounded
+            submit.controlSize = .small
+            submit.setAccessibilityLabel(policy.submitTitle)
+            add(submit)
+            submitButton = submit
+            updateSubmit()
+        }
+
+        if policy.optionsReadOnly, let text = policy.skipOnlyText {
+            skipOnlyLabel = addNote(text, color: secondaryColor)
+        }
+
+        if policy.allowsWriteIn, !checkable {
             // Off alone, with the options and Skip still on, once the daemon refused a Write-in for
             // this question.
             let takesWriteIn = live && policy.canSendWriteIn
@@ -481,6 +600,9 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             writeInField = field
             writeInCountLabel = count
             sendButton = send
+        } else if pressable, let text = policy.writeInTerminalText {
+            // A step that takes no Write-in from here: where to write one instead.
+            writeInTerminalLabel = addNote(text, color: secondaryColor)
         }
 
         if policy.allowsSkip {
@@ -499,11 +621,14 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
         if let failure {
             failureLabel = addNote(policy.failureText(failure), color: Theme.caution)
         }
-        if policy.allowsWriteIn, !policy.canSendWriteIn, failure != .unsupported {
+        if policy.allowsWriteIn, !checkable, !policy.canSendWriteIn, failure != .unsupported {
             // The refusal's own words are gone (another answer began since): the field still says why it is off.
             writeInRefusedLabel = addNote(policy.writeInRefusedText, color: secondaryColor)
         }
-        if !policy.canAnswer || failure?.offersOpenPane == true {
+        // Without steps every view-only question offers the Pane, as in 1.0.31. With them, only where it is
+        // answered in the terminal: not between the steps of an answer from here.
+        let answeredThere = policy.stepIndex == nil ? !policy.canAnswer : policy.answersInTerminal || policy.optionsReadOnly
+        if answeredThere || failure?.offersOpenPane == true {
             // Not an answer: it sends nothing, so it stays on whatever the answer controls do.
             let open = NSButton(title: style.openPaneTitle, target: self, action: #selector(openPanePressed))
             open.bezelStyle = .rounded
@@ -512,6 +637,12 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
             add(open)
             openPaneButton = open
         }
+    }
+
+    /// Submit takes a press once an option is ticked, while answers are taken.
+    private func updateSubmit() {
+        guard let submit = submitButton else { return }
+        submit.isEnabled = acceptsAnswers && policy?.canSubmit == true && !ticked.isEmpty
     }
 
     /// The option's words, sanitized, all of them kept: a leading "(Recommended) " is drawn smaller and
@@ -572,24 +703,48 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     // MARK: Presses
 
     @objc private func optionPressed(_ sender: NSButton) {
-        guard acceptsAnswers, let id = policy?.questionID, options.indices.contains(sender.tag) else { return }
+        guard acceptsAnswers, let target = policy?.answerTarget, options.indices.contains(sender.tag) else { return }
         let option = options[sender.tag]
         guard option.canPick else { return }
-        onAnswer?(id, .option(option.index))
+        if let box = sender as? AnswerOptionButton, box.isCheckable {
+            // A tick sends nothing: Submit does.
+            if ticked.contains(option.index) { ticked.remove(option.index) } else { ticked.insert(option.index) }
+            box.isChecked = ticked.contains(option.index)
+            updateSubmit()
+            return
+        }
+        onAnswer?(target, .option(option.index))
     }
 
-    /// Sends what the Write-in field holds, trimmed; nothing when that is empty.
+    /// Sends the ticked options of a multi-select step, in the picker's order.
+    @objc private func submitPressed() {
+        guard acceptsAnswers, let policy, policy.canSubmit, let target = policy.answerTarget, !ticked.isEmpty else { return }
+        onAnswer?(target, .options(ticked.sorted()))
+    }
+
     @objc private func sendPressed() {
-        guard acceptsAnswers, let policy, policy.canSendWriteIn, let id = policy.questionID else { return }
-        let text = writeInText.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The field stops at the limit; a text still over it (an input method's, mid-word) isn't sent cut.
-        guard !text.isEmpty, AgentAnswer.writeInLength(text) <= AgentAnswer.writeInLimit else { return }
-        onAnswer?(id, .text(text))
+        sendWriteIn()
+    }
+
+    /// Sends what the Write-in field holds, cleaned as the daemon cleans it (`AgentAnswer.cleanedWriteIn`:
+    /// control characters become spaces, the ends are trimmed); nothing when that leaves nothing, or
+    /// when it is over `AgentAnswer.writeInLimit` (the field stops there, but an input method's text,
+    /// mid-word, can be over it: it isn't sent cut). What Send and Return both do, in every host.
+    /// Returns whether it went to `onAnswer`.
+    @discardableResult
+    func sendWriteIn() -> Bool {
+        guard acceptsAnswers, writeInField != nil, let policy, policy.canSendWriteIn, let target = policy.answerTarget else {
+            return false
+        }
+        guard let text = AgentAnswer.cleanedWriteIn(writeInText),
+              AgentAnswer.writeInLength(text) <= AgentAnswer.writeInLimit else { return false }
+        onAnswer?(target, .text(text))
+        return true
     }
 
     @objc private func skipPressed() {
-        guard acceptsAnswers, let policy, policy.canSkip, let id = policy.questionID else { return }
-        onAnswer?(id, .skip)
+        guard acceptsAnswers, let policy, policy.canSkip, let target = policy.answerTarget else { return }
+        onAnswer?(target, .skip)
     }
 
     @objc private func openPanePressed() {
@@ -600,7 +755,7 @@ final class AgentAnswerView: NSView, NSTextFieldDelegate {
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard control === writeInField else { return false }
         if selector == #selector(NSResponder.insertNewline(_:)) {
-            sendPressed()
+            sendWriteIn()
             return true
         }
         if selector == #selector(NSResponder.cancelOperation(_:)), let onEscape {

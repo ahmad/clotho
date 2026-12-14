@@ -5,11 +5,15 @@ import XCTest
 @testable import Clotho
 
 /// The question an Antigravity agent's picker shows, as the shared answer view draws it from its policy,
-/// and the app's one call that answers it (`agent.answer`): one press, one answer, never a retry.
+/// and the app's one call that answers it (`agent.answer`): one press, one answer, never a retry. These
+/// run on a daemon without `agent.answer.steps` (clothod 0.1.40): they are the proof that every surface is
+/// then as in 1.0.31 (`AgentAnswerStepsTests` has the steps).
 @MainActor
 final class AgentAnswerViewTests: XCTestCase {
     private var window: NSWindow!
-    private var answers: [(id: String, answer: AgentAnswer)] = []
+    private var answers: [(id: String, index: Int?, answer: AgentAnswer)] = []
+    /// What a press answers without `agent.answer.steps`: the question as a whole.
+    private let q1 = AgentAnswerTarget(questionID: "q1", index: nil)
     private var opened = 0
     private var stores: [ModelStore] = []
 
@@ -53,7 +57,7 @@ final class AgentAnswerViewTests: XCTestCase {
     private func view(_ policy: AgentAnswerPolicy, enabled: Bool = true, sending: Bool = false, failure: AgentAnswerFailure? = nil,
                       style: AgentAnswerView.Style = .card) -> AgentAnswerView {
         let view = AgentAnswerView(frame: NSRect(x: 0, y: 0, width: 320, height: 300))
-        view.onAnswer = { [unowned self] id, answer in self.answers.append((id, answer)) }
+        view.onAnswer = { [unowned self] target, answer in self.answers.append((target.questionID, target.index, answer)) }
         view.onOpenPane = { [unowned self] in self.opened += 1 }
         view.configure(policy: policy, enabled: enabled, sending: sending, failure: failure, style: style, agentName: "Antigravity")
         window.contentView!.addSubview(view)
@@ -98,6 +102,7 @@ final class AgentAnswerViewTests: XCTestCase {
         for (offset, button) in view.optionButtons.enumerated() {
             button.performClick(nil)
             XCTAssertEqual(answers.last?.id, "q1")
+            XCTAssertNil(answers.last?.index, "no step without agent.answer.steps")
             XCTAssertEqual(answers.last?.answer, .option(offset + 1))
         }
         XCTAssertEqual(answers.count, 3, "one call per press")
@@ -486,12 +491,13 @@ final class AgentAnswerViewTests: XCTestCase {
         var changes: [PaneKey] = []
         app.agentAnswers.onChange = { changes.append($0) }
 
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(2))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(2))
         XCTAssertTrue(app.agentAnswers.isSending(for: key), "on its way from the press on")
         try await waitFor("the answer") { !app.agentAnswers.isSending(for: key) }
         XCTAssertEqual(backend.answers.count, 1)
         XCTAssertEqual(backend.answers.first?.pane, pane)
         XCTAssertEqual(backend.answers.first?.question, "q1")
+        XCTAssertNil(backend.answers.first?.index, "no index without agent.answer.steps")
         XCTAssertEqual(backend.answers.first?.answer, .option(2))
         XCTAssertNil(app.agentAnswers.failure(for: key))
         XCTAssertEqual(changes, [key, key], "once as it begins, once as it ends")
@@ -500,18 +506,18 @@ final class AgentAnswerViewTests: XCTestCase {
         let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
         try await waitFor("the question to leave the agent") { store.state.pane(pane)?.agent?.question == nil }
         let info = try XCTUnwrap(store.state.pane(pane)?.agent)
-        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true, steps: false))
         XCTAssertEqual(policy.viewOnly, .answered)
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .skip)
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1)
     }
 
     func testASecondPressWhileOneIsOnItsWaySendsNothing() async throws {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(3))
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("and this"))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(3))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .text("and this"))
         try await waitFor("the answer") { !app.agentAnswers.isSending(for: key) }
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1)
@@ -521,7 +527,7 @@ final class AgentAnswerViewTests: XCTestCase {
     func testAStaleAnswerEndsAsChangedAndIsNeverSentAgain() async throws {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
         backend.answerError = BackendError(code: "stale", message: "question q1 was already answered or is gone")
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(1))
         try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
         XCTAssertEqual(app.agentAnswers.failure(for: key), .changed)
         XCTAssertFalse(app.agentAnswers.isSending(for: key))
@@ -529,7 +535,7 @@ final class AgentAnswerViewTests: XCTestCase {
 
         // The user pressing again sends nothing either: the question is gone.
         backend.answerError = nil
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(1))
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1)
         XCTAssertEqual(app.agentAnswers.failure(for: key), .changed)
@@ -540,21 +546,21 @@ final class AgentAnswerViewTests: XCTestCase {
     func testAfterNotShowingTheUserMayPressAgain() async throws {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
         backend.answerError = BackendError(code: "not_showing", message: "the picker is not on the pane's screen")
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(2))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(2))
         try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
         XCTAssertEqual(app.agentAnswers.failure(for: key), .notShowing)
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1, "not sent again for the user")
         let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
         let info = try XCTUnwrap(store.state.pane(pane)?.agent)
-        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true, steps: false))
         XCTAssertTrue(policy.canAnswer)
         XCTAssertEqual(policy.options.map(\.canPick), [true, true, true])
         XCTAssertTrue(policy.canSendWriteIn)
         XCTAssertTrue(policy.canSkip)
 
         backend.answerError = nil
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("the other one"))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .text("the other one"))
         try await waitFor("the second answer") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
         XCTAssertNil(app.agentAnswers.failure(for: key))
         XCTAssertEqual(backend.answers.last?.answer, .text("the other one"))
@@ -565,23 +571,23 @@ final class AgentAnswerViewTests: XCTestCase {
     func testAfterARefusedWriteInTheOtherWaysStillGo() async throws {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
         backend.answerError = BackendError(code: "unsupported", message: "the application has bracketed paste off")
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("use redis"))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .text("use redis"))
         try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
         XCTAssertEqual(app.agentAnswers.failure(for: key), .unsupported)
         let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
         let info = try XCTUnwrap(store.state.pane(pane)?.agent)
-        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        let policy = try XCTUnwrap(app.agentAnswers.policy(for: info, machine: AppDelegate.localKey, pane: pane, canAnswer: true, steps: false))
         XCTAssertEqual(policy.refusedWays, [.text])
         XCTAssertFalse(policy.canSendWriteIn)
         XCTAssertEqual(policy.options.map(\.canPick), [true, true, true])
         XCTAssertTrue(policy.canSkip)
 
         backend.answerError = nil
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .text("use redis, please"))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .text("use redis, please"))
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(backend.answers.count, 1, "the daemon would refuse a Write-in again: not sent")
         XCTAssertEqual(app.agentAnswers.failure(for: key), .unsupported)
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .skip)
         try await waitFor("the skip") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
         XCTAssertEqual(backend.answers.last?.answer, .skip)
         XCTAssertNil(app.agentAnswers.failure(for: key))
@@ -593,16 +599,16 @@ final class AgentAnswerViewTests: XCTestCase {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
         backend.answerReplyDelay = 0.4
         let store = try XCTUnwrap(app.connections[AppDelegate.localKey]?.store)
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(1))
         try await waitFor("the daemon's event") { store.state.pane(pane)?.agent?.question == nil }
         XCTAssertTrue(app.agentAnswers.isSending(for: key), "the reply is still on its way")
         let during = try XCTUnwrap(store.state.pane(pane)?.agent)
-        var policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        var policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true, steps: false))
         XCTAssertEqual(policy.viewOnly, .sending)
         XCTAssertEqual(policy.viewOnlyText, "Sending your answer…")
 
         try await waitFor("the reply") { !app.agentAnswers.isSending(for: key) }
-        policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true))
+        policy = try XCTUnwrap(app.agentAnswers.policy(for: during, machine: AppDelegate.localKey, pane: pane, canAnswer: true, steps: false))
         XCTAssertEqual(policy.viewOnly, .answered)
         XCTAssertEqual(policy.viewOnlyText, "Answered. Waiting for Antigravity.")
     }
@@ -610,13 +616,14 @@ final class AgentAnswerViewTests: XCTestCase {
     func testAfterBusyTheUserMayPressAgain() async throws {
         let (app, backend, pane, key) = try await app(features: ["agent.answer"])
         backend.answerError = BackendError(code: "busy", message: "an answer was just sent")
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .skip)
         try await waitFor("the refusal") { app.agentAnswers.failure(for: key) != nil }
         XCTAssertEqual(app.agentAnswers.failure(for: key), .busy)
-        XCTAssertEqual(backend.answers.count, 1, "not sent again for the user")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(backend.answers.count, 1, "not sent again for the user: no busy retry without agent.answer.steps")
 
         backend.answerError = nil
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .skip)
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .skip)
         try await waitFor("the second answer") { backend.answers.count == 2 && !app.agentAnswers.isSending(for: key) }
         XCTAssertNil(app.agentAnswers.failure(for: key))
     }
@@ -625,7 +632,7 @@ final class AgentAnswerViewTests: XCTestCase {
         let (app, backend, pane, key) = try await app(features: [])
         var changes = 0
         app.agentAnswers.onChange = { _ in changes += 1 }
-        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, question: "q1", .option(1))
+        app.answerQuestion(machine: AppDelegate.localKey, pane: pane, target: q1, .option(1))
         XCTAssertFalse(app.agentAnswers.isSending(for: key))
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertTrue(backend.answers.isEmpty)
@@ -636,5 +643,6 @@ final class AgentAnswerViewTests: XCTestCase {
         XCTAssertEqual(AppDelegate.answerLogText(.text("my secret plan")), "write-in (14 chars)")
         XCTAssertEqual(AppDelegate.answerLogText(.option(3)), "option 3")
         XCTAssertEqual(AppDelegate.answerLogText(.skip), "skip")
+        XCTAssertEqual(AppDelegate.answerLogText(.options([1, 3])), "options (2)", "how many, never which")
     }
 }

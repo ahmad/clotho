@@ -164,6 +164,10 @@ public struct Hello: Codable, Equatable, Sendable {
         /// An Antigravity agent's `questions` and `question`, `agent.answer` to answer its question
         /// picker, and `pane.keys` refusing `text` with `question_pending` while it asks (0.1.40).
         case agentAnswer = "agent.answer"
+        /// A call with several questions, and a multi-select question, answered one question at a time:
+        /// the agent's `question.count` and `question.step`, and `agent.answer`'s `index` and `options`
+        /// (0.1.41).
+        case agentAnswerSteps = "agent.answer.steps"
     }
 
     /// The daemon's executable. After an upgrade it can differ from the holder's.
@@ -556,10 +560,13 @@ public protocol SessionBackend: AnyObject, Sendable {
     func decide(pane: PaneID, request: String, decision: PermissionDecision, message: String?, answers: [String: String]?) async throws
 
     /// Answers the question an Antigravity agent's picker shows (`agent.answer`), when hello's `features`
-    /// contains `.agentAnswer`. `question` is the agent's `question.id`. Fails with a `BackendError`
-    /// that `AgentAnswerFailure` reads (`stale`, `not_showing`, `unsupported`, `busy`); on any of them
-    /// nothing was sent. Never retry on your own.
-    func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws
+    /// contains `.agentAnswer`. `question` is the agent's `question.id`. `index` is the question of the
+    /// call being answered, from 1 (the agent's `question.step.index`), when hello's `features` contains
+    /// `.agentAnswerSteps`; nil is 0.1.40's request, for a call's only, single-select question. Fails
+    /// with a `BackendError` that `AgentAnswerFailure` reads (`stale`, `not_showing`, `unsupported`,
+    /// `busy`); on any of them nothing was sent. Never retry on your own, except as
+    /// `answer(pane:target:_:retryingBusy:)` does.
+    func answer(pane: PaneID, question: String, index: Int?, _ answer: AgentAnswer) async throws
 
     /// Pastes UTF-8 text into `pane` via async chunked `pane.paste` (feature `pane.paste`, clothod 0.1.37).
     /// When `bracketed` is nil, the daemon resolves it from the pane's current `?2004` mode.
@@ -762,8 +769,30 @@ public extension SessionBackend {
         try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
     }
 
-    func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+    func answer(pane: PaneID, question: String, index: Int?, _ answer: AgentAnswer) async throws {
         throw BackendError(code: "unknown_method", message: "this backend can't answer an agent's question")
+    }
+
+    /// 0.1.40's `agent.answer`, without `index`: an answer to a call's only, single-select question.
+    func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+        try await self.answer(pane: pane, question: question, index: nil, answer)
+    }
+
+    /// Answers `target` (`agent.answer`, with its `index` when it has one). Without `retryingBusy` it is one
+    /// send. With it, a `busy` refusal (the terminal had not caught up with the last input yet, clothod
+    /// 0.1.41) waits `retryDelay`, asks `shouldRetry` (say false once the question changed or the surface
+    /// went away), and sends the same request exactly once more; the daemon judges that one against the
+    /// page that is up then. Whatever the last try threw is thrown. Nothing but `busy` is ever retried.
+    func answer(pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer, retryingBusy: Bool = false,
+                retryDelay: TimeInterval = AgentAnswer.busyRetryDelay,
+                shouldRetry: @Sendable () async -> Bool = { true }) async throws {
+        do {
+            try await self.answer(pane: pane, question: target.questionID, index: target.index, answer)
+        } catch let error as BackendError where retryingBusy && error.code == "busy" {
+            if retryDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000)) }
+            guard !Task.isCancelled, await shouldRetry() else { throw error }
+            try await self.answer(pane: pane, question: target.questionID, index: target.index, answer)
+        }
     }
 
     func pasteText(pane: PaneID, text: String, bracketed: Bool? = nil) async throws -> PasteResult {

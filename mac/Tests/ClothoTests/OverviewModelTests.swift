@@ -40,6 +40,20 @@ final class OverviewModelTests: XCTestCase {
         OverviewModel.cards(OverviewModel.lanes(entries, source: source, now: now))
     }
 
+    private let threeLanes: [AgentStatusGroup] = [.needsYou, .working, .done]
+
+    /// Each lane's panes, lane by lane.
+    private func panes(_ lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])]) -> [[PaneID]] {
+        lanes.map { $0.cards.map(\.key.pane) }
+    }
+
+    /// The three lanes are there, and none has a card.
+    private func assertThreeLanesAndNoCards(_ lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])], _ what: String = "",
+                                            file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(lanes.map(\.lane), threeLanes, what, file: file, line: line)
+        XCTAssertEqual(panes(lanes), [[], [], []], what, file: file, line: line)
+    }
+
     // MARK: Lanes
 
     func testLanesHoldTheMarkedAgentsInScreenOrder() {
@@ -70,7 +84,7 @@ final class OverviewModelTests: XCTestCase {
             entry(5, .waiting, muted: true),
             entry(6, .unknown, attention: nil),
         ]
-        XCTAssertTrue(OverviewModel.lanes(quiet, now: now).isEmpty)
+        assertThreeLanesAndNoCards(OverviewModel.lanes(quiet, now: now), "the lanes stay, with no card")
         for entry in quiet { XCTAssertNil(OverviewCard(entry, now: now), "pane \(entry.pane)") }
     }
 
@@ -94,12 +108,12 @@ final class OverviewModelTests: XCTestCase {
             XCTAssertFalse(entry.info.needsAttention, "pane \(entry.pane)")
             XCTAssertNil(entry.info.activeStatusGroup, "pane \(entry.pane)")
         }
-        XCTAssertTrue(OverviewModel.lanes([idle, raised], now: now).isEmpty)
+        assertThreeLanesAndNoCards(OverviewModel.lanes([idle, raised], now: now))
         // Beside others it changes nothing of theirs.
         let lanes = OverviewModel.lanes([idle, entry(3, .done, needsUser: false), raised], now: now)
-        XCTAssertEqual(lanes.map(\.lane), [.done])
-        XCTAssertEqual(lanes[0].cards.map(\.key.pane), [3])
-        XCTAssertEqual(lanes[0].cards.map(\.canResolve), [true])
+        XCTAssertEqual(lanes.map(\.lane), threeLanes)
+        XCTAssertEqual(panes(lanes), [[], [], [3]], "only Done has a card")
+        XCTAssertEqual(lanes[2].cards.map(\.canResolve), [true])
         XCTAssertTrue(OverviewModel.filter(OverviewModel.cards(lanes), query: "idle").isEmpty, "\"idle\" is no state word here")
     }
 
@@ -111,11 +125,30 @@ final class OverviewModelTests: XCTestCase {
         XCTAssertTrue(card(wait).canResolve)
     }
 
-    func testEmptyLanesAreLeftOut() {
+    func testTheThreeLanesAreAlwaysThere() {
         let lanes = OverviewModel.lanes([entry(1, .done, needsUser: false), entry(2, .waiting, attention: false)], now: now)
-        XCTAssertEqual(lanes.map(\.lane), [.done])
-        XCTAssertEqual(lanes[0].cards.map(\.key), [PaneKey(machine: "local", pane: 1)])
-        XCTAssertTrue(OverviewModel.lanes([], now: now).isEmpty)
+        XCTAssertEqual(lanes.map(\.lane), threeLanes)
+        XCTAssertEqual(lanes.map(\.cards.count), [0, 0, 1], "only Done has a card")
+        XCTAssertEqual(lanes[2].cards.map(\.key), [PaneKey(machine: "local", pane: 1)])
+        assertThreeLanesAndNoCards(OverviewModel.lanes([], now: now), "no agents at all")
+        XCTAssertEqual(OverviewModel.laneOrder, threeLanes)
+        XCTAssertEqual(OverviewModel.laneOrder.map(\.title), ["Needs you", "Working", "Done"])
+    }
+
+    func testAllLanesPadsAnyLanesToTheThree() {
+        assertThreeLanesAndNoCards(OverviewModel.allLanes([]))
+        let done = card(entry(1, .done, needsUser: false)), asks = card(entry(2, .waiting))
+        let one = OverviewModel.allLanes([(lane: AgentStatusGroup.done, cards: [done])])
+        XCTAssertEqual(one.map(\.lane), threeLanes)
+        XCTAssertEqual(panes(one), [[], [], [1]])
+        // Out of order: in the screen's order.
+        let two = OverviewModel.allLanes([(lane: AgentStatusGroup.done, cards: [done]), (lane: AgentStatusGroup.needsYou, cards: [asks])])
+        XCTAssertEqual(two.map(\.lane), threeLanes)
+        XCTAssertEqual(panes(two), [[2], [], [1]])
+        // Already the three: as they are.
+        let all = mixedLanes()
+        XCTAssertEqual(OverviewModel.allLanes(all).map(\.lane), threeLanes)
+        XCTAssertEqual(panes(OverviewModel.allLanes(all)), panes(all))
     }
 
     // MARK: Title
@@ -277,15 +310,128 @@ final class OverviewModelTests: XCTestCase {
         XCTAssertEqual(panes("you"), [], "\"you\" alone is a word like any other")
     }
 
-    func testFilteringLanesDropsTheEmptiedOnes() {
+    func testFilteringLanesKeepsTheEmptiedOnes() {
         let lanes = OverviewModel.lanes([
             entry(1, .waiting, workspace: "Platform"), entry(2, .running, attention: nil, workspace: "Website"),
             entry(3, .done, needsUser: false, workspace: "Platform"),
         ], now: now)
         let left = OverviewModel.filter(lanes, query: "platform")
-        XCTAssertEqual(left.map(\.lane), [.needsYou, .done])
-        XCTAssertEqual(left.map { $0.cards.map(\.key.pane) }, [[1], [3]])
-        XCTAssertEqual(OverviewModel.filter(lanes, query: "").map(\.lane), [.needsYou, .working, .done])
+        XCTAssertEqual(left.map(\.lane), threeLanes)
+        XCTAssertEqual(panes(left), [[1], [], [3]])
+        XCTAssertEqual(OverviewModel.filter(lanes, query: "").map(\.lane), threeLanes)
+        XCTAssertEqual(panes(OverviewModel.filter(lanes, query: "")), [[1], [2], [3]])
+        assertThreeLanesAndNoCards(OverviewModel.filter(lanes, query: "zzz"))
+    }
+
+    // MARK: The lanes on screen
+
+    /// `mixed()` in its lanes: Needs you 2 (failed) and 1, Working 3 (Codex), Done 4 (on the MacBook).
+    private func mixedLanes() -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
+        let all = mixed()
+        return threeLanes.map { lane -> (lane: AgentStatusGroup, cards: [OverviewCard]) in
+            (lane, all.filter { $0.lane == lane })
+        }
+    }
+
+    func testShownForEachLanePill() {
+        let lanes = mixedLanes()
+        func shown(_ lane: AgentStatusGroup?, _ query: String = "") -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
+            OverviewModel.shown(lanes, lane: lane, machine: nil, query: query)
+        }
+        XCTAssertEqual(shown(nil).map(\.lane), threeLanes, "All: the three lanes")
+        XCTAssertEqual(panes(shown(nil)), [[2, 1], [3], [4]])
+        XCTAssertEqual(shown(.needsYou).map(\.lane), [.needsYou])
+        XCTAssertEqual(panes(shown(.needsYou)), [[2, 1]])
+        XCTAssertEqual(shown(.working).map(\.lane), [.working])
+        XCTAssertEqual(panes(shown(.working)), [[3]])
+        XCTAssertEqual(shown(.done).map(\.lane), [.done])
+        XCTAssertEqual(panes(shown(.done)), [[4]])
+
+        // A pill on a lane with no card: that lane alone, empty. Also from lanes that leave it out.
+        for lane in threeLanes {
+            let alone = OverviewModel.shown([], lane: lane)
+            XCTAssertEqual(alone.map(\.lane), [lane])
+            XCTAssertEqual(panes(alone), [[]])
+        }
+        let noDone = OverviewModel.shown(Array(lanes.prefix(2)), lane: .done)
+        XCTAssertEqual(noDone.map(\.lane), [.done])
+        XCTAssertEqual(panes(noDone), [[]])
+
+        // With words: the pill's lane stays, with the cards the words leave it.
+        XCTAssertEqual(panes(shown(.needsYou, "deploy")), [[2]])
+        XCTAssertEqual(shown(.working, "platform").map(\.lane), [.working])
+        XCTAssertEqual(panes(shown(.working, "platform")), [[]])
+        // The pill picks the lane, whatever state word the query has.
+        XCTAssertEqual(shown(.done, "needs").map(\.lane), [.done])
+        XCTAssertEqual(panes(shown(.done, "needs")), [[]])
+        XCTAssertEqual(panes(shown(.done, "done")), [[4]])
+    }
+
+    func testShownForAStateWordAloneAndWithAName() {
+        let lanes = mixedLanes()
+        func shown(_ query: String) -> [(lane: AgentStatusGroup, cards: [OverviewCard])] { OverviewModel.shown(lanes, query: query) }
+        // A state word alone: only the lanes it names, as a pill would.
+        XCTAssertEqual(shown("needs").map(\.lane), [.needsYou])
+        XCTAssertEqual(panes(shown("needs")), [[2, 1]], "the failed one too")
+        XCTAssertEqual(shown("Needs You").map(\.lane), [.needsYou])
+        XCTAssertEqual(panes(shown("Needs You")), [[2, 1]])
+        XCTAssertEqual(shown("working").map(\.lane), [.working])
+        XCTAssertEqual(panes(shown("working")), [[3]])
+        XCTAssertEqual(shown("done").map(\.lane), [.done])
+        XCTAssertEqual(panes(shown("done")), [[4]])
+        XCTAssertEqual(shown("done working").map(\.lane), [.working, .done], "two words, in the screen's order")
+        XCTAssertEqual(panes(shown("done working")), [[3], [4]])
+        XCTAssertEqual(OverviewModel.stateLanes("done working needs"), threeLanes)
+        XCTAssertEqual(OverviewModel.stateLanes("devbox"), [])
+        XCTAssertEqual(OverviewModel.stateLanes(""), [])
+
+        // With a name: the named lane, with the cards the name leaves it, also when that is none.
+        XCTAssertEqual(shown("needs deploy").map(\.lane), [.needsYou])
+        XCTAssertEqual(panes(shown("needs deploy")), [[2]])
+        XCTAssertEqual(shown("done devbox").map(\.lane), [.done])
+        XCTAssertEqual(panes(shown("done devbox")), [[]])
+
+        // No state word: the three lanes, each with what the words leave it.
+        XCTAssertEqual(shown("").map(\.lane), threeLanes)
+        XCTAssertEqual(panes(shown("")), [[2, 1], [3], [4]])
+        XCTAssertEqual(panes(shown("   ")), [[2, 1], [3], [4]])
+        XCTAssertEqual(shown("platform").map(\.lane), threeLanes)
+        XCTAssertEqual(panes(shown("platform")), [[2, 1], [], []])
+        assertThreeLanesAndNoCards(shown("zzz"))
+        assertThreeLanesAndNoCards(shown("you"), "\"you\" alone is a word like any other")
+    }
+
+    func testShownForTheMachineFilter() {
+        let lanes = mixedLanes()
+        func shown(_ machine: MachineKey?, lane: AgentStatusGroup? = nil, _ query: String = "") -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
+            OverviewModel.shown(lanes, lane: lane, machine: machine, query: query)
+        }
+        XCTAssertEqual(shown("m2").map(\.lane), threeLanes, "a machine pill keeps the three lanes")
+        XCTAssertEqual(panes(shown("m2")), [[], [], [4]])
+        XCTAssertEqual(panes(shown("local")), [[2, 1], [3], []])
+        XCTAssertEqual(panes(shown(nil)), [[2, 1], [3], [4]])
+        assertThreeLanesAndNoCards(shown("elsewhere"))
+        // With the query's words, a state word and a lane pill.
+        XCTAssertEqual(panes(shown("local", "codex")), [[], [3], []])
+        XCTAssertEqual(shown("m2", "working").map(\.lane), [.working])
+        XCTAssertEqual(panes(shown("m2", "working")), [[]])
+        XCTAssertEqual(shown("local", lane: .done).map(\.lane), [.done])
+        XCTAssertEqual(panes(shown("local", lane: .done)), [[]])
+        XCTAssertEqual(panes(shown("m2", lane: .done)), [[4]])
+    }
+
+    func testEmptyTextSaysWhyALaneShowsNoCard() {
+        // No card before the filters: the lane's own words.
+        XCTAssertEqual(OverviewModel.emptyText(lane: .needsYou, total: 0), "Nothing needs you")
+        XCTAssertEqual(OverviewModel.emptyText(lane: .working, total: 0), "No agents working")
+        XCTAssertEqual(OverviewModel.emptyText(lane: .done, total: 0), "Nothing finished")
+        // Cards the filters hide.
+        for lane in threeLanes {
+            for total in [1, 7] {
+                XCTAssertEqual(OverviewModel.emptyText(lane: lane, total: total), "None match the filter", "\(lane.title), \(total)")
+            }
+        }
+        XCTAssertEqual(OverviewModel.noneMatch, "None match the filter")
     }
 
     // MARK: Layout
@@ -348,6 +494,41 @@ final class OverviewModelTests: XCTestCase {
         XCTAssertEqual(OverviewLayout.move(from: 0, direction: .down, in: [], columns: 4), 0)
         XCTAssertEqual(OverviewLayout.move(from: 0, direction: .down, in: [0, 2], columns: 0), 1, "never fewer than one column")
         XCTAssertEqual(OverviewLayout.move(from: 1, direction: .up, in: [3], columns: 1), 0)
+    }
+
+    /// A lane on screen with no card has no row: the arrows go over it.
+    func testArrowMovesSkipAnEmptyLane() {
+        // Four columns; rows: [0 1] | (Working: none) | [2 3 4].
+        let lanes = [2, 0, 3]
+        func move(_ index: Int, _ direction: OverviewLayout.Direction, columns: Int = 4) -> Int {
+            OverviewLayout.move(from: index, direction: direction, in: lanes, columns: columns)
+        }
+        XCTAssertEqual(OverviewLayout.rows(lanes: lanes, columns: 4), [0..<2, 2..<5])
+        XCTAssertEqual(move(0, .down), 2, "from Needs you into Done")
+        XCTAssertEqual(move(1, .down), 3, "the same column")
+        XCTAssertEqual(move(2, .up), 0)
+        XCTAssertEqual(move(3, .up), 1)
+        XCTAssertEqual(move(4, .up), 1, "clamped to the shorter row above")
+        XCTAssertEqual(move(1, .right), 2)
+        XCTAssertEqual(move(2, .left), 1)
+        XCTAssertEqual(move(4, .down), 4, "the last row")
+        XCTAssertEqual(move(0, .up), 0)
+        // One column: [0] [1] | | [2] [3] [4].
+        XCTAssertEqual(OverviewLayout.rows(lanes: lanes, columns: 1), [0..<1, 1..<2, 2..<3, 3..<4, 4..<5])
+        XCTAssertEqual(move(1, .down, columns: 1), 2)
+        XCTAssertEqual(move(2, .up, columns: 1), 1)
+        // The first and the last lane empty, and all of them.
+        XCTAssertEqual(OverviewLayout.rows(lanes: [0, 3, 0], columns: 4), [0..<3])
+        XCTAssertEqual(OverviewLayout.move(from: 1, direction: .down, in: [0, 3, 0], columns: 4), 1)
+        XCTAssertEqual(OverviewLayout.rows(lanes: [0, 0, 0], columns: 4), [])
+        for direction in [OverviewLayout.Direction.left, .right, .up, .down] {
+            XCTAssertEqual(OverviewLayout.move(from: 0, direction: direction, in: [0, 0, 0], columns: 4), 0)
+        }
+        XCTAssertNil(OverviewLayout.selectionAfter(change: [PaneKey](), selected: nil, at: nil))
+        // The layout gives an empty lane its header and no card.
+        let frames = OverviewLayout().frames(lanes: lanes, width: 1140)
+        XCTAssertEqual(frames.headers.count, 3)
+        XCTAssertEqual(frames.cards.map(\.count), [2, 0, 3])
     }
 
     func testSelectionStaysOnItsPaneAcrossAReSort() {

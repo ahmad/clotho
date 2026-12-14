@@ -42,6 +42,9 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     private(set) var answerViews: [String: AgentAnswerView] = [:]
     /// The question's text on each such card, by card key (for tests and the review images).
     private(set) var pickerHeadlines: [String: NSTextField] = [:]
+    /// "Question 1 of 2" above the headline of each card whose picker asks several questions a step at a
+    /// time (`agent.answer.steps`), by card key.
+    private(set) var pickerPositions: [String: NSTextField] = [:]
     /// The lines of a picker question a card shows before "Show More".
     static let pickerQuestionLines = 4
     private(set) var renderedNeedsYouCount = 0
@@ -258,7 +261,8 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
             var guardState = guards[cardKey] ?? DecisionGuard()
             let prevRequestID = guardState.requestID
             // A permission request first; else the picker question the card can answer (`agent.answer`),
-            // so the settle arms when the question becomes the card's target and again when its id changes.
+            // so the settle arms when the question becomes the card's target and again when its id (or,
+            // with `agent.answer.steps`, its step) changes.
             let nextRequestID = entry.info.pendingRequests.first?.id
                 ?? answerPolicy(for: entry).flatMap { Self.answerGuardID($0) }
             if prevRequestID != nextRequestID {
@@ -277,6 +281,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         // in `activeKeys`; one whose card is gone is dropped with its draft.
         answerViews = answerViews.filter { activeKeys.contains($0.key) }
         pickerHeadlines = pickerHeadlines.filter { activeKeys.contains($0.key) }
+        pickerPositions = pickerPositions.filter { activeKeys.contains($0.key) }
 
         // Defer destructive stack rebuild while the user is actively typing in a card's text field.
         if !force && isEditingTextField {
@@ -422,6 +427,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         let pickerPolicy = headReq == nil ? answerPolicy(for: entry) : nil
         if pickerPolicy == nil { answerViews[cardKey] = nil }
         pickerHeadlines[cardKey] = nil
+        pickerPositions[cardKey] = nil
         if let req = headReq {
             rawFullText = req.question
         } else if let pickerPolicy {
@@ -432,6 +438,14 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         let fullText = DiffText.display(rawFullText)
 
         if !hasStructuredQuestions {
+            if let position = pickerPolicy?.positionText {
+                // Which of the picker's questions the headline is (`agent.answer.steps`).
+                let caption = NSTextField(labelWithString: position)
+                caption.font = .systemFont(ofSize: 10.5, weight: .medium)
+                caption.textColor = .secondaryLabelColor
+                bodyStack.addArrangedSubview(caption)
+                pickerPositions[cardKey] = caption
+            }
             let headline = NSTextField(wrappingLabelWithString: fullText)
             headline.font = entry.info.pendingRequests.isEmpty || headReq?.reqKind == .plan
                 ? .systemFont(ofSize: 11.5, weight: headReq?.reqKind == .plan ? .medium : .regular)
@@ -656,14 +670,16 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     private func answerPolicy(for entry: AgentEntry) -> AgentAnswerPolicy? {
         guard let app else { return nil }
         return app.agentAnswers.policy(for: entry.info, machine: entry.machine, pane: entry.pane,
-                                       canAnswer: app.canAnswerQuestions(on: entry.machine))
+                                       canAnswer: app.canAnswerQuestions(on: entry.machine),
+                                       steps: app.canAnswerSteps(on: entry.machine))
     }
 
     /// What a card's `DecisionGuard` is keyed by while its question can be answered from here; nil for a
-    /// view-only question, which has nothing to settle.
+    /// view-only question, which has nothing to settle. With `agent.answer.steps` it is the step's
+    /// (`AgentAnswerTarget.settleID`), so every new step settles again; without, the question's id.
     static func answerGuardID(_ policy: AgentAnswerPolicy) -> String? {
-        guard policy.canAnswer, let id = policy.questionID else { return nil }
-        return answerGuardID(question: id)
+        guard policy.canAnswer else { return nil }
+        return policy.answerTarget?.settleID
     }
 
     static func answerGuardID(question: String) -> String { "answer:" + question }
@@ -677,8 +693,8 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         answerView.translatesAutoresizingMaskIntoConstraints = false
         answerView.configure(policy: policy, enabled: settled, sending: app.agentAnswers.isSending(for: key),
                              failure: app.agentAnswers.failure(for: key), style: .card, agentName: entry.info.shortKindName)
-        answerView.onAnswer = { [weak self] question, answer in
-            _ = self?.performQuestionAnswer(cardKey: cardKey, entry: entry, question: question, answer)
+        answerView.onAnswer = { [weak self] target, answer in
+            _ = self?.performQuestionAnswer(cardKey: cardKey, entry: entry, target: target, answer)
         }
         answerView.onOpenPane = { [weak self] in
             self?.app?.openAgent(machine: entry.machine, pane: entry.pane)
@@ -686,14 +702,11 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
         }
         // The Write-in field answers to the popover, as its other fields do: Return submits through
         // `fieldSubmitHandlers`, Esc gives the keyboard back, and a reload waits while it is typed in.
+        // Return sends as Send does (`sendWriteIn`: cleaned, within the limit, through `onAnswer`).
         if let field = answerView.writeInField {
             field.delegate = self
-            fieldSubmitHandlers[ObjectIdentifier(field)] = { [weak self, weak answerView] in
-                guard let self, let answerView, let policy = answerView.policy, policy.canSendWriteIn,
-                      let question = policy.questionID else { return }
-                let text = answerView.writeInText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { return }
-                _ = self.performQuestionAnswer(cardKey: cardKey, entry: entry, question: question, .text(text))
+            fieldSubmitHandlers[ObjectIdentifier(field)] = { [weak answerView] in
+                _ = answerView?.sendWriteIn()
             }
         }
         bodyStack.addArrangedSubview(answerView)
@@ -701,20 +714,21 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     }
 
     /// Sends one answer for the card's picker question (`AppDelegate.answerQuestion`), once the card's
-    /// 0.5 s settle has passed and no answer for that Pane is on its way. Returns whether one is on its
-    /// way now: the app's tracker still refuses a question already answered or refused. Nothing is retried.
+    /// 0.5 s settle has passed for `target` (the question, or its step) and no answer for that Pane is on
+    /// its way. Returns whether one is on its way now: the app's tracker still refuses a question (or
+    /// step) already answered or refused. The only second send is the app's one retry after `busy`.
     @discardableResult
-    func performQuestionAnswer(cardKey: String, entry: AgentEntry, question: String, _ answer: AgentAnswer,
+    func performQuestionAnswer(cardKey: String, entry: AgentEntry, target: AgentAnswerTarget, _ answer: AgentAnswer,
                                now: Date = Date()) -> Bool {
         guard let app else { return false }
-        guard guards[cardKey]?.canDecide(requestID: Self.answerGuardID(question: question), at: now) == true else { return false }
+        guard guards[cardKey]?.canDecide(requestID: target.settleID, at: now) == true else { return false }
         let key = PaneKey(machine: entry.machine, pane: entry.pane)
         guard !app.agentAnswers.isSending(for: key) else { return false }
         if case .text = answer {
             // The draft has gone: let a reload that waited on the typing through.
             view.window?.makeFirstResponder(nil)
         }
-        app.answerQuestion(machine: entry.machine, pane: entry.pane, question: question, answer)
+        app.answerQuestion(machine: entry.machine, pane: entry.pane, target: target, answer)
         // On its way now, unless the app refused it (answered or refused before, or a daemon without it).
         let sent = app.agentAnswers.isSending(for: key)
         if pendingReload {

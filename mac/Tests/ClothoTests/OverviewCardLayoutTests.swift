@@ -234,6 +234,98 @@ final class OverviewCardLayoutTests: XCTestCase {
             XCTAssertEqual(lane.frame.minY, lane.frame.minY.rounded(), what)
             XCTAssertEqual(view.frame.height, OverviewCardView.height, what)
             try assertNothingCut(lane.header, what)
+            // Given one lane, the Overview still has the three: the two others at 0, with their lines.
+            XCTAssertEqual(overview.shownLanes.map(\.lane), OverviewModel.laneOrder, what)
+            for other in OverviewModel.laneOrder where other != card.lane {
+                XCTAssertEqual(overview.laneViews[other]?.shownEmptyText, OverviewModel.emptyText(lane: other, total: 0), what)
+            }
+            XCTAssertNil(lane.shownEmptyText, what)
+        }
+    }
+
+    /// A card in a lane: Needs you for `.waiting`, Working for `.running`, Done for `.done`.
+    private func card(_ pane: PaneID, _ state: AgentInfo.State) throws -> OverviewCard {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let entry = AgentEntry(machine: "local", machineName: "devbox", pane: pane, workspace: Workspace(id: 1, name: "clotho", tabs: []),
+                               tab: Tab(id: TabID(pane + 100), activePane: pane, layout: .pane(pane)), paneTitle: "zsh", tabTitle: "tab \(pane)",
+                               info: AgentInfo(kind: "claude", state: state, source: "hook", message: "Pane \(pane).",
+                                               since: now.timeIntervalSince1970 - Double(60 * pane), attention: state == .running ? nil : true,
+                                               needsUser: state == .done ? false : nil),
+                               canReply: false)
+        return try XCTUnwrap(OverviewCard(entry, now: now))
+    }
+
+    /// The three lanes with no card, one card each, many, one empty between two full ones, and only the
+    /// last full, at every zoom and two widths: no lane runs into the next, an empty lane's line is as
+    /// tall as its cell needs, under the header and drawn whole, and the message (no agents) is under the
+    /// last lane and inside the document.
+    func testEmptyLanesHaveTheirLineAndNoLaneRunsIntoAnother() throws {
+        let needsYou = try (1...5 as ClosedRange<PaneID>).map { try card($0, .waiting) }
+        let working = try (11...16 as ClosedRange<PaneID>).map { try card($0, .running) }
+        let done = try (21...23 as ClosedRange<PaneID>).map { try card($0, .done) }
+        XCTAssertEqual(Set(needsYou.map(\.lane)), [.needsYou])
+        XCTAssertEqual(Set(working.map(\.lane)), [.working])
+        XCTAssertEqual(Set(done.map(\.lane)), [.done])
+        let cases: [(String, [[OverviewCard]])] = [
+            ("all at 0", [[], [], []]),
+            ("one each", [[needsYou[0]], [working[0]], [done[0]]]),
+            ("many", [needsYou, working, done]),
+            ("Working empty between", [needsYou, [], done]),
+            ("only Done", [[], [], done]),
+        ]
+        let overview = OverviewView(frame: NSRect(x: 0, y: 0, width: 900, height: 400))
+        window.contentView?.addSubview(overview)
+        for factor in steps {
+            UIScale.factor = factor
+            overview.applyScale()
+            for (width, height) in [(760, 300), (1500, 900)] as [(CGFloat, CGFloat)] {
+                window.setContentSize(NSSize(width: width, height: height))
+                overview.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                for (name, cards) in cases {
+                    let what = "\(name), \(Int((factor * 100).rounded())) % at \(Int(width))"
+                    overview.update(lanes: zip(OverviewModel.laneOrder, cards).map { (lane: $0, cards: $1) })
+                    overview.layoutSubtreeIfNeeded()
+                    XCTAssertEqual(overview.shownLanes.map(\.lane), OverviewModel.laneOrder, what)
+                    let lanes = overview.shownLanes.compactMap { overview.laneViews[$0.lane] }
+                    XCTAssertEqual(lanes.map(\.lane), OverviewModel.laneOrder, what)
+                    XCTAssertEqual(overview.document.subviews.compactMap { ($0 as? OverviewLaneView)?.lane }, OverviewModel.laneOrder, "top to bottom, \(what)")
+                    XCTAssertEqual(lanes.map(\.count), cards.map(\.count), what)
+                    for (upper, lower) in zip(lanes, lanes.dropFirst()) {
+                        XCTAssertLessThanOrEqual(upper.frame.maxY, lower.frame.minY, "\(upper.title) ends before \(lower.title), \(what)")
+                        XCTAssertFalse(upper.frame.intersects(lower.frame), what)
+                    }
+                    for lane in lanes {
+                        XCTAssertEqual(lane.frame.minY, lane.frame.minY.rounded(), "\(lane.title) on a whole point, \(what)")
+                        for view in overview.cardViews.values where view.superview === lane {
+                            XCTAssertTrue(lane.bounds.contains(view.frame), "\(lane.title): its cards inside it, \(what)")
+                            XCTAssertLessThanOrEqual(lane.header.frame.maxY, view.frame.minY, what)
+                        }
+                        guard lane.count == 0 else {
+                            XCTAssertTrue(lane.emptyLabel.isHidden, "\(lane.title): no line with cards, \(what)")
+                            continue
+                        }
+                        let line = lane.emptyLabel
+                        XCTAssertFalse(line.isHidden, "\(lane.title), \(what)")
+                        let needs = try XCTUnwrap(line.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10000, height: 10000)).height)
+                        XCTAssertGreaterThanOrEqual(line.frame.height, needs, "\(lane.title)'s line, \(what)")
+                        XCTAssertEqual(line.frame.minY, line.frame.minY.rounded(), "on a whole point, \(what)")
+                        XCTAssertTrue(lane.bounds.contains(line.frame), "\(lane.title)'s line inside its lane, \(what)")
+                        XCTAssertLessThanOrEqual(lane.header.frame.maxY, line.frame.minY, "under the header, \(what)")
+                        try assertNothingCut(line, "\(lane.title), \(what)")
+                    }
+                    let noAgents = cards.allSatisfy(\.isEmpty)
+                    XCTAssertEqual(overview.emptyTitle.isHidden, !noAgents, what)
+                    XCTAssertEqual(overview.emptyLine.isHidden, !noAgents, what)
+                    if noAgents, let last = lanes.last {
+                        XCTAssertEqual(overview.emptyTitle.stringValue, OverviewView.emptyTitle)
+                        XCTAssertGreaterThanOrEqual(overview.emptyTitle.frame.minY, last.frame.maxY, "the message under the lanes, \(what)")
+                        XCTAssertLessThanOrEqual(overview.emptyTitle.frame.maxY, overview.emptyLine.frame.minY, what)
+                        XCTAssertLessThanOrEqual(overview.emptyLine.frame.maxY, overview.document.frame.height, "the document holds it, \(what)")
+                    }
+                    // The document holds the last lane.
+                    XCTAssertLessThanOrEqual(lanes.last?.frame.maxY ?? 0, overview.document.frame.height, what)
+                }
+            }
         }
     }
 }

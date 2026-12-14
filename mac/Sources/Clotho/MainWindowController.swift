@@ -218,8 +218,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             overviewView.quickLookDrawer.onReply = { [weak self] key, text in
                 self?.app?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
             }
-            overviewView.quickLookDrawer.onAnswerQuestion = { [weak self] key, question, answer in
-                self?.app?.answerQuestion(machine: key.machine, pane: key.pane, question: question, answer)
+            overviewView.quickLookDrawer.onAnswerQuestion = { [weak self] key, target, answer in
+                self?.app?.answerQuestion(machine: key.machine, pane: key.pane, target: target, answer)
             }
             overviewView.quickLookDrawer.onOpenChangedFile = { [weak self] key, file, group in
                 self?.app?.window?.makeKeyAndOrderFront(nil)
@@ -340,8 +340,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     created.onChoose = { [weak app] choice in
                         app?.reply(machine: machine, pane: paneID, text: choice, keys: ["enter"])
                     }
-                    created.onAnswerQuestion = { [weak app] question, answer in
-                        app?.answerQuestion(machine: machine, pane: paneID, question: question, answer)
+                    created.onAnswerQuestion = { [weak app] target, answer in
+                        app?.answerQuestion(machine: machine, pane: paneID, target: target, answer)
                     }
                     created.agentMenu = { [weak app, weak store] in
                         guard let app else { return nil }

@@ -1176,8 +1176,13 @@ final class QuickReplyBar: NSView, NSTextFieldDelegate {
 // daemon lists no way to answer it. The controls are the shared `AgentAnswerView`; the bar adds the
 // question's text and the same rule the ask bar has: nothing can be pressed until the question has been
 // this bar's for `AskBar.settleDelay`, and again after the keyboard comes to the Pane. It has no hotkeys.
+// With `agent.answer.steps` each step the picker shows is a question of its own here: "Question 1 of 2"
+// above it, and the settle starts over with every new step.
 
 final class AgentAnswerBar: NSView {
+    /// "Question 1 of 2", above the question, when the picker asks several a step at a time; hidden
+    /// otherwise. In a compact bar it goes before the question, in the question's row.
+    let positionLabel = NSTextField(labelWithString: "")
     let label = NSTextField(wrappingLabelWithString: "")
     let answerView = AgentAnswerView()
     /// "Go to Terminal", in a Pane too short for the options (`isCompact`).
@@ -1191,8 +1196,9 @@ final class AgentAnswerBar: NSView {
     /// The Pane is too short for the options: the bar is one row, the question and "Go to Terminal".
     private(set) var isCompact = false
 
-    /// The question's id and the answer pressed, once the settle has passed.
-    var onAnswer: ((String, AgentAnswer) -> Void)?
+    /// What the press answers (the question, and its step with `agent.answer.steps`) and the answer
+    /// pressed, once the settle has passed.
+    var onAnswer: ((AgentAnswerTarget, AgentAnswer) -> Void)?
     var onReturnKeyboard: (() -> Void)?
     var onLayoutChange: (() -> Void)?
 
@@ -1211,13 +1217,16 @@ final class AgentAnswerBar: NSView {
         label.lineBreakMode = .byWordWrapping
         label.cell?.truncatesLastVisibleLine = true
         label.isSelectable = false
+        positionLabel.textColor = Theme.secondaryText
+        positionLabel.lineBreakMode = .byTruncatingTail
+        positionLabel.isHidden = true
         goButton.bezelStyle = .rounded
         goButton.controlSize = .small
         goButton.target = self
         goButton.action = #selector(goTapped)
         goButton.isHidden = true
-        for view in [label, answerView, goButton] as [NSView] { addSubview(view) }
-        answerView.onAnswer = { [weak self] question, answer in self?.pressed(question, answer) }
+        for view in [positionLabel, label, answerView, goButton] as [NSView] { addSubview(view) }
+        answerView.onAnswer = { [weak self] target, answer in self?.pressed(target, answer) }
         answerView.onOpenPane = { [weak self] in self?.onReturnKeyboard?() }
         answerView.onEscape = { [weak self] in self?.onReturnKeyboard?() }
         setAccessibilityElement(true)
@@ -1235,7 +1244,8 @@ final class AgentAnswerBar: NSView {
 
     @objc private func goTapped() { onReturnKeyboard?() }
 
-    /// What the settle guard is keyed by: the question's id while it can be answered, nothing otherwise.
+    /// What the settle guard is keyed by: the question's id (or its step's) while it can be answered,
+    /// nothing otherwise. A new step changes it, so the settle starts over.
     private var guardID: String? { TriagePopoverController.answerGuardID(policy) }
 
     /// Whether a press answers right now.
@@ -1250,12 +1260,13 @@ final class AgentAnswerBar: NSView {
     /// Fonts at the current zoom.
     func applyScale() {
         label.font = .systemFont(ofSize: s(12), weight: .medium)
+        positionLabel.font = .systemFont(ofSize: s(10.5), weight: .medium)
         answerView.applyScale()
         measured = nil
         needsLayout = true
     }
 
-    /// Shows the question as it is now. A new question id arms the settle again.
+    /// Shows the question as it is now. A new question id (or step) arms the settle again.
     func show(_ policy: AgentAnswerPolicy, sending: Bool, failure: AgentAnswerFailure?, agentName: String, force: Bool = false) {
         let previousID = guardID
         let changed = force || policy != self.policy || sending != self.sending || failure != self.failure || agentName != self.agentName
@@ -1301,20 +1312,34 @@ final class AgentAnswerBar: NSView {
         }
     }
 
+    /// "Question 1 of 2", or nil.
+    private var positionText: String? { policy.positionText }
+
+    /// What the question's label shows: the question, after its position in a compact bar.
+    private var shownQuestion: String {
+        let text = DiffText.display(policy.prompt)
+        guard isCompact, let positionText else { return text }
+        return "\(positionText): \(text)"
+    }
+
     private func refresh() {
         let text = DiffText.display(policy.prompt)
-        if label.stringValue != text { label.stringValue = text }
+        if label.stringValue != shownQuestion { label.stringValue = shownQuestion }
         label.toolTip = text
+        let position = positionText ?? ""
+        if positionLabel.stringValue != position { positionLabel.stringValue = position }
+        positionLabel.isHidden = positionText == nil || isCompact
         answerView.configure(policy: policy, enabled: canAnswer, sending: sending, failure: failure, style: .bar, agentName: agentName)
-        setAccessibilityLabel("\(DiffText.display(agentName)) asks: \(text)")
+        let asks = positionText.map { "asks, \($0)" } ?? "asks"
+        setAccessibilityLabel("\(DiffText.display(agentName)) \(asks): \(text)")
         measured = nil
         needsLayout = true
         onLayoutChange?()
     }
 
-    private func pressed(_ question: String, _ answer: AgentAnswer) {
-        guard !isCompact, !sending, policy.questionID == question, canAnswer else { return }
-        onAnswer?(question, answer)
+    private func pressed(_ target: AgentAnswerTarget, _ answer: AgentAnswer) {
+        guard !isCompact, !sending, policy.answerTarget == target, canAnswer else { return }
+        onAnswer?(target, answer)
         // A Write-in was typed here: the keyboard goes back to the terminal with the answer.
         if case .text = answer { onReturnKeyboard?() }
     }
@@ -1344,7 +1369,7 @@ final class AgentAnswerBar: NSView {
     private func labelHeight(forWidth width: CGFloat) -> CGFloat {
         let font = label.font ?? .systemFont(ofSize: s(12))
         // A label's cell keeps 2 pt clear at each side of its text.
-        let wanted = (label.stringValue as NSString).boundingRect(
+        let wanted = (DiffText.display(policy.prompt) as NSString).boundingRect(
             with: NSSize(width: max(width - 4, 1), height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height
         let line = questionLineHeight
@@ -1354,11 +1379,18 @@ final class AgentAnswerBar: NSView {
     /// How many lines the question takes in the bar as it is laid out now.
     var shownQuestionLines: Int { max(1, Int((label.frame.height / questionLineHeight).rounded())) }
 
+    /// The position line's height, with the gap under it: 0 without one.
+    private var positionHeight: CGFloat {
+        guard positionText != nil else { return 0 }
+        return ceil(NSLayoutManager().defaultLineHeight(for: positionLabel.font ?? .systemFont(ofSize: s(10.5)))) + s(2)
+    }
+
     /// The height the whole question takes at `width`.
     func fullHeight(forWidth width: CGFloat) -> CGFloat {
         if let measured, measured.width == width { return measured.height }
         let inner = max(1, width - pad * 2)
-        let height = ceil(vpad + labelHeight(forWidth: inner) + gap + answerView.preferredHeight(forWidth: inner) + vpad)
+        let height = ceil(vpad + positionHeight + labelHeight(forWidth: inner) + gap
+                          + answerView.preferredHeight(forWidth: inner) + vpad)
         measured = (width, height)
         return height
     }
@@ -1382,6 +1414,9 @@ final class AgentAnswerBar: NSView {
         super.layout()
         answerView.isHidden = isCompact
         goButton.isHidden = !isCompact
+        // One row: the position goes before the question, in its label.
+        positionLabel.isHidden = isCompact || positionText == nil
+        if label.stringValue != shownQuestion { label.stringValue = shownQuestion }
         label.maximumNumberOfLines = isCompact ? 1 : Self.questionLines
         label.lineBreakMode = isCompact ? .byTruncatingTail : .byWordWrapping
         let inner = max(0, bounds.width - pad * 2)
@@ -1394,9 +1429,13 @@ final class AgentAnswerBar: NSView {
                                  width: max(0, goButton.frame.minX - gap - pad), height: line)
             return
         }
+        let position = positionHeight
+        if position > 0 {
+            positionLabel.frame = NSRect(x: pad, y: vpad, width: inner, height: position - s(2))
+        }
         let labelHeight = labelHeight(forWidth: inner)
-        label.frame = NSRect(x: pad, y: vpad, width: inner, height: labelHeight)
-        let top = vpad + labelHeight + gap
+        label.frame = NSRect(x: pad, y: vpad + position, width: inner, height: labelHeight)
+        let top = vpad + position + labelHeight + gap
         answerView.frame = NSRect(x: pad, y: top, width: inner, height: max(0, bounds.height - top - vpad))
     }
 
@@ -1444,7 +1483,7 @@ extension PaneHostView {
             return
         }
         let bar = AgentAnswerBar(policy, sending: chrome.answerSending, failure: chrome.answerFailure, agentName: name)
-        bar.onAnswer = { [weak self] question, answer in self?.onAnswerQuestion?(question, answer) }
+        bar.onAnswer = { [weak self] target, answer in self?.onAnswerQuestion?(target, answer) }
         bar.onReturnKeyboard = { [weak self] in self?.onReturnKeyboard?() }
         bar.onLayoutChange = { [weak self] in self?.needsLayout = true }
         addSubview(bar)

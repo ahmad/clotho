@@ -23,8 +23,9 @@ struct PaneChrome: Equatable {
     /// The pane's git info (folded into `PaneHeader` to reclaim the 20pt bottom `GitStrip` height).
     var git: PaneGit? = nil
     /// How the question the agent's picker shows may be answered (an Antigravity that asks with
-    /// `ask_question`; `agent.answer`, clothod 0.1.40), from the app's `AgentAnswerCenter`: nil for any
-    /// other agent. With whether an answer is on its way and how the last one was refused.
+    /// `ask_question`; `agent.answer`, clothod 0.1.40, a step at a time with `agent.answer.steps`,
+    /// 0.1.41), from the app's `AgentAnswerCenter`: nil for any other agent. With whether an answer is on
+    /// its way and how the last one was refused.
     var answerPolicy: AgentAnswerPolicy? = nil
     var answerSending = false
     var answerFailure: AgentAnswerFailure? = nil

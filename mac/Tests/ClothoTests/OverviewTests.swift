@@ -313,8 +313,10 @@ final class OverviewTests: XCTestCase {
         overview.keyDown(with: try event(15, "r", in: app))
         try await ChangesFixture.wait("the ack") { app.store.state.pane(world.done)?.agent?.needsAttention == false }
         try await ChangesFixture.wait("the card gone") { world.card(world.done) == nil }
-        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working], "Done is empty: no lane")
-        XCTAssertNil(overview.laneViews[.done])
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done], "Done is empty: its lane stays")
+        let doneLane = try XCTUnwrap(overview.laneViews[.done])
+        XCTAssertEqual(doneLane.title, "Done · 0")
+        XCTAssertEqual(doneLane.shownEmptyText, "Nothing finished")
         XCTAssertEqual(beeps, 2)
         XCTAssertTrue(app.isOverviewShown)
         XCTAssertNotNil(overview.selected, "the selection goes to the nearest card")
@@ -883,7 +885,13 @@ final class OverviewTests: XCTestCase {
         // Lanes are groups.
         XCTAssertEqual(overview.laneViews[.needsYou]?.accessibilityLabel(), "Needs you, 1")
         XCTAssertEqual(overview.laneViews[.working]?.accessibilityLabel(), "Working, 2")
+        XCTAssertEqual(overview.laneViews[.done]?.accessibilityLabel(), "Done, 1", "no line with cards")
         XCTAssertEqual(overview.laneViews[.needsYou]?.accessibilityRole(), .group)
+        // The lane says its header and its line itself: neither is an element of its own.
+        for lane in overview.laneViews.values {
+            XCTAssertFalse(inTheGrid.contains { $0 === lane.header || $0 === lane.emptyLabel }, lane.title)
+            XCTAssertFalse(lane.emptyLabel.isAccessibilityElement(), lane.title)
+        }
         XCTAssertEqual(overview.filterField.accessibilityLabel(), "Filter agents")
         XCTAssertEqual(overview.backButton.accessibilityLabel(), "Back to the window")
         // The key loop: the filter, the grid, Back.
@@ -939,28 +947,154 @@ final class OverviewTests: XCTestCase {
         overview.query = "needs"
         XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou])
         XCTAssertEqual(overview.title, "Overview · 4 agents on 2 machines", "the title counts every card")
+        XCTAssertNil(overview.laneViews[.working])
+        XCTAssertEqual(overview.document.subviews.compactMap { ($0 as? OverviewLaneView)?.lane }, [.needsYou])
         overview.query = "zzz"
+        app.window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(overview.shownCards.count, 0)
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done], "a word that matches nothing keeps the three lanes")
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.title }, ["Needs you · 0", "Working · 0", "Done · 0"])
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.shownEmptyText }, Array(repeating: "None match the filter", count: 3))
+        XCTAssertEqual(overview.laneViews[.working]?.accessibilityLabel(), "Working, 0. None match the filter.")
         XCTAssertFalse(overview.emptyTitle.isHidden)
         XCTAssertEqual(overview.emptyTitle.stringValue, "No agents match \u{201C}zzz\u{201D}")
         XCTAssertTrue(overview.emptyLine.isHidden)
+        assertTheLanesAndTheMessageApart(overview)
         overview.keyDown(with: try event(36, "\r", in: app))
         XCTAssertEqual(beeps, 1, "Return with no card")
         XCTAssertTrue(app.isOverviewShown)
         overview.query = ""
         XCTAssertTrue(overview.emptyTitle.isHidden)
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.shownEmptyText }, [], "the lines hide again")
 
-        // No agents at all.
+        // No agents at all: the three lanes, each with its line, and the message under them.
         for pane in [world.asking, world.working, world.done] { world.fake.setAgent(pane, nil) }
         world.remote.setAgent(world.far, nil)
         try await ChangesFixture.wait("no cards") { overview.cardViews.isEmpty }
+        app.window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertEqual(overview.title, "Overview · no agents")
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+        XCTAssertEqual(overview.document.subviews.compactMap { ($0 as? OverviewLaneView)?.lane }, [.needsYou, .working, .done], "top to bottom")
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.title }, ["Needs you · 0", "Working · 0", "Done · 0"])
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.shownEmptyText },
+                       ["Nothing needs you", "No agents working", "Nothing finished"])
+        XCTAssertEqual(overview.laneViews[.needsYou]?.accessibilityLabel(), "Needs you, 0. Nothing needs you.")
+        XCTAssertEqual(overview.laneViews[.done]?.accessibilityLabel(), "Done, 0. Nothing finished.")
+        XCTAssertTrue(overview.filterBar.isHidden, "no pills with no agents")
         XCTAssertFalse(overview.emptyTitle.isHidden)
         XCTAssertEqual(overview.emptyTitle.stringValue, "No agents")
         XCTAssertFalse(overview.emptyLine.isHidden)
         XCTAssertEqual(overview.emptyLine.stringValue, "Agents running in any Tab show here.")
-        XCTAssertTrue(overview.laneViews.isEmpty)
+        assertTheLanesAndTheMessageApart(overview)
+        // In a short window too: the message goes under the lanes, and the document grows to hold it.
+        let size = try XCTUnwrap(app.window.contentView).frame.size
+        app.window.setContentSize(NSSize(width: 760, height: 260))
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        assertTheLanesAndTheMessageApart(overview)
+        app.window.setContentSize(size)
         try await ChangesFixture.wait("the peeks ended") { world.fake.peekCalls.last == .unsubscribe }
+    }
+
+    /// No lane's frame runs into another's, a lane's line sits whole inside its lane under the header,
+    /// and the centred message, while it shows, is under the last lane and inside the document.
+    private func assertTheLanesAndTheMessageApart(_ overview: OverviewView, file: StaticString = #filePath, line: UInt = #line) {
+        let lanes = overview.shownLanes.compactMap { overview.laneViews[$0.lane] }
+        XCTAssertEqual(lanes.count, overview.shownLanes.count, "a view for every lane shown", file: file, line: line)
+        for (upper, lower) in zip(lanes, lanes.dropFirst()) {
+            XCTAssertLessThanOrEqual(upper.frame.maxY, lower.frame.minY, "\(upper.title) ends before \(lower.title)", file: file, line: line)
+        }
+        for lane in lanes where lane.count == 0 {
+            XCTAssertFalse(lane.emptyLabel.isHidden, lane.title, file: file, line: line)
+            XCTAssertTrue(lane.bounds.contains(lane.emptyLabel.frame), "\(lane.title): its line is inside it", file: file, line: line)
+            XCTAssertLessThanOrEqual(lane.header.frame.maxY, lane.emptyLabel.frame.minY, "\(lane.title): the line is under the header", file: file, line: line)
+        }
+        guard !overview.emptyTitle.isHidden, let last = lanes.last else { return }
+        XCTAssertTrue(overview.emptyTitle.superview === overview.document, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(overview.emptyTitle.frame.minY, last.frame.maxY, "the message is under the lanes", file: file, line: line)
+        for lane in lanes {
+            XCTAssertFalse(lane.frame.intersects(overview.emptyTitle.frame), "\(lane.title) and the message", file: file, line: line)
+            if !overview.emptyLine.isHidden {
+                XCTAssertFalse(lane.frame.intersects(overview.emptyLine.frame), "\(lane.title) and the message's line", file: file, line: line)
+            }
+        }
+        let bottom = overview.emptyLine.isHidden ? overview.emptyTitle.frame.maxY : overview.emptyLine.frame.maxY
+        XCTAssertLessThanOrEqual(bottom, overview.document.frame.height, "the document holds the message", file: file, line: line)
+    }
+
+    func testALanePillShowsItsLaneAlsoWhenEmpty() async throws {
+        let world = try await launch()
+        let app = world.app, overview = world.overview
+        defer { ChangesFixture.quit(app) }
+        app.showOverview()
+        app.window.contentView?.layoutSubtreeIfNeeded()
+
+        // A pill on a lane with cards: that lane alone.
+        overview.setLaneFilter(.working)
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.working])
+        XCTAssertEqual(Set(overview.laneViews.keys), [.working])
+        XCTAssertEqual(overview.document.subviews.compactMap { ($0 as? OverviewLaneView)?.lane }, [.working])
+        XCTAssertEqual(overview.laneViews[.working]?.title, "Working · 2")
+        XCTAssertNil(overview.laneViews[.working]?.shownEmptyText)
+        XCTAssertEqual(overview.laneViews[.working]?.accessibilityLabel(), "Working, 2")
+        XCTAssertTrue(overview.emptyTitle.isHidden)
+
+        // Done emptied: its pill still shows its lane, at 0, with its own line and no message.
+        world.fake.setAgent(world.done, nil)
+        try await ChangesFixture.wait("the finished card gone") { overview.lanes.first { $0.lane == .done }?.cards.isEmpty == true }
+        overview.setLaneFilter(.done)
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.done])
+        XCTAssertEqual(overview.shownCards.count, 0)
+        let done = try XCTUnwrap(overview.laneViews[.done])
+        XCTAssertEqual(done.title, "Done · 0")
+        XCTAssertEqual(done.shownEmptyText, "Nothing finished")
+        XCTAssertEqual(done.accessibilityLabel(), "Done, 0. Nothing finished.")
+        XCTAssertTrue(overview.emptyTitle.isHidden, "the lane's line says it: no message")
+        XCTAssertTrue(overview.emptyLine.isHidden)
+        XCTAssertFalse(overview.filterBar.isHidden, "the pills stay to go back")
+        assertTheLanesAndTheMessageApart(overview)
+
+        // A pill with words that hide the lane's cards: the lane says so, and the message names the words.
+        overview.setLaneFilter(.needsYou)
+        overview.query = "zzz"
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou])
+        XCTAssertEqual(overview.laneViews[.needsYou]?.shownEmptyText, "None match the filter")
+        XCTAssertFalse(overview.emptyTitle.isHidden)
+        XCTAssertEqual(overview.emptyTitle.stringValue, "No agents match \u{201C}zzz\u{201D}")
+        assertTheLanesAndTheMessageApart(overview)
+
+        // All again: the three lanes, Done at 0 between none.
+        overview.query = ""
+        overview.setLaneFilter(nil)
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+        XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.title }, ["Needs you · 1", "Working · 2", "Done · 0"])
+        XCTAssertEqual(overview.document.subviews.compactMap { ($0 as? OverviewLaneView)?.lane }, [.needsYou, .working, .done])
+        XCTAssertTrue(overview.emptyTitle.isHidden)
+        assertTheLanesAndTheMessageApart(overview)
+    }
+
+    func testArrowDownGoesOverAnEmptyWorkingLane() async throws {
+        let world = try await launch()
+        let app = world.app, overview = world.overview
+        defer { ChangesFixture.quit(app) }
+        app.window.setContentSize(NSSize(width: 1280, height: 800))
+        world.fake.setAgent(world.working, nil)
+        world.remote.setAgent(world.far, nil)
+        app.showOverview()
+        try await ChangesFixture.wait("no agent at work") { overview.lanes.first { $0.lane == .working }?.cards.isEmpty == true }
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done], "Working stays, empty")
+        XCTAssertEqual(overview.laneViews[.working]?.shownEmptyText, "No agents working")
+        XCTAssertEqual(overview.shownCards.map(\.key), [world.key(world.asking), world.key(world.done)])
+        XCTAssertEqual(overview.selected, world.key(world.asking))
+        overview.keyDown(with: try event(125, in: app))
+        XCTAssertEqual(overview.selected, world.key(world.done), "down from Needs you's last row lands in Done")
+        overview.keyDown(with: try event(126, in: app))
+        XCTAssertEqual(overview.selected, world.key(world.asking), "and up goes back over it")
+        XCTAssertEqual(beeps, 0)
+        assertTheLanesAndTheMessageApart(overview)
     }
 
     /// The Overview is of every machine: one whose agents aren't monitored (no inbox rows, no

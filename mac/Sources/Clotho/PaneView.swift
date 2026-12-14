@@ -516,8 +516,9 @@ final class PaneHostView: NSView, PaneDataSink, TerminalViewDelegate {
     var onAnswer: ((String, [String: String]) -> Void)?
     /// Sends a chosen `AskUserQuestion` choice to the pane (text + Enter).
     var onChoose: ((String) -> Void)?
-    /// Answers the picker question with this id (`agent.answer`): the answer bar's options, Write-in and Skip.
-    var onAnswerQuestion: ((String, AgentAnswer) -> Void)?
+    /// Answers the picker question (`agent.answer`): the answer bar's options, ticked options, Write-in and
+    /// Skip, for the question and, with `agent.answer.steps`, its step.
+    var onAnswerQuestion: ((AgentAnswerTarget, AgentAnswer) -> Void)?
     /// Vim Keyboard Copy Mode (`⇧⌘X`), while active on this pane (`CopyMode.swift`).
     var copyMode: PaneCopyModeController?
     /// Non-blocking inline prompt for pastes > 10 KiB (`Large paste (N KB) — Paste inline | Paste as File`).

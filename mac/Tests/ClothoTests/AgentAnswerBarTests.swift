@@ -14,7 +14,7 @@ final class AgentAnswerBarTests: XCTestCase {
     private var backend: FakeBackend!
     private var store: ModelStore!
     private var settleDelay: TimeInterval = 0
-    private var answers: [(id: String, answer: AgentAnswer)] = []
+    private var answers: [(id: String, index: Int?, answer: AgentAnswer)] = []
     private var keyboardReturns = 0
 
     private nonisolated static let labels = ["(Recommended) Option A – everything looks good", "Option B – testing another choice",
@@ -52,7 +52,9 @@ final class AgentAnswerBarTests: XCTestCase {
         try await waitFor("the pane") { store.state.pane(created.pane) != nil }
         let host = PaneHostView(pane: store.state.pane(created.pane)!, store: store, font: .monospacedSystemFont(ofSize: 12, weight: .regular))
         host.frame = frame
-        host.onAnswerQuestion = { [unowned self] id, answer in self.answers.append((id, answer)) }
+        host.onAnswerQuestion = { [unowned self] target, answer in
+            self.answers.append((target.questionID, target.index, answer))
+        }
         host.onReturnKeyboard = { [unowned self] in self.keyboardReturns += 1 }
         window.contentView!.addSubview(host)
         host.layoutSubtreeIfNeeded()
@@ -174,7 +176,7 @@ final class AgentAnswerBarTests: XCTestCase {
         bar.answerView.optionButtons[1].performClick(nil)
         bar.answerView.skipButton?.performClick(nil)
         // Even a press that got past the disabled button is refused by the bar.
-        bar.answerView.onAnswer?("q1", .option(2))
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .option(2))
         XCTAssertTrue(answers.isEmpty, "nothing is sent inside the settle")
 
         try await waitFor("the settle to end") { bar.answerView.optionButtons.first?.isEnabled == true }
@@ -182,6 +184,7 @@ final class AgentAnswerBarTests: XCTestCase {
         bar.answerView.optionButtons[1].performClick(nil)
         XCTAssertEqual(answers.count, 1)
         XCTAssertEqual(answers.first?.id, "q1")
+        XCTAssertNil(answers.first?.index, "no step without agent.answer.steps")
         XCTAssertEqual(answers.first?.answer, .option(2), "the second button is the picker's second line")
 
         // The app marks it as on its way: every control is off, and a press sends nothing.
@@ -189,7 +192,7 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertTrue(bar.answerView.optionButtons.allSatisfy { !$0.isEnabled })
         XCTAssertEqual(bar.answerView.skipButton?.isEnabled, false)
         bar.answerView.optionButtons[0].performClick(nil)
-        bar.answerView.onAnswer?("q1", .option(1))
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .option(1))
         XCTAssertEqual(answers.count, 1, "one press, one answer")
     }
 
@@ -203,7 +206,7 @@ final class AgentAnswerBarTests: XCTestCase {
         bar.becameKeyTarget()
         XCTAssertFalse(bar.canAnswer)
         XCTAssertTrue(bar.answerView.optionButtons.allSatisfy { !$0.isEnabled })
-        bar.answerView.onAnswer?("q1", .skip)
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .skip)
         XCTAssertTrue(answers.isEmpty)
         try await waitFor("the settle to end again") { bar.answerView.optionButtons.first?.isEnabled == true }
 
@@ -245,7 +248,7 @@ final class AgentAnswerBarTests: XCTestCase {
         // Nothing goes inside the settle, by Send, by an option or by Return's path.
         bar.answerView.sendButton?.performClick(nil)
         bar.answerView.optionButtons[0].performClick(nil)
-        bar.answerView.onAnswer?("q1", .text("neither rerun"))
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .text("neither rerun"))
         XCTAssertTrue(answers.isEmpty)
         XCTAssertEqual(keyboardReturns, 0)
 
@@ -312,7 +315,7 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertEqual(bar.answerView.openPaneButton?.title, "Go to Terminal")
         bar.answerView.openPaneButton?.performClick(nil)
         XCTAssertEqual(keyboardReturns, 1, "it hands the keyboard to the Pane")
-        bar.answerView.onAnswer?("q1", .option(1))
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .option(1))
         XCTAssertTrue(answers.isEmpty, "nothing to send")
 
         // The picker has more options than the hook listed.
@@ -380,7 +383,7 @@ final class AgentAnswerBarTests: XCTestCase {
         XCTAssertEqual(bar.goButton.title, "Go to Terminal")
         bar.goButton.performClick(nil)
         XCTAssertEqual(keyboardReturns, 1)
-        bar.answerView.onAnswer?("q1", .option(1))
+        bar.answerView.onAnswer?(AgentAnswerTarget(questionID: "q1", index: nil), .option(1))
         XCTAssertTrue(answers.isEmpty, "controls out of sight answer nothing")
         XCTAssertFalse(bar.focusWriteIn())
 

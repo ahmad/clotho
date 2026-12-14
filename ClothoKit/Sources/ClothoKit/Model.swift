@@ -636,23 +636,70 @@ public struct AgentQuestion: Codable, Equatable, Hashable, Sendable {
     /// How many options the first question has in the picker, uncut: more than `questions[0].options`
     /// holds when that list was capped.
     public var options: Int
+    /// How many questions the call has, uncut: more than `questions` holds when that list was capped at 4
+    /// (feature `agent.answer.steps`, clothod 0.1.41). Nil from 0.1.40.
+    public var count: Int?
+    /// The question the picker shows now, read from the pane's screen (feature `agent.answer.steps`,
+    /// clothod 0.1.41). A call of one question always has one; a call of several only while the screen
+    /// proves which question is up. Nil (or a step whose `answer` is empty) is view-only right now.
+    public var step: Step?
 
-    public init(id: String, answer: [String] = [], options: Int = 0) {
+    /// One page of the picker: which question of the call it shows and how it can be answered now.
+    public struct Step: Codable, Equatable, Hashable, Sendable {
+        /// Which question of the call, from 1: the question is `questions[index - 1]` when `index` is at
+        /// most `questions.count`. What `agent.answer` takes as `index`.
+        public var index: Int
+        /// Whether the question is multi-select.
+        public var multi: Bool
+        /// How many options the question has in the picker, uncut.
+        public var options: Int
+        /// The ways `agent.answer` can answer this step, from `"option"` (single-select), `"options"`
+        /// (multi-select), `"text"` and `"skip"`. Empty means view-only. Names this client doesn't know are
+        /// kept and ignored.
+        public var answer: [String]
+
+        public init(index: Int, multi: Bool = false, options: Int = 0, answer: [String] = []) {
+            self.index = index
+            self.multi = multi
+            self.options = options
+            self.answer = answer
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case index, multi, options, answer
+        }
+
+        /// `index` is required; a missing `multi` is false, `options` 0 and `answer` none.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            index = try c.decode(Int.self, forKey: .index)
+            multi = try c.decodeIfPresent(Bool.self, forKey: .multi) ?? false
+            options = try c.decodeIfPresent(Int.self, forKey: .options) ?? 0
+            answer = try c.decodeIfPresent([String].self, forKey: .answer) ?? []
+        }
+    }
+
+    public init(id: String, answer: [String] = [], options: Int = 0, count: Int? = nil, step: Step? = nil) {
         self.id = id
         self.answer = answer
         self.options = options
+        self.count = count
+        self.step = step
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, answer, options
+        case id, answer, options, count, step
     }
 
-    /// A missing `answer` is none (view-only), a missing `options` is 0.
+    /// A missing `answer` is none (view-only), a missing `options` is 0. A missing or malformed `count`
+    /// or `step` is nil: the rest of the question still decodes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         answer = try c.decodeIfPresent([String].self, forKey: .answer) ?? []
         options = try c.decodeIfPresent(Int.self, forKey: .options) ?? 0
+        count = try? c.decodeIfPresent(Int.self, forKey: .count)
+        step = try? c.decodeIfPresent(Step.self, forKey: .step)
     }
 }
 

@@ -6,8 +6,9 @@ import XCTest
 
 /// Review images of the Overview (the app launched in this process on the fake backend, as in
 /// UIRefreshRenderTests), with the mockup's agents on this Mac and on a second machine: all three lanes,
-/// a selected card, the filter in use, both empty states, and a machine that sends no peek. Each in light
-/// and dark, in a narrow window (760×520) and a wide one (1280×800).
+/// a selected card, the filter in use, a query with no match, one card per lane, many per lane, one lane
+/// empty between two full ones, a pill on an empty lane, every lane at 0, and a machine that sends no
+/// peek. Each in light and dark, in a narrow window (760×520) and a wide one (1280×800).
 ///
 /// Runs only with CLOTHO_SNAPSHOT_DIR set. The window is drawn from its layers, never the screen.
 @MainActor
@@ -16,15 +17,44 @@ final class OverviewRenderTests: XCTestCase {
 
     override func tearDown() { ChangesFixture.restore(saved) }
 
+    /// Three more cards in each lane, on the "devbox" machine, in Panes its daemon doesn't have: for the
+    /// image of many cards per lane.
+    private func more(now: Double) throws -> [OverviewCard] {
+        let machine: MachineKey = "devbox"
+        let states: [(AgentInfo.State, String)] = [(.waiting, "Asks to run the migration."), (.running, "Writing the release notes."),
+                                                   (.done, "The docs build cleanly.")]
+        let git = PaneGit(repo: "clotho", root: "/tmp", branch: "review/lanes", head: "b2c3d4e",
+                          changes: .init(uncommitted: .init(files: 3, added: 24, removed: 8), branch: nil))
+        var cards: [OverviewCard] = []
+        for (row, (state, message)) in states.enumerated() {
+            for index in 0..<3 {
+                let pane = PaneID(900 + row * 10 + index)
+                let entry = AgentEntry(machine: machine, machineName: "devbox", pane: pane, workspace: Workspace(id: 9, name: "docs", tabs: []),
+                                       tab: Tab(id: TabID(pane + 100), activePane: pane, layout: .pane(pane)), paneTitle: "zsh",
+                                       tabTitle: "part-\(row + 1)\(index + 1)",
+                                       info: AgentInfo(kind: index == 1 ? "codex" : "claude", state: state, source: "hook", message: message,
+                                                       since: now - Double(90 * (index + 1)), attention: state == .running ? nil : true,
+                                                       needsUser: state == .done ? false : nil),
+                                       canReply: false)
+                let source = OverviewSource(features: [machine: [.git, .gitChanges, .peek]], git: [PaneKey(machine: machine, pane: pane): git])
+                cards.append(try XCTUnwrap(OverviewCard(entry, source: source, now: Date(timeIntervalSince1970: now))))
+            }
+        }
+        return cards
+    }
+
     func testSnapshotsForReview() async throws {
         guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
         saved = ChangesFixture.prepare(features: "git.changes,agent.decide,agent.mute,peek")
         let savedAppearance = NSApp.appearance
+        // This Mac is "imac" in the images, whatever the build Mac is called ("macbook" is another machine).
+        ComputerName.nameForTests = "imac"
         let app = ChangesFixture.launch()
         defer {
             ChangesFixture.quit(app)
             NSApp.appearance = savedAppearance
             Theme.followAppAppearance()
+            ComputerName.nameForTests = nil
         }
         try await ChangesFixture.wait("a workspace") { app.store.focusedWorkspace != nil }
         let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
@@ -145,12 +175,18 @@ final class OverviewRenderTests: XCTestCase {
                 XCTAssertEqual(overview.shownCards.count, 2)
                 try await settle()
                 saveSnapshot(of: app.container, to: "\(name)-filter.png")
+                // A state word works as a pill: only its lane.
                 overview.query = "needs"
                 XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou])
+                XCTAssertEqual(overview.shownLanes.map(\.cards.count), [2])
                 try await settle()
                 saveSnapshot(of: app.container, to: "\(name)-filter-needs.png")
+                // A query with no match: the three lanes at 0, each saying so, and the message under them.
                 overview.query = "staging"
                 try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+                XCTAssertEqual(overview.shownLanes.map(\.cards.count), [0, 0, 0])
+                XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.shownEmptyText }, Array(repeating: OverviewModel.noneMatch, count: 3))
                 XCTAssertEqual(overview.emptyTitle.stringValue, "No agents match \u{201C}staging\u{201D}")
                 saveSnapshot(of: app.container, to: "\(name)-no-match.png")
                 overview.query = ""
@@ -173,10 +209,48 @@ final class OverviewRenderTests: XCTestCase {
                 saveSnapshot(of: app.container, to: "\(name)-beside-refused.png")
                 overview.showNote(nil)
 
-                // No agents anywhere: the view as it is with nothing to show.
+                // The lanes in other numbers, from the cards there are (and more like them, on a machine
+                // of the review's own that no daemon serves).
+                let real = overview.lanes
+                func cards(_ lane: AgentStatusGroup) -> [OverviewCard] { real.first { $0.lane == lane }?.cards ?? [] }
+                overview.update(lanes: OverviewModel.laneOrder.map { (lane: $0, cards: Array(cards($0).prefix(1))) })
+                try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.cards.count), [1, 1, 1])
+                saveSnapshot(of: app.container, to: "\(name)-one-each.png")
+
+                let extra = try more(now: now)
+                overview.update(lanes: OverviewModel.laneOrder.map { lane in (lane: lane, cards: cards(lane) + extra.filter { $0.lane == lane }) })
+                for card in extra { overview.setPeek(card.key, lines: ["● Read(\(card.tabTitle ?? "").md)", "  ⎿  Read 120 lines"]) }
+                try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.cards.count), [5, 6, 4])
+                saveSnapshot(of: app.container, to: "\(name)-many.png")
+
+                // Working empty between two full lanes: its header and its line.
+                overview.update(lanes: [(lane: .needsYou, cards: cards(.needsYou)), (lane: .done, cards: cards(.done))])
+                try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+                XCTAssertEqual(overview.shownLanes.map(\.cards.count), [2, 0, 1])
+                XCTAssertEqual(overview.laneViews[.working]?.shownEmptyText, "No agents working")
+                XCTAssertTrue(overview.emptyTitle.isHidden)
+                saveSnapshot(of: app.container, to: "\(name)-lane-empty-between.png")
+
+                // Its pill: that lane alone, at 0, with its line and no message.
+                overview.setLaneFilter(.working)
+                try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.lane), [.working])
+                XCTAssertEqual(overview.laneViews[.working]?.title, "Working · 0")
+                XCTAssertTrue(overview.emptyTitle.isHidden)
+                saveSnapshot(of: app.container, to: "\(name)-pill-empty-lane.png")
+                overview.setLaneFilter(nil)
+
+                // No agents anywhere: the three lanes at 0, each with its line, and the message under them.
                 overview.update(lanes: [])
                 try await settle()
+                XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+                XCTAssertEqual(overview.shownLanes.compactMap { overview.laneViews[$0.lane]?.shownEmptyText },
+                               ["Nothing needs you", "No agents working", "Nothing finished"])
                 XCTAssertEqual(overview.emptyTitle.stringValue, "No agents")
+                XCTAssertGreaterThanOrEqual(overview.emptyTitle.frame.minY, overview.laneViews[.done]?.frame.maxY ?? .infinity, "under the lanes, \(size)")
                 saveSnapshot(of: app.container, to: "\(name)-empty.png")
                 app.updateOverview(agents: app.agentEntries(monitoredOnly: false))
                 app.closeOverview()

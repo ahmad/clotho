@@ -755,11 +755,14 @@ public final class ClothodBackend: SessionBackend, @unchecked Sendable {
         try await decide(pane: pane, request: request, decision: decision, message: message, answers: answers)
     }
 
-    /// `agent.answer {pane, question, option | text | skip}`: exactly one of the three.
-    public func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+    /// `agent.answer {pane, question, index?, option | options | text | skip}`: exactly one of the four,
+    /// and `index` only when given. `options` go out sorted, as the picker numbers them.
+    public func answer(pane: PaneID, question: String, index: Int?, _ answer: AgentAnswer) async throws {
         var params: [String: Any] = ["pane": pane, "question": question]
+        if let index { params["index"] = index }
         switch answer {
         case .option(let number): params["option"] = number
+        case .options(let numbers): params["options"] = numbers.sorted()
         case .text(let text): params["text"] = text
         case .skip: params["skip"] = true
         }

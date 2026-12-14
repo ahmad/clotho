@@ -13,6 +13,10 @@ import XCTest
 /// - both after a refusal (`not_showing`);
 /// - the Overview's Quick Look with the question;
 /// - the card on an older daemon (no `agent.answer`): the text and "Quick reply to Antigravity…".
+/// With `agent.answer.steps` (clothod 0.1.41), the card and the Pane's bar for a call of two questions:
+/// question 1 of 2 (single-select); question 2 of 2 (multi-select) with two ticked and Submit All
+/// Answers; a skip-only step; each reason a step is view-only; more options than listed; the busy note;
+/// and one Quick Look image.
 /// Every card's header names the agent's kind.
 ///
 /// Runs only with CLOTHO_SNAPSHOT_DIR set. The views are drawn from their layers, never the screen.
@@ -130,6 +134,7 @@ final class AgentAnswerRenderTests: XCTestCase {
         /// The card as it is a second after it showed: the settle has passed.
         func drawCard() {
             if let id = app.store.state.pane(pane)?.agent?.question?.id {
+                XCTAssertFalse(app.canAnswerSteps(on: local), "1.0.31's card: no agent.answer.steps")
                 popover.armGuard(cardKey: cardKey, requestID: TriagePopoverController.answerGuardID(question: id),
                                  now: Date().addingTimeInterval(-1))
             }
@@ -291,7 +296,7 @@ final class AgentAnswerRenderTests: XCTestCase {
         try await show(Self.asking(question: AgentQuestion(id: "q-refused", answer: ["option", "text", "skip"], options: 3), since: now - 95),
                        "the question to refuse")
         fake.answerError = BackendError(code: "not_showing", message: "the picker is not on the pane's screen")
-        app.answerQuestion(machine: local, pane: pane, question: "q-refused", .option(1))
+        app.answerQuestion(machine: local, pane: pane, target: AgentAnswerTarget(questionID: "q-refused", index: nil), .option(1))
         try await ChangesFixture.wait("the refusal on the bar") { app.paneHosts[key]?.answerBar?.failure == .notShowing }
         XCTAssertEqual(fake.answers.count, 1)
         for mode in [Theme.Mode.light, .dark] {
@@ -349,5 +354,257 @@ final class AgentAnswerRenderTests: XCTestCase {
             saveDisplay(of: popover.view, to: "\(folder)/answer-card-older-daemon-\(mode.rawValue).png")
         }
         XCTAssertTrue(fake.answers.isEmpty, "never agent.answer for a daemon without it")
+    }
+
+    nonisolated static let theme = AskQuestion(question: "What editor theme do you prefer?",
+                                               options: ["(Recommended) Dark mode", "Light mode", "Follow system"].map { AskQuestionOption(label: $0) })
+    nonisolated static let languages = AskQuestion(question: "Which languages do you use most?", multiSelect: true,
+                                                   options: ["Rust", "Swift", "Go", "Python"].map { AskQuestionOption(label: $0) })
+    nonisolated static let tools = AskQuestion(question: "Which tools should the project use?", multiSelect: true,
+                                               options: ["Ruff", "Black", "Mypy"].map { AskQuestionOption(label: $0) })
+    nonisolated static let licence = AskQuestion(question: "Which licence?", options: ["MIT", "Apache-2.0"].map { AskQuestionOption(label: $0) })
+
+    private static func stepping(_ questions: [AskQuestion] = [theme, languages], id: String, count: Int? = nil, step: AgentQuestion.Step?,
+                                 since: Double) -> AgentInfo {
+        AgentInfo(kind: "antigravity", state: .waiting, source: "hook", message: questions[0].question, since: since, attention: true,
+                  needsUser: true, questions: questions,
+                  question: AgentQuestion(id: id, answer: [], options: questions[0].options.count, count: count ?? questions.count, step: step))
+    }
+
+    private static func single(_ index: Int, options: Int = 3, answer: [String] = ["option", "text", "skip"]) -> AgentQuestion.Step {
+        AgentQuestion.Step(index: index, multi: false, options: options, answer: answer)
+    }
+
+    private static func multi(_ index: Int, options: Int = 4, answer: [String] = ["options", "skip"]) -> AgentQuestion.Step {
+        AgentQuestion.Step(index: index, multi: true, options: options, answer: answer)
+    }
+
+    func testStepsSnapshotsForReview() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
+        saved = ChangesFixture.prepare(features: "pane.keys,agent.decide,agent.mute,agent.answer,agent.answer.steps,peek")
+        AskBar.settleDelay = 0
+        let busyRetryDelay = AgentAnswerCenter.busyRetryDelay
+        AgentAnswerCenter.busyRetryDelay = 0.02
+        let savedAppearance = NSApp.appearance
+        let savedMotion = AgentMarkView.reducesMotion
+        let bringsForward = AppDelegate.openingAgentBringsAppForward
+        AppDelegate.openingAgentBringsAppForward = false
+        AgentMarkView.reducesMotion = { true }
+        ComputerName.nameForTests = "macbook"
+        let app = ChangesFixture.launch()
+        let popover = TriagePopoverController(app: app)
+        let popoverWindow = popoverWindow(popover)
+        defer {
+            popoverWindow.close()
+            AgentMarkView.reducesMotion = savedMotion
+            AppDelegate.openingAgentBringsAppForward = bringsForward
+            AgentAnswerCenter.busyRetryDelay = busyRetryDelay
+            ChangesFixture.quit(app)
+            ComputerName.nameForTests = nil
+            NSApp.appearance = savedAppearance
+            Theme.followAppAppearance()
+        }
+        try await ChangesFixture.wait("a workspace") { app.store.focusedWorkspace != nil }
+        let fake = try XCTUnwrap(app.store.backend as? FakeBackend)
+        let first = app.store.state.workspaces.map(\.id)
+        let now = Date().timeIntervalSince1970
+        let local = AppDelegate.localKey
+        let created = try await fake.createWorkspace(name: "clotho", spawn: SpawnOptions(command: ["/bin/zsh", "-f"], cwd: "/tmp"))
+        for id in first { try await fake.closeWorkspace(id) }
+        let pane = created.pane
+        let key = PaneKey(machine: local, pane: pane)
+        let cardKey = "\(local)|\(pane)"
+        app.window.setContentSize(NSSize(width: 1000, height: 700))
+        app.sidebarWidth.constant = 240
+        try await fake.focus(.pane(pane))
+        XCTAssertTrue(app.canAnswerSteps(on: local))
+
+        func settle() async throws {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            app.window.contentView?.layoutSubtreeIfNeeded()
+            app.window.displayIfNeeded()
+        }
+        func look(_ mode: Theme.Mode) async throws {
+            app.setAppearance(mode)
+            try await settle()
+            app.appearanceChanged()
+            try await settle()
+        }
+        func policy() throws -> AgentAnswerPolicy {
+            let agent = try XCTUnwrap(app.store.state.pane(pane)?.agent)
+            return try XCTUnwrap(app.agentAnswers.policy(for: agent, machine: local, pane: pane, canAnswer: true, steps: true))
+        }
+        /// The card as it is a second after the step showed: its settle has passed.
+        func drawCard() throws {
+            if let id = TriagePopoverController.answerGuardID(try policy()) {
+                popover.armGuard(cardKey: cardKey, requestID: id, now: Date().addingTimeInterval(-1))
+            }
+            popover.reload(force: true)
+            popover.view.layoutSubtreeIfNeeded()
+        }
+        /// The agent as `info` has it, on every surface.
+        func show(_ info: AgentInfo, _ what: String) async throws {
+            fake.setAgent(pane, info)
+            try await ChangesFixture.wait(what) {
+                app.store.state.pane(pane)?.agent?.question == info.question && app.paneHosts[key]?.chrome.agent?.question == info.question
+                    && app.paneHosts[key]?.answerBar != nil
+            }
+        }
+        /// The picker turned to `step`, as the daemon's event says.
+        func turn(to step: AgentQuestion.Step?, _ what: String) async throws {
+            fake.showStep(pane, step)
+            try await ChangesFixture.wait(what) {
+                app.store.state.pane(pane)?.agent?.question?.step == step && app.paneHosts[key]?.chrome.agent?.question?.step == step
+            }
+        }
+        /// Answers the step showing from here, as a press would.
+        func answer(_ answer: AgentAnswer) async throws {
+            let target = try XCTUnwrap(try policy().target)
+            app.answerQuestion(machine: local, pane: pane, target: target, answer)
+            try await ChangesFixture.wait("the answer to \(target)") { !app.agentAnswers.isSending(for: key) }
+        }
+        func tick(_ view: AgentAnswerView, _ places: [Int]) {
+            for place in places where !view.optionButtons[place].isChecked { view.optionButtons[place].performClick(nil) }
+        }
+        func save(_ name: String, _ mode: Theme.Mode, ticks: [Int] = []) throws {
+            let host = try XCTUnwrap(app.paneHosts[key])
+            let bar = try XCTUnwrap(host.answerBar)
+            host.layoutSubtreeIfNeeded()
+            tick(bar.answerView, ticks)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(bar.isCompact, name)
+            XCTAssertTrue(host.bounds.contains(bar.frame), "the bar is inside its Pane, \(name)")
+            XCTAssertEqual(host.header.chip.text, "Antigravity \u{00B7} Needs you", name)
+            XCTAssertGreaterThanOrEqual(bar.answerView.frame.height, bar.answerView.preferredHeight(forWidth: bar.answerView.frame.width) - 1,
+                                        "every control is inside the bar, \(name)")
+            saveCloseUp(of: bar, in: app.container, to: "\(folder)/steps-bar-\(name)-\(mode.rawValue).png")
+            try drawCard()
+            let card = try XCTUnwrap(popover.answerViews[cardKey], name)
+            tick(card, ticks)
+            popover.view.layoutSubtreeIfNeeded()
+            saveDisplay(of: popover.view, to: "\(folder)/steps-card-\(name)-\(mode.rawValue).png")
+        }
+
+        // 1. Question 1 of 2, single-select.
+        try await show(Self.stepping(id: "q-steps", step: Self.single(1), since: now - 95), "question 1 of 2")
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertEqual(bar.positionLabel.stringValue, "Question 1 of 2")
+            XCTAssertEqual(bar.answerView.optionButtons.count, 3)
+            XCTAssertTrue(bar.answerView.optionButtons.allSatisfy(\.isEnabled))
+            try save("question-1-of-2", mode)
+            XCTAssertEqual(popover.pickerPositions[cardKey]?.stringValue, "Question 1 of 2")
+        }
+
+        // 2. Question 2 of 2, multi-select: two ticked, Submit All Answers.
+        try await turn(to: Self.multi(2), "question 2 of 2")
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            try save("question-2-of-2-ticked", mode, ticks: [0, 2])
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertEqual(bar.answerView.ticked, [1, 3])
+            XCTAssertEqual(bar.answerView.submitButton?.title, "Submit All Answers")
+            XCTAssertEqual(bar.answerView.submitButton?.isEnabled, true)
+            XCTAssertNotNil(bar.answerView.submitsAllLabel)
+            XCTAssertNil(bar.answerView.writeInField)
+            let card = try XCTUnwrap(popover.answerViews[cardKey])
+            XCTAssertEqual(card.ticked, [1, 3])
+            XCTAssertEqual(card.submitButton?.title, "Submit All Answers")
+        }
+
+        // The Overview's Quick Look on the same step.
+        app.showOverview()
+        try await ChangesFixture.wait("the Overview") { app.isOverviewShown && app.overview.shownCards.contains { $0.key == key } }
+        app.overview.select(key)
+        app.overview.openQuickLook(for: key)
+        app.refreshOverviewQuickLook(for: key, fetchFiles: false)
+        try await Task.sleep(nanoseconds: UInt64((DecisionGuard.defaultSettleDelay + 0.2) * 1_000_000_000))
+        try await look(.dark)
+        let drawer = app.overview.quickLookDrawer
+        app.refreshOverviewQuickLook(for: key, fetchFiles: false)
+        tick(drawer.answerView, [0, 2])
+        drawer.layoutSubtreeIfNeeded()
+        XCTAssertFalse(drawer.answerContainer.isHidden)
+        XCTAssertEqual(drawer.answerPositionLabel.stringValue, "Question 2 of 2")
+        XCTAssertEqual(drawer.answerView.submitButton?.title, "Submit All Answers")
+        saveCloseUp(of: drawer, in: app.container, to: "\(folder)/steps-quicklook-question-2-of-2-dark.png")
+        app.overview.closeQuickLook()
+        app.closeOverview(restoreKeyboard: false)
+        try await ChangesFixture.wait("the Overview to close") { !app.isOverviewShown }
+
+        // 3. Skip only: a box is already ticked in the terminal.
+        try await turn(to: Self.multi(2, answer: ["skip"]), "the skip-only step")
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertTrue(bar.answerView.optionButtons.isEmpty)
+            XCTAssertNotNil(bar.answerView.skipOnlyLabel)
+            XCTAssertEqual(bar.answerView.skipButton?.isEnabled, true)
+            XCTAssertEqual(bar.answerView.openPaneButton?.title, "Go to Terminal")
+            try save("skip-only", mode)
+        }
+
+        // 4. More options than listed.
+        try await turn(to: Self.multi(2, options: 7), "the step with seven options")
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            XCTAssertEqual(app.paneHosts[key]?.answerBar?.answerView.moreOptionsLabel?.stringValue, "3 more options in the terminal")
+            try save("more-options", mode)
+        }
+
+        // 5. Each reason a step is view-only.
+        func viewOnly(_ name: String, _ reason: AgentAnswerPolicy.ViewOnlyReason) async throws {
+            XCTAssertEqual(try policy().viewOnly, reason, name)
+            for mode in [Theme.Mode.light, .dark] {
+                try await look(mode)
+                let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+                XCTAssertEqual(bar.policy.viewOnly, reason, name)
+                XCTAssertEqual(bar.answerView.viewOnlyLabel?.stringValue, bar.policy.viewOnlyText, name)
+                XCTAssertTrue(bar.answerView.optionButtons.isEmpty, name)
+                try save(name, mode)
+            }
+        }
+        // Seen at question 2; now no page is provable.
+        try await turn(to: nil, "no page")
+        try await viewOnly("page-not-showing", .pageNotShowing)
+        try await show(Self.stepping([Self.theme, Self.languages, Self.tools, Self.licence], id: "q-six", count: 6,
+                                     step: Self.single(5), since: now - 95), "question 5 of 6")
+        try await viewOnly("not-listed", .notListed)
+        try await show(Self.stepping(id: "q-none", step: Self.single(1, answer: []), since: now - 95), "a step with no way")
+        try await viewOnly("not-answerable", .notAnswerable)
+        // Answered from here: waiting for the next page, then back on it with ←, then every answer sent.
+        try await show(Self.stepping(id: "q-answer", step: Self.single(1), since: now - 95), "a call to answer")
+        try await answer(.option(1))
+        try await ChangesFixture.wait("the step to leave") { app.paneHosts[key]?.chrome.agent?.question?.step == nil }
+        try await viewOnly("awaiting-next-step", .awaitingNextStep)
+        try await turn(to: Self.multi(2), "question 2, after question 1")
+        try await turn(to: Self.single(1), "back on question 1")
+        try await viewOnly("answered-from-here", .answeredFromHere)
+        try await turn(to: Self.multi(2), "question 2 again")
+        try await answer(.options([2, 4]))
+        try await ChangesFixture.wait("the step to leave again") { app.paneHosts[key]?.chrome.agent?.question?.step == nil }
+        try await viewOnly("all-answered", .answered)
+        // The page changed in the terminal as the answer went.
+        try await show(Self.stepping(id: "q-moved", step: Self.single(1), since: now - 95), "a call that moves on")
+        fake.answerErrors = [BackendError(code: "stale", message: "question 1 is not the one showing")]
+        try await answer(.option(2))
+        try await viewOnly("moved-on", .movedOn)
+
+        // 6. Busy twice: the note, and the buttons back.
+        try await show(Self.stepping(id: "q-busy", step: Self.single(1), since: now - 95), "a call that stays busy")
+        let busy = BackendError(code: "busy", message: "the screen has not caught up yet")
+        fake.answerErrors = [busy, busy]
+        try await answer(.option(1))
+        try await ChangesFixture.wait("the busy note on the bar") { app.paneHosts[key]?.answerBar?.failure == .busy }
+        for mode in [Theme.Mode.light, .dark] {
+            try await look(mode)
+            let bar = try XCTUnwrap(app.paneHosts[key]?.answerBar)
+            XCTAssertEqual(bar.answerView.failureLabel?.stringValue, "The terminal was still catching up. Try again.")
+            XCTAssertTrue(bar.answerView.optionButtons.allSatisfy(\.isEnabled))
+            try save("busy", mode)
+            XCTAssertEqual(popover.answerViews[cardKey]?.failureLabel?.stringValue, "The terminal was still catching up. Try again.")
+        }
+        XCTAssertTrue(fake.keysCalls.isEmpty, "nothing was typed in any of it")
     }
 }

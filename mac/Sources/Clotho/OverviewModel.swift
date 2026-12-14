@@ -2,8 +2,8 @@ import ClothoKit
 import Foundation
 
 // The Overview's model: one card per agent with a mark, on every machine, in three lanes (Needs you,
-// Working, Done), with the filter and the grid's arrow-key moves. Nothing here draws: the view lays the
-// cards out with `OverviewLayout` and fills them from `OverviewCard`.
+// Working, Done) that are always there, with the filter and the grid's arrow-key moves. Nothing here
+// draws: the view lays the cards out with `OverviewLayout` and fills them from `OverviewCard`.
 
 /// What the Overview knows beyond the agents themselves: each machine's features, and each pane's git.
 struct OverviewSource {
@@ -135,20 +135,26 @@ enum OverviewModel {
     static let laneOrder: [AgentStatusGroup] = [.needsYou, .working, .done]
 
     /// The lanes with their cards, by `AgentInbox.sections`: Needs you (failed agents with it, the longest
-    /// wait first), then Working and Done (the most recent first). A lane with no card is left out, and an
-    /// agent with no mark has no card.
+    /// wait first), then Working and Done (the most recent first). Always all three, in `laneOrder`: a lane
+    /// with no card has an empty list. An agent with no mark has no card.
     static func lanes(_ entries: [AgentEntry], source: OverviewSource = OverviewSource(),
                       now: Date = Date()) -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
         let sections = AgentInbox.sections(entries)
-        return laneOrder.compactMap { lane in
+        return laneOrder.map { lane -> (lane: AgentStatusGroup, cards: [OverviewCard]) in
             let members: [AgentEntry]
             switch lane {
             case .needsYou: members = sections.needsYou
             case .working: members = sections.working
             case .done: members = sections.done
             }
-            let cards = members.compactMap { OverviewCard($0, source: source, now: now) }
-            return cards.isEmpty ? nil : (lane, cards)
+            return (lane, members.compactMap { OverviewCard($0, source: source, now: now) })
+        }
+    }
+
+    /// Any lanes as the three in `laneOrder`: one that is missing comes back with no card.
+    static func allLanes(_ lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])]) -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
+        laneOrder.map { lane -> (lane: AgentStatusGroup, cards: [OverviewCard]) in
+            (lane, lanes.filter { $0.lane == lane }.flatMap(\.cards))
         }
     }
 
@@ -178,12 +184,52 @@ enum OverviewModel {
         }
     }
 
-    /// The filter over lanes; a lane it empties is left out.
+    /// The filter over lanes. Every lane stays, the ones it empties too.
     static func filter(_ lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])],
                        query: String) -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
-        lanes.compactMap { lane in
-            let cards = filter(lane.cards, query: query)
-            return cards.isEmpty ? nil : (lane.lane, cards)
+        lanes.map { lane -> (lane: AgentStatusGroup, cards: [OverviewCard]) in
+            (lane.lane, filter(lane.cards, query: query))
+        }
+    }
+
+    /// The lanes a query's state words name, in `laneOrder`: "needs" is Needs you (its failed agents are in
+    /// it). Empty for a query with no state word.
+    static func stateLanes(_ query: String) -> [AgentStatusGroup] {
+        let marks = CommandBar.stateFilter(query).marks
+        return laneOrder.filter { lane in
+            switch lane {
+            case .needsYou: return marks.contains(.needsYou) || marks.contains(.error)
+            case .working: return marks.contains(.working)
+            case .done: return marks.contains(.done)
+            }
+        }
+    }
+
+    /// The lanes on screen. A lane pill (`lane`) leaves only that lane, also when it has no card. Without
+    /// one, a state word in the query ("needs", "working", "done") leaves only the lanes it names, and
+    /// any other query leaves all three. The cards are the ones on `machine` (nil: every machine) that the
+    /// query's words leave. `lanes` may be any lanes: missing ones count as empty (`allLanes`).
+    static func shown(_ lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])], lane: AgentStatusGroup? = nil,
+                      machine: MachineKey? = nil, query: String = "") -> [(lane: AgentStatusGroup, cards: [OverviewCard])] {
+        let named: [AgentStatusGroup]
+        if let lane { named = [lane] } else { named = stateLanes(query) }
+        return allLanes(lanes).compactMap { group -> (lane: AgentStatusGroup, cards: [OverviewCard])? in
+            guard named.isEmpty || named.contains(group.lane) else { return nil }
+            let onMachine = group.cards.filter { card in machine == nil || card.key.machine == machine }
+            return (group.lane, filter(onMachine, query: query))
+        }
+    }
+
+    static let noneMatch = "None match the filter"
+
+    /// The line under the header of a lane that shows no card. `total` is how many cards the lane has
+    /// before the filters: with none the lane says so in its own words, otherwise the filters hide them.
+    static func emptyText(lane: AgentStatusGroup, total: Int) -> String {
+        guard total <= 0 else { return noneMatch }
+        switch lane {
+        case .needsYou: return "Nothing needs you"
+        case .working: return "No agents working"
+        case .done: return "Nothing finished"
         }
     }
 

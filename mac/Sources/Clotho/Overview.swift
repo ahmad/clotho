@@ -45,8 +45,8 @@ extension AppDelegate {
         view.quickLookDrawer.onReply = { [weak self] key, text in
             self?.reply(machine: key.machine, pane: key.pane, text: text, keys: ["enter"])
         }
-        view.quickLookDrawer.onAnswerQuestion = { [weak self] key, question, answer in
-            self?.answerQuestion(machine: key.machine, pane: key.pane, question: question, answer)
+        view.quickLookDrawer.onAnswerQuestion = { [weak self] key, target, answer in
+            self?.answerQuestion(machine: key.machine, pane: key.pane, target: target, answer)
         }
         view.quickLookDrawer.onOpenChangedFile = { [weak self] key, file, group in
             self?.overviewOpenChangedFile(key: key, file: file, group: group)
@@ -204,7 +204,8 @@ extension AppDelegate {
         )
         if let agent = pane?.agent, agent.holdsPickerQuestion {
             detail.answerPolicy = agentAnswers.policy(for: agent, machine: key.machine, pane: key.pane,
-                                                      canAnswer: canAnswerQuestions(on: key.machine))
+                                                      canAnswer: canAnswerQuestions(on: key.machine),
+                                                      steps: canAnswerSteps(on: key.machine))
             detail.answerSending = agentAnswers.isSending(for: key)
             detail.answerFailure = agentAnswers.failure(for: key)
         }

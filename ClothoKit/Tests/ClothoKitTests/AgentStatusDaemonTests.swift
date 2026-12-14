@@ -437,7 +437,18 @@ final class AgentStatusDaemonTests: XCTestCase {
         typeLine(Self.agyBlocked(Self.askText), into: pane, of: backend)
         try await waitFor("waiting, with the question") { current()?.state == .waiting && current()?.question != nil }
         let waiting = try XCTUnwrap(current())
-        XCTAssertEqual(waiting.question, AgentQuestion(id: Self.askID, answer: ["option", "text", "skip"], options: 3))
+        let offered = try XCTUnwrap(waiting.question)
+        XCTAssertEqual(offered.id, Self.askID)
+        XCTAssertEqual(offered.answer, ["option", "text", "skip"])
+        XCTAssertEqual(offered.options, 3)
+        if backend.locked({ backend.lastHello })?.features.contains(.agentAnswerSteps) == true {
+            // clothod 0.1.41: a call of one question always shows its question 1, read or not.
+            XCTAssertEqual(offered.count, 1)
+            XCTAssertEqual(offered.step, AgentQuestion.Step(index: 1, multi: false, options: 3, answer: ["option", "text", "skip"]))
+        } else {
+            XCTAssertNil(offered.count)
+            XCTAssertNil(offered.step)
+        }
         XCTAssertEqual(waiting.questions, asked.questions)
         XCTAssertTrue(waiting.needsAttention)
         XCTAssertFalse(waiting.acceptsReplies)
@@ -468,9 +479,12 @@ final class AgentStatusDaemonTests: XCTestCase {
                 try await backend.answer(pane: pane, question: Self.askID, .option(2))
                 sent = true
             } catch {
-                // Only "not on the screen yet" is worth another look; anything else is the test's failure.
-                guard AgentAnswerFailure(error) == .notShowing else { throw error }
-                try await Task.sleep(nanoseconds: 100_000_000)
+                // Only "not on the screen yet" is worth another look, and (0.1.41) "the screen hasn't
+                // caught up with what was typed yet" (busy, for at most 2 s): neither typed anything.
+                // Anything else is the test's failure.
+                let failure = AgentAnswerFailure(error)
+                guard failure == .notShowing || failure == .busy else { throw error }
+                try await Task.sleep(nanoseconds: failure == .busy ? 300_000_000 : 100_000_000)
             }
         }
         XCTAssertTrue(sent, "agent.answer went")

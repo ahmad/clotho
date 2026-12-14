@@ -22,6 +22,9 @@ final class AgentAnswerPopoverTests: XCTestCase {
     }
 
     private static let offered = AgentQuestion(id: "q1", answer: ["option", "text", "skip"], options: 3)
+    /// What a press answers on a daemon without `agent.answer.steps` (these tests' daemon): the question
+    /// as a whole, with no step.
+    private static let q1 = AgentAnswerTarget(questionID: "q1", index: nil)
 
     /// The app on the fake backend with one Pane whose agent is `info`, and a popover in a window of its own.
     @MainActor
@@ -129,6 +132,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         // A reload keys the card's guard on the question and arms the settle.
         s.popover.reload()
         XCTAssertEqual(s.popover.guards[s.cardKey]?.requestID, guardID)
+        XCTAssertEqual(guardID, "answer:q1", "1.0.31's key, without agent.answer.steps")
         XCTAssertEqual(s.popover.guards[s.cardKey]?.isSettling(at: Date()), true)
         let view = try XCTUnwrap(s.answerView)
         XCTAssertEqual(view.optionButtons.count, 3)
@@ -140,26 +144,27 @@ final class AgentAnswerPopoverTests: XCTestCase {
 
         // Inside 0.5 s nothing goes, whatever was pressed.
         let t0 = try XCTUnwrap(s.popover.guards[s.cardKey]?.armedAt).addingTimeInterval(-DecisionGuard.defaultSettleDelay)
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(2),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .option(2),
                                                        now: t0.addingTimeInterval(0.1)))
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .skip,
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .skip,
                                                        now: t0.addingTimeInterval(0.4)))
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(s.fake.answers.isEmpty, "a click inside the settle sends nothing")
 
         // After it, one answer goes; a second press while it is on its way sends nothing.
-        XCTAssertTrue(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(2),
+        XCTAssertTrue(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .option(2),
                                                       now: t0.addingTimeInterval(0.6)))
         XCTAssertTrue(s.app.agentAnswers.isSending(for: s.paneKey))
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(1),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .option(1),
                                                        now: t0.addingTimeInterval(0.7)))
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .skip,
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .skip,
                                                        now: t0.addingTimeInterval(0.8)))
         try await ChangesFixture.wait("the answer reached the backend") { !s.fake.answers.isEmpty }
         try await ChangesFixture.wait("the answer is no longer on its way") { !s.app.agentAnswers.isSending(for: s.paneKey) }
         XCTAssertEqual(s.fake.answers.count, 1, "one agent.answer for one question")
         XCTAssertEqual(s.fake.answers.first?.pane, s.pane)
         XCTAssertEqual(s.fake.answers.first?.question, "q1")
+        XCTAssertNil(s.fake.answers.first?.index, "no index without agent.answer.steps")
         XCTAssertEqual(s.fake.answers.first?.answer, .option(2))
 
         // Answered: `question` left the agent, and the card has nothing more to press.
@@ -172,7 +177,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertEqual(after.viewOnlyLabel?.stringValue, "Answered. Waiting for Antigravity.")
         XCTAssertNil(s.popover.guards[s.cardKey]?.requestID, "nothing left to settle")
         let stale = try XCTUnwrap(s.app.agentEntries(monitoredOnly: false).first { $0.pane == s.pane })
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: stale, question: "q1", .option(3),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: stale, target: Self.q1, .option(3),
                                                        now: Date().addingTimeInterval(5)))
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(s.fake.answers.count, 1)
@@ -238,7 +243,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertNil(s.app.agentAnswers.failure(for: s.paneKey))
         XCTAssertEqual(s.fake.answers.last?.answer, .option(3))
         // Answered now: nothing more goes.
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(3),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .option(3),
                                                        now: Date().addingTimeInterval(5)))
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(s.fake.answers.count, 2)
@@ -276,7 +281,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertEqual(bar.answerView.failureLabel?.stringValue, "The Write-in can't be sent from here. Type it in the terminal.")
 
         // A second Write-in is not sent; an option is.
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .text("again"),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .text("again"),
                                                        now: Date().addingTimeInterval(5)))
         s.fake.answerError = nil
         refused.optionButtons[0].performClick(nil)
@@ -462,7 +467,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertFalse(others.contains("Resolve"), "\(others)")
         XCTAssertNil(s.popover.guards[s.cardKey]?.requestID, "a view-only question has nothing to settle")
 
-        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, question: "q1", .option(1),
+        XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: s.entry, target: Self.q1, .option(1),
                                                        now: Date().addingTimeInterval(5)))
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(s.fake.answers.isEmpty)

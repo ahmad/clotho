@@ -2,8 +2,9 @@ import AppKit
 import ClothoKit
 
 // The Overview: one card per agent on every machine, in three lanes (Needs you, Working, Done), over the
-// whole window under the window buttons. A card shows the agent's mark, where it is, how long, what it
-// asks or last said, a live two-line peek at its pane's screen, its branch and how much changed.
+// whole window under the window buttons. The three lanes always show: one with no card says so in a quiet
+// line under its header. A card shows the agent's mark, where it is, how long, what it asks or last said,
+// a live two-line peek at its pane's screen, its branch and how much changed.
 //
 // The model is OverviewModel.swift (cards, lanes, the filter, the grid's arrow keys); this file draws it and
 // takes the keys and the mouse; Overview.swift puts it in the window. Frames are set by hand from
@@ -23,20 +24,34 @@ class OverviewFlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// One lane: its title ("Needs you · 2") over its cards. A group for VoiceOver ("Needs you, 2").
+/// One lane: its title ("Needs you · 2") over its cards, or over one quiet line when it shows none
+/// ("Nothing needs you"). A group for VoiceOver ("Needs you, 2"; "Needs you, 0. Nothing needs you.").
 final class OverviewLaneView: OverviewFlippedView {
     let lane: AgentStatusGroup
     let header: NSTextField = OverviewLabel(labelWithString: "")
+    /// The line under the header of a lane with no card. Hidden while the lane has cards.
+    let emptyLabel: NSTextField = OverviewLabel(labelWithString: "")
     private(set) var count = 0
+    /// What the line says while the lane has no card (`OverviewModel.emptyText`).
+    private(set) var emptyText = ""
+
+    static var emptyFont: NSFont { .systemFont(ofSize: s(11.5)) }
+    /// The room the line takes under the header, in whole points.
+    static var emptyLineHeight: CGFloat { OverviewCardView.textHeight(emptyFont) }
 
     init(lane: AgentStatusGroup) {
         self.lane = lane
         super.init(frame: .zero)
         header.lineBreakMode = .byTruncatingTail
-        // The lane says its title itself.
-        header.setAccessibilityElement(false)
-        header.cell?.setAccessibilityElement(false)
-        addSubview(header)
+        emptyLabel.lineBreakMode = .byTruncatingTail
+        emptyLabel.maximumNumberOfLines = 1
+        emptyLabel.isHidden = true
+        // The lane says its title, and its line, itself.
+        for label in [header, emptyLabel] {
+            label.setAccessibilityElement(false)
+            label.cell?.setAccessibilityElement(false)
+            addSubview(label)
+        }
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         applyScale()
@@ -47,21 +62,30 @@ final class OverviewLaneView: OverviewFlippedView {
     func applyScale() {
         header.font = .systemFont(ofSize: s(10.5), weight: .semibold)
         header.textColor = Theme.dimText
-        set(count: count)
+        emptyLabel.font = Self.emptyFont
+        emptyLabel.textColor = Theme.dimText
+        set(count: count, emptyText: emptyText)
     }
 
-    /// "NEEDS YOU · 2" on screen, "Needs you, 2" said.
-    func set(count: Int) {
+    /// "NEEDS YOU · 2" on screen, "Needs you, 2" said. With no card the line shows under the header, and
+    /// the lane says it too: "Needs you, 0. Nothing needs you."
+    func set(count: Int, emptyText: String) {
         self.count = count
+        self.emptyText = emptyText
         let text = "\(lane.title) · \(count)"
         header.attributedStringValue = NSAttributedString(string: text.uppercased(), attributes: [
             .font: NSFont.systemFont(ofSize: s(10.5), weight: .semibold), .foregroundColor: Theme.dimText, .kern: s(0.7),
         ])
-        setAccessibilityLabel("\(lane.title), \(count)")
+        let showsLine = count == 0 && !emptyText.isEmpty
+        emptyLabel.stringValue = emptyText
+        emptyLabel.isHidden = !showsLine
+        setAccessibilityLabel("\(lane.title), \(count)" + (showsLine ? ". \(emptyText)." : ""))
     }
 
     /// The header's words as they read (tests).
     var title: String { "\(lane.title) · \(count)" }
+    /// The line under the header, while it shows (tests).
+    var shownEmptyText: String? { emptyLabel.isHidden ? nil : emptyLabel.stringValue }
 }
 
 /// One agent's card. One element for VoiceOver: a button whose label is the whole card.
@@ -436,12 +460,15 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     let quickLookDrawer = OverviewQuickLookDrawer(frame: NSRect(x: 0, y: 0, width: OverviewQuickLookDrawer.drawerWidth, height: 480))
     /// The pane currently inspected in Spacebar Quick Look (nil when closed).
     private(set) var quickLookKey: PaneKey?
+    /// The message in the middle when no card shows and that isn't a lane pill's doing: there are no
+    /// agents ("No agents", with `emptyLine` under it), or the filter or a machine pill leaves none.
     let emptyTitle = NSTextField(labelWithString: "")
     let emptyLine = NSTextField(labelWithString: "")
 
-    /// Every lane, before the filter.
-    private(set) var lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])] = []
-    /// The lanes on screen: what the filter leaves.
+    /// The three lanes, before the filter.
+    private(set) var lanes: [(lane: AgentStatusGroup, cards: [OverviewCard])] = OverviewModel.allLanes([])
+    /// The lanes on screen (`OverviewModel.shown`), each with the cards the filter leaves it: all three,
+    /// or the ones a lane pill or a state word names.
     private(set) var shownLanes: [(lane: AgentStatusGroup, cards: [OverviewCard])] = []
     /// The cards on screen, in reading order.
     var shownCards: [OverviewCard] { OverviewModel.cards(shownLanes) }
@@ -460,6 +487,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     static let emptyTitle = "No agents"
     static let emptyLine = "Agents running in any Tab show here."
     static func noMatch(_ query: String) -> String { "No agents match \u{201C}\(query)\u{201D}" }
+    static let noneInFilter = "No agents in this filter"
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -514,11 +542,12 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         quickLookDrawer.onClose = { [weak self] in self?.closeQuickLook() }
         addSubview(quickLookDrawer)
 
+        // In the document, under the lanes: in a short window it scrolls with them and never sits on one.
         for label in [emptyTitle, emptyLine] {
             label.alignment = .center
             label.lineBreakMode = .byTruncatingMiddle
             label.isHidden = true
-            addSubview(label)
+            document.addSubview(label)
         }
 
         setAccessibilityElement(true)
@@ -615,9 +644,10 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     }
 
     /// Every lane's cards, before the filter. Runs on every model change while the Overview shows: a
-    /// card's view is touched only when its card changed.
+    /// card's view is touched only when its card changed. Lanes left out count as empty: the three lanes
+    /// are always there.
     func update(lanes new: [(lane: AgentStatusGroup, cards: [OverviewCard])]) {
-        lanes = new
+        lanes = OverviewModel.allLanes(new)
         let all = Set(OverviewModel.cards(new).map(\.key))
         if peeks.keys.contains(where: { !all.contains($0) }) { peeks = peeks.filter { all.contains($0.key) } }
         updateTitle()
@@ -697,14 +727,7 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     }
 
     private func apply() {
-        let pillFiltered: [(lane: AgentStatusGroup, cards: [OverviewCard])] = lanes.compactMap { group in
-            if let laneFilter, group.lane != laneFilter { return nil }
-            let cards = group.cards.filter { card in
-                machineFilter == nil || card.key.machine == machineFilter
-            }
-            return cards.isEmpty ? nil : (group.lane, cards)
-        }
-        shownLanes = OverviewModel.filter(pillFiltered, query: query)
+        shownLanes = OverviewModel.shown(lanes, lane: laneFilter, machine: machineFilter, query: query)
         let cards = shownCards
         let keys = cards.map(\.key)
         selectedIndex = OverviewLayout.selectionAfter(change: keys, selected: selected, at: selectedIndex)
@@ -726,9 +749,14 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
             view.removeFromSuperview()
             laneViews[lane] = nil
         }
+        let totals = Dictionary(lanes.map { ($0.lane, $0.cards.count) }, uniquingKeysWith: { first, _ in first })
         for lane in shownLanes {
             let laneView = laneViews[lane.lane] ?? makeLane(lane.lane)
-            if laneView.count != lane.cards.count { laneView.set(count: lane.cards.count) }
+            // A lane with no card says why: it has none, or the filters hide the ones it has.
+            let emptyText = OverviewModel.emptyText(lane: lane.lane, total: totals[lane.lane] ?? 0)
+            if laneView.count != lane.cards.count || laneView.emptyText != emptyText {
+                laneView.set(count: lane.cards.count, emptyText: emptyText)
+            }
             for card in lane.cards {
                 let view = cardViews[card.key] ?? makeCard(card)
                 view.card = card
@@ -737,30 +765,32 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
                 view.isSelected = card.key == selected
             }
         }
-        // Lanes in their order for VoiceOver and the key loop (keeping filterBar first).
-        let ordered: [NSView] = [filterBar] + shownLanes.compactMap { laneViews[$0.lane] }
+        // Lanes in their order for VoiceOver and the key loop (keeping filterBar first), then the message.
+        let ordered: [NSView] = [filterBar] + shownLanes.compactMap { laneViews[$0.lane] } + [emptyTitle, emptyLine]
         if document.subviews != ordered {
             ordered.forEach { $0.removeFromSuperview() }
             ordered.forEach(document.addSubview)
         }
-        rebuildFilterBar()
-        place()
 
+        // The message: only when no card shows, and there are no agents at all or the filter's words or a
+        // machine pill hide them. A lane pill on a lane with no card leaves that lane's own line to say so.
         let trimmedQuery = query.trimmingCharacters(in: .whitespaces)
-        let empty = cards.isEmpty
-        emptyTitle.isHidden = !empty
-        emptyLine.isHidden = !empty || !lanes.isEmpty
-        if empty {
-            if lanes.isEmpty {
+        let noAgents = OverviewModel.cards(lanes).isEmpty
+        let showsMessage = cards.isEmpty && (noAgents || !trimmedQuery.isEmpty || machineFilter != nil)
+        emptyTitle.isHidden = !showsMessage
+        emptyLine.isHidden = !(showsMessage && noAgents)
+        if showsMessage {
+            if noAgents {
                 emptyTitle.stringValue = Self.emptyTitle
             } else if !trimmedQuery.isEmpty {
                 emptyTitle.stringValue = Self.noMatch(trimmedQuery)
             } else {
-                emptyTitle.stringValue = "No agents in this filter"
+                emptyTitle.stringValue = Self.noneInFilter
             }
             emptyLine.stringValue = Self.emptyLine
-            needsLayout = true
         }
+        rebuildFilterBar()
+        place()
     }
 
     private func rebuildFilterBar() {
@@ -918,19 +948,46 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
         let top = Self.topInset + (filterBar.isHidden ? 0 : Self.filterBarHeight + s(4).rounded())
         // A lane's view runs a little past its last row, for that row's selection ring.
         let ringRoom = OverviewCardView.ringOutset + 1
+        // The layout gives a lane with no card its header alone. Its line goes under the header, and
+        // everything after it moves down by the line's height: `shift` is the room of the lines so far.
+        let lineHeight = OverviewLaneView.emptyLineHeight
+        var shift: CGFloat = 0
         for (index, lane) in shownLanes.enumerated() {
-            guard let laneView = laneViews[lane.lane] else { continue }
             let header = frames.headers[index], cards = frames.cards[index]
-            let frame = CGRect(x: 0, y: top + header.minY, width: width, height: (cards.last?.maxY ?? header.maxY) - header.minY + ringRoom)
+            let y = top + shift + header.minY
+            if lane.cards.isEmpty { shift += lineHeight }
+            guard let laneView = laneViews[lane.lane] else { continue }
+            let height = cards.last.map { $0.maxY - header.minY + ringRoom } ?? (header.height + lineHeight)
+            let frame = CGRect(x: 0, y: y, width: width, height: height)
             if laneView.frame != frame { laneView.frame = frame }
             let headerFrame = CGRect(x: header.minX, y: s(8).rounded(), width: header.width, height: header.height - s(8).rounded())
             if laneView.header.frame != headerFrame { laneView.header.frame = headerFrame }
+            let lineFrame = CGRect(x: header.minX, y: header.height, width: header.width, height: lineHeight)
+            if laneView.emptyLabel.frame != lineFrame { laneView.emptyLabel.frame = lineFrame }
             for (card, rect) in zip(lane.cards, cards) {
                 let frame = rect.offsetBy(dx: 0, dy: -header.minY)
                 if let view = cardViews[card.key], view.frame != frame { view.frame = frame }
             }
         }
-        let size = CGSize(width: width, height: max(top + frames.height + Self.bottomInset, scrollView.contentSize.height))
+        var bottom = top + frames.height + shift
+
+        // The message: in the middle of what shows, or right under the last lane where the middle is
+        // taken (a short window), and the document grows to hold it.
+        if !emptyTitle.isHidden {
+            let titleHeight = emptyTitle.intrinsicContentSize.height
+            let middle = scrollView.contentSize.height / 2 - s(10)
+            let titleY = max(middle - titleHeight, bottom + s(16)).rounded()
+            let inset = s(16), room = max(0, width - 2 * s(16))
+            let titleFrame = CGRect(x: inset, y: titleY, width: room, height: titleHeight)
+            if emptyTitle.frame != titleFrame { emptyTitle.frame = titleFrame }
+            bottom = titleFrame.maxY
+            if !emptyLine.isHidden {
+                let lineFrame = CGRect(x: inset, y: titleFrame.maxY + s(6), width: room, height: emptyLine.intrinsicContentSize.height)
+                if emptyLine.frame != lineFrame { emptyLine.frame = lineFrame }
+                bottom = lineFrame.maxY
+            }
+        }
+        let size = CGSize(width: width, height: max(bottom + Self.bottomInset, scrollView.contentSize.height))
         if document.frame.size != size { document.setFrameSize(size) }
     }
 
@@ -980,11 +1037,6 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
             quickLookDrawer.frame = targetDrawerFrame
         }
         place()
-
-        let titleHeight = emptyTitle.intrinsicContentSize.height, lineHeight = emptyLine.intrinsicContentSize.height
-        let middle = body.midY - s(10)
-        emptyTitle.frame = CGRect(x: s(16), y: middle - titleHeight, width: max(0, bounds.width - s(32)), height: titleHeight)
-        emptyLine.frame = CGRect(x: s(16), y: middle + s(6), width: max(0, bounds.width - s(32)), height: lineHeight)
     }
 
     // MARK: Peeks

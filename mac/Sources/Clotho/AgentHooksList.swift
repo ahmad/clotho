@@ -25,8 +25,9 @@ final class AgentHookRow: NSView {
     private(set) var removeButton: ClosureButton?
     let spinner = NSProgressIndicator()
 
-    /// The words under the Copilot row: its hook format has not met a running Copilot CLI yet.
-    static let copilotNote = "The GitHub Copilot CLI hook format was checked against GitHub\u{2019}s documentation, not yet against a running Copilot CLI."
+    /// The words under the Copilot row: its hook format has not met a running Copilot CLI yet. Nonisolated:
+    /// the install confirmation's text (`AppDelegate.hooksInstallText`) ends with it, off the main actor.
+    nonisolated static let copilotNote = "The GitHub Copilot CLI hook format was checked against GitHub\u{2019}s documentation, not yet against a running Copilot CLI."
     /// The words under the Antigravity row: where its hooks go, and what they add to what Clotho shows anyway.
     static let antigravityNote = "Hooks file: ~/.gemini/config/hooks.json. Without the hook Clotho still shows running, waiting and done; "
         + "the hook adds the prompt, the tool and the conversation to resume."

@@ -894,19 +894,63 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
 
     /// `agent.answer`, like clothod: `stale` unless `question` is the id of the `question` the pane's
     /// agent holds; otherwise the answer is taken, `question` leaves the agent (`questions` stay, as
-    /// they do until Antigravity moves on) and an `agent` event says so. `answerError`, when set, is
-    /// thrown instead and changes nothing. Every call is recorded in `answers`, refused or not.
-    public func answer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+    /// they do until Antigravity moves on) and an `agent` event says so. The next of `answerErrors`, or
+    /// else `answerError`, when set, is thrown instead and changes nothing. Every call is recorded in
+    /// `answers`, refused or not.
+    ///
+    /// With `agent.answer.steps` (a held `question` with a `step`, or a `count` over 1), like clothod
+    /// 0.1.41: an `index` that is 0 or past `count` is `bad_request`, and one already answered `stale`.
+    /// With a `step`: no `index` is `not_showing` for a call of several questions and `unsupported` for a
+    /// multi-select;
+    /// an `index` other than the step's is `stale`; a way not in `step.answer`, or empty `options`, is
+    /// `unsupported`. A taken answer to a call of one question takes `question` away; to one of several,
+    /// only its `step` (the picker moves on: `showStep` brings the next). Without a `step`, a call of
+    /// several questions is `not_showing`.
+    public func answer(pane: PaneID, question: String, index: Int?, _ answer: AgentAnswer) async throws {
         try locked {
-            recordedAnswers.append((pane, question, answer))
+            recordedAnswers.append((pane: pane, question: question, index: index, answer: answer))
+            if !queuedAnswerErrors.isEmpty { throw queuedAnswerErrors.removeFirst() }
             if let refusal = injectedAnswerError { throw refusal }
             guard let p = state.panes.firstIndex(where: { $0.id == pane }),
                   let held = state.panes[p].agent?.question, held.id == question else {
                 throw BackendError(code: "stale", message: "question \(question) was already answered or is gone")
             }
-            state.panes[p].agent?.question = nil
-            continuation.yield(.agent(pane, state.panes[p].agent))
-            publishPane(at: p)
+            let count = held.count ?? 1
+            // 0.1.41's call: one with a `step`, or with several questions.
+            let stepped = held.step != nil || count > 1
+            let answered = answeredSteps[pane].flatMap { $0.id == question ? $0.indices : nil } ?? []
+            if stepped, let index, index < 1 || index > count {
+                throw BackendError(code: "bad_request", message: "index \(index) is not a question of this call")
+            }
+            if stepped, answered.contains(index ?? 1) {
+                throw BackendError(code: "stale", message: "question \(index ?? 1) of this call was already answered")
+            }
+            if let step = held.step {
+                if index == nil, count > 1 {
+                    throw BackendError(code: "not_showing", message: "a call with several questions is answered with an index")
+                }
+                if index == nil, step.multi {
+                    throw BackendError(code: "unsupported", message: "a multi-select question is answered with an index")
+                }
+                if let index, index != step.index {
+                    throw BackendError(code: "stale", message: "question \(index) is not the one showing")
+                }
+                if !step.answer.contains(answer.way.rawValue) || answer == .options([]) {
+                    throw BackendError(code: "unsupported", message: "this question can't be answered that way")
+                }
+            } else if count > 1 {
+                throw BackendError(code: "not_showing", message: "no question of this call is provably showing")
+            }
+            if stepped { answeredSteps[pane] = (question, answered.union([index ?? 1])) }
+            if count > 1 {
+                // A change of `step` alone is an `agent` event and nothing else.
+                state.panes[p].agent?.question?.step = nil
+                continuation.yield(.agent(pane, state.panes[p].agent))
+            } else {
+                state.panes[p].agent?.question = nil
+                continuation.yield(.agent(pane, state.panes[p].agent))
+                publishPane(at: p)
+            }
         }
         // The daemon's `agent` event can reach a client before its reply does.
         let delay = locked { answerReplyDelaySeconds }
@@ -925,15 +969,35 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     public var keysCalls: [(pane: PaneID, text: String?, keys: [String])] { locked { recordedKeys } }
     private var recordedKeys: [(pane: PaneID, text: String?, keys: [String])] = []
 
-    /// What `answer` was told, in order, refused calls included (tests).
-    public var answers: [(pane: PaneID, question: String, answer: AgentAnswer)] { locked { recordedAnswers } }
-    private var recordedAnswers: [(pane: PaneID, question: String, answer: AgentAnswer)] = []
+    /// What `answer` was told, in order, refused calls included (tests). `index` is nil for 0.1.40's request.
+    public var answers: [(pane: PaneID, question: String, index: Int?, answer: AgentAnswer)] { locked { recordedAnswers } }
+    private var recordedAnswers: [(pane: PaneID, question: String, index: Int?, answer: AgentAnswer)] = []
     /// A refusal for every `answer` from now on (`not_showing`, `busy`, …); nil answers as clothod would.
     public var answerError: BackendError? {
         get { locked { injectedAnswerError } }
         set { locked { injectedAnswerError = newValue } }
     }
     private var injectedAnswerError: BackendError?
+    /// Refusals for the next `answer` calls, one each, in order, before `answerError` is looked at
+    /// (`busy` then a taken answer, say).
+    public var answerErrors: [BackendError] {
+        get { locked { queuedAnswerErrors } }
+        set { locked { queuedAnswerErrors = newValue } }
+    }
+    private var queuedAnswerErrors: [BackendError] = []
+    /// The questions of the call answered on each pane, by `question.id`.
+    private var answeredSteps: [PaneID: (id: String, indices: Set<Int>)] = [:]
+
+    /// Shows another page of the pane's agent's picker, as clothod does when it reads one: sets the held
+    /// `question`'s `step` (nil: no page is provable) and sends an `agent` event, and no `pane` event.
+    /// Nothing without a `question`.
+    public func showStep(_ pane: PaneID, _ step: AgentQuestion.Step?) {
+        locked {
+            guard let p = state.panes.firstIndex(where: { $0.id == pane }), state.panes[p].agent?.question != nil else { return }
+            state.panes[p].agent?.question?.step = step
+            continuation.yield(.agent(pane, state.panes[p].agent))
+        }
+    }
 
     public struct DecisionRecord: Equatable, Sendable {
         public var pane: PaneID
@@ -1074,6 +1138,8 @@ public final class FakeBackend: SessionBackend, @unchecked Sendable {
     public func setAgent(_ pane: PaneID, _ agent: AgentInfo?) {
         locked {
             guard let p = state.panes.firstIndex(where: { $0.id == pane }) else { return }
+            // A question set from here starts with nothing answered.
+            answeredSteps[pane] = nil
             var agent = agent
             if let previous = state.panes[p].agent, previous.isMuted, agent?.kind == previous.kind, agent?.muted == nil {
                 agent?.muted = true

@@ -49,6 +49,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     /// The question an Antigravity agent's picker shows: its text and the shared answer controls.
     let answerContainer = NSView()
     let answerTitleLabel = NSTextField(labelWithString: "Question")
+    /// "Question 1 of 2", above the question, when the picker asks several a step at a time
+    /// (`agent.answer.steps`); hidden otherwise.
+    let answerPositionLabel = NSTextField(labelWithString: "")
     let answerPromptLabel = NSTextField(wrappingLabelWithString: "")
     let answerView = AgentAnswerView()
     let peekHeading = NSTextField(labelWithString: "TERMINAL PEEK (LIVE)")
@@ -83,8 +86,8 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
     var onDecide: ((PaneKey, String, PermissionDecision, String?) -> Void)?
     var onAnswer: ((PaneKey, String, [String: String]) -> Void)?
     var onReply: ((PaneKey, String) -> Void)?
-    /// Answers the picker question with this id (`agent.answer`).
-    var onAnswerQuestion: ((PaneKey, String, AgentAnswer) -> Void)?
+    /// Answers the picker question (`agent.answer`): the question, and its step with `agent.answer.steps`.
+    var onAnswerQuestion: ((PaneKey, AgentAnswerTarget, AgentAnswer) -> Void)?
     var onOpenChangedFile: ((PaneKey, GitChangedFile, GitChangeGroup) -> Void)?
 
     static var drawerWidth: CGFloat { s(420) }
@@ -210,7 +213,10 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         answerPromptLabel.font = .systemFont(ofSize: s(12), weight: .medium)
         answerPromptLabel.textColor = Theme.foreground
         answerPromptLabel.isSelectable = true
-        answerView.onAnswer = { [weak self] question, answer in self?.answerPressed(question, answer) }
+        answerPositionLabel.font = .systemFont(ofSize: s(10.5), weight: .medium)
+        answerPositionLabel.textColor = Theme.secondaryText
+        answerPositionLabel.isHidden = true
+        answerView.onAnswer = { [weak self] target, answer in self?.answerPressed(target, answer) }
         answerView.onOpenPane = { [weak self] in
             guard let self, let key = currentDetail?.card.key else { return }
             onOpenPane?(key)
@@ -219,7 +225,7 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
             guard let self else { return }
             window?.makeFirstResponder(superview)
         }
-        let answerStack = NSStackView(views: [answerTitleLabel, answerPromptLabel, answerView])
+        let answerStack = NSStackView(views: [answerTitleLabel, answerPositionLabel, answerPromptLabel, answerView])
         answerStack.orientation = .vertical
         answerStack.alignment = .leading
         answerStack.spacing = s(6)
@@ -558,6 +564,9 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         guard !answerContainer.isHidden, let detail = currentDetail, let policy = detail.answerPolicy else { return }
         let prompt = DiffText.display(policy.prompt)
         if answerPromptLabel.stringValue != prompt { answerPromptLabel.stringValue = prompt }
+        let position = policy.positionText ?? ""
+        if answerPositionLabel.stringValue != position { answerPositionLabel.stringValue = position }
+        answerPositionLabel.isHidden = policy.positionText == nil
         let guardID = TriagePopoverController.answerGuardID(policy)
         let ready = guardID.map { answerGuard.canDecide(requestID: $0, at: now) } ?? false
         answerView.configure(policy: policy, enabled: ready, sending: detail.answerSending, failure: detail.answerFailure,
@@ -569,12 +578,13 @@ final class OverviewQuickLookDrawer: NSView, NSTextFieldDelegate {
         }
     }
 
-    /// One press on the picker question's controls: sent once the settle has passed, never twice.
-    func answerPressed(_ question: String, _ answer: AgentAnswer, now: Date = Date()) {
-        guard let detail = currentDetail, let policy = detail.answerPolicy, policy.questionID == question,
+    /// One press on the picker question's controls: sent once the settle of `target` (the question, or
+    /// its step) has passed, never twice.
+    func answerPressed(_ target: AgentAnswerTarget, _ answer: AgentAnswer, now: Date = Date()) {
+        guard let detail = currentDetail, let policy = detail.answerPolicy, policy.answerTarget == target,
               !detail.answerSending,
-              answerGuard.canDecide(requestID: TriagePopoverController.answerGuardID(question: question), at: now) else { return }
-        onAnswerQuestion?(detail.card.key, question, answer)
+              answerGuard.canDecide(requestID: target.settleID, at: now) else { return }
+        onAnswerQuestion?(detail.card.key, target, answer)
     }
 
     private func scheduleSettleRefresh(now: Date = Date()) {

@@ -197,10 +197,12 @@ final class AgentAnswerReplyPathTests: XCTestCase {
                                paneTitle: "zsh", tabTitle: "zsh", info: info, canReply: true, canMute: true)
         let card = try XCTUnwrap(OverviewCard(entry))
         let drawer = OverviewQuickLookDrawer()
-        var answered: [(PaneKey, String, AgentAnswer)] = []
+        var answered: [(PaneKey, AgentAnswerTarget, AgentAnswer)] = []
+        // Without `agent.answer.steps`: the question as a whole.
+        let q1 = AgentAnswerTarget(questionID: "q1", index: nil)
         var replies = 0
         var opened = 0
-        drawer.onAnswerQuestion = { key, question, answer in answered.append((key, question, answer)) }
+        drawer.onAnswerQuestion = { key, target, answer in answered.append((key, target, answer)) }
         drawer.onReply = { _, _ in replies += 1 }
         drawer.onOpenPane = { _ in opened += 1 }
 
@@ -215,24 +217,25 @@ final class AgentAnswerReplyPathTests: XCTestCase {
         XCTAssertEqual(drawer.answerPromptLabel.stringValue, "How should I update the branch?")
         XCTAssertEqual(drawer.answerView.optionButtons.count, 3)
         XCTAssertTrue(drawer.answerView.optionButtons.allSatisfy { !$0.isEnabled }, "off inside the settle")
-        drawer.answerPressed("q1", .option(2), now: t0.addingTimeInterval(0.2))
+        drawer.answerPressed(q1, .option(2), now: t0.addingTimeInterval(0.2))
         XCTAssertTrue(answered.isEmpty)
 
         drawer.refreshAnswer(now: t0.addingTimeInterval(0.6))
         XCTAssertTrue(drawer.answerView.optionButtons.allSatisfy(\.isEnabled))
         XCTAssertNotNil(drawer.answerView.writeInField)
         XCTAssertNotNil(drawer.answerView.skipButton)
-        drawer.answerPressed("q1", .option(2), now: t0.addingTimeInterval(0.6))
+        drawer.answerPressed(q1, .option(2), now: t0.addingTimeInterval(0.6))
         XCTAssertEqual(answered.count, 1)
         XCTAssertEqual(answered.first?.0, PaneKey(machine: "local", pane: 4))
-        XCTAssertEqual(answered.first?.1, "q1")
+        XCTAssertEqual(answered.first?.1, q1)
+        XCTAssertTrue(drawer.answerPositionLabel.isHidden, "one question: no position")
         XCTAssertEqual(answered.first?.2, .option(2))
 
         // On its way: a second press sends nothing.
         detail.answerSending = true
         drawer.update(detail, now: t0.addingTimeInterval(0.7))
         XCTAssertTrue(drawer.answerView.optionButtons.allSatisfy { !$0.isEnabled })
-        drawer.answerPressed("q1", .option(1), now: t0.addingTimeInterval(0.8))
+        drawer.answerPressed(q1, .option(1), now: t0.addingTimeInterval(0.8))
         XCTAssertEqual(answered.count, 1)
 
         // Refused: the words, and the way to the Pane.
