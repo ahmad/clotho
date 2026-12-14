@@ -171,92 +171,7 @@ fn stdin_json() -> Option<Value> {
 /// `pane` is `$CLOTHO_PANE`; `sockets` lists the daemons to try (only called once there is
 /// something to send).
 fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> Vec<PathBuf>) -> Result<(), Failure> {
-    let ReportArgs { mut state, mut kind, mut message, mut session, tail, needs_user, hook, by_hand } = parse_report(args)?;
-    let pane = match pane.as_deref().map(str::parse::<u64>) {
-        Some(Ok(p)) => p,
-        Some(Err(_)) => return Err(failed("CLOTHO_PANE is not a pane id")),
-        None => return Err(failed("not in a Clotho pane (CLOTHO_PANE is not set)")),
-    };
-    // Turn context: what the user asked, the tool in use (agent.report's prompt/tool/tool_input).
-    let mut extra: Vec<(&str, String)> = Vec::new();
-    let mut choices: Vec<String> = Vec::new();
-    let mut questions: Vec<AgentQuestion> = Vec::new();
-    match hook {
-        Some(HookInput::Claude) => {
-            let Some(v) = stdin_json() else { return Ok(()) };
-            let Some(s) = claude_hook_state(&v) else { return Ok(()) };
-            state = Some(s.into());
-            kind = Some("claude".into());
-            message = v["message"].as_str().map(String::from);
-            session = v["session_id"].as_str().filter(|s| safe_session(s)).map(String::from);
-            let (m, e) = claude_hook_context(&v);
-            if m.is_some() {
-                message = m;
-            }
-            if v["hook_event_name"] == "PreToolUse" {
-                if let Some(name) = v["tool_name"].as_str() {
-                    choices = tool_choices(name, &v["tool_input"]);
-                    questions = tool_questions(name, &v["tool_input"]);
-                }
-            }
-            extra = e;
-        }
-        Some(HookInput::Gemini) => {
-            let Some(v) = stdin_json() else { return Ok(()) };
-            let Some((s, m, e)) = gemini_hook(&v) else { return Ok(()) };
-            state = Some(s.into());
-            kind = Some("gemini".into());
-            message = m;
-            extra = e;
-        }
-        Some(HookInput::Antigravity) => {
-            let Some(v) = stdin_json() else { return Ok(()) };
-            let Some(r) = antigravity_hook(&v) else { return Ok(()) };
-            state = Some(r.state.into());
-            kind = Some("antigravity".into());
-            message = r.message;
-            session = r.session;
-            extra = r.extra;
-        }
-        Some(HookInput::Codex(payload)) => {
-            let Ok(v) = serde_json::from_str::<Value>(&payload) else { return Ok(()) };
-            if v["type"] != "agent-turn-complete" {
-                return Ok(());
-            }
-            state = Some("done".into());
-            kind = Some("codex".into());
-            // The thread is the session `codex resume <id>` takes (Codex 0.164's payload
-            // carries it as "thread-id").
-            session = v["thread-id"].as_str().filter(|s| safe_session(s)).map(String::from);
-            let reply = v["last-assistant-message"].as_str();
-            message = reply.map(|m| one_line(m, RESULT_MAX));
-            extra.extend(reply.and_then(reply_tail).map(|t| ("tail", t)));
-            extra.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
-            // The user's messages in this turn, oldest first: the last one is what they asked.
-            let asked = v["input-messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str).map(user_prompt);
-            extra.extend(asked.map(|q| ("prompt", q)));
-        }
-        None => {}
-    }
-    let Some(state) = state else { return Ok(()) };
-    let mut params = json!({"pane": pane, "state": state, "pid": std::process::id()});
-    for (k, v) in [("kind", kind), ("message", message), ("session", session), ("tail", tail)] {
-        if let Some(v) = v {
-            params[k] = json!(v);
-        }
-    }
-    if let Some(n) = needs_user {
-        params["needs_user"] = json!(n);
-    }
-    for (k, v) in extra {
-        params[k] = json!(v);
-    }
-    if !choices.is_empty() {
-        params["choices"] = json!(choices);
-    }
-    if !questions.is_empty() {
-        params["questions"] = json!(questions);
-    }
+    let Some((params, by_hand)) = report_params(args, pane, stdin_json)? else { return Ok(()) };
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
     for sock in sockets() {
@@ -276,6 +191,105 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
         }
     }
     Err(failed(refused.unwrap_or_else(|| "no clothod reachable".into())))
+}
+
+/// agent.report's params for these arguments, and whether the report was made by hand. None when
+/// there is nothing to report. `stdin` reads the hook's JSON, and only a hook form calls it.
+fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> Option<Value>) -> Result<Option<(Value, bool)>, Failure> {
+    let ReportArgs { mut state, mut kind, mut message, mut session, tail, needs_user, hook, by_hand } = parse_report(args)?;
+    let pane = match pane.as_deref().map(str::parse::<u64>) {
+        Some(Ok(p)) => p,
+        Some(Err(_)) => return Err(failed("CLOTHO_PANE is not a pane id")),
+        None => return Err(failed("not in a Clotho pane (CLOTHO_PANE is not set)")),
+    };
+    // Turn context: what the user asked, the tool in use (agent.report's prompt/tool/tool_input).
+    let mut extra: Vec<(&str, String)> = Vec::new();
+    let mut choices: Vec<String> = Vec::new();
+    let mut questions: Vec<AgentQuestion> = Vec::new();
+    let mut question: Option<Value> = None;
+    match hook {
+        Some(HookInput::Claude) => {
+            let Some(v) = stdin() else { return Ok(None) };
+            let Some(s) = claude_hook_state(&v) else { return Ok(None) };
+            state = Some(s.into());
+            kind = Some("claude".into());
+            message = v["message"].as_str().map(String::from);
+            session = v["session_id"].as_str().filter(|s| safe_session(s)).map(String::from);
+            let (m, e) = claude_hook_context(&v);
+            if m.is_some() {
+                message = m;
+            }
+            if v["hook_event_name"] == "PreToolUse" {
+                if let Some(name) = v["tool_name"].as_str() {
+                    choices = tool_choices(name, &v["tool_input"]);
+                    questions = tool_questions(name, &v["tool_input"]);
+                }
+            }
+            extra = e;
+        }
+        Some(HookInput::Gemini) => {
+            let Some(v) = stdin() else { return Ok(None) };
+            let Some((s, m, e)) = gemini_hook(&v) else { return Ok(None) };
+            state = Some(s.into());
+            kind = Some("gemini".into());
+            message = m;
+            extra = e;
+        }
+        Some(HookInput::Antigravity) => {
+            let Some(v) = stdin() else { return Ok(None) };
+            let Some(r) = antigravity_hook(&v) else { return Ok(None) };
+            state = Some(r.state.into());
+            kind = Some("antigravity".into());
+            message = r.message;
+            session = r.session;
+            extra = r.extra;
+            // Never `choices`: see [`antigravity_hook`].
+            questions = r.questions;
+            question = r.question;
+        }
+        Some(HookInput::Codex(payload)) => {
+            let Ok(v) = serde_json::from_str::<Value>(&payload) else { return Ok(None) };
+            if v["type"] != "agent-turn-complete" {
+                return Ok(None);
+            }
+            state = Some("done".into());
+            kind = Some("codex".into());
+            // The thread is the session `codex resume <id>` takes (Codex 0.164's payload
+            // carries it as "thread-id").
+            session = v["thread-id"].as_str().filter(|s| safe_session(s)).map(String::from);
+            let reply = v["last-assistant-message"].as_str();
+            message = reply.map(|m| one_line(m, RESULT_MAX));
+            extra.extend(reply.and_then(reply_tail).map(|t| ("tail", t)));
+            extra.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
+            // The user's messages in this turn, oldest first: the last one is what they asked.
+            let asked = v["input-messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str).map(user_prompt);
+            extra.extend(asked.map(|q| ("prompt", q)));
+        }
+        None => {}
+    }
+    let Some(state) = state else { return Ok(None) };
+    let mut params = json!({"pane": pane, "state": state, "pid": std::process::id()});
+    for (k, v) in [("kind", kind), ("message", message), ("session", session), ("tail", tail)] {
+        if let Some(v) = v {
+            params[k] = json!(v);
+        }
+    }
+    if let Some(n) = needs_user {
+        params["needs_user"] = json!(n);
+    }
+    for (k, v) in extra {
+        params[k] = json!(v);
+    }
+    if !choices.is_empty() {
+        params["choices"] = json!(choices);
+    }
+    if !questions.is_empty() {
+        params["questions"] = json!(questions);
+    }
+    if let Some(q) = question {
+        params["question"] = q;
+    }
+    Ok(Some((params, by_hand)))
 }
 
 /// `clothod report --claude-permission`, Claude Code's PermissionRequest hook: ask the pane's
@@ -494,6 +508,7 @@ fn parse_question_item(q: &Value) -> Option<AgentQuestion> {
     let multi_select = q
         .get("multiSelect")
         .or_else(|| q.get("multi_select"))
+        .or_else(|| q.get("is_multi_select"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let options = q
@@ -814,6 +829,11 @@ struct AntigravityReport {
     session: Option<String>,
     /// agent.report's prompt / tool / tool_input / tool_event / tool_error / tail / full_reply.
     extra: Vec<(&'static str, String)>,
+    /// What an `ask_question` call is asking (PreToolUse only), cut to agent.report's caps.
+    questions: Vec<AgentQuestion>,
+    /// agent.report's `question`: the call's id and what its picker holds, uncut. Only with
+    /// `questions`, and only when the id is one clothod will keep.
+    question: Option<Value>,
 }
 
 /// What an Antigravity (`agy`) hook event reports, or None for events that say nothing about
@@ -822,9 +842,15 @@ struct AntigravityReport {
 /// every event, `invocationNum` (PreInvocation), `toolCall` and `error` (PreToolUse,
 /// PostToolUse), `terminationReason`, `error` and `fullyIdle` (Stop).
 ///
-/// Nothing here waits for the user: Antigravity's hooks have no permission event, and
-/// PreToolUse fires for every tool whether or not it will ask. So no choices, questions or
-/// permission request are ever sent.
+/// Antigravity's hooks have no permission event, and PreToolUse fires for every tool whether or
+/// not it will ask, so no permission request is ever sent. The one tool that always waits for
+/// the user is `ask_question`: its PreToolUse comes before the picker is drawn and carries what
+/// it asks, which goes out as `questions`, with `question` (the call's id, how many questions,
+/// and how many options the first has, both uncut) when the id is usable. Every other event
+/// sends neither, which clears them in the daemon.
+///
+/// `choices` is never sent: the apps answer a choice by typing its label and Enter, and in
+/// Antigravity's picker Enter takes the highlighted option, whichever label was typed.
 fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
     let conversation = v["conversationId"].as_str();
     let root = v["rootConversationId"].as_str();
@@ -844,6 +870,7 @@ fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
         }
         e
     };
+    let (mut questions, mut question) = (Vec::new(), None);
     let (state, message, extra): (&'static str, Option<String>, Vec<(&'static str, String)>) = match v["hookEventName"].as_str().unwrap_or("") {
         "SessionStart" => ("starting", None, vec![]),
         // Before every model call, not once per prompt: only call 0 starts the turn. (agy
@@ -855,6 +882,9 @@ fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
         "PreToolUse" => {
             let mut e = tool();
             e.push(("tool_event", "pre".into()));
+            if v["toolCall"]["name"] == ANTIGRAVITY_ASK {
+                (questions, question) = antigravity_question(&v["toolCall"]);
+            }
             ("running", None, e)
         }
         "PostToolUse" => {
@@ -885,12 +915,37 @@ fn antigravity_hook(v: &Value) -> Option<AntigravityReport> {
         },
         _ => return None,
     };
-    Some(AntigravityReport { state, message, session, extra })
+    Some(AntigravityReport { state, message, session, extra, questions, question })
 }
 
-/// An Antigravity tool call's key input: the command line for `run_command`, else whatever
-/// [`tool_input`] makes of a tool it doesn't know (the first text among its arguments).
+/// Antigravity's tool that asks the user: its arguments are `questions`, each with `question`,
+/// `options` and `is_multi_select`.
+const ANTIGRAVITY_ASK: &str = "ask_question";
+
+/// An `ask_question` call's questions (cut to [`MAX_QUESTIONS`] and [`MAX_QUESTION_OPTIONS`]) and
+/// agent.report's `question` for it: `{"id", "count", "options"}`, where `count` is how many
+/// questions the call has and `options` how many the first one has, both uncut, since they say
+/// which keys the picker takes. No `question` (the questions are for viewing only) when the id
+/// is missing or not 1-64 of `[A-Za-z0-9_-]`, or when a question or one of the first question's
+/// options was dropped as unusable: what is listed would then not line up with the picker.
+fn antigravity_question(call: &Value) -> (Vec<AgentQuestion>, Option<Value>) {
+    let questions = parse_questions(&call["args"]);
+    let raw = call["args"]["questions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let count = raw.len();
+    let options = raw.first().and_then(|q| q.get("options").or_else(|| q.get("choices"))).and_then(Value::as_array).map_or(0, Vec::len);
+    let id = call["id"].as_str().filter(|i| (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    let whole = questions.len() == count.min(MAX_QUESTIONS) && questions.first().is_some_and(|q| q.options.len() == options.min(MAX_QUESTION_OPTIONS));
+    let question = id.filter(|_| whole).map(|id| json!({"id": id, "count": count, "options": options}));
+    (questions, question)
+}
+
+/// An Antigravity tool call's key input: the command line for `run_command`, the first question
+/// for `ask_question`, else whatever [`tool_input`] makes of a tool it doesn't know (the first
+/// text among its arguments).
 fn antigravity_tool_input(name: &str, args: &Value) -> Option<String> {
+    if name == ANTIGRAVITY_ASK {
+        return args["questions"][0]["question"].as_str().map(|t| one_line(t, TOOL_INPUT_MAX)).filter(|t| !t.is_empty());
+    }
     let key = match name {
         "run_command" => "CommandLine",
         _ => "",
@@ -2122,7 +2177,7 @@ mod tests {
         let base = format!(r#""conversationId":"{id}","workspacePaths":["/tmp/p"],"transcriptPath":"/nonexistent/transcript.jsonl","modelName":"auto","lastUserInput":"\n fix the build\nand test","cwd":"/tmp/p""#);
         let ev = |rest: &str| format!("{{{base},{rest}}}");
         let report = |state: &'static str, message: Option<&str>, extra: Vec<(&'static str, &str)>| {
-            Some(AntigravityReport { state, message: message.map(String::from), session: Some(id.to_string()), extra: extra.into_iter().map(|(k, v)| (k, v.to_string())).collect() })
+            Some(AntigravityReport { state, message: message.map(String::from), session: Some(id.to_string()), extra: extra.into_iter().map(|(k, v)| (k, v.to_string())).collect(), questions: vec![], question: None })
         };
         assert_eq!(hook(&ev(r#""hookEventName":"SessionStart""#)), report("starting", None, vec![]));
         // The prompt goes with the turn's first model call only (0, which protojson may leave out).
@@ -2192,6 +2247,103 @@ mod tests {
             assert_eq!(hook(&ev(&format!(r#""hookEventName":"{quiet}""#))), None, "{quiet}");
         }
         assert_eq!(hook("{}"), None);
+    }
+
+    /// `ask_question`: its PreToolUse carries the questions and the call's id; nothing else does.
+    #[test]
+    fn antigravity_hook_questions() {
+        let hook = |j: &str| antigravity_hook(&serde_json::from_str(j).unwrap()).unwrap();
+        let labels = |q: &AgentQuestion| q.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>();
+
+        let single = hook(include_str!("../tests/fixtures/antigravity/pre_ask_single.json"));
+        assert_eq!(single.state, "running");
+        assert_eq!(single.extra, vec![("tool", "ask_question".to_string()), ("tool_input", "Which database should the notes app use?".to_string()), ("tool_event", "pre".to_string())]);
+        assert_eq!(single.questions.len(), 1);
+        assert_eq!(single.questions[0].question, "Which database should the notes app use?");
+        assert!(!single.questions[0].multi_select);
+        // "(Recommended) " stays in the label, in Antigravity's order.
+        assert_eq!(labels(&single.questions[0]), ["(Recommended) SQLite", "PostgreSQL", "Plain JSON files"]);
+        assert_eq!(single.question, Some(json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3})));
+
+        let multi = hook(include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"));
+        assert_eq!(multi.questions.len(), 1);
+        assert!(multi.questions[0].multi_select);
+        assert_eq!(multi.question, Some(json!({"id": "eb197ee7-8110-4097-9467-d54758c87653", "count": 1, "options": 4})));
+
+        let three = hook(include_str!("../tests/fixtures/antigravity/pre_ask_three.json"));
+        assert_eq!(three.questions.len(), 3);
+        assert_eq!(three.question, Some(json!({"id": "c81004e8-39e7-41a5-b7bf-a81300eb7a13", "count": 3, "options": 3})));
+
+        // The answer's event sends neither, picked or skipped: that clears them in the daemon.
+        for post in [include_str!("../tests/fixtures/antigravity/post_ask_picked.json"), include_str!("../tests/fixtures/antigravity/post_ask_skipped.json")] {
+            let r = hook(post);
+            assert_eq!((r.state, r.questions, r.question), ("running", vec![], None));
+            assert_eq!(r.extra.last(), Some(&("tool_event", "post".to_string())));
+        }
+
+        let pre = |call: Value| antigravity_hook(&json!({"hookEventName": "PreToolUse", "conversationId": "c1", "toolCall": call})).unwrap();
+        let ask = |id: Value, questions: Value| pre(json!({"id": id, "name": "ask_question", "args": {"questions": questions}}));
+        let one = |n: usize| json!([{"question": "Which?", "options": (1..=n).map(|i| format!("Option {i}")).collect::<Vec<_>>()}]);
+        // The lists are cut to agent.report's caps; `question` says what the picker really holds.
+        let eleven = ask(json!("t1"), one(11));
+        assert_eq!(eleven.questions[0].options.len(), MAX_QUESTION_OPTIONS);
+        assert_eq!(eleven.question, Some(json!({"id": "t1", "count": 1, "options": 11})));
+        let many = ask(json!("t1"), json!((1..=6).map(|i| json!({"question": format!("Q{i}?"), "options": ["a", "b"]})).collect::<Vec<_>>()));
+        assert_eq!(many.questions.len(), MAX_QUESTIONS);
+        assert_eq!(many.question, Some(json!({"id": "t1", "count": 6, "options": 2})));
+        let no_options = ask(json!("t1"), json!([{"question": "Why?"}]));
+        assert_eq!((no_options.questions.len(), no_options.question), (1, Some(json!({"id": "t1", "count": 1, "options": 0}))));
+        // A bad or missing id: the questions go out for viewing, with no `question`.
+        for bad in [json!(""), json!("a b"), json!("id;rm"), json!("x".repeat(65)), json!("caf\u{e9}"), json!(7), Value::Null] {
+            let r = ask(bad.clone(), one(3));
+            assert_eq!((r.questions.len(), r.question), (1, None), "{bad}");
+        }
+        assert!(ask(json!("x".repeat(64)), one(3)).question.is_some());
+        assert!(ask(json!("A-z_09"), one(3)).question.is_some());
+        // A dropped question or option would shift the picker's numbers: view-only.
+        assert_eq!(ask(json!("t1"), json!([{"question": "Which?", "options": ["a", "", "c"]}])).question, None);
+        let dropped = ask(json!("t1"), json!([{"options": ["a"]}, {"question": "Second?", "options": ["b"]}]));
+        assert_eq!((dropped.questions.len(), dropped.question), (1, None));
+        // Nothing to ask is nothing sent.
+        let empty = ask(json!("t1"), json!([]));
+        assert_eq!((empty.questions, empty.question), (vec![], None));
+        // Only `ask_question` is read for questions.
+        let other = pre(json!({"id": "t1", "name": "run_command", "args": {"CommandLine": "ls", "questions": [{"question": "Which?", "options": ["a"]}]}}));
+        assert_eq!((other.questions, other.question), (vec![], None));
+    }
+
+    /// The report for an Antigravity question: `questions` and `question`, never `choices` (the
+    /// apps would type a choice's label and Enter, which picks the highlighted option).
+    #[test]
+    fn antigravity_report_params_never_hold_choices() {
+        let params = |j: &str| {
+            let v: Value = serde_json::from_str(j).unwrap();
+            report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || Some(v)).unwrap().unwrap()
+        };
+        for fixture in [
+            include_str!("../tests/fixtures/antigravity/pre_ask_single.json"),
+            include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"),
+            include_str!("../tests/fixtures/antigravity/pre_ask_three.json"),
+        ] {
+            let (p, by_hand) = params(fixture);
+            assert!(!by_hand);
+            assert_eq!((&p["kind"], &p["state"], &p["pane"]), (&json!("antigravity"), &json!("running"), &json!(7)));
+            assert!(p.get("choices").is_none(), "{p}");
+            assert!(p["questions"].as_array().is_some_and(|q| !q.is_empty()), "{p}");
+            assert!(p["question"]["id"].is_string(), "{p}");
+        }
+        let (single, _) = params(include_str!("../tests/fixtures/antigravity/pre_ask_single.json"));
+        assert_eq!(single["question"], json!({"id": "4502bbef-09dc-4edf-b808-60d790733f0c", "count": 1, "options": 3}));
+        assert_eq!(single["questions"][0]["options"][0], json!({"label": "(Recommended) SQLite"}));
+        let (multi, _) = params(include_str!("../tests/fixtures/antigravity/pre_ask_multi.json"));
+        assert_eq!(multi["questions"][0]["multi_select"], json!(true));
+        for fixture in [include_str!("../tests/fixtures/antigravity/post_ask_picked.json"), include_str!("../tests/fixtures/antigravity/post_ask_skipped.json")] {
+            let (p, _) = params(fixture);
+            assert!(p.get("choices").is_none() && p.get("questions").is_none() && p.get("question").is_none(), "{p}");
+        }
+        // No hook input, or an event that reports nothing: nothing to send.
+        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || None), Ok(None));
+        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || Some(json!({"hookEventName": "PostInvocation"}))), Ok(None));
     }
 
     #[test]

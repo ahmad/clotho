@@ -367,6 +367,10 @@ struct Agent {
     choices: Vec<String>,
     /// Structured questions from `AskUserQuestion` (feature `agent.questions`).
     questions: Vec<crate::agents::AgentQuestion>,
+    /// The Antigravity `ask_question` call that `questions` belong to, from its PreToolUse hook:
+    /// what `agent.answer` answers by the picker's keys. Gone with the next hook report, the
+    /// agent's own `working` or `idle`, and the agent.
+    question: Option<PendingQuestion>,
     /// Snapshot of `git.changes.token` taken when the current turn started, for diff-delta gating.
     turn_git_token: Option<String>,
     /// True when `watch_once` or `notify_done` elevated a `review` turn to active delivery.
@@ -379,6 +383,41 @@ struct Agent {
     stalled_alerted: bool,
     /// Most recent finalized `Turn::turn_id` for this agent, so async rewrites/settling update it.
     last_turn_id: Option<u64>,
+}
+
+/// An Antigravity `ask_question` call whose picker is, or is about to be, on the pane's screen.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingQuestion {
+    /// The tool call's id: 1-64 of `[A-Za-z0-9_-]` (`question_id`).
+    id: String,
+    /// How many questions the call has, uncut.
+    count: usize,
+    /// How many options its first question has, uncut: the picker's Write-in line is the next.
+    options: usize,
+    /// `agent.answer` sent keys for it: no second answer, and clients are no longer offered it.
+    answered: bool,
+}
+
+impl PendingQuestion {
+    /// agent.report's (or a stored agent's) `question`, when its id is one clothod keeps.
+    fn parse(v: &Value) -> Option<PendingQuestion> {
+        let id = v.get("id").and_then(Value::as_str).filter(|i| question_id(i))?;
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        Some(PendingQuestion { id: id.into(), count: n("count")?, options: n("options")?, answered: v.get("answered").and_then(Value::as_bool).unwrap_or(false) })
+    }
+}
+
+/// Whether `id` can name a question: 1-64 of `[A-Za-z0-9_-]`, as the hook checks it too. It is
+/// printed in the log.
+fn question_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The shortest time between two `agent.answer`s sent to one pane.
+const ANSWER_GAP: Duration = Duration::from_millis(500);
+
+fn answer_gap() -> Duration {
+    std::env::var("CLOTHOD_TEST_ANSWER_GAP_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(ANSWER_GAP)
 }
 
 /// A tool call the agent asks permission for, answerable from a client (`agent.decide`) while
@@ -541,6 +580,7 @@ impl Agent {
             attention_id: None,
             choices: Vec::new(),
             questions: Vec::new(),
+            question: None,
             turn_git_token: None,
             active_review: false,
             consecutive_tool_failures: 0,
@@ -556,6 +596,18 @@ impl Agent {
         self.source == "hook" && crate::kinds::known(&self.kind)
     }
 
+    /// Whether question `q` of this agent is one a client may answer now (`agent.answer` checks
+    /// more, at the moment of sending): it waits because its own `blocked` said so, and nothing
+    /// was sent for `q` yet.
+    fn answerable(&self, q: &PendingQuestion) -> bool {
+        self.state == "waiting" && self.osc_blocked && !q.answered
+    }
+
+    /// The ways `q`'s picker can be answered (`picker::ways`).
+    fn answer_ways(&self, q: &PendingQuestion) -> Vec<&'static str> {
+        crate::picker::ways(q.count, q.options, self.questions.first().is_some_and(|f| f.multi_select))
+    }
+
     /// Who a pane-bound agent ends with.
     fn owner(&self) -> Owner {
         Owner::from_parts(self.pid, self.in_pane_group)
@@ -569,6 +621,11 @@ impl Agent {
     /// A pane-bound agent in a state that lasts only as long as its owner does.
     fn ends_with_owner(&self) -> bool {
         self.pane_bound && (self.exit_clears || self.seen || matches!(self.state.as_str(), "running" | "starting"))
+    }
+
+    /// The state is `done` but nothing ended: the program is at rest, with nothing to resolve.
+    fn is_idle(&self) -> bool {
+        self.silent && !self.attention && self.state == "done"
     }
 
     /// Whether `message` came from the pane's output: any program can print it, so it is shown
@@ -626,6 +683,8 @@ impl Agent {
         // 7501, waiting with text from the pane's output, waits because of its own `blocked`.
         let hooked = a.source == "hook" && !a.pane_bound;
         a.osc_blocked = hooked && (flag("osc_blocked") || (crate::kinds::speaks_psp(&a.kind) && a.state == "waiting" && a.message_from_output));
+        // An in-place upgrade during the wait keeps the question, answered or not.
+        a.question = v.get("question").filter(|_| hooked && a.kind == "antigravity" && !a.questions.is_empty()).and_then(PendingQuestion::parse);
         // 0.1.38 did not store `worked`, and took every `done` as a turn's end. What it stored
         // in the middle of a turn (working, or waiting), or as a turn's end that is raised or
         // settling, has worked: the `done` that follows the upgrade is a turn's end too.
@@ -673,6 +732,14 @@ impl Agent {
         }
         if self.osc_blocked {
             v["osc_blocked"] = json!(true);
+        }
+        // As the hook reported it, with whether it was answered: not what clients get, which
+        // is there only while it can be answered (`json_base`).
+        match &self.question {
+            Some(q) => v["question"] = json!({"id": q.id, "count": q.count, "options": q.options, "answered": q.answered}),
+            None => {
+                v.as_object_mut().unwrap().remove("question");
+            }
         }
         // Always for an `osc` agent: a record without it is 0.1.38's (`from_saved`).
         if self.source == "osc" {
@@ -747,13 +814,18 @@ impl Agent {
         if !self.questions.is_empty() {
             v["questions"] = json!(self.questions);
         }
+        // Only while `agent.answer` would take it: the agent waits on its own `blocked`, and no
+        // answer was sent. `answer` lists the ways it can be answered (none: view only).
+        if let Some(q) = self.question.as_ref().filter(|q| self.answerable(q)) {
+            v["question"] = json!({"id": q.id, "answer": self.answer_ways(q), "options": q.options});
+        }
         if self.stalled {
             v["stalled"] = json!(true);
         }
         // Both left out when false. `idle`: the state is `done` but nothing ended: the program
         // is at rest (an OSC 7501 `idle`), with nothing to resolve. `plain_text`: `message` and
         // `summary` came from the pane's output and are shown as they came, never as markup.
-        if self.silent && !self.attention && self.state == "done" {
+        if self.is_idle() {
             v["idle"] = json!(true);
         }
         if self.untrusted_text() {
@@ -868,6 +940,8 @@ struct Pane {
     /// When a client last typed in (or sent focus or mouse reports to) the pane: whether the
     /// user is at it right now (`user_present`).
     last_input_at: Option<Instant>,
+    /// When `agent.answer` last sent keys to the pane: the next waits `answer_gap()`.
+    last_answer_at: Option<Instant>,
     /// The hooks waiting on this pane's agent's permission requests, by request id.
     pending: HashMap<String, Pending>,
     snap_seq: u64,
@@ -1188,8 +1262,8 @@ const HISTORY_MAX: usize = 200;
 const HISTORY_MESSAGE: usize = 300;
 
 /// The fields that make two history entries the same (`at` and `event` aside).
-fn history_key(e: &Value) -> [&Value; 8] {
-    ["kind", "state", "message", "session", "source", "guess", "attention", "muted"].map(|k| e.get(k).unwrap_or(&Value::Null))
+fn history_key(e: &Value) -> [&Value; 10] {
+    ["kind", "state", "message", "session", "source", "guess", "attention", "muted", "idle", "plain_text"].map(|k| e.get(k).unwrap_or(&Value::Null))
 }
 
 impl Pane {
@@ -1198,12 +1272,19 @@ impl Pane {
         let a = self.agent.as_ref().or(gone);
         let Some(a) = a else { return };
         let message = a.message.as_ref().filter(|_| gone.is_none()).map(|m| m.chars().take(HISTORY_MESSAGE).collect::<String>());
-        let e = json!({
+        let mut e = json!({
             "at": unix_now(), "event": event, "kind": a.kind,
             "state": if gone.is_some() { Value::Null } else { json!(a.state) },
             "from": from, "message": message, "session": a.session, "pid": a.pid,
             "source": a.source, "guess": a.guess, "attention": gone.is_none() && a.attention, "muted": a.muted,
         });
+        // As on the agent (`json_base`): both left out when false.
+        if gone.is_none() && a.is_idle() {
+            e["idle"] = json!(true);
+        }
+        if a.untrusted_text() {
+            e["plain_text"] = json!(true);
+        }
         if self.history.back().is_some_and(|last| history_key(last) == history_key(&e)) {
             return;
         }
@@ -1281,6 +1362,7 @@ impl Pane {
             size_client: None,
             colors_client: None,
             last_input_at: None,
+            last_answer_at: None,
             pending: HashMap::new(),
             snap_seq: 0,
             snap_at: Instant::now(),
@@ -3432,6 +3514,10 @@ impl Daemon {
                 a.message = None;
                 a.message_from_output = false;
                 a.osc_blocked = false;
+                // What it asked was answered: nothing of the question is left to show or answer.
+                a.choices.clear();
+                a.questions.clear();
+                a.question = None;
                 self.set_agent(p, Some(a));
             }
             // Not `running`: no hook follows a rest, and the stall check would alert on it.
@@ -3448,6 +3534,7 @@ impl Daemon {
                 (a.tool, a.tool_input) = (None, None);
                 a.choices.clear();
                 a.questions.clear();
+                a.question = None;
                 self.set_agent(p, Some(a));
                 self.close_turn_at_rest(p, prompt);
             }
@@ -3463,8 +3550,9 @@ impl Daemon {
     /// instead of adding one.
     fn close_turn_at_rest(&self, p: &mut Pane, prompt: Option<String>) {
         let Some(mut act) = p.turns.active.take() else { return };
+        // The tool it waited on never ran to an end: the wait was cancelled.
         if let Some(pt) = act.pending_tool.take() {
-            act.tools.push(crate::turns::TurnTool { name: pt.name, input: pt.input, ok: true, ms: Some(pt.started.elapsed().as_millis() as u64) });
+            act.tools.push(crate::turns::TurnTool { name: pt.name, input: pt.input, ok: false, ms: Some(pt.started.elapsed().as_millis() as u64) });
         }
         let turn = crate::turns::Turn {
             turn_id: act.turn_id,
@@ -3671,6 +3759,18 @@ impl Daemon {
     fn input(&self, client: &Client, pane: u64, data: Vec<u8>) {
         let Some(p) = self.pane(pane) else { return };
         let mut p = p.lock().unwrap();
+        let seen = self.input_locked(&mut p, client, data);
+        drop(p);
+        if seen {
+            self.persist();
+        }
+    }
+
+    /// `input` for a pane whose lock the caller holds: `data` goes to the pane as one write.
+    /// True when the caller must `persist()` once the lock is released (a restored pane's note
+    /// went).
+    fn input_locked(&self, p: &mut Pane, client: &Client, data: Vec<u8>) -> bool {
+        let pane = p.id;
         // Typing, or the app gaining focus: the user is at that Mac. Not the other reports a
         // terminal sends by itself: losing focus, or mouse motion from a pointer drifting over
         // a pane with mouse reporting on.
@@ -3687,19 +3787,16 @@ impl Daemon {
         // Input marks the user present, but never picks the size: focus does (`pane.focus`).
         p.last_input_at = Some(Instant::now());
         p.last_input_client = Some(client);
-        self.use_colors_of(&mut p, client);
+        self.use_colors_of(p, client);
         // The user typing in a restored pane has seen it: the note goes (stored at once, so a
         // serve restart doesn't bring it back).
         let seen = p.restored.is_some() && typed(&data);
         if seen {
             p.restored = None;
-            self.pane_event(&p);
+            self.pane_event(p);
         }
         let _ = self.holder.send(Frame::Input { pane, data }.encode());
-        drop(p);
-        if seen {
-            self.persist();
-        }
+        seen
     }
 
     /// Queue pasted bytes for `pane` (feature `pane.paste`): records user presence like `input()`,
@@ -4871,6 +4968,81 @@ impl Daemon {
         Ok(json!({}))
     }
 
+    /// `agent.answer {pane, question, option: N | text | skip: true}`: answer Antigravity's
+    /// `ask_question` picker by its keys (`crate::picker`). The keys are sent only while that
+    /// very question is provably still up, all of it checked under the pane's lock at the moment
+    /// of sending, and only once per question:
+    /// - `not_found`: no such pane, or it has exited or is closing;
+    /// - `stale`: the pane's agent is not a hooked Antigravity asking `question`, it was
+    ///   answered already, or the agent no longer waits on its own `blocked`;
+    /// - `not_showing`: its `blocked` is still held by the pane's limits, Antigravity is not the
+    ///   terminal's foreground program, or the screen does not show the picker's list (the
+    ///   Write-in field is open, say). The options are never read from the screen;
+    /// - `unsupported`: the picker can't be answered that way (several questions, multi-select,
+    ///   an option that isn't there, text that is empty or too long);
+    /// - `busy`: another answer went to the pane within `answer_gap()`.
+    fn agent_answer(&self, client: &Client, p: &Value) -> RpcResult {
+        use crate::picker::{self, Answer};
+        let pane = param_u64(p, "pane")?;
+        let id = p.get("question").and_then(Value::as_str).ok_or_else(|| err("bad_request", "missing question"))?;
+        let one = || err("bad_request", "give one of option, text or skip");
+        let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+        let answer = match (given("option"), given("text"), given("skip")) {
+            (Some(n), None, None) => Answer::Option(n.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| err("bad_request", "option must be a number from 1"))?),
+            (None, Some(t), None) => Answer::Text(t.as_str().ok_or_else(|| err("bad_request", "text must be a string"))?),
+            (None, None, Some(Value::Bool(true))) => Answer::Skip,
+            _ => return Err(one()),
+        };
+        let way = match answer {
+            Answer::Option(_) => "option",
+            Answer::Text(_) => "text",
+            Answer::Skip => "skip",
+        };
+        let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
+        let mut pp = pp.lock().unwrap();
+        if pp.exited.is_some() || pp.closing {
+            return Err(err("not_found", format!("pane {pane} is closed")));
+        }
+        let stale = || err("stale", "that question was already answered or is gone");
+        let not_showing = || err("not_showing", "the question is not on the pane's screen");
+        let mut a = pp.agent.clone().filter(|a| a.kind == "antigravity" && a.source == "hook" && !a.pane_bound).ok_or_else(stale)?;
+        let q = a.question.clone().filter(|q| q.id == id && !q.answered).ok_or_else(stale)?;
+        // Its `blocked` has not been applied yet: the picker may not be drawn.
+        if pp.osc.held.is_some() {
+            return Err(not_showing());
+        }
+        if !a.answerable(&q) {
+            return Err(stale());
+        }
+        let front = platform::foreground(pp.pid).filter(|f| a.pid == Some(f.pgrp) && agent_kind(&f.names) == Some("antigravity"));
+        if front.is_none() || !picker::showing(&pp.vt.screen_text()) {
+            return Err(not_showing());
+        }
+        if !a.answer_ways(&q).contains(&way) {
+            return Err(err("unsupported", "this question can't be answered that way from here"));
+        }
+        let keys = picker::keys(pp.vt.input_modes(), q.options, &answer).map_err(|why| err("unsupported", why))?;
+        if pp.last_answer_at.is_some_and(|at| at.elapsed() < answer_gap()) {
+            return Err(err("busy", "an answer was just sent to this pane"));
+        }
+        // Marked before the keys go: whatever follows, no second answer is sent for it.
+        if let Some(q) = a.question.as_mut() {
+            q.answered = true;
+        }
+        pp.last_answer_at = Some(Instant::now());
+        let state = a.state.clone();
+        self.set_agent(&mut pp, Some(a));
+        let seen = self.input_locked(&mut pp, client, keys);
+        // `set_agent` sends `agent` only for a new state: this one tells clients the question
+        // is no longer theirs to answer.
+        self.broadcast("agent", json!({"pane": pane, "agent": pp.agent.as_ref().map(Agent::json), "from": state}));
+        drop(pp);
+        if seen {
+            self.persist();
+        }
+        Ok(json!({}))
+    }
+
     /// A client went away: requests whose hook waited on it can't be answered any more.
     fn retire_client_requests(&self, client: u64) {
         let panes: Vec<_> = self.panes.lock().unwrap().values().cloned().collect();
@@ -5020,6 +5192,20 @@ impl Daemon {
                 },
             ),
         };
+        // Antigravity's question: from its `ask_question` PreToolUse alone, kept through a
+        // `waiting` report that names no tool, like `questions`. Any other report (the answer's
+        // PostToolUse, a new turn, the turn's end) leaves none.
+        let antigravity = kind == "antigravity" && !pane_bound;
+        let question = match text("tool", AGENT_TOOL_NAME_MAX) {
+            Some(t) if !t.is_empty() => p.get("question").filter(|_| antigravity && tool_event == Some("pre") && !questions.is_empty()).and_then(PendingQuestion::parse).map(|q| PendingQuestion { answered: false, ..q }),
+            None if !new_turn && state == "waiting" && antigravity && !questions.is_empty() => prev.as_ref().and_then(|a| a.question.clone()),
+            _ => None,
+        };
+        // Never `choices` for Antigravity: the apps answer a choice by typing its label and
+        // Enter, and in its picker Enter takes the highlighted option, whichever was typed.
+        if kind == "antigravity" {
+            choices.clear();
+        }
         let now = unix_now();
         let turn_started = if fresh { None } else if new_turn { Some(now) } else { prev.as_ref().and_then(|a| a.turn_started) };
         let turn_git_token = if new_turn {
@@ -5153,6 +5339,7 @@ impl Daemon {
             needs_user_fixed,
             choices,
             questions,
+            question,
             turn_git_token,
             consecutive_tool_failures,
             stalled: false,
@@ -5964,7 +6151,7 @@ impl Daemon {
                     "protocol_max": PROTOCOL,
                     // What this build supports, since builds share a version number. Clients
                     // check these instead of probing.
-                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health", "agent.questions", "pane.paste"],
+                    "features": ["pane.keys", "agents", "agent.report.pid", "ping", "split.set_ratio", "fs", "push", "pane.clipboard", "settings", "service", "agent.mute", "pane.search", "agent.history", "agent.decide", "push.activity", "client.colors", "restore", "move", "git", "pane.move", "pane.focus", "summary", "alerts", "git.changes", "worktree", "peek", "agent.osc", "pane.progress", "agent.kinds", "git.changes.token", "presence", "alerts.v2", "agent.rich", "hooks", "agent.turns", "pane.commands", "git.v2", "search.all", "snapshot.zstd", "sync.delta", "daemon.health", "agent.questions", "pane.paste", "agent.answer"],
                     "daemon": "clothod",
                     "version": env!("CARGO_PKG_VERSION"),
                     "instance": self.instance,
@@ -6015,6 +6202,23 @@ impl Daemon {
             "agent.decide" => {
                 let r = self.agent_decide(p);
                 let what = format!("pane {} request {} {}", p["pane"], p["request"], p["decision"]);
+                match &r {
+                    Ok(_) => log(format_args!("{} answered {what}", client.label())),
+                    Err(e) => log(format_args!("{} could not answer {what}: {}", client.label(), e.code)),
+                }
+                r
+            }
+            "agent.answer" => {
+                let r = self.agent_answer(client, p);
+                // Never the text: its length.
+                let how = match (p.get("option"), p.get("text").and_then(Value::as_str), p.get("skip")) {
+                    (Some(n), None, None) if n.is_u64() => format!("option {n}"),
+                    (None, Some(t), None) => format!("text ({} chars)", t.chars().count()),
+                    (None, None, Some(Value::Bool(true))) => "skip".into(),
+                    _ => "?".into(),
+                };
+                let id = p.get("question").and_then(Value::as_str).filter(|i| question_id(i)).unwrap_or("?");
+                let what = format!("pane {} question {id} {how}", p["pane"].as_u64().map_or("?".into(), |n| n.to_string()));
                 match &r {
                     Ok(_) => log(format_args!("{} answered {what}", client.label())),
                     Err(e) => log(format_args!("{} could not answer {what}: {}", client.label(), e.code)),
@@ -6392,9 +6596,20 @@ impl Daemon {
                 // the application asked for it). Counts as input, like typing.
                 let pane = param_u64(p, "pane")?;
                 let pp = self.pane(pane).ok_or_else(|| err("not_found", format!("no pane {pane}")))?;
-                let modes = pp.lock().unwrap().vt.input_modes();
+                let text = p.get("text").and_then(Value::as_str);
+                let modes = {
+                    let pp = pp.lock().unwrap();
+                    // Antigravity's question picker is (or is about to be) up: text typed with
+                    // Enter would pick whatever option is highlighted. `agent.answer` answers
+                    // it; keys alone pass.
+                    let asking = pp.agent.as_ref().is_some_and(|a| a.kind == "antigravity" && a.source == "hook" && a.state == "waiting" && a.osc_blocked && a.question.is_some());
+                    if asking && text.is_some_and(|t| !t.is_empty()) {
+                        return Err(err("question_pending", "the agent is asking a question: answer it with agent.answer"));
+                    }
+                    pp.vt.input_modes()
+                };
                 let mut bytes = Vec::new();
-                if let Some(text) = p.get("text").and_then(Value::as_str) {
+                if let Some(text) = text {
                     bytes.extend(clotho_vt::encode_text(modes, text, true));
                 }
                 for k in p.get("keys").and_then(Value::as_array).into_iter().flatten() {
@@ -8126,6 +8341,111 @@ mod tests {
         let mut both = Agent::blank("antigravity", "done", "osc");
         both.silent = true;
         assert_eq!((&both.json()["idle"], &both.json()["plain_text"], &both.json()["state"]), (&json!(true), &json!(true), &json!("done")));
+    }
+
+    /// A hooked Antigravity agent asking one question with `options` options.
+    fn asking(options: usize, multi_select: bool) -> Agent {
+        let mut a = Agent::blank("antigravity", "running", "hook");
+        a.tool = Some("ask_question".into());
+        a.questions = vec![crate::agents::AgentQuestion {
+            question: "Which?".into(),
+            header: None,
+            multi_select,
+            options: (1..=options).map(|i| crate::agents::QuestionOption { label: format!("Option {i}"), description: None }).collect(),
+        }];
+        a.question = Some(PendingQuestion { id: "t1".into(), count: 1, options, answered: false });
+        a
+    }
+
+    /// Clients get `question` only while it can be answered: the agent waits on its own
+    /// `blocked`, and no answer went out. The stored agent keeps it either way, with
+    /// `answered`, so an upgrade during the wait changes nothing.
+    #[test]
+    fn question_is_offered_only_while_it_waits_unanswered_and_is_stored_throughout() {
+        let mut a = asking(3, false);
+        assert_eq!(a.json().get("question"), None, "before its blocked: {}", a.json());
+        assert_eq!(a.saved()["question"], json!({"id": "t1", "count": 1, "options": 3, "answered": false}));
+        a.state = "waiting".into();
+        assert_eq!(a.json().get("question"), None, "a wait that is not its own blocked");
+        a.osc_blocked = true;
+        assert_eq!(a.json()["question"], json!({"id": "t1", "answer": ["option", "text", "skip"], "options": 3}));
+        assert!(a.json().get("choices").is_none());
+        let back = Agent::from_saved(&a.saved()).unwrap();
+        assert_eq!((back.question.clone(), back.osc_blocked), (a.question.clone(), true));
+        assert_eq!(back.json()["question"], a.json()["question"]);
+        // Answered: no longer offered, still stored.
+        a.question.as_mut().unwrap().answered = true;
+        assert_eq!(a.json().get("question"), None);
+        assert_eq!(a.saved()["question"]["answered"], true);
+        assert_eq!(Agent::from_saved(&a.saved()).unwrap().question, a.question);
+        // View only: multi-select, and several questions.
+        let mut multi = asking(4, true);
+        (multi.state, multi.osc_blocked) = ("waiting".into(), true);
+        assert_eq!(multi.json()["question"], json!({"id": "t1", "answer": [], "options": 4}));
+        let mut three = asking(3, false);
+        (three.state, three.osc_blocked) = ("waiting".into(), true);
+        three.question.as_mut().unwrap().count = 3;
+        assert_eq!(three.json()["question"]["answer"], json!([]));
+        // The uncut count, past the listed options.
+        let mut eleven = asking(11, false);
+        (eleven.state, eleven.osc_blocked) = ("waiting".into(), true);
+        assert_eq!(eleven.json()["question"], json!({"id": "t1", "answer": ["option", "skip"], "options": 11}));
+        // Never restored for another kind, a bad id, or what clients get (no `count`).
+        let mut stored = a.saved();
+        stored["kind"] = json!("claude");
+        assert_eq!(Agent::from_saved(&stored).unwrap().question, None);
+        let mut stored = a.saved();
+        stored["question"]["id"] = json!("a b");
+        assert_eq!(Agent::from_saved(&stored).unwrap().question, None);
+        assert_eq!(Agent::from_saved(&asking(3, false).json()).unwrap().question, None);
+        assert_eq!(Agent::blank("antigravity", "waiting", "hook").saved().get("question"), None);
+    }
+
+    /// agy's own `working` and `idle` end the wait its `blocked` began, and the question with it.
+    #[test]
+    fn working_and_idle_clear_the_question() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            for end in ["running", "done"] {
+                let mut p = test_pane();
+                d.set_agent(&mut p, Some(asking(3, false)));
+                d.osc_state(&mut p, psp("antigravity", "waiting", Some("Which?")));
+                let a = p.agent.clone().unwrap();
+                assert!(a.osc_blocked && a.question.is_some() && a.json()["question"]["id"] == "t1", "{}", a.json());
+                let r = if end == "done" { OscReport { silent: true, exit_clears: true, ..psp("antigravity", "done", None) } } else { psp("antigravity", "running", None) };
+                d.osc_state(&mut p, r);
+                let a = p.agent.clone().unwrap();
+                assert_eq!((a.state.as_str(), a.question.clone(), a.questions.len(), a.choices.len()), (end, None, 0, 0), "{}", a.json());
+                assert_eq!((a.json().get("question"), a.json().get("questions")), (None, None));
+            }
+        });
+    }
+
+    /// History entries carry `idle` and `plain_text` as the agent does, left out when false, and
+    /// either one changing is a new entry.
+    #[test]
+    fn history_entries_have_idle_and_plain_text() {
+        let mut p = test_pane();
+        let mut a = Agent::blank("antigravity", "done", "hook");
+        p.agent = Some(a.clone());
+        p.record("state", Some("running"), None);
+        a.silent = true;
+        p.agent = Some(a.clone());
+        p.record("update", Some("done"), None);
+        p.record("update", Some("done"), None);
+        a.silent = false;
+        p.agent = Some(a.clone());
+        p.record("update", Some("done"), None);
+        a.message_from_output = true;
+        p.agent = Some(a.clone());
+        p.record("update", Some("done"), None);
+        // Gone: never idle.
+        a.silent = true;
+        p.agent = None;
+        p.record("gone", Some("done"), Some(&a));
+        let flags: Vec<_> = p.history.iter().map(|e| (e.get("idle").cloned(), e.get("plain_text").cloned())).collect();
+        assert_eq!(flags, [(None, None), (Some(json!(true)), None), (None, None), (None, Some(json!(true))), (None, Some(json!(true)))], "{:#?}", p.history);
     }
 
     #[test]

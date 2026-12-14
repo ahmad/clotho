@@ -8567,6 +8567,13 @@ const AGY_PERMISSION: &str = "7501;state=blocked:kind=permission:app=antigravity
 const AGY_DONE: &str = "7501;state=done:app=antigravity:msg=SW5zdGFsbGVkIDMgcGFja2FnZXMu";
 const AGY_DONE_TEXT: &str = "Installed 3 packages.";
 const AGY_CONVERSATION: &str = "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b";
+/// "Which database should the notes app use?"
+const AGY_QUESTION: &str = "7501;state=blocked:kind=question:app=antigravity:msg=V2hpY2ggZGF0YWJhc2Ugc2hvdWxkIHRoZSBub3RlcyBhcHAgdXNlPw==";
+/// The tool call ids of the recorded `ask_question` events (`Agy::ask_hooks`).
+const ASK_ID: &str = "4502bbef-09dc-4edf-b808-60d790733f0c";
+const ASK_MULTI_ID: &str = "eb197ee7-8110-4097-9467-d54758c87653";
+const ASK_THREE_ID: &str = "c81004e8-39e7-41a5-b7bf-a81300eb7a13";
+const AGY_VARS: [(&str, &str); 2] = [("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")];
 
 /// A daemon with a phone registered for pushes, a pane, and a client that reads events.
 struct Agy {
@@ -8591,15 +8598,37 @@ impl Agy {
     /// Starts the stand-in in the pane, under the name detection reads as Antigravity (`agy`).
     /// It asks as agy does and reads the answer, then takes lines typed to it until Ctrl-D:
     /// `!name` runs the hook line `hook` saved under that name (from inside its own process
-    /// group, as agy runs its hooks), any other line is printed as a BEL-terminated OSC.
+    /// group, as agy runs its hooks), `?name [kitty] [paste]` shows a screen and takes keys
+    /// (`pick`), any other line is printed as a BEL-terminated OSC.
+    ///
+    /// `?name`: the terminal goes raw, the keyboard modes named are switched on (kitty flags,
+    /// bracketed paste), and `scripts/<name>.screen` is printed on a cleared screen. What then
+    /// arrives is appended to `agy.keys`, with one line in `agy.reads` per read giving its size
+    /// (a write to the terminal arrives as one read), until a read holds Ctrl-X. Then the
+    /// terminal is as it was, and the screen is clear.
     async fn start(&self, tag: &str) {
         let dir = self.env.dir.path();
         for f in ["agy.asked", "agy.reply"] {
             let _ = std::fs::remove_file(dir.join(f));
         }
+        let (scripts, d) = (dir.join("scripts").display().to_string(), dir.display().to_string());
         let then = format!(
-            "echo agy-ready-$1; while IFS= read -r s; do case \"$s\" in '!'*) sh '{}'/\"${{s#!}}\";; *) printf '\\033]%s\\007' \"$s\";; esac; done; echo agy-ended-$1",
-            dir.join("scripts").display()
+            r#"tag=$1
+pick() {{
+  n=$1; shift
+  was=$(stty -g); stty raw -echo opost onlcr; printf '\033[2J\033[H'
+  for f; do case "$f" in kitty) printf '\033[>5u';; paste) printf '\033[?2004h';; esac; done
+  cat '{scripts}'/"$n.screen"
+  while :; do
+    dd bs=4096 count=1 2>/dev/null > '{d}/agy.chunk'
+    [ -s '{d}/agy.chunk' ] || break
+    cat '{d}/agy.chunk' >> '{d}/agy.keys'
+    echo $(wc -c < '{d}/agy.chunk') >> '{d}/agy.reads'
+    case "$(od -An -tx1 '{d}/agy.chunk')" in *18*) break;; esac
+  done
+  stty "$was"; printf '\033[<u\033[?2004l\033[2J\033[H'; echo agy-keys-done-$n
+}}
+echo agy-ready-$tag; while IFS= read -r s; do case "$s" in '!'*) sh '{scripts}'/"${{s#!}}";; '?'*) pick ${{s#?}};; *) printf '\033]%s\007' "$s";; esac; done; echo agy-ended-$tag"#
         );
         let agy = psp_asker_with(&self.env, "agy", AGY_QUERY, &then);
         self.c.input(self.p, format!("{} {tag}\r", agy.display()).as_bytes());
@@ -8637,6 +8666,92 @@ impl Agy {
         self.hook("prompt", "PreInvocation", json!({}));
         self.hook("pre", "PreToolUse", json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "touch x", "Cwd": "/p"}}}));
         self.hook("stop", "Stop", json!({"fullyIdle": true, "transcriptPath": transcript.display().to_string()}));
+    }
+
+    /// One of the recorded Antigravity hook events (`tests/fixtures/antigravity`), for the
+    /// stand-in's `!name`: its tool call (and error), in this test's conversation.
+    fn fixture(&self, name: &str, recorded: &str) {
+        let v: Value = serde_json::from_str(recorded).unwrap();
+        let mut more = json!({"toolCall": v["toolCall"]});
+        if let Some(e) = v.get("error") {
+            more["error"] = e.clone();
+        }
+        self.hook(name, v["hookEventName"].as_str().unwrap(), more);
+    }
+
+    /// The hooks of an `ask_question` call: `!ask` (one single-select question, three options),
+    /// `!multi` (multi-select), `!three` (three questions), `!post` (answered) and `!skipped`.
+    /// And the screens for `?name`: `pick` (the picker's list), `writein` (its Write-in field)
+    /// and `plain` (no picker).
+    fn ask_hooks(&self) {
+        self.fixture("ask", include_str!("fixtures/antigravity/pre_ask_single.json"));
+        self.fixture("multi", include_str!("fixtures/antigravity/pre_ask_multi.json"));
+        self.fixture("three", include_str!("fixtures/antigravity/pre_ask_three.json"));
+        self.fixture("post", include_str!("fixtures/antigravity/post_ask_picked.json"));
+        self.fixture("skipped", include_str!("fixtures/antigravity/post_ask_skipped.json"));
+        let scripts = self.env.dir.path().join("scripts");
+        let screen = |name: &str, lines: &[&str]| std::fs::write(scripts.join(format!("{name}.screen")), format!("{}\nscreen-{name}\n", lines.join("\n"))).unwrap();
+        // The screens as agy 1.5.27 drew them in the hand run.
+        let heading = "Question 1/1: Which database should the notes app use?";
+        let footer = "esc to cancel                                    Gemini 3.1 Pro \u{b7} low";
+        screen("pick", &["? Which database should the notes app use?", "", "Question", "\u{2500}\u{2500}\u{2500}\u{2500}", "", heading, "", "> 1. (Recommended) SQLite", "  2. PostgreSQL", "  3. Plain JSON files", "  4. Write-in...", "", "  \u{2191}/\u{2193} Navigate \u{b7} enter Select \u{b7} esc Skip", footer]);
+        screen("writein", &["", heading, "", "  1. (Recommended) SQLite", "  2. PostgreSQL", "  3. Plain JSON files", "> 4. Write-in...", "", "  Your answer:", "", "", "  enter Submit \u{b7} esc Back", footer]);
+        screen("plain", &["", "  Thinking about databases."]);
+    }
+
+    /// `!ask`, then agy's `blocked`: the question is up, and offered.
+    async fn ask(&self) -> Value {
+        self.send("!ask");
+        self.wait("the question, from the hook", |a| a["state"] == "running" && a["tool"] == "ask_question" && a["questions"].is_array()).await;
+        self.send(AGY_QUESTION);
+        self.wait("waiting, with the question", |a| a["state"] == "waiting" && a["question"]["id"] == ASK_ID).await
+    }
+
+    /// `?line`: the stand-in shows that screen and takes keys.
+    async fn pick(&self, line: &str) {
+        self.send(&format!("?{line}"));
+        let shown = format!("screen-{}", line.split(' ').next().unwrap());
+        wait_for_text(&self.c, self.p, T, |l| has_line(l, &shown)).await.unwrap();
+    }
+
+    /// Ends `?name`: the stand-in takes lines again.
+    async fn end_pick(&self, name: &str) {
+        self.c.input(self.p, b"\x18");
+        let done = format!("agy-keys-done-{name}");
+        wait_for_text(&self.c, self.p, T, |l| has_line(l, &done)).await.unwrap();
+    }
+
+    /// Every byte the stand-in's `?name` runs were sent (a Ctrl-X ends each run).
+    fn keys(&self) -> Vec<u8> {
+        std::fs::read(self.env.dir.path().join("agy.keys")).unwrap_or_default()
+    }
+
+    async fn wait_keys(&self, want: &[u8]) {
+        let deadline = Instant::now() + T;
+        while self.keys() != want {
+            assert!(Instant::now() < deadline, "the keys agy got: {:?}, not {:?}", String::from_utf8_lossy(&self.keys()), String::from_utf8_lossy(want));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    /// The sizes of the reads the stand-in's `?name` runs made.
+    fn reads(&self) -> Vec<usize> {
+        std::fs::read_to_string(self.env.dir.path().join("agy.reads")).unwrap_or_default().lines().map(|l| l.trim().parse().unwrap()).collect()
+    }
+
+    /// `agent.answer` for the `!ask` question.
+    async fn answer(&self, how: Value) -> Result<Value> {
+        self.c.request("agent.answer", with(json!({"pane": self.p, "question": ASK_ID}), how)).await
+    }
+
+    /// The code `agent.answer` refuses with, for question `id`. It sent nothing: what agy got
+    /// is what it had.
+    async fn refused(&self, id: &str, how: Value) -> String {
+        let before = self.keys();
+        let code = err_code(&self.c, "agent.answer", with(json!({"pane": self.p, "question": id}), how)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(self.keys(), before, "a refused answer ({code}) sent keys");
+        code
     }
 
     async fn agent(&self) -> Value {
@@ -8857,6 +8972,19 @@ async fn antigravity_hooked_cancelled_permission_ends_with_idle() {
     assert_eq!(turns.len(), 1, "{turns:?}");
     assert_eq!((turns[0]["state"].clone(), turns[0]["prompt"].clone(), turns[0]["tier"].clone()), (json!("done"), json!("install the deps"), json!("passive")), "{turns:?}");
     assert!(turns[0]["ended_at"].is_number(), "{turns:?}");
+    // The tool it asked for never ran: it is in the turn, as not done.
+    let tools = turns[0]["tools"].as_array().unwrap_or_else(|| panic!("{turns:?}"));
+    assert_eq!(tools.len(), 1, "{turns:?}");
+    assert_eq!((tools[0]["name"].clone(), tools[0]["input"].clone(), tools[0]["ok"].clone()), (json!("run_command"), json!("touch x"), json!(false)), "{turns:?}");
+    // The history says which entry is text from the pane's output, and which is the agent at
+    // rest: each flag only where it is true.
+    let h = history(&t.c, json!({"pane": p})).await;
+    let flags: Vec<_> = h.iter().map(|e| (e["state"].clone(), e["message"].clone(), e.get("plain_text").cloned(), e.get("idle").cloned())).collect();
+    let (waited, rest) = (h.iter().filter(|e| e["message"] == "Approve Bash: touch x").collect::<Vec<_>>(), h.last().unwrap());
+    assert!(!waited.is_empty() && waited.iter().all(|e| e["plain_text"] == true && e.get("idle").is_none() && e["state"] == "waiting"), "{flags:?}");
+    assert_eq!((rest["state"].clone(), rest.get("idle").cloned(), rest.get("plain_text").cloned()), (json!("done"), Some(json!(true)), None), "{flags:?}");
+    assert!(h.iter().filter(|e| e["state"] == "running").all(|e| e.get("idle").is_none() && e.get("plain_text").is_none()), "{flags:?}");
+    assert_eq!(h.iter().filter(|e| e.get("idle").is_some()).count(), 1, "{flags:?}");
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let a = t.agent().await;
     agy_hooked(&a, "idle, past the settle time");
@@ -8973,13 +9101,15 @@ async fn antigravity_hooked_wait_ends_with_working_after_a_restart() {
     let vars = [("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700")];
     let t = Agy::new(&vars).await;
     t.turn_hooks();
+    t.ask_hooks();
     t.start("1").await;
     t.send("!prompt");
-    t.send("!pre");
-    t.wait("the tool, from the hook", |a| a["tool"] == "run_command").await;
+    t.send("!ask");
+    t.wait("the tool, from the hook", |a| a["tool"] == "ask_question").await;
     t.send(AGY_PERMISSION);
     let before = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting" && a["attention"] == true).await;
     agy_hooked(&before, "blocked");
+    assert_eq!(before["question"], json!({"id": ASK_ID, "answer": ["option", "text", "skip"], "options": 3}), "{before}");
     // Stored with the pane within a tick.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let Agy { relay: _relay, mut env, c, ev, p } = t;
@@ -8990,15 +9120,391 @@ async fn antigravity_hooked_wait_ends_with_working_after_a_restart() {
     let a = pane_agent(&c, p).await;
     agy_hooked(&a, "restored");
     assert_eq!((a["state"].clone(), a["attention"].clone(), a["message"].clone(), a["attention_id"].clone()), (json!("waiting"), json!(true), json!("Approve Bash: touch x"), before["attention_id"].clone()), "restored as it was left: {a}");
+    // What it asks is still there to answer.
+    assert_eq!((a["question"].clone(), a["questions"].clone()), (before["question"].clone(), before["questions"].clone()), "{a}");
+    assert!(a["questions"][0]["options"].as_array().is_some_and(|o| o.len() == 3), "{a}");
     // Answered: the stand-in (it outlived serve, as agy does) prints working.
     c.input(p, format!("{AGY_WORKING}\r").as_bytes());
     let a = wait_agent(&c, p, "running again", |a| a["state"] == "running").await;
     agy_hooked(&a, "working");
     assert_eq!((a["attention"].clone(), a["message"].clone()), (json!(false), Value::Null), "{a}");
     assert!(a.get("plain_text").is_none(), "{a}");
+    assert!(a.get("question").is_none() && a.get("questions").is_none(), "answered: {a}");
     c.input(p, b"\x04");
     wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
 }
+
+// ---- Antigravity's questions: shown from the hook, answered by the picker's keys -------------
+
+fn option_labels(a: &Value) -> Vec<Vec<&str>> {
+    a["questions"].as_array().into_iter().flatten().map(|q| q["options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect()).collect()
+}
+
+/// Nothing of a question is left on the agent.
+fn no_question(a: &Value, what: &str) {
+    assert!(a.get("questions").is_none() && a.get("question").is_none() && a.get("choices").is_none(), "{what}: {a}");
+}
+
+/// agy's `ask_question`: its PreToolUse hook carries what it asks, before the picker draws.
+/// The agent has the questions from then, and `question` (which call, and how it can be
+/// answered) once agy's own `blocked` says the picker is up. Never `choices`: the apps would
+/// type a choice's label. Multi-select and several questions are shown, with no way to answer.
+/// Without the hooks nothing says what is asked.
+#[tokio::test]
+async fn antigravity_question_is_on_the_agent() {
+    let t = Agy::new(&AGY_VARS).await;
+    assert!(t.c.hello["features"].as_array().unwrap().contains(&json!("agent.answer")), "{}", t.c.hello);
+    t.ask_hooks();
+    t.start("1").await;
+    t.send("!ask");
+    let a = t.wait("the question, from the hook", |a| a["tool"] == "ask_question" && a["questions"].is_array()).await;
+    agy_hooked(&a, "PreToolUse");
+    assert_eq!((a["state"].clone(), a["tool_input"].clone()), (json!("running"), json!("Which database should the notes app use?")), "{a}");
+    assert_eq!(a["questions"][0]["question"], "Which database should the notes app use?", "{a}");
+    assert_eq!(option_labels(&a), [["(Recommended) SQLite", "PostgreSQL", "Plain JSON files"]], "{a}");
+    assert!(a.get("choices").is_none(), "{a}");
+    assert!(a.get("question").is_none(), "not before the picker is up: {a}");
+    t.send(AGY_QUESTION);
+    let b = t.wait("waiting, from its blocked report", |a| a["state"] == "waiting").await;
+    agy_hooked(&b, "blocked");
+    assert_eq!(b["question"], json!({"id": ASK_ID, "answer": ["option", "text", "skip"], "options": 3}), "{b}");
+    assert_eq!((b["questions"].clone(), b["attention"].clone(), b["message"].clone()), (a["questions"].clone(), json!(true), json!("Which database should the notes app use?")), "{b}");
+    assert!(b.get("choices").is_none(), "{b}");
+
+    // Shown, not answered: multi-select, and a call with three questions.
+    for (hook, id, questions, options) in [("!multi", ASK_MULTI_ID, 1, 4), ("!three", ASK_THREE_ID, 3, 3)] {
+        t.send(hook);
+        t.wait(hook, |a| a["state"] == "running" && a["questions"].as_array().is_some_and(|q| q.len() == questions)).await;
+        t.send(AGY_QUESTION);
+        let a = t.wait("waiting", |a| a["state"] == "waiting" && a["question"].is_object()).await;
+        assert_eq!(a["question"], json!({"id": id, "answer": [], "options": options}), "{hook}: {a}");
+        assert!(a.get("choices").is_none(), "{hook}: {a}");
+    }
+    assert_eq!(t.agent().await["questions"][0]["multi_select"], false);
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+
+    // No hooks: agy's `blocked` alone. It waits, and nothing says what it asks.
+    t.start("2").await;
+    t.send(AGY_WORKING);
+    t.wait("working", |a| a["state"] == "running").await;
+    t.send(AGY_QUESTION);
+    let a = t.wait("waiting", |a| a["state"] == "waiting").await;
+    agy_osc(&a, "blocked");
+    no_question(&a, "without the hooks");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale");
+    t.end("2").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// `agent.answer` with an option: its digit, alone, reaches agy. The question is then no longer
+/// offered (an `agent` event says so), and a second answer to it is refused and sends nothing.
+/// The log has who answered what.
+#[tokio::test]
+async fn antigravity_answer_picks_an_option_once() {
+    let mut t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.ask_hooks();
+    t.start("1").await;
+    let asked = t.ask().await;
+    t.pick("pick").await;
+    t.events();
+    assert_eq!(t.answer(json!({"option": 2})).await.unwrap(), json!({}));
+    t.wait_keys(b"2").await;
+    let a = t.agent().await;
+    assert!(a.get("question").is_none(), "answered: {a}");
+    assert_eq!((a["state"].clone(), a["questions"].clone(), a["attention"].clone()), (json!("waiting"), asked["questions"].clone(), json!(true)), "it waits until agy says otherwise: {a}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = t.events();
+    let told = named(&seen, "agent", p);
+    assert!(told.last().is_some_and(|e| e["agent"]["state"] == "waiting" && e["agent"].get("question").is_none() && e["agent"]["questions"].is_array()), "{seen:?}");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "stale");
+    assert_eq!(t.refused(ASK_ID, json!({"skip": true})).await, "stale");
+    assert_eq!((t.keys(), t.reads()), (b"2".to_vec(), vec![1]));
+    let log = t.env.log();
+    assert!(log.contains(&format!("answered pane {p} question {ASK_ID} option 2")), "{log}");
+    assert!(log.contains(&format!("could not answer pane {p} question {ASK_ID} option 2: stale")), "{log}");
+    assert!(log.contains(&format!("could not answer pane {p} question {ASK_ID} skip: stale")), "{log}");
+    // agy takes it and works on.
+    t.end_pick("pick").await;
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// A written answer: the Write-in line's digit, the text as a paste (bracketed when agy asked
+/// for that), and Enter, in one write. The log has its length, never the text.
+#[tokio::test]
+async fn antigravity_answer_writes_in() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick paste").await;
+    t.answer(json!({"text": "hello there"})).await.unwrap();
+    let bracketed = b"4\x1b[200~hello there\x1b[201~\r".to_vec();
+    t.wait_keys(&bracketed).await;
+    assert_eq!(t.reads(), [bracketed.len()], "one write");
+    assert!(t.agent().await.get("question").is_none());
+    t.end_pick("pick").await;
+    // Asked again, by an agy that takes no bracketed paste. (Past the pane's answer gap.)
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    t.ask().await;
+    t.pick("pick").await;
+    // Control characters in it press no key of their own.
+    t.answer(json!({"text": " hello\nthere\x1b "})).await.unwrap();
+    let plain = b"4hello there\r".to_vec();
+    t.wait_keys(&[bracketed.clone(), b"\x18".to_vec(), plain.clone()].concat()).await;
+    assert_eq!(t.reads(), [bracketed.len(), 1, plain.len()], "one write");
+    let log = t.env.log();
+    assert!(log.contains(&format!("answered pane {p} question {ASK_ID} text (11 chars)")), "{log}");
+    assert!(log.contains(&format!("answered pane {p} question {ASK_ID} text (14 chars)")), "{log}");
+    assert!(!log.contains("hello"), "the answer is in the log: {log}");
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// Skipping the question is Escape, in the encoding agy asked for.
+#[tokio::test]
+async fn antigravity_answer_skips() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick").await;
+    t.answer(json!({"skip": true})).await.unwrap();
+    t.wait_keys(b"\x1b").await;
+    assert!(t.agent().await.get("question").is_none());
+    t.end_pick("pick").await;
+    t.send("!skipped");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    // With the kitty keyboard flags on.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    t.ask().await;
+    t.pick("pick kitty").await;
+    t.answer(json!({"skip": true})).await.unwrap();
+    t.wait_keys(b"\x1b\x18\x1b[27u").await;
+    assert_eq!(t.reads(), [1, 1, 5]);
+    let log = t.env.log();
+    assert_eq!(log.matches(&format!("answered pane {p} question {ASK_ID} skip")).count(), 2, "{log}");
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// Every refusal sends nothing: a request that isn't one answer, another question's id, an
+/// option that isn't there, a question that is gone (answered in the terminal, or replaced by
+/// a permission prompt), a screen that is not the picker's list, a picker that can't be keyed
+/// (multi-select, several questions), and an agy that has exited.
+#[tokio::test]
+async fn antigravity_answer_refusals_send_nothing() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick").await;
+    for bad in [json!({}), json!({"option": 1, "skip": true}), json!({"option": 1, "text": "x"}), json!({"skip": false}), json!({"option": "2"}), json!({"option": -1}), json!({"text": 4})] {
+        assert_eq!(t.refused(ASK_ID, bad.clone()).await, "bad_request", "{bad}");
+    }
+    assert_eq!(err_code(&t.c, "agent.answer", json!({"pane": p, "option": 1})).await, "bad_request", "no question named");
+    assert_eq!(err_code(&t.c, "agent.answer", json!({"pane": 999, "question": ASK_ID, "option": 1})).await, "not_found");
+    assert_eq!(t.refused(ASK_MULTI_ID, json!({"option": 1})).await, "stale", "another call's id");
+    assert_eq!(t.refused("", json!({"option": 1})).await, "stale");
+    for (how, why) in [(json!({"option": 7}), "option 7 of 3"), (json!({"option": 4}), "the Write-in line is not an option"), (json!({"option": 0}), "from 1"), (json!({"text": " \n "}), "no text"), (json!({"text": "x".repeat(513)}), "too long")] {
+        assert_eq!(t.refused(ASK_ID, how).await, "unsupported", "{why}");
+    }
+    assert!(t.agent().await["question"].is_object(), "a refusal leaves it to be answered");
+    t.end_pick("pick").await;
+
+    // Answered in the terminal: the PostToolUse hook ends the question.
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.pick("pick").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "after PostToolUse");
+    t.end_pick("pick").await;
+    // A permission prompt after it is not the question.
+    t.send(AGY_PERMISSION);
+    let a = t.wait("waiting for permission", |a| a["state"] == "waiting" && a["message"] == "Approve Bash: touch x").await;
+    no_question(&a, "a permission prompt");
+    t.pick("pick").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "a permission prompt replaced it");
+    t.end_pick("pick").await;
+    // Or agy's own `working` does.
+    t.ask().await;
+    t.send(AGY_WORKING);
+    let a = t.wait("working", |a| a["state"] == "running").await;
+    no_question(&a, "working");
+    t.pick("pick").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "after working");
+    t.end_pick("pick").await;
+
+    // The question is up, but the screen is not its list: something else, or its Write-in
+    // field (where a digit would be typed into the answer).
+    t.ask().await;
+    for screen in ["plain", "writein"] {
+        t.pick(screen).await;
+        for how in [json!({"option": 1}), json!({"text": "x"}), json!({"skip": true})] {
+            assert_eq!(t.refused(ASK_ID, how).await, "not_showing", "{screen}");
+        }
+        t.end_pick(screen).await;
+    }
+    // Nor while agy takes lines (no picker at all).
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "not_showing");
+
+    // Shown, with no way to answer.
+    for (hook, id) in [("!multi", ASK_MULTI_ID), ("!three", ASK_THREE_ID)] {
+        t.send(hook);
+        t.wait(hook, |a| a["state"] == "running" && a["questions"].is_array()).await;
+        t.send(AGY_QUESTION);
+        let a = t.wait("waiting", |a| a["state"] == "waiting" && a["question"]["id"] == id).await;
+        assert_eq!(a["question"]["answer"], json!([]), "{a}");
+        t.pick("pick").await;
+        for how in [json!({"option": 1}), json!({"text": "x"}), json!({"skip": true})] {
+            assert_eq!(t.refused(id, how).await, "unsupported", "{hook}");
+        }
+        t.end_pick("pick").await;
+    }
+
+    // agy has exited: its agent went with it.
+    t.ask().await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "agy exited");
+    assert!(t.keys().iter().all(|b| *b == 0x18), "only what ended each screen: {:?}", String::from_utf8_lossy(&t.keys()));
+    let log = t.env.log();
+    assert!(!log.contains(&format!("answered pane {p} question")), "{log}");
+    assert!(log.contains(&format!("could not answer pane {p} question {ASK_ID} option 7: unsupported")), "{log}");
+    assert!(log.contains(&format!("could not answer pane {p} question {ASK_ID} text (1 chars): not_showing")), "{log}");
+    assert!(log.contains(&format!("could not answer pane {p} question ? option 1: stale")), "an id that is no id is not printed: {log}");
+}
+
+/// agy's `blocked` for the question is held back by the pane's rise limit: the picker is not
+/// known to be up, the question is not offered, and an answer is refused. Once the report is
+/// applied, it is answered.
+#[tokio::test]
+async fn antigravity_answer_waits_for_a_held_blocked() {
+    const REFILL: Duration = Duration::from_millis(6000);
+    let t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "6000"), ("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.start("1").await;
+    t.send("!prompt");
+    t.wait("running, from the hook", |a| a["source"] == "hook" && a["state"] == "running").await;
+    // The pane's three rises.
+    let first = Instant::now();
+    for (report, text) in [(AGY_PERMISSION, "Approve Bash: touch x"), (AGY_TRUST, "Trust this folder?"), (AGY_ONBOARDING, "Finish setup")] {
+        t.send(report);
+        t.wait(text, |a| a["state"] == "waiting" && a["message"] == text && a["attention"] == true).await;
+        t.send(AGY_WORKING);
+        t.wait("working", |a| a["state"] == "running").await;
+    }
+    t.send("!ask");
+    t.wait("the question, from the hook", |a| a["tool"] == "ask_question" && a["questions"].is_array()).await;
+    t.send(AGY_QUESTION);
+    t.pick("pick").await;
+    assert!(first.elapsed() + Duration::from_millis(1500) < REFILL, "too slow to show anything: it took {:?}", first.elapsed());
+    let a = t.agent().await;
+    assert!(a["state"] == "running" && a.get("question").is_none() && a["questions"].is_array(), "the blocked is held: {a}");
+    assert_eq!(t.refused(ASK_ID, json!({"option": 2})).await, "not_showing");
+    // The refill: the report is applied, and the question can be answered.
+    let a = t.wait("waiting, after the refill", |a| a["state"] == "waiting").await;
+    assert_eq!(a["question"]["id"], ASK_ID, "{a}");
+    t.answer(json!({"option": 2})).await.unwrap();
+    t.wait_keys(b"2").await;
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// One answer per pane within the answer gap: agy asks again right after an answer, and the
+/// next one is refused as `busy`, with nothing sent.
+#[tokio::test]
+async fn antigravity_answer_is_rate_limited_per_pane() {
+    let t = Agy::new(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "700"), ("CLOTHOD_TEST_ANSWER_GAP_MS", "60000")]).await;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick").await;
+    t.answer(json!({"option": 1})).await.unwrap();
+    t.wait_keys(b"1").await;
+    t.end_pick("pick").await;
+    let a = t.ask().await;
+    assert_eq!(a["question"]["answer"], json!(["option", "text", "skip"]), "asked again, it is offered again: {a}");
+    t.pick("pick").await;
+    assert_eq!(t.refused(ASK_ID, json!({"option": 3})).await, "busy");
+    assert_eq!(t.keys(), b"1\x18");
+    assert!(t.agent().await["question"].is_object(), "a refusal leaves it to be answered");
+    t.end_pick("pick").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// While agy's question is up, `pane.keys` with text is refused and sends nothing: the apps'
+/// quick replies type a label and Enter, and Enter would pick the highlighted option. Keys
+/// alone pass, and so does text once the question is over.
+#[tokio::test]
+async fn pane_keys_text_is_refused_while_antigravity_asks() {
+    let t = Agy::new(&AGY_VARS).await;
+    let p = t.p;
+    t.ask_hooks();
+    t.start("1").await;
+    t.ask().await;
+    t.pick("pick").await;
+    assert_eq!(err_code(&t.c, "pane.keys", json!({"pane": p, "text": "PostgreSQL", "keys": ["enter"]})).await, "question_pending");
+    assert_eq!(err_code(&t.c, "pane.keys", json!({"pane": p, "text": "PostgreSQL"})).await, "question_pending");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(t.keys().is_empty(), "{:?}", String::from_utf8_lossy(&t.keys()));
+    t.c.request("pane.keys", json!({"pane": p, "keys": ["down"]})).await.unwrap();
+    t.wait_keys(b"\x1b[B").await;
+    t.c.request("pane.keys", json!({"pane": p, "text": "", "keys": ["up"]})).await.unwrap();
+    t.wait_keys(b"\x1b[B\x1b[A").await;
+    // Answered: still refused until agy says the question is over.
+    t.answer(json!({"option": 2})).await.unwrap();
+    t.wait_keys(b"\x1b[B\x1b[A2").await;
+    assert_eq!(err_code(&t.c, "pane.keys", json!({"pane": p, "text": "x", "keys": ["enter"]})).await, "question_pending");
+    t.end_pick("pick").await;
+    t.send("!post");
+    let a = t.wait("running, from the hook", |a| a["state"] == "running").await;
+    no_question(&a, "PostToolUse");
+    t.pick("plain").await;
+    t.c.request("pane.keys", json!({"pane": p, "text": "hello", "keys": ["enter"]})).await.unwrap();
+    t.wait_keys(b"\x1b[B\x1b[A2\x18hello\r").await;
+    t.end_pick("plain").await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+}
+
+/// What ends the question: its PostToolUse, a new prompt, the turn's end, agy's `idle`, and
+/// agy's exit. Each leaves no `questions` and no `question`.
+#[tokio::test]
+async fn antigravity_question_is_cleared_when_it_is_over() {
+    let t = Agy::new(&AGY_VARS).await;
+    t.turn_hooks();
+    t.ask_hooks();
+    t.start("1").await;
+    for (end, state) in [("!post", "running"), ("!skipped", "running"), ("!prompt", "running"), ("!stop", "done"), (AGY_IDLE, "done")] {
+        let a = t.ask().await;
+        assert!(a["questions"].is_array() && a.get("choices").is_none(), "{end}: {a}");
+        t.send(end);
+        let a = t.wait(end, |a| a["state"] == state).await;
+        agy_hooked(&a, end);
+        no_question(&a, end);
+        assert_eq!(t.refused(ASK_ID, json!({"option": 1})).await, "stale", "{end}");
+    }
+    t.ask().await;
+    t.end("1").await;
+    t.wait("gone with agy", |a| a.is_null()).await;
+    assert!(t.keys().is_empty());
+}
+
 
 /// A resumed agy with hooks: its `idle` comes first (an `osc` agent), a `blocked` is refused
 /// by the pane's rise limit and kept for the refill, and then its hooks report a turn and its

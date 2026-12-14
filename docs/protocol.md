@@ -80,8 +80,9 @@ when a method takes none. Unknown fields are ignored on both sides.
 
 Error codes: `bad_request`, `unknown_method`, `not_found`, `handshake_required`,
 `protocol_mismatch`, `spawn_failed`, `wrong_pane`, `internal`. Some requests add their own
-(`stale`, the `fs.*` codes, the git and worktree codes): each is listed where the request is
-described.
+(`stale`, the `fs.*` codes, the git and worktree codes, and since 0.1.40 `agent.answer`'s
+`not_showing`, `unsupported` and `busy` and `pane.keys`' `question_pending`): each is listed
+where the request is described.
 
 Replies carry the request's `id` because they may come out of order: most requests are answered
 before the next one is read, but one that waits on something slow (a permission decision, git)
@@ -108,7 +109,7 @@ The first request on a connection must be `hello`. Any other request gets `hands
                   "presence", "alerts.v2", "agent.rich", "hooks",
                   "agent.turns", "pane.commands", "git.v2", "search.all",
                   "snapshot.zstd", "sync.delta", "daemon.health",
-                  "agent.questions", "pane.paste"],
+                  "agent.questions", "pane.paste", "agent.answer"],
      "daemon": "clothod", "version": "0.1.0",
      "instance": "7f3a9c2e5b104d8a",
      "pid": 4242,
@@ -190,6 +191,10 @@ The first request on a connection must be `hello`. Any other request gets `hands
   permission boilerplate suppression when a structured `PermissionRequest` is active, and
   encrypted push payload `rk`/`qs`), and `pane.paste` (async chunked `pane.paste` with
   fixed-point bracketed-paste breakout stripping and one-shot hardened `pane.paste_file`).
+  Since 0.1.40: `agent.answer` (an Antigravity agent's `questions` and `question`, the
+  `agent.answer` request that answers its question picker, `agent.report`'s `question`, and
+  `pane.keys` refusing `text` with `question_pending` while that picker is up; see
+  [Answering an Antigravity question](#answering-an-antigravity-question)).
   Clients opt into wire-format extensions by passing an optional `"features": [...]` string array
   in their `hello` request params (currently `"snapshot.zstd"` and `"sync.delta"`); older clients
   that omit `hello.features` always receive uncompressed `SNAPSHOT` frames and full `state`
@@ -893,7 +898,7 @@ panes had none of the terminal variables, so programs in them (Claude Code) ran 
 | `pane.focus` | `pane` | `{"cols", "rows"}`: this client's viewport sets the size (see Resize; since 0.1.28) |
 | `pane.resize` | `pane`, `cols`, `rows` | `{}`: sets the size now, whatever the viewports say |
 | `pane.input` | `pane`, `data` (UTF-8 string) | `{}`: same as an INPUT frame, for clients without binary framing |
-| `pane.keys` | `pane`, `text?`, `keys?` (list of key names) | `{}`: input encoded for the pane's current modes (see below). Counts as input like an INPUT frame |
+| `pane.keys` | `pane`, `text?`, `keys?` (list of key names) | `{}`: input encoded for the pane's current modes (see below). Counts as input like an INPUT frame. `question_pending` (since 0.1.40) for a non-empty `text` while Antigravity's question picker is up: nothing is sent |
 | `pane.paste` | `pane`, `text` (UTF-8, `<= 2 MiB`), `bracketed?` (bool; defaults to pane's `?2004` mode) | `{"bytes", "bracketed"}`: normalizes `\r\n`/`\n` to `\r`, strips embedded bracketed-paste breakout markers (`ESC[201~`, `ESC[200~`, C1 CSI) to a fixed point when bracketed, and streams asynchronously in paced 4 KiB chunks in per-pane FIFO order without blocking the client loop or starving interactive keystrokes (feature `pane.paste`) |
 | `pane.paste_file` | `pane`, `name` (`<= 128` B, strict allowlisted extension, no `/`, `\`, `..`, leading `.`/`-`, or control chars), `data_base64` (`<= 4 MiB` decoded), `paste_path?` (bool, default true) | `{"path", "bytes"}`: atomically writes a `0600` file into `~/.cache/clotho/paste/` (`0700`, refusing symlinks, non-clobbering), prunes files `> 7` days old in the background, and when `paste_path` is true writes the shell-escaped path (bracketed if `?2004` is active) to the pane PTY in one round-trip (feature `pane.paste`) |
 | `pane.dismiss_restored` | `pane` | `{}`: clears the pane's `restored` for every client (a `pane` event). Idempotent; `not_found` for an unknown pane. See [Restore after restart](#restore-after-restart) |
@@ -939,12 +944,23 @@ in `ctrl+c` or `shift+tab`. An unknown key name is `bad_request` and nothing is 
 daemon doesn't advertise kitty keyboard support, because terminal clients send legacy
 encodings, but it tracks flags an application sets anyway, so `pane.keys` stays correct.
 
+**`question_pending`** (since 0.1.40, feature `agent.answer`). While the pane's agent is a
+hook-reported Antigravity that waits on its own `blocked` with a `question` kept for it (see
+[Answering an Antigravity question](#answering-an-antigravity-question)), a `pane.keys` with a
+non-empty `text` is refused with `question_pending` and sends nothing, its `keys` included.
+In that picker Enter takes the highlighted option, so text typed with Enter would pick
+whichever option is highlighted, not the one typed. It holds for a view-only question and for
+one `agent.answer` already answered, until Antigravity says the question is over. A
+`pane.keys` with `keys` alone (or an empty `text`) passes, and INPUT frames and `pane.input`
+are not checked: the terminal itself always works.
+
 INPUT frames for a pane that doesn't exist are dropped silently. There is no reply for an INPUT
 frame.
 
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars), `answers?` (object `{"<question>": "<answer>"}`, `<= 8` entries, string values only, `<= 300` char keys, `<= 512` char values; passed back to `AskUserQuestion` hooks on `"allow"` as `updatedInput`) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
+| `agent.answer` | `pane`, `question` (the `id` of the agent's `question`), and exactly one of `option` (a number from 1), `text` (a string) or `skip` (`true`) | `{}`: the keys for that answer went to Antigravity's question picker, as one write. Errors: `bad_request`, `not_found`, `stale`, `not_showing`, `unsupported`, `busy`; on any of them nothing is sent. Since 0.1.40, feature `agent.answer`. See [Answering an Antigravity question](#answering-an-antigravity-question) |
 | `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `req_kind?` (`"question" \| "plan" \| "permission"`), `choices?` (`[string]`, at most 6, 80 chars each), `questions?` (`[{question, header?, multi_select, options: [{label, description?}]}]`, at most 4 questions, 6 options each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?, "answers"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options"}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
@@ -1274,8 +1290,9 @@ otherwise:
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
 | `tool`, `tool_input` | the last tool the agent used in this turn (`"Bash"`) and its key input (`"npm test"`, at most 160 chars: Bash's command; for `Edit` `<path> +N -M` when both `old_string` and `new_string` are given; for `Write` `<path> (N lines)`; for `MultiEdit` `<path> (N edits)`; for `AskUserQuestion` the question text; for `ExitPlanMode` the plan summary/title; the file of Read, the pattern of Glob/Grep, the URL, the query, a task's description, else the first text field), or `null`. While `waiting` with queued `requests`, reflects the oldest queued request (`requests[0]`, FIFO). Cleared by a new turn and by a wait that isn't a permission prompt |
-| `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Kept populated alongside `questions` for backwards compatibility. Feature flag: `agent.rich` |
-| `questions` | optional array of up to 4 structured questions extracted from `AskUserQuestion` (omitted when empty): `[{"question": string (<=300 chars), "header"?: string (<=48 chars), "multi_select": bool, "options": [{"label": string (<=120 chars), "description"?: string (<=200 chars)}] (<=6)}]`. Also carried on the corresponding entry in `requests` and compactly in encrypted push records (`qs`). Feature flag: `agent.questions` |
+| `choices` | optional array of up to 6 short option labels (at most 80 chars each) extracted from `AskUserQuestion` (omitted when empty). Also carried on the corresponding entry in `requests` and in encrypted push records (`choices`). Kept populated alongside `questions` for backwards compatibility. **Never present on an Antigravity agent** (`choices` in a report of kind `antigravity` are dropped): clients answer a choice by typing its label and Enter, and in Antigravity's picker Enter takes the highlighted option, whichever label was typed. Feature flag: `agent.rich` |
+| `questions` | optional array of up to 4 structured questions extracted from `AskUserQuestion` (omitted when empty): `[{"question": string (<=300 chars), "header"?: string (<=48 chars), "multi_select": bool, "options": [{"label": string (<=120 chars), "description"?: string (<=200 chars)}] (<=6)}]`. Also carried on the corresponding entry in `requests` and compactly in encrypted push records (`qs`). Since 0.1.40 (feature `agent.answer`) also what a hook-reported Antigravity asks with its `ask_question` tool, from its `PreToolUse` hook: same shape and caps, labels as Antigravity gives them (the recommended option first, with its `(Recommended) ` prefix). There they are on the agent only (Antigravity has no `requests`), from the hook on, so possibly a moment before the agent is `waiting`; see `question`. Feature flag: `agent.questions` |
+| `question` | optional object `{"id": string, "answer": [string], "options": number}`, on a hook-reported Antigravity only: the `ask_question` call that `questions` belong to. **Present only while its picker is believed to be up and no answer was sent for it**: the agent is `waiting` on its own OSC 7501 `blocked`, and `agent.answer` has not sent keys for this `id`. Left out otherwise (before the `blocked`, after an answer, and when the hook could not name the call). `id` is what `agent.answer` takes as `question` (1 to 64 of `A-Z a-z 0-9 _ -`). `answer` lists the ways `agent.answer` can answer it, from `"option"`, `"text"` (Write-in) and `"skip"`; **`[]` means view-only** (multi-select, or more than one question): show it and send the user to the terminal. `options` is how many options the first question has in the picker, **uncut**: more than `questions[0].options` holds when that list was capped at 6. Since 0.1.40. Feature flag: `agent.answer` |
 | `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "req_kind", "choices"?, "questions"?}]` (`"Bash"`, `"npm test"` or `null`). `req_kind` is `"question"` (`AskUserQuestion`), `"plan"` (`ExitPlanMode` / `EnterPlanMode`), or `"permission"` (all other tools). A client can answer one with `agent.decide` (Allow/Deny, or `answers` for `AskUserQuestion`). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. While `requests` is non-empty, redundant `"Claude needs your permission..."` boilerplate from `Notification` hooks is suppressed from `message`, `summary`, and push alerts. See [Permission requests](#permission-requests). Feature flags: `agent.decide`, `agent.questions` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
@@ -1525,7 +1542,11 @@ stray sequence, and they are read as that:
   (an `agent.turn` event, with no summary, reply or `diff_delta`). A later `blocked` is a wait again: it
   rises as any other, with a new `attention_id`, and `idle` is gone. The wait's
   `message` is the report's text, which is the pane's output: plain text
-  (`plain_text: true`), never sent to a model, as for any `osc` text. Everything else (`done`,
+  (`plain_text: true`), never sent to a model, as for any `osc` text. Since 0.1.40 the
+  `working` or `idle` that ends the wait also removes `questions` and `question` (what it
+  asked was answered or skipped). OSC 7501 itself brings nothing more than before: its
+  `blocked` for a question carries the first question's text and no options, so without the
+  hooks an Antigravity agent has no `questions`. Everything else (`done`,
   `error`, `clear`, a `working` or `idle` at any other time) comes from the hooks alone, which
   have the prompt, the tool and the full reply.
 - **Its notifications are ignored.** Whatever OSC 9, 99 or 777 such an agent prints for the
@@ -2071,7 +2092,7 @@ when a turn ends; detection only where it has none that does, or none that could
 |---|---|---|
 | Claude Code (`claude`) | hooks | `clothod hooks install claude` |
 | Codex (`codex`) | hooks | `clothod hooks install codex` (its `notify` program: turn ends only) |
-| Antigravity (`antigravity`, the `agy` program) | its own OSC 7501, and hooks | With nothing installed, clothod answers its `OSC 7501 ; ?` query and it reports running, waiting (with its text) and done ([OSC 7501](#osc-7501)). `clothod hooks install antigravity` adds the prompt, the tool and its command, the full reply (and its `tail`), and the session id for resume; waiting still comes from OSC 7501 `blocked`, since its hooks have no permission event |
+| Antigravity (`antigravity`, the `agy` program) | its own OSC 7501, and hooks | With nothing installed, clothod answers its `OSC 7501 ; ?` query and it reports running, waiting (with its text) and done ([OSC 7501](#osc-7501)). `clothod hooks install antigravity` adds the prompt, the tool and its command, the full reply (and its `tail`), and the session id for resume; waiting still comes from OSC 7501 `blocked`, since its hooks have no permission event. Since 0.1.40 the hooks also bring what its `ask_question` asks (`questions`), which a client can answer with `agent.answer` |
 | GitHub Copilot CLI (`copilot`) | hooks | `clothod hooks install copilot` |
 | Gemini CLI (`gemini`) | detection only | its hooks are retired (since 0.1.38): Antigravity replaced it. `clothod hooks uninstall gemini` removes the ones an older clothod installed |
 | OpenCode (`opencode`) | detection only | it is extended through plugins, which are code to write and load, not a config file to merge a command into |
@@ -2182,8 +2203,21 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
   - `PreInvocation` → running. It fires before every model call: only the first of a turn
     (`invocationNum` 0 or absent) starts the turn, with `lastUserInput` as the `prompt`;
   - `PreToolUse` → running, with the tool (`toolCall.name`) and its input (for
-    `run_command`, the command line); `PostToolUse` → running, as the tool's end, with its
-    `error` when it failed. Both are installed with the matcher `*`;
+    `run_command`, the command line; for `ask_question`, the first question's text);
+    `PostToolUse` → running, as the tool's end, with its `error` when it failed. Both are
+    installed with the matcher `*`;
+  - `PreToolUse` for `ask_question` (since 0.1.40) also reports what it asks. It fires
+    before the picker is drawn, with the call's id (`toolCall.id`) and its
+    `args.questions` (each with `question`, `options` and `is_multi_select`). They go out
+    as `questions`, cut to the usual caps (4 questions, 6 options each), with `question`:
+    `{"id", "count", "options"}`, where `count` is how many questions the call has and
+    `options` how many the first one has, both uncut. `question` is left out, and the
+    questions are then for viewing only, when the id is missing or is not 1 to 64 of
+    `A-Z a-z 0-9 _ -`, or when a question or one of the first question's options was
+    dropped as unusable (what is listed would not line up with the picker's numbers).
+    `choices` is never sent. Every other event sends neither `questions` nor `question`,
+    which clears them. `PostToolUse`'s result strings (what was picked, or that it was
+    skipped) are not used: the event only ends the question;
   - `Stop` → done, or error (with its `error`) when `terminationReason` is `ERROR`, or
     still running when `fullyIdle` is false (background tasks go on). A `USER_CANCELED`
     stop is a done without a message.
@@ -2201,7 +2235,11 @@ Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33)
   requests and no hook-reported wait**: Antigravity's hooks have no permission event, and
   `PreToolUse` fires for every tool whether or not it will ask. `waiting` comes from its
   OSC 7501 `blocked` (see "What happens" under
-  [Notifications from any program](#notifications-from-any-program)). Checked against agy
+  [Notifications from any program](#notifications-from-any-program)). The one tool that
+  always waits for the user is `ask_question`, and since 0.1.40 its `PreToolUse` reports
+  the questions; the wait itself still starts with the `blocked`, and the question is
+  answered through the picker's keys, not through a hook reply (see
+  [Answering an Antigravity question](#answering-an-antigravity-question)). Checked against agy
   1.5.27 (payloads and transcript captured from its terminal UI) and its bundled hooks
   documentation. Not seen in a captured payload: `fullyIdle: false`, `USER_CANCELED`,
   `ERROR`, and a subagent's events (the root's own carry `rootConversationId` equal to
@@ -2294,6 +2332,119 @@ client can answer from anywhere:
 
 Codex has no such hook: its agents never have `requests`.
 
+### Answering an Antigravity question
+
+Feature `agent.answer`, since 0.1.40. Antigravity (`agy`) asks the user with its `ask_question`
+tool: a picker in its terminal UI that lists the first question's options numbered from 1,
+then a Write-in line numbered one past the last option. A digit picks that line at once,
+Write-in opens a text field that Enter submits, and Escape skips the question. Its hooks have
+no reply that answers it (there is no `requests` entry and no `agent.decide`), so the daemon
+answers it with the picker's own keys, and only while it can show that the same question is
+still up.
+
+**What the daemon knows.** The `PreToolUse` hook for `ask_question` reports `questions` and
+`question {id, count, options}` in `agent.report` (see the Antigravity hook rules under
+[Hooks RPC](#hooks-rpc)). The daemon takes `question` only from a report of
+kind `antigravity` that is not a script's, with `tool_event: "pre"`, a tool and non-empty
+`questions`, and only when `id` is 1 to 64 of `A-Z a-z 0-9 _ -` and `count` and `options` are
+numbers. The options themselves always come from the hook, never from the screen.
+
+**When it is offered.** The agent has `questions` from the hook's report on. Its `question`
+(`{id, answer, options}`, see the agent fields under [Agents](#agents)) appears when
+Antigravity's own OSC 7501 `blocked` has made the agent `waiting`, and is gone again once an
+answer was sent. A change of `question` alone arrives as an `agent` event whose `from` equals
+the state.
+
+**What ends it.** `questions` and `question` are removed by:
+
+- any later hook report: the answer's `PostToolUse` (picked or skipped), another tool's
+  `PreToolUse`, the next model call, a new turn's prompt, the turn's end (`Stop`). Only a
+  `waiting` report that names no tool keeps them, and Antigravity's hooks send none;
+- Antigravity's own `working` or `idle` that ends the wait its `blocked` began;
+- the agent going away (its process exits).
+
+A hook-reported agent's question, answered or not, is kept across serve restarts and in-place
+upgrades with the rest of the agent.
+
+**`agent.answer {pane, question, option | text | skip}`** returns `{}` once the keys were
+written. `question` is the `id` from the agent's `question`. Exactly one of:
+
+- `option`: a number from 1, the option's place in `questions[0].options` (and in the picker);
+- `text`: a Write-in answer;
+- `skip`: `true`.
+
+**The guard.** Every check below is made under the pane's lock at the moment of sending, in
+this order, and a failed check sends nothing:
+
+1. `bad_request`: `pane` or `question` is missing, not exactly one of `option`, `text` and
+   `skip` is given, `option` is not a non-negative integer, `text` is not a string, or `skip`
+   is not `true`.
+2. `not_found`: no such pane, or it has exited or is closing.
+3. `stale`: the pane's agent is not a hook-reported Antigravity, `question` is not the id of
+   the question it holds, or an answer was already sent for it.
+4. `not_showing`: Antigravity's `blocked` has arrived but is still held back by the pane's
+   rate limit, so the picker may not be drawn.
+5. `stale`: the agent is not `waiting` on its own `blocked` (not yet, or no longer).
+6. `not_showing`: Antigravity is not the terminal's foreground program (the foreground process
+   group must be the agent's own, named `agy` or `antigravity`), or the pane's screen does
+   not show the picker's list page: a line that starts with `Question 1/1:`, a line with
+   `esc Skip`, and no line with `esc Back` (the Write-in field, where a digit would be typed
+   into the answer). The screen is read for this check alone. Checked against agy 1.5.27:
+   back from the Write-in field with Escape, the list's footer reads `enter Write-in · esc
+   Skip` with the highlight on the Write-in line, which is the list page too (a digit still
+   picks its line there).
+7. `unsupported`: the picker can't be answered that way: the way is not in `question.answer`
+   (more than one question, multi-select, or Write-in with 9 or more options), `option` is 0,
+   past the number of options or past 9, or `text` is empty or longer than 512 characters
+   after cleaning.
+8. `busy`: another `agent.answer` sent keys to this pane less than 500 ms ago.
+
+**The keys**, exactly, as one write to the pane:
+
+| answer | bytes |
+|---|---|
+| `option: N` | the ASCII digit `N` (1 to 9). No Enter: the digit picks the line |
+| `skip: true` | Escape as `pane.keys` encodes it for the application's modes (`ESC`, or `ESC[27u` under kitty "disambiguate") |
+| `text` | the digit of the Write-in line (the number of options plus 1), then the text, then Enter as `pane.keys` encodes it. The text has bracketed-paste markers stripped, every control character turned into a space and its ends trimmed, and is wrapped in `ESC[200~`…`ESC[201~` when the application turned on bracketed paste |
+
+Nothing else is ever sent: no arrow keys, no retry, no second write.
+
+**One answer per question.** The question is marked answered before the keys go, so whatever
+happens next no second answer is sent for that `id`: a second `agent.answer` gets `stale`,
+and `question` leaves the agent (an `agent` event). `questions` stay until Antigravity says
+the question is over. If it asks again (a new call, with a new id), that one is offered anew.
+A refusal marks nothing: the question stays to be answered.
+
+**The log.** Each request is one line in the daemon's log, with who sent it:
+`<client> answered pane 7 question <id> option 2`, or `<client> could not answer pane 7
+question <id> skip: not_showing`. A Write-in is logged as its length (`text (12 chars)`),
+never its text, and an id that is not a well-formed one is printed as `?`.
+
+**What is left of the race.** The daemon checks what it last saw of the screen, and the user
+can press a key in the terminal in the same instant (answer, or open Write-in). Between that
+key reaching Antigravity and its redraw reaching the daemon, the checks still pass, and the
+keys land on whatever Antigravity shows next: a digit typed into the Write-in field, or into
+the prompt after the picker. The window is that one redraw; everything else fails closed.
+Clients don't need to handle it, but should not retry an answer on their own.
+
+**View-only.** These are shown and not answered from a client; the user answers in the
+terminal:
+
+- a multi-select question, and a call with more than one question: `answer` is `[]`;
+- options past the 9th: a single digit can't reach them (`unsupported`). Options 7 to 9 can
+  be picked by number, but their labels are not in `questions` (the list is capped at 6;
+  `question.options` says how many there are);
+- Write-in when there are 9 or more options: its line would be 10 or more, so `answer` has no
+  `"text"`;
+- a question whose call the hook could not name: there is no `question` at all.
+
+**`pane.keys` while it is up.** A non-empty `text` is refused with `question_pending`; see
+`pane.keys` under [Commands](#commands).
+
+**Without the hooks** nothing changes: OSC 7501's `blocked` carries only the first question's
+text, so the agent waits with that text as its `message`, with no `questions`, no `question`,
+and `agent.answer` answers `stale`.
+
 ### Agent history
 
 `agent.history {pane}` returns what the pane's agents did, oldest first: at most the last 200
@@ -2317,6 +2468,12 @@ holder's pane state), and gone with the pane.
   of `state` (a new state, including an agent's arrival), `attention` (raised or cleared in the
   same state, e.g. `agent.ack`), `update` (another field changed: message, session, source),
   `mute`, `unmute`, and `gone` (the agent left; `state` is null).
+- Since 0.1.40 an entry also has the agent's `idle` and `plain_text`, each **left out when
+  false**, as on the agent: `idle: true` when the agent was idle after the change (a `done`
+  entry with it is not a finished turn; a `gone` entry never has it), and `plain_text: true`
+  when `message` is the pane's output and is drawn as typed. Either one changing is a new
+  entry. On older daemons, and in entries recorded before the upgrade, neither key is there:
+  draw the text plain when `plain_text == true || source == "osc"`, as for the agent.
 - An entry is only added when something other than `at` and `event` differs from the last one.
   Detection's output-only guesses (`guess`, see above) are logged when a detected agent appears,
   not each time they flip.
@@ -2872,6 +3029,54 @@ agent that had done nothing.
   them has `attention` changes nothing, so the alert stays until the user resolves it or the
   agent works again. Nothing for a client to do.
 
+### What changes for clients in 0.1.40 (`agent.answer`)
+
+Antigravity's questions come with their options, and a client can answer them. New feature
+`agent.answer`, no `protocol` change. What was wrong before: an Antigravity agent that asked
+with `ask_question` showed only the question's text, and a Quick Reply typed for it picked
+whichever option was highlighted. The details are under
+[Answering an Antigravity question](#answering-an-antigravity-question).
+
+For an Antigravity agent (`kind: "antigravity"`) with `questions`:
+
+- **Show the options as buttons, in the order given**, labels as they are: Antigravity puts
+  the recommended option first and marks it `(Recommended) ` in the label; there is no
+  separate flag. Add a Write-in text field and Skip. **No Allow/Deny**: there is no
+  `requests` entry and `agent.decide` does not apply.
+- **Each one sends `agent.answer`** with `question: <question.id>` and `option: N` (the
+  button's place, from 1), `text` (Write-in) or `skip: true`. Show a button or the field
+  only for the ways listed in `question.answer` (`"option"`, `"text"`, `"skip"`).
+- **When `question` is absent or its `answer` is empty, show the options read-only** with
+  "answer in the terminal" and a way to open the pane. That covers multi-select, a call with
+  several questions, the moment before the picker is up, and a question already answered.
+  When `question.options` is more than the options listed, say that the rest are in the
+  terminal.
+- **Never send `pane.keys` with `text` for it.** A Quick Reply's text goes as `agent.answer
+  {text}` (a Write-in) when `question.answer` has `"text"`; otherwise don't offer Quick
+  Reply for it. `pane.keys` with text is refused with `question_pending` while the picker is
+  up: treat that as "the agent is asking a question", not as a failure to retry.
+- **On `stale`, `not_showing` or `unsupported`, say so and offer to open the pane.** `stale`:
+  the question was answered or is gone. `not_showing`: the picker is not on the pane's
+  screen right now (the user may have opened Write-in in the terminal). `unsupported`: this
+  question can't be answered that way from here. On `busy` an answer was sent to that pane
+  less than 500 ms ago: let the user try again, don't retry on your own.
+- **After a `{}`**, `question` leaves the agent (an `agent` event) and `questions` stay until
+  Antigravity moves on: show the options read-only meanwhile, with nothing to press.
+- **An Antigravity agent never has `choices`.** Don't build option chips for it from anything
+  but `questions`.
+- **An older daemon** (no `agent.answer` in `features`) sends no `questions` for Antigravity:
+  show its wait as the text card, as today, and never send `agent.answer`.
+- **Older apps on the new daemon** may show the options read-only (from `questions`) or not
+  at all, and a reply they type with `pane.keys` is refused with `question_pending` instead
+  of silently picking option 1. The terminal, in the Pane, works as always.
+
+Also in 0.1.40, with nothing for a client to opt into:
+
+- **`agent.history` entries carry `idle` and `plain_text`**, left out when false (see
+  [Agent history](#agent-history)).
+- **A tool pending when the agent went to rest is `ok: false`** in the closed turn's `tools`
+  (see [Structured Turn Timeline](#structured-turn-timeline)).
+
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 
 All additions are additive under protocol v1 and gated by `hello.features`:
@@ -2914,6 +3119,10 @@ orphan-pruned on recovery):
   `full_reply`) plus `"active"` (in-progress turn snapshot or `null`). On finalization, subscribed
   clients receive a lightweight `agent.turn {pane, turn}` event omitting `full_reply` (with
   `"has_full_reply": true` when present).
+- **A tool that never ended:** when a hook-reported agent goes to rest (Antigravity's `idle`
+  ending its wait) while a tool is still pending (its `pre` came, no `post` or `fail`), the
+  closed turn's `tools` has that tool with `ok: false` and `ms` up to the rest: the wait was
+  cancelled, the tool did not run to an end. Since 0.1.40; 0.1.39 recorded it as `ok: true`.
 - **Hooks:** Claude `Stop`, Codex `agent-turn-complete`, and Gemini `AfterAgent` send `full_reply`
   alongside `message` and `tail`. Claude `PreToolUse`/`PostToolUse`/`PostToolUseFailure` and Gemini
   `BeforeTool`/`AfterTool` send `tool_event` (`"pre" | "post" | "fail"`).

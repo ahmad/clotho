@@ -1,0 +1,33 @@
+{
+  "artifactDirectoryPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421",
+  "conversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "cwd": "/private/tmp/clt-agy/project",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "set up a notes app, askq-single",
+  "modelName": "gemini-3.1-pro-low",
+  "result": "Duration: 20s\nA1: PostgreSQL",
+  "rootConversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": false,
+          "options": [
+            "(Recommended) SQLite",
+            "PostgreSQL",
+            "Plain JSON files"
+          ],
+          "question": "Which database should the notes app use?"
+        }
+      ]
+    },
+    "id": "4502bbef-09dc-4edf-b808-60d790733f0c",
+    "name": "ask_question"
+  },
+  "transcriptPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/private/tmp/clt-agy/project"
+  ]
+}

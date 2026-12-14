@@ -1,0 +1,47 @@
+{
+  "artifactDirectoryPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421",
+  "conversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "cwd": "/private/tmp/clt-agy/project",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "again please, askq-three",
+  "modelName": "gemini-3.1-pro-low",
+  "rootConversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "stepIdx": 30,
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": false,
+          "options": [
+            "(Recommended) Rust",
+            "Go",
+            "Python"
+          ],
+          "question": "Which language?"
+        },
+        {
+          "is_multi_select": false,
+          "options": [
+            "MIT",
+            "Apache-2.0"
+          ],
+          "question": "Which license?"
+        },
+        {
+          "is_multi_select": false,
+          "options": [
+            "Yes",
+            "No"
+          ],
+          "question": "Add a CI workflow?"
+        }
+      ]
+    },
+    "id": "c81004e8-39e7-41a5-b7bf-a81300eb7a13",
+    "name": "ask_question"
+  },
+  "transcriptPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/private/tmp/clt-agy/project"
+  ]
+}

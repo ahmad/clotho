@@ -1,0 +1,34 @@
+{
+  "artifactDirectoryPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421",
+  "conversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "cwd": "/private/tmp/clt-agy/project",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "again please, askq-multi",
+  "modelName": "gemini-3.1-pro-low",
+  "result": "A1: User Skipped",
+  "rootConversationId": "aee8744b-cec0-46dd-967f-dff804781421",
+  "stepIdx": 26,
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": true,
+          "options": [
+            "Unit tests",
+            "Lint",
+            "Type check",
+            "End-to-end tests"
+          ],
+          "question": "Which checks should run before a merge?"
+        }
+      ]
+    },
+    "id": "eb197ee7-8110-4097-9467-d54758c87653",
+    "name": "ask_question"
+  },
+  "transcriptPath": "/tmp/clt-agy/home/.gemini/antigravity-cli/brain/aee8744b-cec0-46dd-967f-dff804781421/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/private/tmp/clt-agy/project"
+  ]
+}

@@ -20,6 +20,7 @@ pub mod log;
 pub mod model;
 pub mod owner;
 pub mod paste;
+pub mod picker;
 pub mod turns;
 pub mod worktree;
 
