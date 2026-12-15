@@ -626,6 +626,12 @@ final class AgentAnswerUITests: XCTestCase {
         revealInBar(app, caption)
         XCTAssertEqual(text(of: caption), Self.submitsAll)
         XCTAssertFalse(element(app, "answerWriteInField").exists, "a Write-in field on a multi-select question")
+        // On arrival, unscrolled: Submit and Skip are in view under the options that scroll, not below the fold.
+        for action in ["answerSubmit", "answerSkip"] {
+            let button = app.buttons.matching(identifier: action).firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 5), "no \(action) on question 2")
+            XCTAssertTrue(isPinned(app, button), "\(action) isn't in view under question 2's options: it is at \(button.frame), the panel at \(element(app, "agentAnswerPanel").frame), its options at \(scrolled(app).frame)")
+        }
         let inTerminal = element(app, "answerWriteInTerminal")
         revealInBar(app, inTerminal)
         XCTAssertEqual(text(of: inTerminal), Self.writeInInTerminal)
@@ -1405,7 +1411,7 @@ final class AgentAnswerUITests: XCTestCase {
         guard bar.waitForExistence(timeout: 5), target.waitForExistence(timeout: 3) else { return }
         for _ in 0..<24 {
             let area = scrolled(app)
-            if isShown(target, in: area) { return }
+            if isShown(target, in: area) || isPinned(app, target) { return }
             let away = target.frame.midY - area.frame.midY
             let step = max(-100, min(100, away))
             let middle = area.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
@@ -1415,10 +1421,23 @@ final class AgentAnswerUITests: XCTestCase {
         }
     }
 
-    /// What scrolls in the Pane's bar: the answer panel, or the bar itself where the panel is all it holds.
+    /// What scrolls in the Pane's bar: the panel's question and options, or the bar itself where the panel
+    /// is all it holds.
     private func scrolled(_ app: XCUIApplication) -> XCUIElement {
+        let scroll = app.scrollViews.matching(identifier: "answerPanelScroll").firstMatch
+        if scroll.exists { return scroll }
         let panel = element(app, "agentAnswerPanel")
         return panel.exists ? panel : element(app, "paneAgentBar")
+    }
+
+    /// Whether the element sits in the panel under its scrolling question (Submit, Skip, the note), in view.
+    /// What scrolls is never taken for it: one cut at the fold lies over those, and isn't in view.
+    private func isPinned(_ app: XCUIApplication, _ target: XCUIElement) -> Bool {
+        let scroll = app.scrollViews.matching(identifier: "answerPanelScroll").firstMatch
+        guard scroll.exists, target.exists else { return false }
+        let inScroll = scroll.descendants(matching: .any).matching(identifier: target.identifier).firstMatch.exists
+        return !inScroll && target.frame.minY >= scroll.frame.maxY - 0.5
+            && isShown(target, in: element(app, "agentAnswerPanel"))
     }
 
     // MARK: Screenshots

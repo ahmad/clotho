@@ -552,8 +552,14 @@ final class IPadUITests: XCTestCase {
         guard target.waitForExistence(timeout: 5) else { return nil }
         let panel = app.descendants(matching: .any).matching(identifier: "agentAnswerPanel").firstMatch
         let bar = app.descendants(matching: .any)["paneAgentBar"]
+        // The panel's question and options scroll; Submit, Skip and the note sit under them, in view.
+        let scroll = app.scrollViews.matching(identifier: "answerPanelScroll").firstMatch
+        if scroll.exists, !scroll.descendants(matching: .any).matching(identifier: identifier).firstMatch.exists,
+           panel.exists, panel.frame.contains(CGPoint(x: target.frame.midX, y: target.frame.midY)) {
+            return target
+        }
         for _ in 0..<24 {
-            let area = panel.exists ? panel : bar
+            let area = scroll.exists ? scroll : (panel.exists ? panel : bar)
             guard area.exists, !target.frame.isEmpty else { return target }
             if area.frame.contains(CGPoint(x: target.frame.midX, y: target.frame.midY)) { return target }
             let step = max(-100, min(100, target.frame.midY - area.frame.midY))

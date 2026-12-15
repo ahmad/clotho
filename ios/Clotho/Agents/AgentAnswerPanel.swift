@@ -23,9 +23,10 @@ import UIKit
 /// the target's `settleID`, so each step settles on its own), so a press meant for what was there before
 /// can't answer it.
 struct AgentAnswerPanel: View {
-    /// Where the panel sits. Only spacing and fonts differ, and the bar scrolls itself.
+    /// Where the panel sits. Only spacing and fonts differ, and the bar scrolls its question.
     enum Style {
-        /// The Pane's bar and the Briefing's bar: tight, and at most `barMaxHeight` tall.
+        /// The Pane's bar and the Briefing's bar: tight, at most `barMaxHeight` tall (more where the Pane
+        /// has the room), with Submit, Skip and the note pinned under the question as it scrolls.
         case bar
         /// The triage deck's card.
         case deck
@@ -51,10 +52,21 @@ struct AgentAnswerPanel: View {
     /// Whether the Write-in field has the keyboard.
     @State private var writeInFocused = false
     @State private var contentHeight: CGFloat = 0
+    /// How tall what sits under the question is (`actions`).
+    @State private var actionsHeight: CGFloat = 0
+    /// Whether the bar's question is scrolled to its end (iOS 18 on; never set before).
+    @State private var scrolledToEnd = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
-    /// How tall the bar's panel grows before it scrolls (as the structured question's bar).
+    /// How tall the bar's panel grows before its question scrolls (as the structured question's bar).
     static let barMaxHeight: CGFloat = 260
+    /// The same where the Pane has the room (a regular width and height).
+    static let barMaxHeightRoomy: CGFloat = 400
+    /// The least the question scrolls in, however much sits under it: enough to show an option and
+    /// part of the next.
+    static let barMinScroll: CGFloat = 170
     /// The Write-in's count shows once this few characters are left.
     static let countShownWithin = 50
 
@@ -105,25 +117,45 @@ struct AgentAnswerPanel: View {
         if let policy = policy {
             Group {
                 if style == .bar {
-                    ScrollViewReader { scroll in
-                        ScrollView {
-                            content(policy)
+                    // Only the question and its options scroll. What sends (Submit, Skip), what an answer came to
+                    // and Open Pane sit under them, always in view: a step whose options run past the fold
+                    // still shows how to answer it.
+                    VStack(alignment: .leading, spacing: spacing) {
+                        ScrollViewReader { scroll in
+                            ScrollView {
+                                question(policy)
+                                    .id(Self.topID)
+                                    .background(GeometryReader { proxy in
+                                        Color.clear.preference(key: AnswerPanelHeightKey.self, value: proxy.size.height)
+                                    })
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .scrollIndicatorsFlash(onAppear: true)
+                            .scrollIndicatorsFlash(trigger: Self.draftKey(policy) ?? "")
+                            .frame(height: scrollHeight(policy))
+                            // Words cut at the fold fade out, so the bar reads as one that scrolls.
+                            .mask { AnswerPanelFold(fades: fades(policy)) }
+                            .modifier(AnswerPanelEndTracker(atEnd: $scrolledToEnd))
+                            .accessibilityIdentifier("answerPanelScroll")
+                            .onChange(of: Self.draftKey(policy)) { _, _ in
+                                // Another step starts at its top: its position and its question first.
+                                scroll.scrollTo(Self.topID, anchor: .top)
+                            }
+                        }
+                        if hasActions(policy) {
+                            actions(policy)
                                 .background(GeometryReader { proxy in
-                                    Color.clear.preference(key: AnswerPanelHeightKey.self, value: proxy.size.height)
+                                    Color.clear.preference(key: AnswerActionsHeightKey.self, value: proxy.size.height)
                                 })
                         }
-                        .scrollBounceBehavior(.basedOnSize)
-                        .frame(height: min(max(contentHeight, 44), Self.barMaxHeight))
-                        .onPreferenceChange(AnswerPanelHeightKey.self) { contentHeight = $0 }
-                        // What an answer came to sits under the controls: brought into view when it changes, so
-                        // a refusal is never below the fold of a bar that scrolls.
-                        .onChange(of: noteText(policy)) { _, text in
-                            guard text != nil else { return }
-                            withAnimation(.easeInOut(duration: 0.2)) { scroll.scrollTo(Self.noteID, anchor: .bottom) }
-                        }
                     }
+                    .onPreferenceChange(AnswerPanelHeightKey.self) { contentHeight = $0 }
+                    .onPreferenceChange(AnswerActionsHeightKey.self) { actionsHeight = $0 }
                 } else {
-                    content(policy)
+                    VStack(alignment: .leading, spacing: spacing) {
+                        question(policy)
+                        if hasActions(policy) { actions(policy) }
+                    }
                 }
             }
             .accessibilityElement(children: .contain)
@@ -151,7 +183,36 @@ struct AgentAnswerPanel: View {
         }
     }
 
-    private static let noteID = "answerNote"
+    private static let topID = "answerTop"
+
+    /// How tall the bar's whole panel grows before its question scrolls: more where the Pane has the room
+    /// (a regular width and height, as the iPad's).
+    private var barLimit: CGFloat {
+        horizontalSizeClass == .regular && verticalSizeClass == .regular ? Self.barMaxHeightRoomy : Self.barMaxHeight
+    }
+
+    /// The scrolling part's height in the bar: all of the question while it fits, else what the limit
+    /// leaves beside the actions, and never under `barMinScroll`.
+    private func scrollHeight(_ policy: AgentAnswerPolicy) -> CGFloat {
+        let actions = hasActions(policy) ? actionsHeight + spacing : 0
+        return min(max(contentHeight, 44), max(barLimit - actions, Self.barMinScroll))
+    }
+
+    /// Whether the fold fades: the question runs past it, and it isn't scrolled to its end.
+    private func fades(_ policy: AgentAnswerPolicy) -> Bool {
+        contentHeight > scrollHeight(policy) + 1 && !scrolledToEnd
+    }
+
+    /// Whether anything goes under the question: Submit, Skip, a note, Open Pane.
+    private func hasActions(_ policy: AgentAnswerPolicy) -> Bool {
+        #if DEBUG
+        if FakeAgents.answerScenario != nil, connection.fakeAnswerLog != nil { return true }
+        #endif
+        let failure = answers.failure(for: pane)
+        return (Self.pressable(policy) && Self.checkable(policy)) || policy.allowsSkip
+            || noteText(policy) != nil || answers.isSending(pane)
+            || (onOpenPane != nil && (Self.answersInTerminal(policy) || failure?.offersOpenPane == true))
+    }
 
     /// The words under the controls: why nothing can be pressed, or how the last answer failed.
     private func noteText(_ policy: AgentAnswerPolicy) -> String? {
@@ -197,10 +258,9 @@ struct AgentAnswerPanel: View {
             .accessibilityIdentifier(id)
     }
 
+    /// The step's question and its options, and what is said about them: what scrolls in the bar.
     @ViewBuilder
-    private func content(_ policy: AgentAnswerPolicy) -> some View {
-        let failure = answers.failure(for: pane)
-        let sending = answers.isSending(pane)
+    private func question(_ policy: AgentAnswerPolicy) -> some View {
         let on = controlsOn(policy)
         let checkable = Self.checkable(policy)
         let pressable = Self.pressable(policy)
@@ -241,18 +301,6 @@ struct AgentAnswerPanel: View {
                 AgentAnswerOptionsList(policy: policy)
             }
 
-            if pressable, checkable {
-                Button {
-                    submit(policy)
-                } label: {
-                    Text(policy.submitTitle)
-                        .frame(maxWidth: .infinity, minHeight: controlHeight)
-                }
-                .buttonStyle(TriageActionButtonStyle(fill: .accentColor, text: .white))
-                .disabled(!(on && policy.canSubmit && !checked.isEmpty))
-                .accessibilityIdentifier("answerSubmit")
-            }
-
             if policy.optionsReadOnly, let text = policy.skipOnlyText {
                 caption(text, id: "answerSkipOnly")
             }
@@ -262,6 +310,29 @@ struct AgentAnswerPanel: View {
             } else if pressable, let text = policy.writeInTerminalText {
                 // A step that takes no Write-in from here: where to write one instead.
                 caption(text, id: "answerWriteInTerminal")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// What answers the step or says how it went: Submit, Skip Question, the note, Open Pane. Under the
+    /// question, and in the bar always in view (`hasActions` says whether there is any).
+    @ViewBuilder
+    private func actions(_ policy: AgentAnswerPolicy) -> some View {
+        let failure = answers.failure(for: pane)
+        let sending = answers.isSending(pane)
+        let on = controlsOn(policy)
+        VStack(alignment: .leading, spacing: spacing) {
+            if Self.pressable(policy), Self.checkable(policy) {
+                Button {
+                    submit(policy)
+                } label: {
+                    Text(policy.submitTitle)
+                        .frame(maxWidth: .infinity, minHeight: controlHeight)
+                }
+                .buttonStyle(TriageActionButtonStyle(fill: .accentColor, text: .white))
+                .disabled(!(on && policy.canSubmit && !ticks(policy).isEmpty))
+                .accessibilityIdentifier("answerSubmit")
             }
 
             if policy.allowsSkip {
@@ -405,7 +476,6 @@ struct AgentAnswerPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("answerNote")
         }
-        .id(Self.noteID)
     }
 
     /// One press: one `agent.answer`, for the step the controls were drawn from, when it can take it.
@@ -658,4 +728,40 @@ struct AgentAnswerOptionsList: View {
 private struct AnswerPanelHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct AnswerActionsHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// The bar's scrolling question as a mask: opaque, with its last few points fading out while more of it
+/// lies below.
+private struct AnswerPanelFold: View {
+    let fades: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+            LinearGradient(colors: [.black, .black.opacity(0.1)], startPoint: .top, endPoint: .bottom)
+                .frame(height: fades ? 22 : 0)
+        }
+    }
+}
+
+/// Keeps `atEnd` to whether the scroll view is at its end, where iOS can say (18 on).
+private struct AnswerPanelEndTracker: ViewModifier {
+    @Binding var atEnd: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 2
+            } action: { _, end in
+                atEnd = end
+            }
+        } else {
+            content
+        }
+    }
 }
