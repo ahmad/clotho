@@ -622,6 +622,7 @@ final class AgentAnswerUITests: XCTestCase {
         XCTAssertTrue(waitForText(position, "Question 2 of 2", timeout: 15), "question 2 never came: \(text(of: position))")
         XCTAssertEqual(sends(app)?.count, 1, "more than one send for one tap")
         XCTAssertEqual(text(of: prompt), Self.stepsQuestion2)
+        assertFitsSideways(app, position: position)
         let caption = element(app, "answerSubmitsAll")
         revealInBar(app, caption)
         XCTAssertEqual(text(of: caption), Self.submitsAll)
@@ -1428,6 +1429,35 @@ final class AgentAnswerUITests: XCTestCase {
         if scroll.exists { return scroll }
         let panel = element(app, "agentAnswerPanel")
         return panel.exists ? panel : element(app, "paneAgentBar")
+    }
+
+    /// Held sideways (a short height), the bar's panel stays within the window, under the navigation bar: the
+    /// step's position is in view, and so are Submit and Skip. Then upright again.
+    private func assertFitsSideways(_ app: XCUIApplication, position: XCUIElement) {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer {
+            XCUIDevice.shared.orientation = .portrait
+            _ = waitFor(timeout: 10) { app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width }
+        }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(waitFor(timeout: 10) { window.frame.width > window.frame.height }, "the app didn't turn sideways")
+        sleep(1)
+        let bar = element(app, "paneAgentBar")
+        XCTAssertTrue(waitForText(position, "Question 2 of 2", timeout: 5), "no position held sideways: \(text(of: position))")
+        XCTAssertLessThanOrEqual(bar.frame.height, window.frame.height + 0.5,
+                                 "held sideways, the bar (\(bar.frame)) is taller than the window (\(window.frame))")
+        let navigation = app.navigationBars.firstMatch
+        if navigation.exists {
+            XCTAssertGreaterThanOrEqual(position.frame.minY, navigation.frame.maxY - 0.5,
+                                        "held sideways, the position (\(position.frame)) is under the navigation bar (\(navigation.frame))")
+        }
+        XCTAssertGreaterThanOrEqual(position.frame.minY, window.frame.minY, "held sideways, the position is off the top: \(position.frame)")
+        for action in ["answerSubmit", "answerSkip"] {
+            let button = app.buttons.matching(identifier: action).firstMatch
+            XCTAssertTrue(isPinned(app, button), "held sideways, \(action) isn't in view under the options: it is at \(button.frame), the panel at \(element(app, "agentAnswerPanel").frame)")
+            XCTAssertLessThanOrEqual(button.frame.maxY, window.frame.maxY + 0.5, "held sideways, \(action) is off the bottom: \(button.frame)")
+        }
+        attachScreen("answer steps question 2 of 2 sideways")
     }
 
     /// Whether the element sits in the panel under its scrolling question (Submit, Skip, the note), in view.

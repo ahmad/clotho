@@ -26,7 +26,9 @@ struct AgentAnswerPanel: View {
     /// Where the panel sits. Only spacing and fonts differ, and the bar scrolls its question.
     enum Style {
         /// The Pane's bar and the Briefing's bar: tight, at most `barMaxHeight` tall (more where the Pane
-        /// has the room), with Submit, Skip and the note pinned under the question as it scrolls.
+        /// has the room, less where the height is short), with Submit, Skip and the note pinned under the
+        /// question as it scrolls (where the height is short and they would leave it too little room, they
+        /// scroll with it).
         case bar
         /// The triage deck's card.
         case deck
@@ -64,9 +66,15 @@ struct AgentAnswerPanel: View {
     static let barMaxHeight: CGFloat = 260
     /// The same where the Pane has the room (a regular width and height).
     static let barMaxHeightRoomy: CGFloat = 400
+    /// The same where the height is short (a compact height, as an iPhone held sideways): the bar stays under
+    /// the navigation bar, with a few of the terminal's lines above it.
+    static let barMaxHeightShort: CGFloat = 220
     /// The least the question scrolls in, however much sits under it: enough to show an option and
     /// part of the next.
     static let barMinScroll: CGFloat = 170
+    /// The same where the height is short: an option and part of the next, so Submit and Skip stay in view
+    /// within `barMaxHeightShort`.
+    static let barMinScrollShort: CGFloat = 88
     /// The Write-in's count shows once this few characters are left.
     static let countShownWithin = 50
 
@@ -120,14 +128,20 @@ struct AgentAnswerPanel: View {
                     // Only the question and its options scroll. What sends (Submit, Skip), what an answer came to
                     // and Open Pane sit under them, always in view: a step whose options run past the fold
                     // still shows how to answer it.
+                    // Where the height is short (an iPhone held sideways) and they would leave the options too
+                    // little room, they scroll with the question instead: the panel stays within the bar's limit.
+                    let pinned = pinsActions(policy)
                     VStack(alignment: .leading, spacing: spacing) {
                         ScrollViewReader { scroll in
                             ScrollView {
-                                question(policy)
-                                    .id(Self.topID)
-                                    .background(GeometryReader { proxy in
-                                        Color.clear.preference(key: AnswerPanelHeightKey.self, value: proxy.size.height)
-                                    })
+                                VStack(alignment: .leading, spacing: spacing) {
+                                    question(policy)
+                                    if hasActions(policy), !pinned { measuredActions(policy) }
+                                }
+                                .id(Self.topID)
+                                .background(GeometryReader { proxy in
+                                    Color.clear.preference(key: AnswerPanelHeightKey.self, value: proxy.size.height)
+                                })
                             }
                             .scrollBounceBehavior(.basedOnSize)
                             .scrollIndicatorsFlash(onAppear: true)
@@ -142,12 +156,7 @@ struct AgentAnswerPanel: View {
                                 scroll.scrollTo(Self.topID, anchor: .top)
                             }
                         }
-                        if hasActions(policy) {
-                            actions(policy)
-                                .background(GeometryReader { proxy in
-                                    Color.clear.preference(key: AnswerActionsHeightKey.self, value: proxy.size.height)
-                                })
-                        }
+                        if hasActions(policy), pinned { measuredActions(policy) }
                     }
                     .onPreferenceChange(AnswerPanelHeightKey.self) { contentHeight = $0 }
                     .onPreferenceChange(AnswerActionsHeightKey.self) { actionsHeight = $0 }
@@ -186,16 +195,36 @@ struct AgentAnswerPanel: View {
     private static let topID = "answerTop"
 
     /// How tall the bar's whole panel grows before its question scrolls: more where the Pane has the room
-    /// (a regular width and height, as the iPad's).
+    /// (a regular width and height, as the iPad's), less where the height is short.
     private var barLimit: CGFloat {
-        horizontalSizeClass == .regular && verticalSizeClass == .regular ? Self.barMaxHeightRoomy : Self.barMaxHeight
+        if verticalSizeClass == .compact { return Self.barMaxHeightShort }
+        return horizontalSizeClass == .regular && verticalSizeClass == .regular ? Self.barMaxHeightRoomy : Self.barMaxHeight
+    }
+
+    /// The least the question scrolls in: less where the height is short, so the panel stays within its
+    /// limit there.
+    private var minScroll: CGFloat { verticalSizeClass == .compact ? Self.barMinScrollShort : Self.barMinScroll }
+
+    /// Whether the actions sit under the scrolling question, always in view: unless the height is short
+    /// and they would leave the question less than `barMinScrollShort` within the limit.
+    private func pinsActions(_ policy: AgentAnswerPolicy) -> Bool {
+        hasActions(policy)
+            && (verticalSizeClass != .compact || actionsHeight + spacing + Self.barMinScrollShort <= barLimit)
     }
 
     /// The scrolling part's height in the bar: all of the question while it fits, else what the limit
-    /// leaves beside the actions, and never under `barMinScroll`.
+    /// leaves beside the pinned actions, and never under `minScroll`.
     private func scrollHeight(_ policy: AgentAnswerPolicy) -> CGFloat {
-        let actions = hasActions(policy) ? actionsHeight + spacing : 0
-        return min(max(contentHeight, 44), max(barLimit - actions, Self.barMinScroll))
+        let actions = pinsActions(policy) ? actionsHeight + spacing : 0
+        return min(max(contentHeight, 44), max(barLimit - actions, minScroll))
+    }
+
+    /// `actions`, with its height measured for `pinsActions` and `scrollHeight`.
+    private func measuredActions(_ policy: AgentAnswerPolicy) -> some View {
+        actions(policy)
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: AnswerActionsHeightKey.self, value: proxy.size.height)
+            })
     }
 
     /// Whether the fold fades: the question runs past it, and it isn't scrolled to its end.
