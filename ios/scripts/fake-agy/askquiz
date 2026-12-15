@@ -1,0 +1,5 @@
+#!/bin/sh
+# The stand-in's hook for a call of two questions (`!askquiz`): the PreToolUse event of the user's own Antigravity
+# (clothod's pre_ask_user fixture), reported to the iOS test daemon as agy's own hook would. Nothing is installed
+# into ~/.gemini.
+CLOTHOD_RUNTIME_DIR=/tmp/cki-ios /tmp/cki-ios-bin/clothod report --antigravity-hook --runtime-dir /tmp/cki-ios < /tmp/cki-ios-agy/askquiz.json

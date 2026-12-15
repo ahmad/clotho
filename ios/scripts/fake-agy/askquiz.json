@@ -1,0 +1,32 @@
+{
+  "hookEventName": "PreToolUse",
+  "conversationId": "0b6f1c1e-4d5a-4a0e-9f61-2c3d4e5f6a7b",
+  "lastUserInput": "set up the notes app",
+  "toolCall": {
+    "args": {
+      "questions": [
+        {
+          "is_multi_select": false,
+          "options": [
+            "(Recommended) Dark",
+            "Light",
+            "High contrast"
+          ],
+          "question": "What editor theme do you prefer?"
+        },
+        {
+          "is_multi_select": true,
+          "options": [
+            "Rust",
+            "Swift",
+            "Go",
+            "Python"
+          ],
+          "question": "Which languages do you use most?"
+        }
+      ]
+    },
+    "id": "cd497527-e640-477f-904b-3d0e9842ba33",
+    "name": "ask_question"
+  }
+}

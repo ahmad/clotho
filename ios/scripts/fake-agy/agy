@@ -6,17 +6,25 @@
 #
 # Usage: /tmp/cki-ios-agy/agy [tag]
 # It asks `OSC 7501 ; ?` as agy 1.5.27 does, says `agy-ready`, then takes lines until Ctrl-D:
-#   !name                 runs the hook script /tmp/cki-ios-agy/name (`!ask` reports the question)
+#   !name                 runs the hook script /tmp/cki-ios-agy/name (`!ask` reports one question,
+#                         `!askquiz` the call of two)
 #   ?name [kitty] [paste] goes raw, switches the named keyboard modes on, draws name.screen (again whenever
 #                         the Pane changes size, so the list stays whole) and appends every byte it is sent
 #                         to agy.keys, until a read holds Ctrl-X
+#   ?quiz [kitty] [paste] <spec...>
+#                         agy's picker for a call of several questions (quiz.sh, clothod's own): one page per
+#                         spec, `s<n>` or `m<n>` (single- or multi-select, n options), drawn again whenever the
+#                         Pane changes size. Every byte it is sent goes to agy.keys; the last answer writes what
+#                         agy would report to agy.result (`A1: 1`, `A2: 2, 3`), and Ctrl-X ends it unanswered
 #   anything else         is printed as a BEL-terminated OSC sequence
 # A UI test can't read a Pane's text, so each step is also noted in agy.log, as "<tag> <step>": `ready`
 # (agy.keys is empty from then on), `line <the line>` once that line was carried out, `pick <name>` once
-# the screen is drawn and `done <name>` after Ctrl-X.
+# the screen is drawn and `done <name>` after Ctrl-X; for `?quiz`, `quiz <n>` each time question n is drawn,
+# then `quiz done` once it was answered or `quiz keys` after Ctrl-X.
 dir=/tmp/cki-ios-agy
 tag=${1:-agy}
 note() { echo "$tag $*" >> "$dir/agy.log"; }
+. "$dir/quiz.sh"
 
 saved=$(stty -g)
 stty raw -echo min 0 time 15
@@ -50,6 +58,7 @@ note ready
 while IFS= read -r s; do
   case "$s" in
     '!'*) /bin/sh "$dir/${s#!}";;
+    '?quiz '*) quiz ${s#?quiz};;
     '?'*) pick ${s#?};;
     *) printf '\033]%s\007' "$s";;
   esac

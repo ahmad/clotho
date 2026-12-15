@@ -203,6 +203,11 @@ final class MachineConnection: ObservableObject, Identifiable {
     /// What the made-up sender was last told, and how many times it was called (`fakeAnswerLog`).
     var fakeAnswerLog: String?
     var fakeAnswerCount = 0
+    /// Which question of the call each made-up picker shows (`question.step.index`) in a `steps`
+    /// scenario; 0 is no `step` (the picker is moving on). A Pane not listed shows the scenario's first.
+    var fakeStep: [PaneID: Int] = [:]
+    /// How many sends each question of a made-up call took, for the `steps-busy` scenarios.
+    var fakeBusyCounts: [AgentAnswerTarget: Int] = [:]
     #endif
 
     /// What is known about answering each Pane's picker question (`agent.answer`): every surface that
@@ -237,14 +242,15 @@ final class MachineConnection: ObservableObject, Identifiable {
         // The center's closures reach this connection through a link set once `self` exists.
         let link = AnswerLink()
         answers = AgentAnswerCenter(
-            send: { pane, question, answer in
+            send: { pane, target, answer in
                 guard let connection = link.connection else {
                     throw BackendError(code: "not_found", message: "The machine is gone.")
                 }
-                try await connection.sendAnswer(pane: pane, question: question, answer)
+                try await connection.sendAnswer(pane: pane, target: target, answer)
             },
             agent: { link.connection?.answerAgent($0) },
-            canAnswer: { link.connection?.canAnswerQuestions ?? false }
+            canAnswer: { link.connection?.canAnswerQuestions ?? false },
+            steps: { link.connection?.canAnswerSteps ?? false }
         )
         link.connection = self
         if let cached = SavedState.shared.load(machine.id) {
@@ -273,7 +279,13 @@ final class MachineConnection: ObservableObject, Identifiable {
                 self.lastConnectedInstance = nil
             }
             // A resync or a closed Pane brings no `agent` event: what is known about its question goes here.
-            for pane in Array(self.answers.trackers.keys) {
+            // A question already up at connect or resync gets its tracker here too, so which question of
+            // the call showed last is known before any press.
+            var asking = Set(self.answers.trackers.keys)
+            for pane in self.store.state.panes where self.shownAgent(pane)?.holdsPickerQuestion == true {
+                asking.insert(pane.id)
+            }
+            for pane in asking {
                 self.answers.sync(pane, with: self.answerAgent(pane))
             }
         }
@@ -643,6 +655,22 @@ final class MachineConnection: ObservableObject, Identifiable {
         return store.isConnected && !store.isSaved && store.hello?.features.contains(.agentAnswer) == true
     }
 
+    /// Whether this machine's daemon answers a picker question a step at a time (`agent.answer.steps`,
+    /// clothod 0.1.41): it is connected, and its hello in this connection says so. Without it every
+    /// surface is as with 0.1.40.
+    var canAnswerSteps: Bool {
+        #if DEBUG
+        if let scenario = FakeAgents.answerScenario { return FakeAgents.canAnswer(scenario) && FakeAgents.answersSteps(scenario) }
+        #endif
+        return Self.canAnswerSteps(connected: store.isConnected, saved: store.isSaved, features: store.hello?.features)
+    }
+
+    /// `canAnswerSteps` from what it is made of: a live connection (not a saved model) whose hello lists
+    /// `agent.answer.steps`.
+    static func canAnswerSteps(connected: Bool, saved: Bool, features: Set<Hello.Feature>?) -> Bool {
+        connected && !saved && features?.contains(.agentAnswerSteps) == true
+    }
+
     /// The agent a surface shows for `pane`: its own, or the made-up picker agent under
     /// `-FakeAgentAnswer` (DEBUG) when it has none.
     func shownAgent(_ pane: Pane) -> AgentInfo? {
@@ -650,18 +678,19 @@ final class MachineConnection: ObservableObject, Identifiable {
     }
 
     /// `shownAgent` by id, nil when the Pane is gone: what the answer trackers are kept up to date with.
-    fileprivate func answerAgent(_ pane: PaneID) -> AgentInfo? {
+    func answerAgent(_ pane: PaneID) -> AgentInfo? {
         store.state.pane(pane).flatMap { shownAgent($0) }
     }
 
-    /// One `agent.answer` (the made-up sender under `-FakeAgentAnswer`).
-    fileprivate func sendAnswer(pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+    /// One `agent.answer` for `target`, with its `index` when it has one (the made-up sender under
+    /// `-FakeAgentAnswer`). One send: the retry after `busy` is `AgentAnswerCenter`'s.
+    fileprivate func sendAnswer(pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer) async throws {
         #if DEBUG
         if let scenario = FakeAgents.answerScenario {
-            return try await fakeAnswer(scenario, pane: pane, question: question, answer)
+            return try await fakeAnswer(scenario, pane: pane, target: target, answer)
         }
         #endif
-        try await store.backend.answer(pane: pane, question: question, answer)
+        try await store.backend.answer(pane: pane, target: target, answer)
     }
 
     /// `reply` with its outcome: nil when the text and keys went, or why they didn't (`question_pending`

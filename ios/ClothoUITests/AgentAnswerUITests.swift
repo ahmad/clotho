@@ -13,6 +13,13 @@ import XCTest
 /// through clothod's own hook and draws the picker; the option tapped on the phone must arrive there as its key.
 /// They skip unless `build.sh` found `agent.answer` in the tested clothod (`/tmp/cki-ios-agy/has-answer`).
 ///
+/// With `agent.answer.steps` (clothod 0.1.41) a call of several questions, and a multi-select question, are answered
+/// a step at a time: the `steps…` scenarios (made up, on a machine with the feature) walk the user's own two
+/// questions, and `testEndToEndTwoQuestionsAnsweredFromTheApp` answers them through the stand-in's own picker (`?quiz`,
+/// clothod's, `scripts/fake-agy/quiz.sh`). It skips unless the tested clothod has `agent.answer.steps`
+/// (`/tmp/cki-ios-agy/has-steps`). The `multi` and `several` scenarios stay on a machine without it, and show the same
+/// questions as before the feature: view-only.
+///
 /// Each test uses a Pane of its own: a Pane's attention rises at most three times in 20 s.
 final class AgentAnswerUITests: XCTestCase {
     /// What the made-up `options` scenario asks: the question the user's agy asked.
@@ -27,6 +34,26 @@ final class AgentAnswerUITests: XCTestCase {
     private static let changed = "This question was already answered or is gone."
     private static let writeInRefused = "The Write-in can't be sent from here. Type it in the terminal."
     private static let standIn = "/tmp/cki-ios-agy"
+
+    /// What the `steps` scenarios and the stand-in's `askquiz.json` ask: the user's own two questions (clothod's
+    /// `pre_ask_user` fixture), a single-select and then a multi-select.
+    private static let stepsQuestion = "What editor theme do you prefer?"
+    private static let stepsTitles = ["Dark", "Light", "High contrast"]
+    private static let stepsQuestion2 = "Which languages do you use most?"
+    private static let stepsTitles2 = ["Rust", "Swift", "Go", "Python"]
+    /// The words of `AgentAnswerPolicy` (ClothoKit) for a call of several questions.
+    private static let awaitingNext = "Answer sent. The next question shows here once it's up in the terminal."
+    private static let allSent = "All answers sent. Waiting for Antigravity."
+    private static let submitsAll = "Last question: your answer submits all answers."
+    private static let writeInInTerminal = "To write your own answer, type it in the terminal."
+    private static let skipOnly = "Finish this one in the terminal: an option is already ticked there, or the Pane is too short to show them all. Untick it there to answer here, or skip."
+    private static let catchingUp = "The terminal was still catching up. Try again."
+    private static let movedOn = "The question changed in the terminal. Waiting for what it shows now…"
+    private static let sending = "Sending your answer…"
+    private static let pageNotShowing = "This question is in the terminal. Its list isn't on the Pane's screen: finish the Write-in there or press Esc, or make the Pane taller."
+    private static let notListed = "Question 5 of 5 is in the terminal. Only the first 4 questions can be answered from here."
+    private static let notAnswerable = "This question can't be answered from here. Answer it in the terminal."
+    private static let answeredFromHere = "You already answered question 1 from here. To change it, use the terminal."
 
     override func setUpWithError() throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the iPhone's surfaces (the iPad's are in IPadUITests)") }
@@ -538,6 +565,380 @@ final class AgentAnswerUITests: XCTestCase {
         closeNewestWorkspace(app)
     }
 
+    // MARK: Made-up agents: a step at a time (`agent.answer.steps`)
+
+    /// The user's own two questions, answered from the Pane's bar a step at a time. Question 1 of 2 (single-select):
+    /// its three options, the Write-in and Skip Question; a tap on option 1 is one send for step 1, and until the next
+    /// question is up the bar says so and nothing takes a tap. Question 2 of 2 (multi-select): boxes to tick, no
+    /// Write-in (the bar says to type one in the terminal), and Submit All Answers, off until a box is ticked. A tick
+    /// sends nothing; Submit sends the ticked options together, for step 2. Screenshots of both questions in light and
+    /// in dark.
+    func testStepsSingleThenMultiSubmitAll() throws {
+        executionTimeAllowance = 480
+        let app = launch(scenario: "steps", extra: ["-FakeStepGap", "2"])
+        newPane(app)
+        hideKeyboard(app)
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
+
+        // Question 1 of 2.
+        let position = element(app, "answerPosition")
+        XCTAssertTrue(waitForText(position, "Question 1 of 2", timeout: 15), "the bar doesn't say which question: \(text(of: position))")
+        let prompt = element(app, "answerPrompt")
+        XCTAssertEqual(text(of: prompt), Self.stepsQuestion)
+        for index in 1...3 {
+            let option = optionButton(app, index)
+            revealInBar(app, option)
+            XCTAssertTrue(option.exists, "no button for option \(index) of question 1")
+            XCTAssertTrue(option.label.contains(Self.stepsTitles[index - 1]), "option \(index) reads \(option.label)")
+            XCTAssertGreaterThanOrEqual(option.frame.height, 43.5, "option \(index) is too small to tap")
+        }
+        XCTAssertTrue(optionButton(app, 1).label.contains("Recommended"), "option 1 doesn't say Recommended")
+        XCTAssertFalse(optionButton(app, 4).exists, "a fourth option on a question of three")
+        assertInOrder(app, options: 3)
+        let field = element(app, "answerWriteInField")
+        revealInBar(app, field)
+        XCTAssertTrue(field.exists, "no Write-in field on question 1")
+        let skip = app.buttons.matching(identifier: "answerSkip").firstMatch
+        revealInBar(app, skip)
+        XCTAssertEqual(skip.label, "Skip Question")
+        XCTAssertFalse(app.buttons["answerSubmit"].exists, "Submit on a single-select question")
+        XCTAssertFalse(element(app, "answerSubmitsAll").exists, "question 1 of 2 says it submits all answers")
+        XCTAssertNil(sends(app), "something was sent before any tap: \(sends(app)?.last ?? "")")
+        paneShots(app, "answer steps question 1 of 2")
+
+        // One tap: step 1's answer, and nothing to press until question 2 is up.
+        let first = optionButton(app, 1)
+        revealInBar(app, first)
+        XCTAssertTrue(waitEnabled(first), "option 1 never took a tap")
+        first.tap()
+        XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
+        XCTAssertEqual(sends(app)?.last, "option 1 #1")
+        let note = element(app, "answerNote")
+        XCTAssertTrue(waitForText(note, Self.awaitingNext, timeout: 5), "the bar doesn't say question 2 is coming: \(text(of: note))")
+        XCTAssertEqual(enabledAnswerControls(app), [], "something takes a tap between the questions")
+        attachScreen("answer steps between the questions")
+
+        // Question 2 of 2.
+        XCTAssertTrue(waitForText(position, "Question 2 of 2", timeout: 15), "question 2 never came: \(text(of: position))")
+        XCTAssertEqual(sends(app)?.count, 1, "more than one send for one tap")
+        XCTAssertEqual(text(of: prompt), Self.stepsQuestion2)
+        let caption = element(app, "answerSubmitsAll")
+        revealInBar(app, caption)
+        XCTAssertEqual(text(of: caption), Self.submitsAll)
+        XCTAssertFalse(element(app, "answerWriteInField").exists, "a Write-in field on a multi-select question")
+        let inTerminal = element(app, "answerWriteInTerminal")
+        revealInBar(app, inTerminal)
+        XCTAssertEqual(text(of: inTerminal), Self.writeInInTerminal)
+        for index in 1...4 {
+            let option = optionButton(app, index)
+            revealInBar(app, option)
+            XCTAssertTrue(option.exists, "no box for option \(index) of question 2")
+            XCTAssertTrue(option.label.contains(Self.stepsTitles2[index - 1]), "option \(index) reads \(option.label)")
+            XCTAssertEqual(option.value as? String, "unchecked", "option \(index) starts ticked")
+            XCTAssertFalse(option.isSelected, "option \(index) starts selected")
+        }
+        let submit = app.buttons.matching(identifier: "answerSubmit").firstMatch
+        revealInBar(app, submit)
+        XCTAssertTrue(submit.exists, "no Submit on the multi-select question")
+        XCTAssertEqual(submit.label, "Submit All Answers")
+        // Past the settle: still off, with nothing ticked.
+        XCTAssertTrue(waitEnabled(optionButton(app, 2)), "option 2 never took a tap")
+        XCTAssertFalse(submit.isEnabled, "Submit All Answers is on with nothing ticked")
+
+        // Ticks send nothing.
+        for index in [2, 3] {
+            let option = optionButton(app, index)
+            revealInBar(app, option)
+            XCTAssertTrue(waitEnabled(option), "option \(index) never took a tick")
+            option.tap()
+            XCTAssertTrue(waitFor(timeout: 5) { option.value as? String == "checked" }, "option \(index) didn't tick: \(option.value ?? "")")
+            XCTAssertTrue(option.isSelected, "a ticked option doesn't say it is selected")
+        }
+        XCTAssertEqual(optionButton(app, 1).value as? String, "unchecked")
+        XCTAssertEqual(optionButton(app, 4).value as? String, "unchecked")
+        XCTAssertEqual(sends(app)?.count, 1, "a tick sent something: \(sends(app)?.last ?? "")")
+        revealInBar(app, submit)
+        XCTAssertTrue(waitEnabled(submit), "Submit All Answers stays off with two options ticked")
+        paneShots(app, "answer steps question 2 of 2 ticked")
+        for index in [2, 3] {
+            XCTAssertEqual(optionButton(app, index).value as? String, "checked", "option \(index) lost its tick to the appearance")
+        }
+
+        // Submit: both ticked options in one send, for step 2, and then nothing more.
+        revealInBar(app, submit)
+        XCTAssertTrue(waitEnabled(submit), "Submit All Answers went off")
+        submit.tap()
+        XCTAssertTrue(waitForSend(app, count: 2), "Submit sent nothing")
+        XCTAssertEqual(sends(app)?.last, "options 2,3 #2")
+        XCTAssertTrue(waitForText(note, Self.allSent, timeout: 10), "the bar doesn't say all answers went: \(text(of: note))")
+        XCTAssertEqual(enabledAnswerControls(app), [], "an answered call still takes an answer")
+        sleep(1)
+        XCTAssertEqual(sends(app)?.count, 2, "more than one send for one tap")
+        attachScreen("answer steps all sent")
+        closeTab(app)
+    }
+
+    /// The same two questions on the triage deck's card: options, Submit and Skip Question at least 44 pt tall, no
+    /// Open Pane between the questions (the answer went from here), and the same sends.
+    func testStepsOnTheTriageDeck() throws {
+        executionTimeAllowance = 480
+        let app = launch(scenario: "steps", extra: ["-FakeStepGap", "2"])
+        newPane(app)
+        // A second Pane: the deck is offered once two agents need the user.
+        splitRight(app)
+        let deck = openDeck(app)
+        let position = part(deck, "answerPosition")
+        XCTAssertTrue(waitForText(position, "Question 1 of 2", timeout: 10), "the card doesn't say which question: \(text(of: position))")
+        for index in 1...3 {
+            let option = deck.buttons.matching(identifier: "answerOption-\(index)").firstMatch
+            XCTAssertTrue(option.exists, "no button for option \(index) on the card")
+            XCTAssertGreaterThanOrEqual(option.frame.height, 43.5, "option \(index) on the card is too small to tap")
+        }
+        let skip = deck.buttons.matching(identifier: "answerSkip").firstMatch
+        XCTAssertTrue(skip.exists, "no Skip Question on the card")
+        XCTAssertGreaterThanOrEqual(skip.frame.height, 43.5, "Skip Question on the card is too small to tap")
+        XCTAssertFalse(part(deck, "answerOpenPane").exists, "Open Pane on a question the card can answer")
+        attachScreen("answer steps deck question 1 of 2")
+
+        let first = deck.buttons.matching(identifier: "answerOption-1").firstMatch
+        XCTAssertTrue(waitEnabled(first), "option 1 never took a tap on the card")
+        first.tap()
+        XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
+        XCTAssertEqual(sends(app)?.last, "option 1 #1")
+        let note = part(deck, "answerNote")
+        XCTAssertTrue(waitForText(note, Self.awaitingNext, timeout: 5), "the card doesn't say question 2 is coming: \(text(of: note))")
+        XCTAssertEqual(enabledAnswerControls(deck), [], "something takes a tap between the questions")
+        XCTAssertFalse(part(deck, "answerOpenPane").exists, "Open Pane between the questions")
+
+        XCTAssertTrue(waitForText(position, "Question 2 of 2", timeout: 15), "question 2 never came to the card: \(text(of: position))")
+        XCTAssertFalse(part(deck, "answerOpenPane").exists, "Open Pane on a question the card can answer")
+        for index in 1...4 {
+            let option = deck.buttons.matching(identifier: "answerOption-\(index)").firstMatch
+            XCTAssertTrue(option.exists, "no box for option \(index) on the card")
+            XCTAssertGreaterThanOrEqual(option.frame.height, 43.5, "option \(index) on the card is too small to tap")
+        }
+        let submit = deck.buttons.matching(identifier: "answerSubmit").firstMatch
+        XCTAssertTrue(submit.exists, "no Submit on the card")
+        XCTAssertEqual(submit.label, "Submit All Answers")
+        XCTAssertGreaterThanOrEqual(submit.frame.height, 43.5, "Submit on the card is too small to tap")
+        XCTAssertGreaterThanOrEqual(skip.frame.height, 43.5, "Skip Question on the card is too small to tap")
+        for index in [2, 3] {
+            let option = deck.buttons.matching(identifier: "answerOption-\(index)").firstMatch
+            XCTAssertTrue(waitEnabled(option), "option \(index) never took a tick on the card")
+            option.tap()
+            XCTAssertTrue(waitFor(timeout: 5) { option.value as? String == "checked" }, "option \(index) didn't tick on the card")
+        }
+        XCTAssertEqual(sends(app)?.count, 1, "a tick sent something: \(sends(app)?.last ?? "")")
+        XCTAssertTrue(waitEnabled(submit), "Submit All Answers stays off on the card with two options ticked")
+        attachScreen("answer steps deck question 2 of 2 ticked")
+        submit.tap()
+        XCTAssertTrue(waitForSend(app, count: 2), "Submit on the card sent nothing")
+        XCTAssertEqual(sends(app)?.last, "options 2,3 #2")
+        sleep(1)
+        XCTAssertEqual(sends(app)?.count, 2, "more than one send for one tap")
+        closeDeck(app, deck)
+        closeNewestWorkspace(app)
+    }
+
+    /// A multi-select question that takes only Skip from here (an option already ticked in the terminal, or a
+    /// Pane too short for every option): its options are there to read and take no tap, a line says why, Skip
+    /// Question takes a tap and the deck's card offers Open Pane. Skip sends a skip for that step.
+    func testStepsSkipOnly() throws {
+        executionTimeAllowance = 420
+        let app = launch(scenario: "steps-skiponly")
+        newPane(app)
+        hideKeyboard(app)
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
+        XCTAssertTrue(waitForText(element(app, "answerPosition"), "Question 2 of 2", timeout: 10), "the bar doesn't say which question")
+        for index in 1...4 {
+            let option = element(app, "answerOption-\(index)")
+            revealInBar(app, option)
+            XCTAssertTrue(option.exists, "option \(index) isn't there to read")
+        }
+        let why = element(app, "answerSkipOnly")
+        revealInBar(app, why)
+        XCTAssertEqual(text(of: why), Self.skipOnly)
+        XCTAssertFalse(app.buttons["answerSubmit"].exists, "Submit on a question that takes only Skip")
+        let skip = app.buttons.matching(identifier: "answerSkip").firstMatch
+        revealInBar(app, skip)
+        XCTAssertTrue(waitEnabled(skip), "Skip Question never took a tap")
+        XCTAssertEqual(enabledAnswerControls(app), ["answerSkip"], "more than Skip takes a tap")
+        XCTAssertNil(sends(app), "something was sent before any tap: \(sends(app)?.last ?? "")")
+        paneShots(app, "answer steps skip only bar")
+
+        // A second Pane: the deck is offered once two agents need the user.
+        splitRight(app)
+        let deck = openDeck(app)
+        XCTAssertTrue(part(deck, "answerSkipOnly").waitForExistence(timeout: 5), "the card doesn't say why only Skip goes")
+        XCTAssertTrue(part(deck, "answerOpenPane").exists, "no Open Pane on a question to finish in the terminal")
+        let deckSkip = deck.buttons.matching(identifier: "answerSkip").firstMatch
+        XCTAssertTrue(waitEnabled(deckSkip), "Skip Question never took a tap on the card")
+        XCTAssertEqual(enabledAnswerControls(deck), ["answerSkip"], "more than Skip takes a tap on the card")
+        attachScreen("answer steps skip only deck")
+        deckSkip.tap()
+        XCTAssertTrue(waitForSend(app, count: 1), "Skip Question sent nothing")
+        XCTAssertEqual(sends(app)?.last, "skip #2")
+        sleep(1)
+        XCTAssertEqual(sends(app)?.count, 1, "more than one send for one tap")
+        closeDeck(app, deck)
+        closeNewestWorkspace(app)
+    }
+
+    /// Every way a step is shown without anything to press, on the deck's card: the note says why in the policy's
+    /// own words, nothing takes a tap, and Open Pane is there only where the question is answered in the terminal
+    /// (not while an answer of ours is on its way or the page is changing). `steps-back`, `steps-stale` and
+    /// `steps-slow` get there by a tap on the card. The fifth question of five, past the four listed, has no words
+    /// of its own: its position is all the bar shows (screenshots in light and in dark).
+    func testStepsViewOnlyReasons() throws {
+        executionTimeAllowance = 1200
+        let reasons: [(scenario: String, note: String, openPane: Bool)] = [
+            ("steps-pagenotshowing", Self.pageNotShowing, true),
+            ("steps-notlisted", Self.notListed, true),
+            ("steps-notanswerable", Self.notAnswerable, true),
+            ("steps-offline", Self.inTheTerminal, true),
+            ("steps-back", Self.answeredFromHere, true),
+            ("steps-stale", Self.movedOn, false),
+            ("steps-slow", Self.sending, false),
+        ]
+        for (scenario, wanted, openPane) in reasons {
+            let app = launch(scenario: scenario, extra: scenario == "steps-stale" ? ["-FakeStepGap", "3"] : [])
+            newPane(app)
+            hideKeyboard(app)
+            XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "\(scenario): the Pane's bar has no answer panel")
+            if scenario == "steps-notlisted" {
+                let note = element(app, "answerNote")
+                revealInBar(app, note)
+                XCTAssertTrue(waitForText(note, wanted), "\(scenario): the bar's note reads \(text(of: note))")
+                XCTAssertEqual(text(of: element(app, "answerPosition")), "Question 5 of 5")
+                XCTAssertFalse(element(app, "answerPrompt").exists, "\(scenario): a question drawn for one that isn't listed")
+                XCTAssertEqual(enabledAnswerControls(app), [], "\(scenario): something takes a tap in the bar")
+                paneShots(app, "answer steps not listed bar")
+            }
+            // A second Pane: the deck is offered once two agents need the user.
+            splitRight(app)
+
+            let deck = openDeck(app)
+            let note = part(deck, "answerNote")
+            let tapped = deck.buttons.matching(identifier: "answerOption-1").firstMatch
+            switch scenario {
+            case "steps-back":
+                // Answer question 1; question 2 shows, and a second later the picker is back on question 1.
+                XCTAssertTrue(waitEnabled(tapped), "\(scenario): option 1 never took a tap")
+                tapped.tap()
+                XCTAssertTrue(waitForSend(app, count: 1), "\(scenario): the tap sent nothing")
+                XCTAssertEqual(sends(app)?.last, "option 1 #1")
+                // Question 2 shows for a second only: the note says when the picker is back.
+                XCTAssertTrue(waitForText(note, wanted, timeout: 15), "\(scenario): the picker never went back: \(text(of: note))")
+                XCTAssertEqual(text(of: part(deck, "answerPosition")), "Question 1 of 2")
+            case "steps-stale", "steps-slow":
+                XCTAssertTrue(waitEnabled(tapped), "\(scenario): option 1 never took a tap")
+                tapped.tap()
+                XCTAssertTrue(waitForSend(app, count: 1), "\(scenario): the tap sent nothing")
+                XCTAssertEqual(sends(app)?.last, "option 1 #1")
+            default:
+                // Past any settle.
+                sleep(1)
+            }
+            XCTAssertTrue(waitForText(note, wanted, timeout: 5), "\(scenario): the card's note reads \(text(of: note))")
+            XCTAssertEqual(enabledAnswerControls(deck), [], "\(scenario): something takes a tap on the card")
+            XCTAssertEqual(part(deck, "answerOpenPane").exists, openPane,
+                           "\(scenario): Open Pane is \(openPane ? "missing" : "there") for \(wanted)")
+            attachScreen("answer \(scenario) deck")
+            if scenario == "steps-stale" {
+                // Then the question that shows now, to answer.
+                XCTAssertTrue(waitForText(part(deck, "answerPosition"), "Question 2 of 2", timeout: 10), "\(scenario): question 2 never came")
+                XCTAssertTrue(waitEnabled(deck.buttons.matching(identifier: "answerOption-1").firstMatch),
+                              "\(scenario): question 2 takes no tick")
+                XCTAssertNotEqual(text(of: note), Self.movedOn, "\(scenario): still waiting for the page")
+                XCTAssertFalse(part(deck, "answerOpenPane").exists, "\(scenario): Open Pane on a question the card can answer")
+            }
+            XCTAssertEqual(sends(app)?.count ?? 0, ["steps-back", "steps-stale", "steps-slow"].contains(scenario) ? 1 : 0,
+                           "\(scenario): sends \(sends(app)?.last ?? "")")
+            closeDeck(app, deck)
+            closeNewestWorkspace(app)
+            app.terminate()
+        }
+    }
+
+    /// `busy` with steps: the screen hadn't caught up with typed input. The app sends once more by itself after a
+    /// moment, and only once: with `steps-busy` that second send goes and the bar says the answer went, never that
+    /// it failed; with `steps-busy2` it is refused too, the bar says to try again, and the option takes a tap again.
+    func testStepsBusy() throws {
+        executionTimeAllowance = 420
+        var app = launch(scenario: "steps-busy")
+        newPane(app)
+        hideKeyboard(app)
+        var option = optionButton(app, 1)
+        revealInBar(app, option)
+        XCTAssertTrue(waitEnabled(option, timeout: 15), "option 1 never took a tap")
+        option.tap()
+        var note = element(app, "answerNote")
+        var seen: Set<String> = []
+        XCTAssertTrue(waitFor(timeout: 10) {
+            seen.insert(self.text(of: note))
+            return self.text(of: note) == Self.awaitingNext
+        }, "the bar doesn't say question 2 is coming: \(text(of: note))")
+        XCTAssertFalse(seen.contains(Self.catchingUp), "the bar said the answer failed before the app's own second send")
+        XCTAssertEqual(sends(app)?.count, 2, "one tap: the refused send and the app's one more")
+        XCTAssertEqual(sends(app)?.last, "option 1 #1")
+        XCTAssertEqual(enabledAnswerControls(app), [], "something takes a tap between the questions")
+        closeTab(app)
+        app.terminate()
+
+        app = launch(scenario: "steps-busy2")
+        newPane(app)
+        hideKeyboard(app)
+        option = optionButton(app, 1)
+        revealInBar(app, option)
+        XCTAssertTrue(waitEnabled(option, timeout: 15), "option 1 never took a tap")
+        option.tap()
+        note = element(app, "answerNote")
+        XCTAssertTrue(waitForText(note, Self.catchingUp), "the bar doesn't say to try again: \(text(of: note))")
+        XCTAssertEqual(sends(app)?.count, 2, "one tap: the refused send and the app's one more")
+        XCTAssertEqual(sends(app)?.last, "option 1 #1")
+        sleep(2)
+        XCTAssertEqual(sends(app)?.count, 2, "sent again by itself more than once")
+        revealInBar(app, option)
+        XCTAssertTrue(waitEnabled(option), "the refused option takes no second tap")
+        revealInBar(app, note)
+        attachScreen("answer steps busy")
+        option.tap()
+        XCTAssertTrue(waitForSend(app, count: 4), "the second tap sent nothing (or not once more)")
+        XCTAssertTrue(waitForText(note, Self.catchingUp), "the bar dropped the refusal: \(text(of: note))")
+        sleep(1)
+        XCTAssertEqual(sends(app)?.count, 4, "one tap, one send and one more")
+        closeTab(app)
+    }
+
+    /// Each step settles on its own (`-AnswerSettle 2`): question 2's boxes and Submit take no tap for about 2 s
+    /// after it shows, though question 1's settle is long over.
+    func testStepsSettleRestartsOnEachStep() throws {
+        let settle = 2.0
+        let app = launch(scenario: "steps", extra: ["-AnswerSettle", "\(Int(settle))"])
+        newPane(app)
+        hideKeyboard(app)
+        let first = optionButton(app, 1)
+        revealInBar(app, first)
+        XCTAssertTrue(waitEnabled(first, timeout: 15), "option 1 never took a tap")
+        first.tap()
+        XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
+
+        let position = element(app, "answerPosition")
+        XCTAssertTrue(waitFor(timeout: 15) { self.text(of: position) == "Question 2 of 2" }, "question 2 never came")
+        let shown = Date()
+        let box = optionButton(app, 2)
+        let submit = app.buttons.matching(identifier: "answerSubmit").firstMatch
+        XCTAssertTrue(box.exists, "no box for option 2")
+        XCTAssertFalse(box.isEnabled, "question 2 takes a tick as soon as it shows")
+        XCTAssertFalse(submit.exists && submit.isEnabled, "Submit is on as soon as question 2 shows")
+        attachScreen("answer steps question 2 settling")
+        XCTAssertTrue(waitEnabled(box, timeout: settle + 10), "question 2's boxes never came on")
+        let after = Date().timeIntervalSince(shown)
+        XCTAssertGreaterThan(after, settle - 0.8, "question 2 took a tick \(after) s after it showed, inside a \(settle) s settle")
+        XCTAssertEqual(sends(app)?.count, 1, "something was sent when the settle ended: \(sends(app)?.last ?? "")")
+        closeTab(app)
+    }
+
     // MARK: End to end
 
     /// Through the Mac's dev clothod: the stand-in `agy` reports the question by its hook, says it is blocked and
@@ -634,6 +1035,119 @@ final class AgentAnswerUITests: XCTestCase {
         XCTAssertTrue(waitEnabled(option), "the refused option takes no second tap")
         attachScreen("answer e2e not showing")
         closeTab(app)
+    }
+
+    /// Through the Mac's dev clothod with `agent.answer.steps`: the stand-in reports the user's own call of two
+    /// questions by its hook (`!askquiz`), says it is blocked and draws agy's picker for it (`?quiz`, clothod's own).
+    /// The app answers it a step at a time, as a user would: question 1 of 2, option 1; then question 2 of 2, options
+    /// 2 and 3 ticked and Submit All Answers. The picker gets "1", then "23" and Enter, and reports both answers, and
+    /// nothing else reached it.
+    func testEndToEndTwoQuestionsAnsweredFromTheApp() throws {
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.standIn + "/has-steps"),
+                          "this clothod has no agent.answer.steps (build.sh wrote no \(Self.standIn)/has-steps): test a dist built from main")
+        executionTimeAllowance = 480
+        let result = Self.standIn + "/agy.result"
+        try? FileManager.default.removeItem(atPath: result)
+        let app = launch(["-UITesting"])
+        newPane(app)
+        let tag = "t\(Int.random(in: 100_000...999_999))"
+        typeLine(app, "clear; \(Self.standIn)/agy \(tag)")
+        XCTAssertTrue(waitForStandIn(tag, "ready"), "the stand-in didn't start: \(standInLog())")
+        typeLine(app, "!askquiz")
+        XCTAssertTrue(waitForStandIn(tag, "line !askquiz"), "the stand-in's hook didn't run: \(standInLog())")
+        let blocked = "7501;state=blocked:kind=question:app=antigravity:msg=" + Data(Self.stepsQuestion.utf8).base64EncodedString()
+        typeLine(app, blocked)
+        XCTAssertTrue(waitForStandIn(tag, "line " + blocked), "the stand-in didn't say blocked: \(standInLog())")
+        // The picker, with agy's keyboard modes. It is drawn again when the Pane changes size, so putting the
+        // keyboard away leaves the whole page on the Pane's screen, where the daemon reads which question is up.
+        typeLine(app, "?quiz kitty paste s3 m4")
+        hideKeyboard(app)
+        XCTAssertTrue(waitForStandIn(tag, "quiz 1"), "the stand-in never drew question 1: \(standInLog())")
+        // The app's own banner for the wait covers the navigation bar for a moment: let it go.
+        let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard").descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'NotificationShortLookView'")).firstMatch
+        if banner.waitForExistence(timeout: 3) { _ = banner.waitForNonExistence(timeout: 15) }
+
+        // Question 1 of 2.
+        let position = element(app, "answerPosition")
+        XCTAssertTrue(waitForText(position, "Question 1 of 2", timeout: 30), "the bar doesn't offer question 1 of 2: \(text(of: position))")
+        XCTAssertEqual(text(of: element(app, "answerPrompt")), Self.stepsQuestion)
+        for index in 1...3 {
+            let option = optionButton(app, index)
+            XCTAssertTrue(option.waitForExistence(timeout: 10), "the bar doesn't offer option \(index)")
+            XCTAssertTrue(option.label.contains(Self.stepsTitles[index - 1]), "option \(index) reads \(option.label)")
+        }
+        XCTAssertFalse(element(app, "fakeAnswerLog").exists, "the made-up sender is on in a run without made-up agents")
+        XCTAssertEqual(keys(), "", "something reached the picker before any tap")
+        attachScreen("answer e2e quiz question 1 of 2")
+        let note = element(app, "answerNote")
+        let first = optionButton(app, 1)
+        let taps = tapUntilTaken(app, first, "option 1") { !self.keys().isEmpty }
+        XCTAssertTrue(waitFor(timeout: 10) { !self.keys().isEmpty }, "no key reached the picker after \(taps) tap(s): \(text(of: note))")
+        XCTAssertEqual(keys(), "1", "the picker got something other than option 1's key")
+
+        // Question 2 of 2, once the picker shows it.
+        XCTAssertTrue(waitForStandIn(tag, "quiz 2"), "the stand-in never drew question 2: \(standInLog())")
+        XCTAssertTrue(waitForText(position, "Question 2 of 2", timeout: 30), "the bar doesn't offer question 2 of 2: \(text(of: position))")
+        XCTAssertEqual(text(of: element(app, "answerPrompt")), Self.stepsQuestion2)
+        for index in [2, 3] {
+            let option = optionButton(app, index)
+            revealInBar(app, option)
+            XCTAssertTrue(waitEnabled(option, timeout: 15), "option \(index) never took a tick")
+            option.tap()
+            XCTAssertTrue(waitFor(timeout: 5) { option.value as? String == "checked" }, "option \(index) didn't tick")
+        }
+        XCTAssertEqual(keys(), "1", "a tick reached the picker")
+        let submit = app.buttons.matching(identifier: "answerSubmit").firstMatch
+        revealInBar(app, submit)
+        XCTAssertEqual(submit.label, "Submit All Answers")
+        attachScreen("answer e2e quiz question 2 of 2 ticked")
+        _ = tapUntilTaken(app, submit, "Submit All Answers") { self.keys().count > 1 }
+
+        // What agy got, and what it reports.
+        XCTAssertTrue(waitFor(timeout: 15) {
+            ((try? String(contentsOfFile: result, encoding: .utf8)) ?? "").trimmingCharacters(in: .newlines) == "A1: 1\nA2: 2, 3"
+        }, "the picker reports \((try? String(contentsOfFile: result, encoding: .utf8)) ?? "nothing"); it got \(keys().debugDescription)")
+        XCTAssertTrue(waitForStandIn(tag, "quiz done"), "the picker didn't end with the answers: \(standInLog())")
+        XCTAssertTrue(waitFor(timeout: 15) { self.text(of: note) == Self.allSent || !self.element(app, "agentAnswerPanel").exists },
+                      "the bar doesn't say all answers went: \(text(of: note))")
+        XCTAssertEqual(enabledAnswerControls(app), [], "an answered call still takes an answer")
+        // Only those answers: a digit for question 1, then the boxes and Enter. No Write-in, no second write.
+        sleep(1)
+        XCTAssertEqual(keys(), "1" + "23\r", "the picker got more than the two answers")
+        attachScreen("answer e2e quiz answered")
+        closeTab(app)
+    }
+
+    /// Taps `control` until the daemon takes the answer (`taken`), as a user would: a tap the daemon refused because
+    /// the page wasn't provably on the Pane's screen yet (not_showing), or the screen hadn't caught up with input
+    /// (busy, after the app's own one more send), leaves the control on, and the next tap is a new send. A refusal
+    /// types nothing. Returns how many taps it took.
+    @discardableResult
+    private func tapUntilTaken(_ app: XCUIApplication, _ control: XCUIElement, _ what: String, taken: () -> Bool) -> Int {
+        let note = element(app, "answerNote")
+        var taps = 0
+        for _ in 1...10 {
+            revealInBar(app, control)
+            XCTAssertTrue(waitEnabled(control, timeout: 15), "\(what) never took a tap")
+            let before = keys()
+            control.tap()
+            taps += 1
+            sleep(1)
+            let deadline = Date().addingTimeInterval(8)
+            var again = false
+            while Date() < deadline {
+                if taken() { break }
+                if [Self.notShowing, Self.catchingUp].contains(text(of: note)), control.exists, control.isEnabled {
+                    again = true
+                    break
+                }
+                usleep(200_000)
+            }
+            if !again { break }
+            XCTAssertEqual(keys(), before, "a refused answer typed something")
+        }
+        return taps
     }
 
     /// Starts the stand-in in the Pane on screen and has it ask: its hook reports the question, then its own
@@ -740,6 +1254,32 @@ final class AgentAnswerUITests: XCTestCase {
         closeTab(app)
     }
 
+    /// Splits the Pane on screen to the right, for a second Pane (and so a second made-up agent).
+    private func splitRight(_ app: XCUIApplication) {
+        openMenu(app, item: "Split right")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH '2 '")).firstMatch.waitForExistence(timeout: 10),
+                      "Split right didn't make a second Pane")
+    }
+
+    /// From the Pane on screen to the triage deck (two agents must need the user), with its card's answer panel.
+    private func openDeck(_ app: XCUIApplication) -> XCUIElement {
+        leavePane(app)
+        app.showTab("Agents")
+        let triage = app.buttons["triageDeckButton"]
+        XCTAssertTrue(triage.waitForExistence(timeout: 15), "no Triage button with two agents asking")
+        triage.tap()
+        let deck = element(app, "agentTriageDeck")
+        XCTAssertTrue(deck.waitForExistence(timeout: 5), "the triage deck didn't open")
+        XCTAssertTrue(part(deck, "agentAnswerPanel").waitForExistence(timeout: 5), "the deck's card has no answer panel")
+        return deck
+    }
+
+    private func closeDeck(_ app: XCUIApplication, _ deck: XCUIElement) {
+        let done = app.buttons["triageDeckDone"]
+        if done.waitForExistence(timeout: 3) { done.tap() }
+        XCTAssertTrue(deck.waitForNonExistence(timeout: 5), "the deck is still open")
+    }
+
     /// Opens the Pane actions menu and taps one of its items.
     private func openMenu(_ app: XCUIApplication, item name: String) {
         let actions = app.buttons["Pane actions"].firstMatch
@@ -763,6 +1303,11 @@ final class AgentAnswerUITests: XCTestCase {
 
     private func element(_ app: XCUIApplication, _ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// The element with this identifier under `root` (the triage deck).
+    private func part(_ root: XCUIElement, _ identifier: String) -> XCUIElement {
+        root.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
     /// An option that takes a tap. A view-only option is plain text with the same identifier, and no button.
@@ -807,14 +1352,15 @@ final class AgentAnswerUITests: XCTestCase {
         }
     }
 
-    /// The answer controls on screen that would take a tap or text: option buttons, Skip Question, the Write-in
-    /// field and its Send. Empty for a question that is only shown.
-    private func enabledAnswerControls(_ app: XCUIApplication) -> [String] {
-        let buttons = app.buttons.matching(NSPredicate(
-            format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'answerSkip', 'answerWriteInSend'}"))
+    /// The answer controls under `root` (the app, or the triage deck) that would take a tap or text: option buttons
+    /// (and the boxes of a multi-select step), Submit, Skip Question, the Write-in field and its Send. Empty for a
+    /// question that is only shown.
+    private func enabledAnswerControls(_ root: XCUIElement) -> [String] {
+        let buttons = root.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'answerSkip', 'answerWriteInSend', 'answerSubmit'}"))
         var found = buttons.allElementsBoundByIndex.filter { $0.exists && $0.isEnabled }.map(\.identifier)
-        for field in [app.textFields.matching(identifier: "answerWriteInField").firstMatch,
-                      app.textViews.matching(identifier: "answerWriteInField").firstMatch] where field.exists && field.isEnabled {
+        for field in [root.textFields.matching(identifier: "answerWriteInField").firstMatch,
+                      root.textViews.matching(identifier: "answerWriteInField").firstMatch] where field.exists && field.isEnabled {
             found.append("answerWriteInField")
         }
         return found
@@ -824,7 +1370,8 @@ final class AgentAnswerUITests: XCTestCase {
     private func answerParts(_ app: XCUIApplication) -> XCUIElementQuery {
         app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'agentAnswerPanel', 'answerPrompt', 'answerWriteInField', "
-                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane', 'fakeAnswerLog'}"))
+                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane', 'fakeAnswerLog', "
+                + "'answerPosition', 'answerSubmit', 'answerSubmitsAll', 'answerSkipOnly', 'answerWriteInTerminal'}"))
     }
 
     /// In the Pane's bar: the question, then options 1 to `count`, each below the one before with no part of

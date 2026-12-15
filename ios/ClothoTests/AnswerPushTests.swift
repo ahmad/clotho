@@ -17,6 +17,25 @@ final class AnswerPushTests: XCTestCase {
         AskQuestion(question: question, options: labels.map { AskQuestionOption(label: $0) })
     }
 
+    /// The user's two-question ask, as clothod's fixture has it (tests/fixtures/antigravity/pre_ask_user.json):
+    /// one to pick from, then one to tick several of. With `agent.answer.steps` (clothod 0.1.41) the Pane takes
+    /// them one at a time; the alert and the staging sheet still describe the first only.
+    static let themeQuestion = "What editor theme do you prefer?"
+    static let languagesQuestion = "Which languages do you use most?"
+    static let userAsk = [
+        AskQuestion(question: themeQuestion,
+                    options: ["(Recommended) Dark", "Light", "High contrast"].map { AskQuestionOption(label: $0) }),
+        AskQuestion(question: languagesQuestion, multiSelect: true,
+                    options: ["Rust", "Swift", "Go", "Python"].map { AskQuestionOption(label: $0) }),
+    ]
+
+    /// A hooked Antigravity's waiting record for the user's ask: `msg` is the first question (clothod's
+    /// `tool_input` for a several-question call), `qs` both questions.
+    private func userAskAlert(replyable: Bool? = true, pt: Bool? = true) -> PushAlert {
+        PushAlert(m: Self.label, p: 7, k: "antigravity", s: "waiting", msg: Self.themeQuestion, w: "W", tb: "T", nu: true,
+                  tr: "a", src: "hook", replyable: replyable, questions: Self.userAsk, pt: pt)
+    }
+
     /// As the notification service extension handles a push: sealed as clothod does, then opened once.
     private func delivered(_ alert: PushAlert) throws -> (content: UNMutableNotificationContent, payload: PushAlertPayload) {
         let key = Curve25519.KeyAgreement.PrivateKey()
@@ -113,6 +132,79 @@ final class AnswerPushTests: XCTestCase {
         XCTAssertNil(DeepLinkStagingSheet.pickerPolicy(for: claude))
         XCTAssertNil(DeepLinkStagingSheet.pickerPolicy(for: AlertPreview(title: "T", kind: "claude", questions: [Self.ask()])))
         XCTAssertNil(DeepLinkStagingSheet.pickerPolicy(for: AlertPreview(title: "T", kind: "antigravity")))
+    }
+
+    /// The user's two-question ask (a single-select, then a multi-select): the alert describes the first
+    /// question only and has nothing to press, neither option buttons nor Reply, whatever `replyable` says.
+    /// Both questions still travel in `userInfo` for the staging sheet. Answering them a step at a time
+    /// (clothod 0.1.41, `agent.answer.steps`) is the Pane's alone.
+    func testSeveralQuestionAlertDescribesTheFirstAndHasNoActions() throws {
+        for replyable in [true, false, nil] as [Bool?] {
+            let out = try delivered(userAskAlert(replyable: replyable))
+            let context = "replyable \(String(describing: replyable))"
+            XCTAssertEqual(out.content.title, "W › T", context)
+            XCTAssertEqual(out.content.body, Self.themeQuestion, context)
+            XCTAssertFalse(out.content.body.contains(Self.languagesQuestion), context)
+            XCTAssertFalse(out.payload.canReply, context)
+            XCTAssertFalse(out.payload.hasPermissionRequest, context)
+            XCTAssertNil(AlertActions.dynamicQuestionCategory(for: out.payload), context)
+            XCTAssertEqual(AlertActions.category(for: out.payload), "", context)
+            XCTAssertEqual(out.content.categoryIdentifier, "", context)
+            XCTAssertNil(actionIdentifiers(ofCategory: out.content.categoryIdentifier), "no category, so no Reply: \(context)")
+            XCTAssertNil(out.content.userInfo["request"], context)
+            XCTAssertNil(out.content.userInfo["rk"], context)
+            let preview = try XCTUnwrap(AlertPreview(userInfo: out.content.userInfo))
+            XCTAssertEqual(preview.questions, Self.userAsk, context)
+            XCTAssertFalse(preview.isStructuredQuestion, context)
+        }
+
+        // Without `pt` (a clothod before 0.1.39) the body is built from `qs`: the first question and its
+        // options, read-only; nothing of the second question.
+        let unflagged = try delivered(userAskAlert(pt: nil))
+        XCTAssertTrue(unflagged.content.body.hasPrefix(Self.themeQuestion), unflagged.content.body)
+        for option in ["1. (Recommended) Dark", "2. Light", "3. High contrast"] {
+            XCTAssertTrue(unflagged.content.body.contains(option), unflagged.content.body)
+        }
+        for second in [Self.languagesQuestion, "Rust", "Swift", "Python", "4."] {
+            XCTAssertFalse(unflagged.content.body.contains(second), "\(second) in \(unflagged.content.body)")
+        }
+        XCTAssertEqual(unflagged.content.categoryIdentifier, "")
+    }
+
+    /// The sheet that stands in while the machine reconnects keeps 0.1.40's policy for the user's ask: the
+    /// first question's three options, read-only ("Answer in the terminal"), and nothing of the second
+    /// question: no position, no checkboxes, no Submit.
+    @MainActor
+    func testStagingSheetListsTheFirstOfSeveralQuestionsReadOnly() throws {
+        let out = try delivered(userAskAlert())
+        let preview = try XCTUnwrap(AlertPreview(userInfo: out.content.userInfo))
+        let policy = try XCTUnwrap(DeepLinkStagingSheet.pickerPolicy(for: preview))
+        XCTAssertEqual(policy.viewOnly, .notOffered)
+        XCTAssertEqual(policy.viewOnlyText, "Answer in the terminal")
+        XCTAssertNil(policy.questionID)
+        XCTAssertNil(policy.target)
+        XCTAssertFalse(policy.canAnswer)
+        XCTAssertEqual(policy.prompt, Self.themeQuestion)
+        XCTAssertEqual(policy.options.map(\.index), [1, 2, 3])
+        XCTAssertEqual(policy.options.map(\.title), ["Dark", "Light", "High contrast"])
+        XCTAssertEqual(policy.options.map(\.tag), ["Recommended", nil, nil])
+        XCTAssertEqual(policy.options.map(\.canPick), [false, false, false])
+        XCTAssertEqual(policy.unlistedOptions, 0)
+        XCTAssertNil(policy.moreOptionsText)
+        XCTAssertFalse(policy.isMultiSelect)
+        XCTAssertNil(policy.stepIndex)
+        XCTAssertNil(policy.positionText, "no 'Question i of N' on the staging sheet")
+        XCTAssertFalse(policy.allowsWriteIn)
+        XCTAssertFalse(policy.allowsSkip)
+        XCTAssertFalse(policy.allowsSubmit)
+        XCTAssertFalse(policy.submitsAll)
+        XCTAssertNil(policy.submitsAllText)
+        XCTAssertFalse(policy.optionsReadOnly)
+        XCTAssertNil(policy.skipOnlyText)
+        XCTAssertNil(policy.writeInTerminalText)
+        for second in ["Rust", "Swift", "Go", "Python"] {
+            XCTAssertFalse(policy.options.contains { $0.label == second || $0.title == second }, second)
+        }
     }
 
     /// The app's own banner for the same agent: the questions in `userInfo`, no request, no category.

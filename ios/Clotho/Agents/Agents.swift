@@ -202,7 +202,8 @@ extension MachineConnection {
         #if DEBUG
         if let scenario = FakeAgents.answerScenario {
             return FakeAgents.answerAgent(scenario, pane: pane.id, answered: fakeAnswered.contains(pane.id),
-                                          acked: fakeAcked.contains(pane.id), muted: fakeMuted.contains(pane.id))
+                                          acked: fakeAcked.contains(pane.id), muted: fakeMuted.contains(pane.id),
+                                          step: fakeStep[pane.id])
         }
         #endif
         let states: [AgentInfo.State] = [.waiting, .running, .done, .error, .starting]
@@ -229,23 +230,79 @@ extension MachineConnection {
 
     #if DEBUG
     /// The made-up `agent.answer` under `-FakeAgentAnswer`, like ClothoKit's `FakeBackend.answer` (which
-    /// is macOS-only): `stale` unless `question` is the id the Pane's made-up agent holds; otherwise the
-    /// answer is taken and the `question` leaves the agent (its `questions` stay). `refuse-<code>` throws
-    /// that code and changes nothing; `slow` takes the question back first and replies 2 s later, as the
-    /// daemon's event can come before its reply. Every call is counted in `fakeAnswerLog`, refused or not.
-    func fakeAnswer(_ scenario: String, pane: PaneID, question: String, _ answer: AgentAnswer) async throws {
+    /// is macOS-only): `stale` unless `target`'s question is the id the Pane's made-up agent holds (and,
+    /// in a `steps` scenario, its index the step shown); otherwise the answer is taken and the `question`
+    /// leaves the agent (its `questions` stay). `refuse-<code>` throws that code and changes nothing;
+    /// `slow` takes the question back first and replies 2 s later, as the daemon's event can come before
+    /// its reply. Every call is counted in `fakeAnswerLog`, refused or not.
+    ///
+    /// In a `steps` scenario a taken answer takes only the `step` back; `FakeAgents.stepGap` later the
+    /// next question of the call shows, or, after the last, the `question` goes. `steps-busy` refuses the
+    /// first send for each step with `busy`, `steps-busy2` every one; `steps-stale` refuses step 1 with
+    /// `stale` and shows step 2 after the gap; `steps-back` goes back to step 1 a second after step 2
+    /// shows; `steps-slow` replies 2 s after the step was taken back. The made-up agents bypass the
+    /// model store, so every change here brings the answer center up to date itself.
+    func fakeAnswer(_ scenario: String, pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer) async throws {
         fakeAnswerCount += 1
-        fakeAnswerLog = "sent \(fakeAnswerCount): \(FakeAgents.answerLogText(answer))"
+        fakeAnswerLog = "sent \(fakeAnswerCount): \(FakeAgents.answerLogText(answer))" + (target.index.map { " #\($0)" } ?? "")
         objectWillChange.send()
         if let code = FakeAgents.refusalCode(scenario) {
             throw BackendError(code: code, message: "made-up refusal: \(code)")
         }
-        guard let held = store.state.pane(pane).flatMap({ fakeAgent(for: $0) })?.question, held.id == question else {
-            throw BackendError(code: "stale", message: "question \(question) was already answered or is gone")
+        guard let held = store.state.pane(pane).flatMap({ fakeAgent(for: $0) })?.question, held.id == target.questionID else {
+            throw BackendError(code: "stale", message: "question \(target.questionID) was already answered or is gone")
         }
-        fakeAnswered.insert(pane)
+        guard FakeAgents.answersSteps(scenario) else {
+            fakeAnswered.insert(pane)
+            objectWillChange.send()
+            answers.sync(pane, with: answerAgent(pane))
+            if scenario == "slow" { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            return
+        }
+        guard let step = held.step, target.index == step.index else {
+            throw BackendError(code: "stale", message: "question \(target.index.map(String.init) ?? "-") is not the one showing")
+        }
+        let tries = fakeBusyCounts[target, default: 0] + 1
+        fakeBusyCounts[target] = tries
+        if scenario == "steps-busy2" || (scenario == "steps-busy" && tries == 1) {
+            throw BackendError(code: "busy", message: "made-up refusal: the terminal is catching up")
+        }
+        if scenario == "steps-stale", step.index == 1 {
+            // The page moved on before the answer got there: step 2 shows after the gap.
+            fakeMoveStep(pane, to: 2, from: 1)
+            throw BackendError(code: "stale", message: "question 1 is not the one showing")
+        }
+        fakeStep[pane] = 0
         objectWillChange.send()
-        if scenario == "slow" { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+        answers.sync(pane, with: answerAgent(pane))
+        if scenario == "steps-slow" { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+        let next = step.index + 1
+        if next > (held.count ?? 1) {
+            fakeMoveStep(pane, to: nil, from: 0)
+        } else {
+            fakeMoveStep(pane, to: next, from: 0, thenBackTo: scenario == "steps-back" && next == 2 ? 1 : nil)
+        }
+    }
+
+    /// After `FakeAgents.stepGap`, while the made-up picker still shows `from` (0: no step), it shows
+    /// question `to` of the call, or no `question` at all for nil (the call was answered). With
+    /// `thenBackTo`, a second after that it goes back to that question, as `←` in the terminal does.
+    private func fakeMoveStep(_ pane: PaneID, to: Int?, from: Int, thenBackTo back: Int? = nil) {
+        let scenario = FakeAgents.answerScenario ?? ""
+        let gap = FakeAgents.stepGap
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(gap * 1_000_000_000))
+            guard let self, (self.fakeStep[pane] ?? FakeAgents.firstStep(scenario)) == from else { return }
+            if let to { self.fakeStep[pane] = to } else { self.fakeAnswered.insert(pane) }
+            self.objectWillChange.send()
+            self.answers.sync(pane, with: self.answerAgent(pane))
+            guard let back, let to else { return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard self.fakeStep[pane] == to else { return }
+            self.fakeStep[pane] = back
+            self.objectWillChange.send()
+            self.answers.sync(pane, with: self.answerAgent(pane))
+        }
     }
     #endif
 
@@ -307,6 +364,17 @@ enum FakeAgents {
         #endif
     }
 
+    /// With `-FakeStepGap <seconds>` (DEBUG builds), how long a made-up picker of several questions shows
+    /// no step after an answer before the next question (or none) shows; 1 s otherwise.
+    static var stepGap: TimeInterval {
+        #if DEBUG
+        let seconds = UserDefaults.standard.double(forKey: "FakeStepGap")
+        return seconds > 0 ? seconds : 1
+        #else
+        return 1
+        #endif
+    }
+
     /// The `-FakeAgentAnswer` scenarios. A name not listed here is `options`.
     /// - `options`: one question, three options, answerable by option, Write-in and Skip.
     /// - `long`: a 300-character question and six 120-character options of the picker's eight.
@@ -317,8 +385,26 @@ enum FakeAgents {
     /// - `slow`: `options`; the reply comes 2 s after the question was taken back.
     /// - `refuse-stale`, `refuse-not_showing`, `refuse-unsupported`, `refuse-busy`: `options`; every
     ///   answer is refused with that code.
+    ///
+    /// The `steps` scenarios are on a machine with `agent.answer.steps` (`answersSteps`); every other one
+    /// is on a machine without it, so `multi` and `several` show what an older daemon gives.
+    /// - `steps`: the user's own ask (`stepsQuestions`), a step at a time: question 1 takes an option, a
+    ///   Write-in or Skip; question 2 is multi-select and takes ticked options or Skip. After an answer
+    ///   no step shows for `stepGap`, then the next question does; after question 2's, the `question` goes.
+    /// - `steps-skiponly`: starts at question 2, which takes Skip only.
+    /// - `steps-pagenotshowing`: no step from the start (the list isn't on the Pane's screen).
+    /// - `steps-notlisted`: four questions listed of five, on the fifth: nothing to draw.
+    /// - `steps-notanswerable`: question 1 with no way to answer it.
+    /// - `steps-back`: `steps`, and a second after question 2 shows the picker goes back to question 1.
+    /// - `steps-stale`: question 1's answer is refused `stale`, and question 2 shows after `stepGap`.
+    /// - `steps-busy`: the first send for each question is refused `busy`, the retry goes through.
+    /// - `steps-busy2`: every send is refused `busy`.
+    /// - `steps-slow`: the reply comes 2 s after the step was taken back.
+    /// - `steps-offline`: `steps`, on a machine that can't take `agent.answer`.
     static let answerScenarios = ["options", "long", "viewonly", "multi", "several", "running", "offline", "slow",
-                                  "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy"]
+                                  "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy",
+                                  "steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
+                                  "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline"]
 
     /// The error code every answer is refused with in a `refuse-<code>` scenario; nil in any other.
     static func refusalCode(_ scenario: String) -> String? {
@@ -328,17 +414,43 @@ enum FakeAgents {
     }
 
     /// Whether the scenario's machine takes `agent.answer` (`MachineConnection.canAnswerQuestions`).
-    static func canAnswer(_ scenario: String) -> Bool { scenario != "offline" }
+    static func canAnswer(_ scenario: String) -> Bool { scenario != "offline" && scenario != "steps-offline" }
+
+    /// Whether the scenario's machine answers a step at a time (`agent.answer.steps`,
+    /// `MachineConnection.canAnswerSteps`, when it can answer at all): the `steps` scenarios only.
+    static func answersSteps(_ scenario: String) -> Bool {
+        scenario.hasPrefix("steps") && answerScenarios.contains(scenario)
+    }
+
+    /// Which question of the call the scenario's picker shows first; 0 is no step.
+    static func firstStep(_ scenario: String) -> Int {
+        switch scenario {
+        case "steps-skiponly": return 2
+        case "steps-pagenotshowing": return 0
+        case "steps-notlisted": return 5
+        default: return 1
+        }
+    }
 
     /// What the made-up sender was told, for `fakeAnswerLog`: the answer itself, a Write-in's text included
     /// (made-up agents only; the real log keeps a Write-in's length).
     static func answerLogText(_ answer: AgentAnswer) -> String {
         switch answer {
         case .option(let index): return "option \(index)"
+        case .options(let indices): return "options " + indices.map(String.init).joined(separator: ",")
         case .text(let text): return "text \(text)"
         case .skip: return "skip"
         }
     }
+
+    /// The ask of the `steps` scenarios: the user's own two questions, as clothod's fixture has them
+    /// (`antigravity/pre_ask_user.json`).
+    static let stepsQuestions = [
+        AskQuestion(question: "What editor theme do you prefer?",
+                    options: ["(Recommended) Dark", "Light", "High contrast"].map { AskQuestionOption(label: $0) }),
+        AskQuestion(question: "Which languages do you use most?", multiSelect: true,
+                    options: ["Rust", "Swift", "Go", "Python"].map { AskQuestionOption(label: $0) }),
+    ]
 
     static let answerQuestionText = "Which test option would you like to pick?"
     static let answerLabels = ["(Recommended) Option A – everything looks good", "Option B – testing another choice",
@@ -360,8 +472,10 @@ enum FakeAgents {
 
     /// The scenario's agent for `pane`: a hook-reported Antigravity with `questions`, and the `question`
     /// its picker would be answered by unless the scenario has none or it was `answered` from here.
+    /// `step`: in a `steps` scenario, which question of the call the picker shows (0: none, so no
+    /// `question.step`); nil is the scenario's first (`firstStep`).
     static func answerAgent(_ scenario: String, pane: PaneID, answered: Bool = false, acked: Bool = false,
-                            muted: Bool = false) -> AgentInfo {
+                            muted: Bool = false, step: Int? = nil) -> AgentInfo {
         let all = ["option", "text", "skip"]
         func ask(_ text: String, _ labels: [String], multiSelect: Bool = false) -> AskQuestion {
             AskQuestion(question: text, multiSelect: multiSelect, options: labels.map { AskQuestionOption(label: $0) })
@@ -389,6 +503,31 @@ enum FakeAgents {
             question = nil
         default:
             break
+        }
+        if answersSteps(scenario) {
+            questions = stepsQuestions
+            var count = questions.count
+            if scenario == "steps-notlisted" {
+                questions += [ask("Which test runner should it use?", ["(Recommended) The built-in one", "A third-party one"]),
+                              ask("How should errors be reported?", ["Inline", "In a summary"])]
+                count = 5
+            }
+            let index = step ?? firstStep(scenario)
+            var shown: AgentQuestion.Step?
+            if index > 0 {
+                let asked = index <= questions.count ? questions[index - 1] : nil
+                let multi = asked?.multiSelect ?? false
+                let ways: [String]
+                switch scenario {
+                case "steps-notanswerable": ways = []
+                case "steps-skiponly" where multi: ways = ["skip"]
+                default: ways = multi ? ["options", "skip"] : ["option", "text", "skip"]
+                }
+                shown = AgentQuestion.Step(index: index, multi: multi, options: asked?.options.count ?? 3, answer: ways)
+            }
+            // 0.1.40's `answer` offers nothing for a call of several questions.
+            question = AgentQuestion(id: "fake-question-\(pane)", answer: [], options: questions[0].options.count,
+                                     count: count, step: shown)
         }
         if answered { question = nil }
         return AgentInfo(kind: "antigravity", state: state, source: "hook", message: questions[0].question,

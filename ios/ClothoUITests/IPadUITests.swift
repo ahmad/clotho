@@ -350,6 +350,177 @@ final class IPadUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    /// The user's own two questions, a step at a time (`-FakeAgentAnswer steps`, a machine with
+    /// `agent.answer.steps`): the Pane's bar beside the sidebar says "Question 1 of 2" and answers it with a tap;
+    /// then "Question 2 of 2" with boxes to tick and Submit All Answers. The sidebar's row only ever shows the
+    /// question. Then a step that takes only Skip from here, and one whose list isn't on the Pane's screen.
+    /// Screenshots of each in light and in dark.
+    /// (Named to run after testSidebarShowsPickerQuestion, which closes its tab.)
+    func testSteppedPickerOnIPad() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("needs an iPad simulator") }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        // Three launches, and the appearance changed eight times.
+        executionTimeAllowance = 720
+        let app = XCUIApplication()
+        // A long gap between the questions: on the iPad each query of the bar (with the sidebar's rows) takes a
+        // second or more, and the note and the controls between the questions are checked before question 2 is up.
+        app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", "steps", "-FakeStepGap", "8"]
+        app.launch()
+
+        let overview = app.buttons.containing(.staticText, identifier: "Overview").firstMatch
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        let actions = app.buttons["Pane actions"].firstMatch
+        XCTAssertTrue(overview.waitForExistence(timeout: 30), "no Overview in the sidebar")
+        hideKeyboard(app)
+        scrollSidebar(app, to: overview)
+        overview.tap()
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 15), "Overview didn't show the machine")
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 15)
+        XCTAssertTrue(actions.waitForNonExistence(timeout: 10), "a pane is still showing beside the Overview")
+        newWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 30), "the new tab didn't open beside the sidebar")
+        hideKeyboard(app)
+
+        let bar = app.descendants(matching: .any)["paneAgentBar"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 15), "no bar under the Pane for the question")
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        let log = app.descendants(matching: .any).matching(identifier: "fakeAnswerLog").firstMatch
+        let position = app.descendants(matching: .any).matching(identifier: "answerPosition").firstMatch
+        func enabledControls() -> [String] {
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'answerSkip', 'answerSubmit', 'answerWriteInSend'}"))
+                .allElementsBoundByIndex.filter { $0.exists && $0.isEnabled }.map(\.identifier)
+        }
+        func waitFor(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() {
+                if Date() > deadline { return false }
+                usleep(200_000)
+            }
+            return true
+        }
+
+        // The sidebar's row: the question, and nothing of the answer panel.
+        scrollSidebar(app, to: row)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "no Antigravity row in the sidebar")
+        XCTAssertTrue(row.label.contains("What editor theme do you prefer?"), "the sidebar's row doesn't ask the question: \(row.label)")
+        XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "answer controls in the sidebar")
+
+        // Question 1 of 2: three option buttons.
+        XCTAssertTrue(waitFor(15) { position.exists && position.label == "Question 1 of 2" }, "the bar doesn't say question 1 of 2")
+        XCTAssertNotNil(revealInBar(app, "answerPrompt"), "no question in the Pane's bar")
+        for index in 1...3 {
+            let option = revealInBar(app, "answerOption-\(index)")
+            XCTAssertEqual(option?.elementType, .button, "option \(index) in the bar isn't a button")
+        }
+        XCTAssertNotNil(revealInBar(app, "answerWriteInField"), "no Write-in field on question 1")
+        for choice in ["Light", "Dark"] {
+            appearance(app, choice)
+            hideKeyboard(app)
+            _ = revealInBar(app, "answerPosition")
+            attach(app, "ipad answer steps question 1 of 2 \(choice.lowercased())")
+        }
+        XCTAssertFalse(log.exists, "something was sent before any tap: \(log.exists ? log.label : "")")
+        if let first = revealInBar(app, "answerOption-1") {
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: first)], timeout: 10)
+            first.tap()
+            XCTAssertTrue(log.waitForExistence(timeout: 10), "the tap sent nothing")
+            XCTAssertEqual(log.label, "sent 1: option 1 #1")
+            XCTAssertEqual(revealInBar(app, "answerNote")?.label,
+                           "Answer sent. The next question shows here once it's up in the terminal.", "the bar doesn't say question 2 is coming")
+            XCTAssertEqual(enabledControls(), [], "something takes a tap between the questions")
+        } else {
+            XCTFail("no option 1 in the Pane's bar")
+        }
+
+        // Question 2 of 2: boxes, two ticked, and Submit All Answers.
+        XCTAssertTrue(waitFor(25) { position.exists && position.label == "Question 2 of 2" }, "question 2 never came to the bar")
+        XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "answer controls in the sidebar on question 2")
+        for index in [2, 3] {
+            guard let option = revealInBar(app, "answerOption-\(index)") else {
+                XCTFail("no box for option \(index)")
+                continue
+            }
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: option)], timeout: 10)
+            option.tap()
+            XCTAssertTrue(waitFor(5) { option.value as? String == "checked" }, "option \(index) didn't tick")
+        }
+        let submit = revealInBar(app, "answerSubmit")
+        XCTAssertEqual(submit?.label, "Submit All Answers")
+        XCTAssertEqual(submit?.isEnabled, true, "Submit All Answers is off with two options ticked")
+        XCTAssertEqual(log.label, "sent 1: option 1 #1", "a tick sent something")
+        for choice in ["Light", "Dark"] {
+            appearance(app, choice)
+            hideKeyboard(app)
+            _ = revealInBar(app, "answerSubmit")
+            attach(app, "ipad answer steps question 2 of 2 ticked \(choice.lowercased())")
+        }
+        if let submit = revealInBar(app, "answerSubmit") {
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: submit)], timeout: 10)
+            submit.tap()
+            XCTAssertTrue(waitFor(10) { log.label == "sent 2: options 2,3 #2" }, "Submit sent \(log.label)")
+            XCTAssertTrue(waitFor(10) { revealInBar(app, "answerNote")?.label == "All answers sent. Waiting for Antigravity." },
+                          "the bar doesn't say all answers went")
+            XCTAssertEqual(enabledControls(), [], "an answered call still takes an answer")
+            XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "answer controls in the sidebar after the answers")
+        }
+        appearance(app, "System")
+
+        // A step that takes only Skip, and one whose list isn't on the Pane's screen: the same Pane, launched again
+        // with another scenario. Its row in the sidebar opens the Pane.
+        let notes = [
+            "steps-skiponly": "Finish this one in the terminal: an option is already ticked there, or the Pane is too short to show them all. Untick it there to answer here, or skip.",
+            "steps-pagenotshowing": "This question is in the terminal. Its list isn't on the Pane's screen: finish the Write-in there or press Esc, or make the Pane taller.",
+        ]
+        for scenario in ["steps-skiponly", "steps-pagenotshowing"] {
+            app.terminate()
+            app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", scenario]
+            app.launch()
+            XCTAssertTrue(overview.waitForExistence(timeout: 30), "\(scenario): no sidebar after a relaunch")
+            hideKeyboard(app)
+            scrollSidebar(app, to: row)
+            XCTAssertTrue(row.waitForExistence(timeout: 15), "\(scenario): no Antigravity row in the sidebar")
+            row.tap()
+            XCTAssertTrue(actions.waitForExistence(timeout: 15), "\(scenario): the row didn't open the Pane beside the sidebar")
+            hideKeyboard(app)
+            XCTAssertTrue(bar.waitForExistence(timeout: 15), "\(scenario): no bar under the Pane for the question")
+            XCTAssertEqual(answerPartsOutsideTheBar(app, bar), [], "\(scenario): answer controls in the sidebar")
+            let first = revealInBar(app, "answerOption-1")
+            XCTAssertNotNil(first, "\(scenario): option 1 isn't there to read")
+            XCTAssertNotEqual(first?.elementType, .button, "\(scenario): an option to read is a button")
+            if scenario == "steps-skiponly" {
+                XCTAssertEqual(position.label, "Question 2 of 2")
+                XCTAssertEqual(revealInBar(app, "answerSkipOnly")?.label, notes[scenario])
+                let skip = revealInBar(app, "answerSkip")
+                XCTAssertNotNil(skip, "\(scenario): no Skip Question")
+                if let skip {
+                    wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: skip)], timeout: 10)
+                }
+                XCTAssertEqual(enabledControls(), ["answerSkip"], "\(scenario): more than Skip takes a tap")
+            } else {
+                XCTAssertEqual(revealInBar(app, "answerNote")?.label, notes[scenario])
+                sleep(1)
+                XCTAssertEqual(enabledControls(), [], "\(scenario): something takes a tap")
+            }
+            for choice in ["Light", "Dark"] {
+                appearance(app, choice)
+                hideKeyboard(app)
+                _ = revealInBar(app, scenario == "steps-skiponly" ? "answerSkipOnly" : "answerNote")
+                attach(app, "ipad answer \(scenario) \(choice.lowercased())")
+            }
+            appearance(app, "System")
+            XCTAssertFalse(log.exists, "\(scenario): something was sent: \(log.exists ? log.label : "")")
+        }
+
+        // The tab is in the detail column: close it.
+        for attempt in 1...3 {
+            openMenu(app, item: "Close tab")
+            if actions.waitForNonExistence(timeout: 10) { break }
+            attach(app, "attempt \(attempt): tab still open")
+        }
+        XCTAssertFalse(actions.exists, "Close tab didn't close the tab")
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     /// Light, Dark or System from the Pane's menu (as AppearanceUITests does it): the iPad has no Settings tab.
     private func appearance(_ app: XCUIApplication, _ choice: String) {
         openMenu(app, item: "Appearance")
@@ -365,7 +536,8 @@ final class IPadUITests: XCTestCase {
     private func answerPartsOutsideTheBar(_ app: XCUIApplication, _ bar: XCUIElement) -> [String] {
         let parts = app.descendants(matching: .any).matching(NSPredicate(
             format: "identifier BEGINSWITH 'answerOption-' OR identifier IN {'agentAnswerPanel', 'answerPrompt', 'answerWriteInField', "
-                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane'}"))
+                + "'answerWriteInSend', 'answerSkip', 'answerNote', 'answerMoreOptions', 'answerOpenPane', 'answerPosition', "
+                + "'answerSubmit', 'answerSubmitsAll', 'answerSkipOnly', 'answerWriteInTerminal'}"))
         let area = bar.exists ? bar.frame : .zero
         return parts.allElementsBoundByIndex
             .filter { $0.exists && !$0.frame.isEmpty && ($0.frame.midX < area.minX || $0.frame.midX > area.maxX) }

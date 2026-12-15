@@ -8,10 +8,20 @@ import UIKit
 /// the question, as their summary, and open the Pane.
 ///
 /// It draws from `connection.answers.policy(for:pane:)` and nothing else: a button or the field only
-/// where the policy allows it, the options as plain text otherwise. One press is one
-/// `connection.answers.answer`; nothing here sends twice and nothing retries. A newly shown question
-/// takes no press for the settle delay (`DecisionGuard`, keyed by the question's id), so a press meant
-/// for what was there before can't answer it.
+/// where the policy allows it, the options as plain text otherwise.
+///
+/// With `agent.answer.steps` (clothod 0.1.41) it draws the step the picker shows, a step at a time:
+/// "Question 2 of 3" above it, a single-select step as buttons, a multi-select step as boxes to tick and
+/// a Submit button ("Submit All Answers" on the last of several), and a step to finish in the terminal as
+/// plain text with Skip (where it may) and Open Pane. A tick sends nothing; Submit sends the ticked options
+/// together. Ticks and a Write-in draft belong to one step (the question's id and `stepIndex`): they go
+/// when it changes, and survive the moment between two steps.
+///
+/// One press is one `connection.answers.answer(pane:target:_:)`, for the step the controls were drawn
+/// from; nothing here sends twice or retries. The only second send is the center's own, once, after the
+/// daemon said `busy`. A newly shown step takes no press for the settle delay (`DecisionGuard`, keyed by
+/// the target's `settleID`, so each step settles on its own), so a press meant for what was there before
+/// can't answer it.
 struct AgentAnswerPanel: View {
     /// Where the panel sits. Only spacing and fonts differ, and the bar scrolls itself.
     enum Style {
@@ -34,7 +44,9 @@ struct AgentAnswerPanel: View {
 
     @StateObject private var guardModel = DecisionGuardModel()
     @State private var writeIn = ""
-    /// The question the Write-in's text was typed for.
+    /// The options ticked on a multi-select step, by their `index`. Nothing is sent until Submit.
+    @State private var ticked: Set<Int> = []
+    /// The step the Write-in's text and the ticks are for (`draftKey`).
     @State private var writeInQuestion: String?
     /// Whether the Write-in field has the keyboard.
     @State private var writeInFocused = false
@@ -67,16 +79,22 @@ struct AgentAnswerPanel: View {
         return "\(length)/\(AgentAnswer.writeInLimit)"
     }
 
-    /// Whether the Pane is where this question is answered: every view-only reason but an answer of
-    /// ours that is on its way or went.
-    static func answersInTerminal(_ reason: AgentAnswerPolicy.ViewOnlyReason?) -> Bool {
-        switch reason {
-        case nil, .answered?, .sending?: return false
-        case .daemonTooOld?, .notOffered?, .multiSelect?, .severalQuestions?, .notAnswerable?: return true
-        }
+    /// Whether the Pane is where this question is answered (Open Pane): every view-only reason but an
+    /// answer of ours that is on its way or went and a page that is changing, and a step that takes only
+    /// Skip from here.
+    static func answersInTerminal(_ policy: AgentAnswerPolicy) -> Bool {
+        policy.answersInTerminal || policy.optionsReadOnly
     }
 
-    private static func guardID(_ questionID: String?) -> String? { questionID.map { "answer:" + $0 } }
+    /// What the settle guard is keyed by: the step drawn (`AgentAnswerTarget.settleID`), so each new step
+    /// settles on its own, and so does the question again once a step that was there goes.
+    private static func guardID(_ policy: AgentAnswerPolicy) -> String? { policy.answerTarget?.settleID }
+
+    /// The step a Write-in draft and the ticks belong to: the question's id and the step drawn (or the
+    /// last shown, between two steps). Nil without a question.
+    static func draftKey(_ policy: AgentAnswerPolicy) -> String? {
+        policy.questionID.map { id in policy.stepIndex.map { "\(id)#\($0)" } ?? id }
+    }
 
     private var settleDelay: TimeInterval { FakeAgents.answerSettle ?? DecisionGuard.defaultSettleDelay }
 
@@ -109,18 +127,23 @@ struct AgentAnswerPanel: View {
                 }
             }
             .accessibilityElement(children: .contain)
+            .accessibilityLabel(policy.positionText.map { "Agent question, \($0)" } ?? "Agent question")
             .accessibilityIdentifier("agentAnswerPanel")
             .onAppear {
-                writeInQuestion = policy.questionID
-                syncGuard(policy.questionID)
+                writeInQuestion = Self.draftKey(policy)
+                syncGuard(policy)
             }
-            .onChange(of: "\(scopeKey)|\(policy.questionID ?? "")") { _, _ in
-                // Another question: what was typed for the last one isn't an answer to this one.
-                if let id = policy.questionID, id != writeInQuestion {
-                    writeInQuestion = id
+            .onChange(of: "\(scopeKey)|\(Self.guardID(policy) ?? "")|\(Self.draftKey(policy) ?? "")") { _, _ in
+                // Another question, or another step of it: what was typed or ticked for the last one isn't
+                // an answer to this one. The moment between two steps (no step, the same `stepIndex`)
+                // keeps both.
+                if let key = Self.draftKey(policy), key != writeInQuestion {
+                    writeInQuestion = key
                     writeIn = ""
+                    ticked = []
                 }
-                syncGuard(policy.questionID)
+                // Each step settles on its own: id#1, then id between the steps, then id#2 each re-arm.
+                syncGuard(policy)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { guardModel.becameActive(settleDelay: settleDelay) }
@@ -135,15 +158,43 @@ struct AgentAnswerPanel: View {
         policy.viewOnlyText ?? answers.failure(for: pane).map { policy.failureText($0) }
     }
 
-    private func syncGuard(_ questionID: String?) {
-        guardModel.sync(requestID: Self.guardID(questionID), scopeKey: scopeKey, settleDelay: settleDelay)
+    private func syncGuard(_ policy: AgentAnswerPolicy) {
+        guardModel.sync(requestID: Self.guardID(policy), scopeKey: scopeKey, settleDelay: settleDelay)
     }
 
-    /// Whether the panel's controls take a press at all: not after `stale` (the question is over), not
-    /// while an answer is on its way, and not inside the settle. Each control has its own rule on top.
+    /// Whether the panel's controls take a press at all: not without a question to answer, not after
+    /// `stale` (the question is over), not while an answer is on its way, and not inside the settle. Each
+    /// control has its own rule on top.
     private func controlsOn(_ policy: AgentAnswerPolicy) -> Bool {
-        answers.failure(for: pane)?.locksQuestion != true && !answers.isSending(pane)
-            && guardModel.canDecide(requestID: Self.guardID(policy.questionID))
+        policy.answerTarget != nil
+            && answers.failure(for: pane)?.locksQuestion != true && !answers.isSending(pane)
+            && guardModel.canDecide(requestID: Self.guardID(policy))
+    }
+
+    /// Whether the step's options are boxes to tick and Submit (a multi-select step, with
+    /// `agent.answer.steps`).
+    private static func checkable(_ policy: AgentAnswerPolicy) -> Bool {
+        policy.isMultiSelect && policy.target != nil
+    }
+
+    /// Whether the options take a press (a send, or a tick): a step that takes only Skip, and a
+    /// multi-select step with no way to submit, show them as text.
+    private static func pressable(_ policy: AgentAnswerPolicy) -> Bool {
+        policy.canAnswer && !policy.optionsReadOnly && (!checkable(policy) || policy.allowsSubmit)
+    }
+
+    /// The ticked options that the step still lets be picked.
+    private func ticks(_ policy: AgentAnswerPolicy) -> Set<Int> {
+        ticked.filter { index in policy.options.contains { $0.index == index && $0.canPick } }
+    }
+
+    private func caption(_ text: String, id: String, weight: Font.Weight = .regular) -> some View {
+        Text(text)
+            .font(.caption.weight(weight))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(id)
     }
 
     @ViewBuilder
@@ -151,33 +202,66 @@ struct AgentAnswerPanel: View {
         let failure = answers.failure(for: pane)
         let sending = answers.isSending(pane)
         let on = controlsOn(policy)
+        let checkable = Self.checkable(policy)
+        let pressable = Self.pressable(policy)
+        let checked = ticks(policy)
         VStack(alignment: .leading, spacing: spacing) {
-            Text(DiffText.display(policy.prompt))
-                .font(style == .deck ? .body.weight(.semibold) : .subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("answerPrompt")
+            if let position = policy.positionText {
+                caption(position, id: "answerPosition", weight: .semibold)
+            }
 
-            if policy.viewOnly != nil {
-                AgentAnswerOptionsList(policy: policy)
-            } else {
+            // Empty for a step past the questions listed: its position is all there is to say.
+            if !policy.prompt.isEmpty {
+                Text(DiffText.display(policy.prompt))
+                    .font(style == .deck ? .body.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("answerPrompt")
+            }
+
+            if policy.canAnswer, policy.submitsAll, let text = policy.submitsAllText {
+                caption(text, id: "answerSubmitsAll")
+            }
+
+            if pressable {
                 VStack(alignment: .leading, spacing: spacing) {
                     ForEach(policy.options) { option in
-                        optionButton(option, policy: policy, on: on)
+                        if checkable {
+                            checkRow(option, ticked: checked.contains(option.index), policy: policy, on: on)
+                        } else {
+                            optionButton(option, policy: policy, on: on)
+                        }
                     }
                 }
                 if let more = policy.moreOptionsText {
-                    Text(more)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("answerMoreOptions")
+                    caption(more, id: "answerMoreOptions")
                 }
+            } else {
+                AgentAnswerOptionsList(policy: policy)
             }
 
-            if policy.allowsWriteIn {
+            if pressable, checkable {
+                Button {
+                    submit(policy)
+                } label: {
+                    Text(policy.submitTitle)
+                        .frame(maxWidth: .infinity, minHeight: controlHeight)
+                }
+                .buttonStyle(TriageActionButtonStyle(fill: .accentColor, text: .white))
+                .disabled(!(on && policy.canSubmit && !checked.isEmpty))
+                .accessibilityIdentifier("answerSubmit")
+            }
+
+            if policy.optionsReadOnly, let text = policy.skipOnlyText {
+                caption(text, id: "answerSkipOnly")
+            }
+
+            if policy.allowsWriteIn, !checkable {
                 writeInRow(policy, on: on && policy.canSendWriteIn)
+            } else if pressable, let text = policy.writeInTerminalText {
+                // A step that takes no Write-in from here: where to write one instead.
+                caption(text, id: "answerWriteInTerminal")
             }
 
             if policy.allowsSkip {
@@ -202,7 +286,7 @@ struct AgentAnswerPanel: View {
                     .accessibilityLabel("Sending")
             }
 
-            if let onOpenPane, Self.answersInTerminal(policy.viewOnly) || failure?.offersOpenPane == true {
+            if let onOpenPane, Self.answersInTerminal(policy) || failure?.offersOpenPane == true {
                 // Not an answer: it sends nothing, so it stays on whatever the answer controls do.
                 Button(action: onOpenPane) {
                     Label("Open Pane", systemImage: "terminal")
@@ -243,6 +327,38 @@ struct AgentAnswerPanel: View {
         .disabled(!enabled)
         .opacity(enabled ? 1 : (guardModel.isSettling ? 0.65 : 0.5))
         .accessibilityLabel(AgentAnswerOptionLabel.spoken(option))
+        .accessibilityIdentifier("answerOption-\(option.index)")
+    }
+
+    /// One option of a multi-select step: a box before its words, as tall and filled as an option
+    /// button. A tap ticks it or clears it; nothing is sent until Submit.
+    private func checkRow(_ option: AgentAnswerPolicy.Option, ticked isTicked: Bool, policy: AgentAnswerPolicy,
+                          on: Bool) -> some View {
+        let enabled = on && option.canPick
+        return Button {
+            toggle(option, policy: policy)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: isTicked ? "checkmark.square.fill" : "square")
+                    .font(.body)
+                    .foregroundStyle(isTicked ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                AgentAnswerOptionLabel(option: option)
+            }
+            // As tall as its wrapped words, whatever its container offers.
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, style == .bar ? 8 : 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : (guardModel.isSettling ? 0.65 : 0.5))
+        .accessibilityLabel(AgentAnswerOptionLabel.spoken(option))
+        .accessibilityValue(isTicked ? "checked" : "unchecked")
+        .accessibilityAddTraits(isTicked ? .isSelected : [])
         .accessibilityIdentifier("answerOption-\(option.index)")
     }
 
@@ -292,11 +408,26 @@ struct AgentAnswerPanel: View {
         .id(Self.noteID)
     }
 
-    /// One press: one `agent.answer`, when the question can take it. Never sent again from here.
+    /// One press: one `agent.answer`, for the step the controls were drawn from, when it can take it.
+    /// Never sent again from here (the center retries once after `busy`, and nothing else does).
     private func press(_ answer: AgentAnswer, policy: AgentAnswerPolicy) {
-        guard let question = policy.questionID, controlsOn(policy) else { return }
+        guard let target = policy.answerTarget, controlsOn(policy) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task { await answers.answer(pane: pane, question: question, answer) }
+        Task { await answers.answer(pane: pane, target: target, answer) }
+    }
+
+    /// A tap on a multi-select step's option: ticks it, or clears it. Sends nothing.
+    private func toggle(_ option: AgentAnswerPolicy.Option, policy: AgentAnswerPolicy) {
+        guard option.canPick, controlsOn(policy) else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        if ticked.contains(option.index) { ticked.remove(option.index) } else { ticked.insert(option.index) }
+    }
+
+    /// Submit: the ticked options of a multi-select step, together and in the picker's order.
+    private func submit(_ policy: AgentAnswerPolicy) {
+        let checked = ticks(policy)
+        guard Self.pressable(policy), Self.checkable(policy), policy.canSubmit, !checked.isEmpty else { return }
+        press(.options(checked.sorted()), policy: policy)
     }
 
     /// Send, or Return in the field: the trimmed text as a Write-in. The text stays after a refusal and
@@ -305,13 +436,13 @@ struct AgentAnswerPanel: View {
         // Cut once more on the way out: whatever the field did, nothing over the limit is sent.
         let trimmed = AgentAnswer.clampedWriteIn(writeIn.trimmingCharacters(in: .whitespacesAndNewlines)).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let question = policy.questionID, policy.canSendWriteIn, controlsOn(policy) else {
+        guard !trimmed.isEmpty, let target = policy.answerTarget, policy.canSendWriteIn, controlsOn(policy) else {
             if trimmed.isEmpty { leaveWriteIn() }
             return
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         Task {
-            let outcome = await answers.answer(pane: pane, question: question, .text(trimmed))
+            let outcome = await answers.answer(pane: pane, target: target, .text(trimmed))
             if outcome == .sent {
                 writeIn = ""
                 leaveWriteIn()

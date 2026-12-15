@@ -5,7 +5,8 @@
 # test daemon outlives the run. Test daemons get a fixed PATH and a SHELL with no rc files, and the run stops
 # before any test if agy, claude, codex or copilot resolves in their shell.
 # `test` also puts a stand-in for Antigravity's agy in /tmp/cki-ios-agy (scripts/fake-agy), for
-# ClothoUITests/AgentAnswerUITests; its end-to-end tests run only when the tested clothod has agent.answer.
+# ClothoUITests/AgentAnswerUITests; its end-to-end tests run only when the tested clothod has agent.answer, and
+# the one that answers two questions a step at a time only when it has agent.answer.steps.
 # CLOTHO_TAILNET=1 also links Clotho's own tailnet node (tailnet.yml) and its debug-only Tailnet Test screen; it
 # needs ../ClothoKit/Tailnet/build/ClothoTailnet.xcframework (ClothoKit/scripts/build-tailnet.sh). With `test` it
 # also starts the offline test tailnet (scripts/tailnet-test-net.sh). Every other build checks that the app
@@ -68,7 +69,9 @@ if [ "$action" = test ]; then
   # path in a Pane). It is not named on any PATH, so the agent check below stays as it is. Each file is written
   # under another name first, like the shell file below, and the folder is made new for every run.
   # scripts/cleanup-dev.sh removes it. The marker has-answer is there only when this clothod has agent.answer
-  # (0.1.40): without it the end-to-end tests skip, and the tests on made-up agents still run.
+  # (0.1.40): without it the end-to-end tests skip, and the tests on made-up agents still run. The marker
+  # has-steps is there only when it also has agent.answer.steps (0.1.41): without it the end-to-end test that
+  # answers a call of two questions a step at a time (the stand-in's `?quiz`, scripts/fake-agy/quiz.sh) skips.
   agy_dir=/tmp/cki-ios-agy
   rm -rf $agy_dir && mkdir -p $agy_dir || exit 1
   for f in scripts/fake-agy/*(.N); do
@@ -83,6 +86,12 @@ if [ "$action" = test ]; then
     echo "stand-in agy: in $agy_dir; this clothod has agent.answer, so the end-to-end answer tests run"
   else
     echo "stand-in agy: in $agy_dir; this clothod has no agent.answer, so the end-to-end answer tests skip"
+  fi
+  if grep -a -q agent.answer.steps /tmp/cki-ios-bin/clothod; then
+    : > $agy_dir/has-steps
+    echo "stand-in agy: this clothod has agent.answer.steps (has-steps), so the end-to-end test of two questions runs"
+  else
+    echo "stand-in agy: this clothod has no agent.answer.steps, so the end-to-end test of two questions skips"
   fi
   # Its own config file, so settings tests never write the user's ~/.config/clothod/config.toml.
   # Notification summaries come from a fake (scripts/fake-summarizer.sh), never a real claude.

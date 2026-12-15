@@ -2,23 +2,30 @@ import ClothoKit
 import XCTest
 @testable import Clotho
 
-/// Answering an Antigravity agent's picker question from the phone (`agent.answer`, clothod 0.1.40),
-/// without a daemon: the per-Pane answer state every surface draws from (`AgentAnswerCenter`, with a
-/// send that the test holds, refuses or lets through), the made-up scenarios of `-FakeAgentAnswer`,
-/// and the Write-in's limit.
+/// Answering an Antigravity agent's picker question from the phone (`agent.answer`, clothod 0.1.40; a step
+/// at a time with `agent.answer.steps`, clothod 0.1.41), without a daemon: the per-Pane answer state every
+/// surface draws from (`AgentAnswerCenter`, with a send that the test holds, refuses or lets through), the
+/// made-up scenarios of `-FakeAgentAnswer`, and the Write-in's limit.
 @MainActor
 final class AgentAnswerTests: XCTestCase {
     // MARK: Helpers
 
-    private typealias Sent = (pane: PaneID, question: String, answer: AgentAnswer)
+    private typealias Sent = (pane: PaneID, question: String, index: Int?, answer: AgentAnswer)
 
-    /// Every send the center made, in order.
+    /// Every send the center made, in order, with the target's index.
     private var sent: [Sent] = []
     /// The Panes' agents, as the center's `agent` closure reads them.
     private var agents: [PaneID: AgentInfo] = [:]
     private var canAnswer = true
+    /// The daemon has `agent.answer.steps`.
+    private var steps = false
     /// The error every send throws; nil lets it through.
     private var refusal: BackendError?
+    /// Refusals for the next sends, one each, before `refusal` is looked at.
+    private var refusals: [BackendError] = []
+    /// Called with the Pane on every send, once it is recorded: what the daemon does meanwhile.
+    private var onSend: ((PaneID) -> Void)?
+    private var savedRetryDelay: TimeInterval = 0
     /// The send takes the agent's `question` back, as the daemon's `agent` event does.
     private var takesQuestion = false
     /// The send waits until `release()`.
@@ -37,17 +44,45 @@ final class AgentAnswerTests: XCTestCase {
                   attention: true, needsUser: true, questions: questions, question: question)
     }
 
+    override func setUp() async throws {
+        savedRetryDelay = AgentAnswerCenter.busyRetryDelay
+        AgentAnswerCenter.busyRetryDelay = 0
+    }
+
+    override func tearDown() async throws {
+        AgentAnswerCenter.busyRetryDelay = savedRetryDelay
+    }
+
     private func makeCenter() -> AgentAnswerCenter {
         AgentAnswerCenter(
-            send: { [unowned self] pane, question, answer in
-                self.sent.append((pane, question, answer))
+            send: { [unowned self] pane, target, answer in
+                self.sent.append((pane, target.questionID, target.index, answer))
+                self.onSend?(pane)
                 if self.takesQuestion { self.agents[pane]?.question = nil }
                 if self.holds { await withCheckedContinuation { self.held = $0 } }
+                if !self.refusals.isEmpty { throw self.refusals.removeFirst() }
                 if let refusal = self.refusal { throw refusal }
             },
             agent: { [unowned self] in self.agents[$0] },
-            canAnswer: { [unowned self] in self.canAnswer }
+            canAnswer: { [unowned self] in self.canAnswer },
+            steps: { [unowned self] in self.steps }
         )
+    }
+
+    private static func busy() -> BackendError { BackendError(code: "busy", message: "refused: busy") }
+    private static func stale() -> BackendError { BackendError(code: "stale", message: "refused: stale") }
+
+    // The user's own two-question ask (clothod's `antigravity/pre_ask_user.json`).
+    private nonisolated static let theme = AskQuestion(question: "What editor theme do you prefer?",
+                                                       options: ["(Recommended) Dark", "Light", "High contrast"].map { AskQuestionOption(label: $0) })
+    private nonisolated static let languages = AskQuestion(question: "Which languages do you use most?", multiSelect: true,
+                                                           options: ["Rust", "Swift", "Go", "Python"].map { AskQuestionOption(label: $0) })
+    private nonisolated static let step1 = AgentQuestion.Step(index: 1, multi: false, options: 3, answer: ["option", "text", "skip"])
+    private nonisolated static let step2 = AgentQuestion.Step(index: 2, multi: true, options: 4, answer: ["options", "skip"])
+
+    /// That ask as clothod 0.1.41 has it, with `step` showing (nil: no question of it is provably up).
+    private nonisolated static func stepped(_ step: AgentQuestion.Step?, id: String = "q-s") -> AgentInfo {
+        agy(questions: [theme, languages], question: AgentQuestion(id: id, answer: [], options: 3, count: 2, step: step))
     }
 
     /// Waits until a held send has started.
@@ -357,6 +392,281 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertEqual(AgentAnswerCenter.logText(.skip), "skip")
     }
 
+    // MARK: A step at a time (`agent.answer.steps`)
+
+    /// Without the feature, a call that carries `count` and `step` reads exactly as with 0.1.40, the
+    /// answer goes without an index, and `busy` is not sent again.
+    func testWithoutStepsEverythingIsAsBefore() async throws {
+        agents[1] = Self.stepped(Self.step1)
+        var single = Self.agy()
+        single.question?.count = 1
+        single.question?.step = AgentQuestion.Step(index: 1, multi: false, options: 3, answer: ["option", "text", "skip"])
+        agents[2] = single
+        let center = makeCenter()
+        for pane: PaneID in [1, 2] {
+            let info = try XCTUnwrap(agents[pane])
+            XCTAssertEqual(policy(center, pane), info.answerPolicy(canAnswer: true), "pane \(pane) before")
+            center.sync(pane, with: info)
+            XCTAssertEqual(policy(center, pane), info.answerPolicy(canAnswer: true), "pane \(pane) with a tracker")
+        }
+        XCTAssertEqual(policy(center, 1)?.viewOnly, .severalQuestions)
+        XCTAssertNil(policy(center, 1)?.positionText)
+
+        let outcome = await center.answer(pane: 2, target: AgentAnswerTarget(questionID: "q-1", index: 1), .option(2))
+        XCTAssertEqual(outcome, .sent)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertNil(sent.last?.index, "no index without the feature")
+
+        agents[3] = Self.agy()
+        refusals = [Self.busy()]
+        let busy = await center.answer(pane: 3, target: AgentAnswerTarget(questionID: "q-1", index: 1), .option(1))
+        XCTAssertEqual(busy, .refused(.busy))
+        XCTAssertEqual(sent.count, 2, "busy is not sent again without the feature")
+        XCTAssertEqual(center.failure(for: 3), .busy)
+    }
+
+    func testATrackerFromTheFirstSightOfAStep() throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        XCTAssertNil(center.trackers[1])
+        center.sync(1, with: agents[1])
+        XCTAssertNotNil(center.trackers[1], "kept from the first sight of the question")
+        let first = try XCTUnwrap(policy(center))
+        XCTAssertNil(first.viewOnly)
+        XCTAssertEqual(first.positionText, "Question 1 of 2")
+        XCTAssertEqual(first.answerTarget, AgentAnswerTarget(questionID: "q-s", index: 1))
+
+        // Answered in the terminal, or its Write-in open there: no step, and which one is known.
+        agents[1] = Self.stepped(nil)
+        center.sync(1, with: agents[1])
+        let later = try XCTUnwrap(policy(center))
+        XCTAssertEqual(later.viewOnly, .pageNotShowing)
+        XCTAssertEqual(later.viewOnlyText, "Question 1 of 2 is in the terminal. Its list isn't on the Pane's screen: finish the Write-in there or press Esc, or make the Pane taller.")
+        XCTAssertNil(later.answerTarget?.index)
+
+        // A question that asks nothing more keeps none.
+        agents[1] = AgentInfo(kind: "antigravity", state: .running, source: "hook")
+        center.sync(1, with: agents[1])
+        XCTAssertNil(center.trackers[1])
+        center.sync(2, with: AgentInfo(kind: "antigravity", state: .running, source: "hook"))
+        XCTAssertNil(center.trackers[2])
+    }
+
+    func testWithStepsATargetWithoutAStepSendsNothing() async {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        let outcome = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: nil), .option(1))
+        XCTAssertEqual(outcome, .notSent)
+        let wrapped = await center.answer(pane: 1, question: "q-s", .skip)
+        XCTAssertEqual(wrapped, .notSent)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertFalse(center.isSending(1))
+    }
+
+    func testAnOptionOnStepOneThenTheNextStep() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        let target = try XCTUnwrap(policy(center)?.answerTarget)
+        // The daemon takes the step back: the picker is moving on.
+        onSend = { [unowned self] pane in self.agents[pane] = Self.stepped(nil) }
+        let outcome = await center.answer(pane: 1, target: target, .option(2))
+        XCTAssertEqual(outcome, .sent)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.last?.question, "q-s")
+        XCTAssertEqual(sent.last?.index, 1)
+        XCTAssertEqual(sent.last?.answer, .option(2))
+
+        let waiting = try XCTUnwrap(policy(center))
+        XCTAssertEqual(waiting.viewOnly, .awaitingNextStep)
+        XCTAssertEqual(waiting.viewOnlyText, "Answer sent. The next question shows here once it's up in the terminal.")
+        XCTAssertFalse(AgentAnswerPanel.answersInTerminal(waiting))
+
+        agents[1] = Self.stepped(Self.step2)
+        center.sync(1, with: agents[1])
+        let next = try XCTUnwrap(policy(center))
+        XCTAssertNil(next.viewOnly)
+        XCTAssertEqual(next.stepIndex, 2)
+        XCTAssertEqual(next.positionText, "Question 2 of 2")
+        XCTAssertEqual(next.prompt, "Which languages do you use most?")
+        XCTAssertTrue(next.isMultiSelect)
+        XCTAssertEqual(next.answerTarget, AgentAnswerTarget(questionID: "q-s", index: 2))
+    }
+
+    func testTickedOptionsOnTheLastStepSubmitAll() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step2)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        let last = try XCTUnwrap(policy(center))
+        XCTAssertNil(last.viewOnly)
+        XCTAssertTrue(last.allowsSubmit)
+        XCTAssertTrue(last.canSubmit)
+        XCTAssertTrue(last.submitsAll)
+        XCTAssertEqual(last.submitTitle, "Submit All Answers")
+        XCTAssertEqual(last.options.map(\.canPick), [true, true, true, true])
+        XCTAssertFalse(last.allowsWriteIn)
+
+        onSend = { [unowned self] pane in self.agents[pane] = Self.stepped(nil) }
+        let target = try XCTUnwrap(last.answerTarget)
+        let outcome = await center.answer(pane: 1, target: target, .options([2, 3]))
+        XCTAssertEqual(outcome, .sent)
+        XCTAssertEqual(sent.last?.index, 2)
+        XCTAssertEqual(sent.last?.answer, .options([2, 3]))
+        XCTAssertEqual(policy(center)?.viewOnly, .answered)
+        XCTAssertEqual(policy(center)?.viewOnlyText, "All answers sent. Waiting for Antigravity.")
+    }
+
+    // MARK: Busy, with steps
+
+    func testBusyThenTakenSendsTheSameStepTwice() async throws {
+        steps = true
+        AgentAnswerCenter.busyRetryDelay = 0.3
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        refusals = [Self.busy()]
+        let target = AgentAnswerTarget(questionID: "q-s", index: 1)
+        let press = Task { await center.answer(pane: 1, target: target, .option(3)) }
+        for _ in 0..<2000 where sent.isEmpty {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(sent.count, 1, "the retry waits")
+        XCTAssertTrue(center.isSending(1), "still on its way through the wait")
+        XCTAssertNil(center.failure(for: 1))
+        let second = await center.answer(pane: 1, target: target, .option(1))
+        XCTAssertEqual(second, .notSent, "nothing else goes meanwhile")
+
+        let outcome = await press.value
+        XCTAssertEqual(outcome, .sent)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent.map { $0.index }, [1, 1])
+        XCTAssertEqual(sent.map { $0.answer }, [.option(3), .option(3)])
+        XCTAssertNil(center.failure(for: 1))
+    }
+
+    func testBusyTwiceIsAFailure() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        refusals = [Self.busy(), Self.busy()]
+        let outcome = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .option(1))
+        XCTAssertEqual(outcome, .refused(.busy))
+        XCTAssertEqual(sent.count, 2, "one retry, no more")
+        XCTAssertEqual(center.failure(for: 1), .busy)
+        let after = try XCTUnwrap(policy(center))
+        XCTAssertNil(after.viewOnly, "the user may press again")
+        XCTAssertEqual(after.failureText(.busy), "The terminal was still catching up. Try again.")
+    }
+
+    func testBusyAfterTheStepChangedIsNotSentAgain() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        refusals = [Self.busy()]
+        onSend = { [unowned self] pane in self.agents[pane] = Self.stepped(Self.step2) }
+        let outcome = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .option(1))
+        XCTAssertEqual(outcome, .refused(.busy))
+        XCTAssertEqual(sent.count, 1, "the question moved on: a retry could land on another")
+        XCTAssertNil(center.failure(for: 1), "the failure was about question 1")
+        XCTAssertNil(policy(center)?.viewOnly)
+        XCTAssertEqual(policy(center)?.stepIndex, 2)
+    }
+
+    func testBusyThenStaleOnTheRetryIsThePageMovingOn() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        refusals = [Self.busy(), Self.stale()]
+        let outcome = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .option(1))
+        XCTAssertEqual(outcome, .refused(.changed))
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertNil(center.failure(for: 1), "no failure: the page moved on")
+        XCTAssertEqual(policy(center)?.viewOnly, .movedOn)
+        XCTAssertEqual(policy(center)?.viewOnlyText, "The question changed in the terminal. Waiting for what it shows now…")
+
+        let again = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .skip)
+        XCTAssertEqual(again, .notSent)
+        XCTAssertEqual(sent.count, 2, "nothing goes until the question changes")
+
+        agents[1] = Self.stepped(Self.step2)
+        center.sync(1, with: agents[1])
+        XCTAssertNil(policy(center)?.viewOnly)
+    }
+
+    func testStaleForAStepIsThePageMovingOn() async throws {
+        steps = true
+        agents[1] = Self.stepped(Self.step1)
+        let center = makeCenter()
+        center.sync(1, with: agents[1])
+        refuse("stale")
+        let outcome = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .option(2))
+        XCTAssertEqual(outcome, .refused(.changed))
+        XCTAssertEqual(sent.count, 1, "stale is never sent again")
+        XCTAssertNil(center.failure(for: 1))
+        let moved = try XCTUnwrap(policy(center))
+        XCTAssertEqual(moved.viewOnly, .movedOn)
+        XCTAssertEqual(moved.options.map(\.canPick), [false, false, false])
+        XCTAssertFalse(moved.allowsSkip)
+        XCTAssertFalse(moved.allowsWriteIn)
+        XCTAssertFalse(AgentAnswerPanel.answersInTerminal(moved))
+
+        refusal = nil
+        let again = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 1), .option(1))
+        XCTAssertEqual(again, .notSent)
+        agents[1] = Self.stepped(Self.step2)
+        center.sync(1, with: agents[1])
+        XCTAssertNil(policy(center)?.viewOnly, "the next step takes an answer")
+        let next = await center.answer(pane: 1, target: AgentAnswerTarget(questionID: "q-s", index: 2), .options([1]))
+        XCTAssertEqual(next, .sent)
+        XCTAssertEqual(sent.count, 2)
+    }
+
+    func testStillAsks() {
+        let target = AgentAnswerTarget(questionID: "q-s", index: 1)
+        let cases: [(AgentQuestion?, AgentAnswerTarget, Bool, String)] = [
+            (nil, target, true, "taken back: still the same question"),
+            (AgentQuestion(id: "q-s", count: 2), target, true, "no step"),
+            (AgentQuestion(id: "q-s", count: 2, step: Self.step1), target, true, "the same step"),
+            (AgentQuestion(id: "q-s", count: 2, step: Self.step2), target, false, "another step"),
+            (AgentQuestion(id: "q-other", count: 2, step: Self.step1), target, false, "another question"),
+            (AgentQuestion(id: "q-s", count: 2, step: Self.step1), AgentAnswerTarget(questionID: "q-s", index: nil), false, "a step, and no index"),
+            (AgentQuestion(id: "q-s"), AgentAnswerTarget(questionID: "q-s", index: nil), true, "0.1.40"),
+        ]
+        for (question, target, expected, what) in cases {
+            XCTAssertEqual(AgentAnswerCenter.stillAsks(question, target: target), expected, what)
+        }
+    }
+
+    func testTickedOptionsAreLoggedAsTheirCount() {
+        XCTAssertEqual(AgentAnswerCenter.logText(.options([2, 3])), "options (2)")
+    }
+
+    func testCanAnswerStepsNeedsALiveConnectionWithTheFeature() {
+        let host = Machine(name: "devbox", host: "devbox", user: "user")
+        let connection = MachineConnection(machine: host, transport: SSHTransport(machine: host))
+        XCTAssertFalse(connection.canAnswerSteps, "not connected")
+        connection.store.restore(CachedMachineState(state: ModelState(), lastSeen: Date(), daemonVersion: "0.1.41", instance: "abc",
+                                                    featureNames: ["agent.answer", "agent.answer.steps"]))
+        XCTAssertTrue(connection.store.isSaved)
+        XCTAssertTrue(connection.store.features.contains(.agentAnswerSteps))
+        XCTAssertFalse(connection.canAnswerSteps, "a saved model's features are not this connection's")
+
+        let both: Set<Hello.Feature> = [.agentAnswer, .agentAnswerSteps]
+        XCTAssertTrue(MachineConnection.canAnswerSteps(connected: true, saved: false, features: both))
+        XCTAssertFalse(MachineConnection.canAnswerSteps(connected: false, saved: false, features: both))
+        XCTAssertFalse(MachineConnection.canAnswerSteps(connected: true, saved: true, features: both))
+        XCTAssertFalse(MachineConnection.canAnswerSteps(connected: true, saved: false, features: [.agentAnswer]))
+        XCTAssertFalse(MachineConnection.canAnswerSteps(connected: true, saved: false, features: nil))
+    }
+
     // MARK: The made-up scenarios
 
     func testEveryScenarioIsAHookedAntigravityThatHoldsAPickerQuestion() {
@@ -419,7 +729,7 @@ final class AgentAnswerTests: XCTestCase {
             let policy = try XCTUnwrap(info.answerPolicy(canAnswer: FakeAgents.canAnswer(name)), name)
             XCTAssertEqual(policy.viewOnly, reason, name)
             XCTAssertEqual(policy.viewOnlyText, "Answer in the terminal", name)
-            XCTAssertTrue(AgentAnswerPanel.answersInTerminal(policy.viewOnly), name)
+            XCTAssertTrue(AgentAnswerPanel.answersInTerminal(policy), name)
             XCTAssertFalse(policy.options.isEmpty, "\(name): the options are still shown")
             XCTAssertFalse(policy.options.contains(where: \.canPick), name)
             XCTAssertFalse(policy.allowsWriteIn, name)
@@ -461,6 +771,90 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertEqual(policy(center, 3)?.viewOnly, .answered)
     }
 
+    static let stepsScenarios = FakeAgents.answerScenarios.filter { $0.hasPrefix("steps") }
+
+    func testTheStepsScenarios() {
+        XCTAssertEqual(Self.stepsScenarios, ["steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
+                                             "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline"])
+        for name in FakeAgents.answerScenarios {
+            XCTAssertEqual(FakeAgents.answersSteps(name), name.hasPrefix("steps"), name)
+        }
+        XCTAssertFalse(FakeAgents.answersSteps("steps-no-such"))
+        XCTAssertFalse(FakeAgents.answersSteps("multi"))
+        XCTAssertFalse(FakeAgents.answersSteps("several"))
+        XCTAssertFalse(FakeAgents.canAnswer("steps-offline"))
+        XCTAssertTrue(FakeAgents.canAnswer("steps"))
+        XCTAssertEqual(FakeAgents.answerLogText(.options([2, 3])), "options 2,3")
+        for name in Self.stepsScenarios {
+            let info = FakeAgents.answerAgent(name, pane: 3)
+            XCTAssertTrue(info.holdsPickerQuestion, name)
+            XCTAssertEqual(info.state, .waiting, name)
+            XCTAssertEqual(info.question?.id, "fake-question-3", name)
+        }
+    }
+
+    /// Each scenario as a surface with a tracker draws it, on its machine.
+    func testEachStepsScenarioReadsAsIntended() throws {
+        let reasons: [String: AgentAnswerPolicy.ViewOnlyReason?] = [
+            "steps": nil, "steps-skiponly": nil, "steps-pagenotshowing": .pageNotShowing, "steps-notlisted": .notListed,
+            "steps-notanswerable": .notAnswerable, "steps-back": nil, "steps-stale": nil, "steps-busy": nil, "steps-busy2": nil,
+            "steps-slow": nil, "steps-offline": .daemonTooOld,
+        ]
+        XCTAssertEqual(Set(reasons.keys), Set(Self.stepsScenarios))
+        for (name, reason) in reasons {
+            let info = FakeAgents.answerAgent(name, pane: 3)
+            var tracker = AgentAnswerTracker()
+            tracker.sync(with: info)
+            let canAnswer = FakeAgents.canAnswer(name)
+            let policy = try XCTUnwrap(tracker.policy(for: info, canAnswer: canAnswer, steps: canAnswer && FakeAgents.answersSteps(name)), name)
+            XCTAssertEqual(policy.viewOnly, reason, name)
+            XCTAssertEqual(policy.skipOnlyText != nil, name == "steps-skiponly", name)
+        }
+
+        // The user's own ask, a step at a time.
+        let first = try XCTUnwrap(FakeAgents.answerAgent("steps", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(first.questions, [Self.theme, Self.languages])
+        XCTAssertEqual(first.positionText, "Question 1 of 2")
+        XCTAssertEqual(first.prompt, "What editor theme do you prefer?")
+        XCTAssertEqual(first.options.map(\.title), ["Dark", "Light", "High contrast"])
+        XCTAssertEqual(first.options.map(\.canPick), [true, true, true])
+        XCTAssertTrue(first.allowsWriteIn)
+        XCTAssertTrue(first.allowsSkip)
+        XCTAssertFalse(first.submitsAll)
+        let second = try XCTUnwrap(FakeAgents.answerAgent("steps", pane: 3, step: 2).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertNil(second.viewOnly)
+        XCTAssertTrue(second.isMultiSelect)
+        XCTAssertTrue(second.allowsSubmit)
+        XCTAssertTrue(second.submitsAll)
+        XCTAssertFalse(second.allowsWriteIn)
+        XCTAssertTrue(second.allowsSkip)
+        XCTAssertEqual(second.options.map(\.canPick), [true, true, true, true])
+        XCTAssertNil(FakeAgents.answerAgent("steps", pane: 3, step: 0).question?.step)
+        XCTAssertEqual(FakeAgents.answerAgent("steps", pane: 3, step: 0).question?.count, 2)
+        XCTAssertNil(FakeAgents.answerAgent("steps", pane: 3, answered: true).question)
+
+        let skipOnly = try XCTUnwrap(FakeAgents.answerAgent("steps-skiponly", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(skipOnly.stepIndex, 2)
+        XCTAssertTrue(skipOnly.optionsReadOnly)
+        XCTAssertTrue(skipOnly.canSkip)
+        XCTAssertFalse(skipOnly.allowsSubmit)
+
+        let notListed = try XCTUnwrap(FakeAgents.answerAgent("steps-notlisted", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(notListed.prompt, "")
+        XCTAssertEqual(notListed.questions.count, 4)
+        XCTAssertEqual(notListed.positionText, "Question 5 of 5")
+        XCTAssertEqual(notListed.viewOnlyText, "Question 5 of 5 is in the terminal. Only the first 4 questions can be answered from here.")
+    }
+
+    /// Without the feature the multi-select and several-question scenarios stay view-only (the check for
+    /// a daemon without `agent.answer.steps`).
+    func testMultiAndSeveralKeepStepsOff() {
+        XCTAssertFalse(FakeAgents.answersSteps("multi"))
+        XCTAssertFalse(FakeAgents.answersSteps("several"))
+        XCTAssertNil(FakeAgents.answerAgent("multi", pane: 3).question?.step)
+        XCTAssertNil(FakeAgents.answerAgent("several", pane: 3).question?.count)
+    }
+
     // MARK: The Write-in's limit
 
     func testTheWriteInStopsAtTheLimit() {
@@ -490,12 +884,23 @@ final class AgentAnswerTests: XCTestCase {
     // MARK: The panel's rules
 
     func testOpenPaneIsOfferedWhereTheTerminalAnswers() {
-        XCTAssertFalse(AgentAnswerPanel.answersInTerminal(nil))
-        XCTAssertFalse(AgentAnswerPanel.answersInTerminal(.answered))
-        XCTAssertFalse(AgentAnswerPanel.answersInTerminal(.sending))
-        for reason in [AgentAnswerPolicy.ViewOnlyReason.daemonTooOld, .notOffered, .multiSelect, .severalQuestions, .notAnswerable] {
-            XCTAssertTrue(AgentAnswerPanel.answersInTerminal(reason))
+        func policy(_ reason: AgentAnswerPolicy.ViewOnlyReason?, optionsReadOnly: Bool = false) -> AgentAnswerPolicy {
+            var policy = AgentAnswerPolicy(questionID: "q-1", prompt: "Which?", questions: [Self.ask()], options: [],
+                                           allowsWriteIn: false, allowsSkip: false, viewOnly: reason, unlistedOptions: 0)
+            policy.optionsReadOnly = optionsReadOnly
+            return policy
         }
+        let ours: [AgentAnswerPolicy.ViewOnlyReason?] = [nil, .answered, .sending, .awaitingNextStep, .movedOn]
+        for reason in ours {
+            XCTAssertFalse(AgentAnswerPanel.answersInTerminal(policy(reason)), "\(String(describing: reason))")
+        }
+        let terminals: [AgentAnswerPolicy.ViewOnlyReason] = [.daemonTooOld, .notOffered, .multiSelect, .severalQuestions, .notAnswerable,
+                                                             .pageNotShowing, .answeredFromHere, .notListed]
+        for reason in terminals {
+            XCTAssertTrue(AgentAnswerPanel.answersInTerminal(policy(reason)), "\(reason)")
+        }
+        // A step that takes only Skip: its options are the terminal's.
+        XCTAssertTrue(AgentAnswerPanel.answersInTerminal(policy(nil, optionsReadOnly: true)))
         // And beside a refusal that sends the user there.
         XCTAssertTrue(AgentAnswerFailure.changed.offersOpenPane)
         XCTAssertTrue(AgentAnswerFailure.notShowing.offersOpenPane)

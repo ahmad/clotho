@@ -194,6 +194,18 @@ and when your agents stop. Encrypting is little extra work because CryptoKit (iO
     the same wait without it that is `replyable` still has Reply. A Reply sent from such an alert is
     refused by clothod with `question_pending`, nothing is typed into the picker, and the app reports
     that the agent is asking a question, to be answered in the Pane.
+  - Several questions and multi-select (clothod 0.1.41, feature `agent.answer.steps`): the Pane's
+    controls take a call with several questions, or a multi-select question, one question at a time,
+    the one the picker shows (the agent's `question.step`). They say "Question 2 of 3", list a
+    multi-select question's options as boxes to check, with Submit (Submit All Answers on the last
+    question of several, whose answer ends the call), and offer Write-in and Skip Question where the
+    step lists them; a step that takes only Skip shows its options to read only. Without the feature
+    (a clothod before 0.1.41) such a call stays view-only in the Pane, as above. Nothing else changes:
+    the alert, the app's banner, the Live Activity and the widget still have no answer actions and
+    no Reply. A several-question call's alert describes its first question only (`msg` is that
+    question; without `pt`, the first question and its options), and the sheet that stands in while
+    the machine reconnects lists the first question's options to read only, without the others. The
+    rest are answered in the Pane.
   - sound: the default sound, except none for a done with `nu` false (a plain finished turn). The
     relay already sends such a push without a sound (`silent`, below); the app's own banner and a push
     through an older relay drop it from `nu`.
