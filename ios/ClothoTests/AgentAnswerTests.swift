@@ -776,7 +776,7 @@ final class AgentAnswerTests: XCTestCase {
     func testTheStepsScenarios() {
         XCTAssertEqual(Self.stepsScenarios, ["steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
                                              "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline",
-                                             "steps-refused"])
+                                             "steps-refused", "steps-refused1"])
         for name in FakeAgents.answerScenarios {
             XCTAssertEqual(FakeAgents.answersSteps(name), name.hasPrefix("steps"), name)
         }
@@ -799,7 +799,7 @@ final class AgentAnswerTests: XCTestCase {
         let reasons: [String: AgentAnswerPolicy.ViewOnlyReason?] = [
             "steps": nil, "steps-skiponly": nil, "steps-pagenotshowing": .pageNotShowing, "steps-notlisted": .notListed,
             "steps-notanswerable": .notAnswerable, "steps-back": nil, "steps-stale": nil, "steps-busy": nil, "steps-busy2": nil,
-            "steps-slow": nil, "steps-offline": .daemonTooOld, "steps-refused": nil,
+            "steps-slow": nil, "steps-offline": .daemonTooOld, "steps-refused": nil, "steps-refused1": nil,
         ]
         XCTAssertEqual(Set(reasons.keys), Set(Self.stepsScenarios))
         for (name, reason) in reasons {
@@ -846,6 +846,13 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertTrue(refused.allowsSubmit)
         XCTAssertTrue(refused.allowsSkip)
         XCTAssertTrue(AgentAnswerFailure(BackendError(code: "not_showing", message: "")).offersOpenPane)
+        // The same on question 1, to pick.
+        let refused1 = try XCTUnwrap(FakeAgents.answerAgent("steps-refused1", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(refused1.stepIndex, 1)
+        XCTAssertFalse(refused1.isMultiSelect)
+        XCTAssertEqual(refused1.options.map(\.canPick), [true, true, true])
+        XCTAssertTrue(refused1.allowsWriteIn)
+        XCTAssertTrue(refused1.allowsSkip)
 
         let notListed = try XCTUnwrap(FakeAgents.answerAgent("steps-notlisted", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
         XCTAssertEqual(notListed.prompt, "")
@@ -856,6 +863,43 @@ final class AgentAnswerTests: XCTestCase {
 
     /// Without the feature the multi-select and several-question scenarios stay view-only (the check for
     /// a daemon without `agent.answer.steps`).
+    /// Between a press and the next step the panel draws the step as it last took an answer, so nothing that can
+    /// be pressed moves: while the answer is on its way with the question taken back, once it went, and while the
+    /// page is changing. Another step, a step that never took an answer here, and a step that takes one are drawn
+    /// as they are.
+    func testThePanelKeepsTheStepItDrewUntilTheNextOne() throws {
+        let agent = FakeAgents.answerAgent("steps", pane: 3)
+        let first = try XCTUnwrap(agent.answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertNil(first.viewOnly)
+        XCTAssertEqual(AgentAnswerPanel.draftKey(first), "fake-question-3#1")
+        XCTAssertEqual(AgentAnswerPanel.drawn(first, lastAnswerable: nil), first)
+        XCTAssertEqual(AgentAnswerPanel.drawn(first, lastAnswerable: first), first)
+
+        let went = try XCTUnwrap(agent.answerPolicy(canAnswer: true, steps: true,
+                                                    known: .init(answered: [1], lastAnswered: 1, lastShownIndex: 1)))
+        XCTAssertEqual(went.viewOnly, .awaitingNextStep)
+        XCTAssertEqual(AgentAnswerPanel.drawn(went, lastAnswerable: first), first)
+        XCTAssertEqual(AgentAnswerPanel.drawn(went, lastAnswerable: nil), went, "a step never drawn to answer is drawn as it is")
+
+        let takenBack = try XCTUnwrap(FakeAgents.answerAgent("steps", pane: 3, answered: true)
+            .answerPolicy(canAnswer: true, steps: true, known: .init(lastShownIndex: 1, sending: true)))
+        XCTAssertEqual(takenBack.viewOnly, .sending)
+        XCTAssertNil(AgentAnswerPanel.draftKey(takenBack))
+        XCTAssertEqual(AgentAnswerPanel.drawn(takenBack, lastAnswerable: first), first)
+
+        let moved = try XCTUnwrap(agent.answerPolicy(canAnswer: true, steps: true, known: .init(lastShownIndex: 1, movedOn: true)))
+        XCTAssertEqual(moved.viewOnly, .movedOn)
+        XCTAssertEqual(AgentAnswerPanel.drawn(moved, lastAnswerable: first), first)
+
+        // Another step: drawn as it is, whether it takes an answer or not.
+        let second = try XCTUnwrap(FakeAgents.answerAgent("steps", pane: 3, step: 2).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(AgentAnswerPanel.drawn(second, lastAnswerable: first), second)
+        let secondAgain = try XCTUnwrap(FakeAgents.answerAgent("steps", pane: 3, step: 2)
+            .answerPolicy(canAnswer: true, steps: true, known: .init(answered: [2])))
+        XCTAssertEqual(secondAgain.viewOnly, .answeredFromHere)
+        XCTAssertEqual(AgentAnswerPanel.drawn(secondAgain, lastAnswerable: first), secondAgain)
+    }
+
     func testMultiAndSeveralKeepStepsOff() {
         XCTAssertFalse(FakeAgents.answersSteps("multi"))
         XCTAssertFalse(FakeAgents.answersSteps("several"))

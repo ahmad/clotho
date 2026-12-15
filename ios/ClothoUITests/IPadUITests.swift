@@ -521,6 +521,101 @@ final class IPadUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
+    /// The answer panel's rule on the iPad (`assertAPressMovesNothing`, AnswerLayoutProbe.swift): between a press and the
+    /// next step nothing that can be pressed moves, and the note and Open Pane (the Briefing's) stay on screen. Question 2
+    /// of `steps-refused` (a tick, then Submit All Answers) and question 1 of `steps-refused1` (the lowest option), each
+    /// refused `not_showing` and pressed again, on the Pane's bar and the Briefing's beside the sidebar: in landscape
+    /// and upright at the usual text size (the panel within its 400 pt), and in landscape at Accessibility L. Each path
+    /// on a new launch, so each starts with nothing sent. Screenshots of each.
+    /// (Named to run after testSteppedPickerOnIPad.)
+    func testSteppedPickerPressMovesNothingOnIPad() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("needs an iPad simulator") }
+        executionTimeAllowance = 1500
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", "steps-refused"]
+        app.launch()
+        let overview = app.buttons.containing(.staticText, identifier: "Overview").firstMatch
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        let actions = app.buttons["Pane actions"].firstMatch
+        let row = app.buttons.matching(identifier: "needsYouAgent").matching(NSPredicate(format: "label CONTAINS %@", "· Antigravity ·")).firstMatch
+        let bar = app.descendants(matching: .any)["paneAgentBar"]
+        XCTAssertTrue(overview.waitForExistence(timeout: 30), "no Overview in the sidebar")
+        hideKeyboard(app)
+        scrollSidebar(app, to: overview)
+        overview.tap()
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 15), "Overview didn't show the machine")
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 15)
+        newWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 30), "the new tab didn't open beside the sidebar")
+        app.terminate()
+
+        let large = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        let paths: [(scenario: String, briefing: Bool, upright: Bool, size: String, extra: [String])] = [
+            ("steps-refused", false, false, "usual text", []),
+            ("steps-refused", true, false, "usual text", []),
+            ("steps-refused1", false, false, "usual text", []),
+            ("steps-refused1", true, false, "usual text", []),
+            ("steps-refused", false, true, "usual text", []),
+            ("steps-refused1", true, true, "usual text", []),
+            ("steps-refused", true, false, "large text", large),
+            ("steps-refused1", false, false, "large text", large),
+        ]
+        for path in paths {
+            let single = path.scenario == "steps-refused1"
+            let place = "iPad, question \(single ? 1 : 2), \(path.briefing ? "the Briefing's" : "the Pane's") bar, "
+                + "\(path.upright ? "upright" : "landscape"), \(path.size)"
+            // Opened from the sidebar in landscape, where the sidebar is beside the Pane.
+            XCUIDevice.shared.orientation = .landscapeLeft
+            app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", path.scenario, "-FakeAgentBriefing", "YES"]
+                + path.extra
+            app.launch()
+            if !actions.waitForExistence(timeout: 5) {
+                hideKeyboard(app)
+                scrollSidebar(app, to: row)
+                XCTAssertTrue(row.waitForExistence(timeout: 15), "\(place): no Antigravity row in the sidebar")
+                row.tap()
+                XCTAssertTrue(actions.waitForExistence(timeout: 15), "\(place): the row didn't open the Pane")
+            }
+            hideKeyboard(app)
+            if path.briefing {
+                let modes = app.segmentedControls["paneModeToggle"]
+                XCTAssertTrue(modes.waitForExistence(timeout: 10), "\(place): no Briefing and Terminal choice")
+                modes.buttons["Briefing"].tap()
+                XCTAssertTrue(app.descendants(matching: .any)["paneBriefingView"].waitForExistence(timeout: 5), "\(place): no Briefing")
+            }
+            if path.upright {
+                XCUIDevice.shared.orientation = .portrait
+                let window = app.windows.firstMatch
+                let deadline = Date().addingTimeInterval(10)
+                while window.frame.width > window.frame.height, Date() < deadline { usleep(200_000) }
+            }
+            sleep(1)
+            XCTAssertTrue(bar.waitForExistence(timeout: 15), "\(place): no bar under the Pane for the question")
+            assertAPressMovesNothing(app, in: bar, single: single, openPane: path.briefing,
+                                     limit: path.extra.isEmpty ? 400 : nil, place: place)
+            app.terminate()
+        }
+
+        // The tab: closed from the Pane, in landscape.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", "steps-refused"]
+        app.launch()
+        if !actions.waitForExistence(timeout: 5) {
+            hideKeyboard(app)
+            scrollSidebar(app, to: row)
+            row.tap()
+            XCTAssertTrue(actions.waitForExistence(timeout: 15), "the row didn't open the Pane to close it")
+        }
+        for attempt in 1...3 {
+            openMenu(app, item: "Close tab")
+            if actions.waitForNonExistence(timeout: 10) { break }
+            attach(app, "attempt \(attempt): tab still open")
+        }
+        XCTAssertFalse(actions.exists, "Close tab didn't close the tab")
+    }
+
     /// Light, Dark or System from the Pane's menu (as AppearanceUITests does it): the iPad has no Settings tab.
     private func appearance(_ app: XCUIApplication, _ choice: String) {
         openMenu(app, item: "Appearance")

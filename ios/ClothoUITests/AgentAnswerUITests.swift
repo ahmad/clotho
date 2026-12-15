@@ -575,7 +575,7 @@ final class AgentAnswerUITests: XCTestCase {
     /// in dark.
     func testStepsSingleThenMultiSubmitAll() throws {
         executionTimeAllowance = 480
-        let app = launch(scenario: "steps", extra: ["-FakeStepGap", "2"])
+        let app = launch(scenario: "steps", extra: ["-FakeStepGap", "3"])
         newPane(app)
         hideKeyboard(app)
         XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "the Pane's bar has no answer panel")
@@ -606,15 +606,19 @@ final class AgentAnswerUITests: XCTestCase {
         XCTAssertNil(sends(app), "something was sent before any tap: \(sends(app)?.last ?? "")")
         paneShots(app, "answer steps question 1 of 2")
 
-        // One tap: step 1's answer, and nothing to press until question 2 is up.
+        // One tap: step 1's answer, and nothing to press until question 2 is up. The answer going moves nothing
+        // that can be pressed: question 1's options, its Write-in and Skip stay where they were, off.
         let first = optionButton(app, 1)
         revealInBar(app, first)
         XCTAssertTrue(waitEnabled(first), "option 1 never took a tap")
+        let bar = element(app, "paneAgentBar")
+        let before = AnswerLayoutProbe.reachable(AnswerLayoutProbe.frames(bar))
         first.tap()
         XCTAssertTrue(waitForSend(app, count: 1), "the tap sent nothing")
         XCTAssertEqual(sends(app)?.last, "option 1 #1")
         let note = element(app, "answerNote")
         XCTAssertTrue(waitForText(note, Self.awaitingNext, timeout: 5), "the bar doesn't say question 2 is coming: \(text(of: note))")
+        assertSameFrames(before, AnswerLayoutProbe.frames(bar), "answer sent, between the questions")
         XCTAssertEqual(enabledAnswerControls(app), [], "something takes a tap between the questions")
         attachScreen("answer steps between the questions")
 
@@ -917,30 +921,108 @@ final class AgentAnswerUITests: XCTestCase {
         closeTab(app)
     }
 
-    /// A refusal never moves the user's controls or hides its own explanation: whatever the screen size, after a
-    /// press is refused the note saying why, Open Pane where it is offered, and the control pressed stay on screen.
-    /// `steps-refused` starts on question 2 of 2 (four boxes and Submit All Answers) and refuses every answer with
-    /// `not_showing`, which offers Open Pane. Held sideways, at the usual text size and at an accessibility one, on
-    /// the Briefing's bar (which offers Open Pane) and on the Pane's own (which is the Pane, so has none): a tick and
-    /// Submit, refused. Then Submit is where it was, and it, the note and Open Pane are in view and take a tap,
-    /// pinned under the options, with the panel within its limit and under the navigation bar. Screenshots of each.
-    /// (The Pane is made and closed at the usual size: the Pane's menu is long at the large one.)
-    func testStepsRefusedSidewaysKeepsTheNoteAndControls() throws {
+    /// The rule (`AgentAnswerPanel.body`): between a press and the next step nothing that can be pressed moves, on
+    /// every path, and the note saying why a press was refused and Open Pane (where offered) are on screen. Question 2
+    /// of `steps-refused` (multi-select, its options scroll upright and sideways): a tick on the lowest box in view, then
+    /// Submit All Answers, refused `not_showing`, then pressed again (`assertAPressMovesNothing`). On the Pane's bar
+    /// and the Briefing's (which offers Open Pane), upright and sideways, at the usual text size and at Accessibility
+    /// L; and sideways at Accessibility XXXL, where the bar draws at Accessibility L and stays within 220 pt.
+    func testStepsAPressMovesNothingOnQuestion2() throws {
+        try pressMovesNothingMatrix(scenario: "steps-refused", single: false)
+    }
+
+    /// The same on question 1 of `steps-refused1` (single-select, with the Write-in; it fits without scrolling upright
+    /// and scrolls sideways): a press on the lowest option in view, refused, then pressed again.
+    func testStepsAPressMovesNothingOnQuestion1() throws {
+        try pressMovesNothingMatrix(scenario: "steps-refused1", single: true)
+    }
+
+    /// The same on the triage deck's card (which scrolls with the card, and offers Open Pane), for both questions, at
+    /// the usual text size and at Accessibility L. The card is filled from the top: what it says under the controls
+    /// can't move them, and it says it in a line always as tall.
+    func testStepsAPressMovesNothingOnTheDeck() throws {
         executionTimeAllowance = 900
         var app = launch(scenario: "steps-refused")
         newPane(app)
+        // A second Pane: the deck is offered once two agents need the user.
+        splitRight(app)
         app.terminate()
-        defer { XCUIDevice.shared.orientation = .portrait }
         let large = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
-        for (size, extra) in [("usual text", [String]()), ("large text", large)] {
-            for briefing in [true, false] {
-                app = launch(scenario: "steps-refused", extra: ["-FakeAgentBriefing", "YES"] + extra)
-                reopenNewestPane(app)
-                assertRefusalKeepsItsPlace(app, briefing: briefing, size: size)
+        for (scenario, single) in [("steps-refused1", true), ("steps-refused", false)] {
+            for (size, extra) in [("usual text", [String]()), ("large text", large)] {
+                app = launch(scenario: scenario, extra: extra)
+                if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
+                app.showTab("Agents")
+                let triage = app.buttons["triageDeckButton"]
+                XCTAssertTrue(triage.waitForExistence(timeout: 15), "no Triage button with two agents asking")
+                triage.tap()
+                let deck = element(app, "agentTriageDeck")
+                XCTAssertTrue(deck.waitForExistence(timeout: 5), "the triage deck didn't open")
+                XCTAssertTrue(part(deck, "agentAnswerPanel").waitForExistence(timeout: 5), "the deck's card has no answer panel")
+                assertAPressMovesNothing(app, in: deck, single: single, openPane: true, limit: nil,
+                                         place: "question \(single ? 1 : 2), the deck's card, \(size)")
+                closeDeck(app, deck)
                 app.terminate()
             }
         }
         app = launch(scenario: "steps-refused")
+        if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
+        closeNewestWorkspace(app)
+    }
+
+    /// `assertAPressMovesNothing` on the Pane's bar and the Briefing's, upright and sideways, at the usual text size
+    /// and at Accessibility L, each on a new launch (so each starts with nothing sent); and, for question 2, the
+    /// Pane's bar sideways at Accessibility XXXL. The Pane is made and closed at the usual size (the Pane's menu is
+    /// long at the large one).
+    private func pressMovesNothingMatrix(scenario: String, single: Bool) throws {
+        executionTimeAllowance = 1500
+        var app = launch(scenario: scenario)
+        newPane(app)
+        app.terminate()
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let large = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        let largest = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        var paths: [(size: String, extra: [String], sideways: Bool, briefing: Bool)] = []
+        for (size, extra) in [("usual text", [String]()), ("large text", large)] {
+            for sideways in [false, true] {
+                for briefing in [false, true] { paths.append((size, extra, sideways, briefing)) }
+            }
+        }
+        if !single { paths.append(("largest text", largest, true, false)) }
+        for path in paths {
+            let place = "question \(single ? 1 : 2), \(path.briefing ? "the Briefing's" : "the Pane's") bar, "
+                + "\(path.sideways ? "sideways" : "upright"), \(path.size)"
+            XCUIDevice.shared.orientation = .portrait
+            app = launch(scenario: scenario, extra: ["-FakeAgentBriefing", "YES"] + path.extra)
+            reopenNewestPane(app)
+            if path.briefing {
+                let modes = app.segmentedControls["paneModeToggle"]
+                XCTAssertTrue(modes.waitForExistence(timeout: 10), "\(place): no Briefing and Terminal choice")
+                modes.buttons["Briefing"].tap()
+                XCTAssertTrue(element(app, "paneBriefingView").waitForExistence(timeout: 5), "\(place): no Briefing")
+            }
+            let window = app.windows.firstMatch
+            if path.sideways {
+                XCUIDevice.shared.orientation = .landscapeLeft
+                XCTAssertTrue(waitFor(timeout: 10) { window.frame.width > window.frame.height }, "\(place): the app didn't turn sideways")
+            }
+            sleep(1)
+            hideKeyboard(app)
+            // Sideways the bar stays within 220 pt at every text size; upright within 280 at the usual size (at a
+            // large one its options keep their 170 pt, and it grows past that).
+            let limit: CGFloat? = path.sideways ? 220 : (path.extra.isEmpty ? 280 : nil)
+            assertAPressMovesNothing(app, in: element(app, "paneAgentBar"), single: single, openPane: path.briefing,
+                                     limit: limit, place: place)
+            if !path.sideways, !path.extra.isEmpty {
+                let scroll = app.scrollViews.matching(identifier: "answerPanelScroll").firstMatch
+                let panel = element(app, "agentAnswerPanel")
+                XCTAssertGreaterThanOrEqual(panel.frame.minY, app.navigationBars.firstMatch.frame.maxY - 0.5, "\(place): the panel is under the navigation bar")
+                XCTAssertGreaterThanOrEqual(scroll.frame.height, 169.5, "\(place): the options have under their 170 pt: \(scroll.frame)")
+            }
+            app.terminate()
+        }
+        XCUIDevice.shared.orientation = .portrait
+        app = launch(scenario: scenario)
         if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
         closeNewestWorkspace(app)
     }
@@ -1498,73 +1580,6 @@ final class AgentAnswerUITests: XCTestCase {
             XCTAssertTrue(actions.waitForExistence(timeout: 15), "couldn't reopen the test's Pane")
         }
         hideKeyboard(app)
-    }
-
-    /// `testStepsRefusedSidewaysKeepsTheNoteAndControls` on one bar at one text size: held sideways, question 2
-    /// of `steps-refused` gets a tick and Submit, which is refused; the note, Submit and (on the Briefing) Open Pane
-    /// stay in view and take a tap, pinned under the options, Submit where it was, and the panel within its limit
-    /// and under the navigation bar. Then upright again.
-    private func assertRefusalKeepsItsPlace(_ app: XCUIApplication, briefing: Bool, size: String) {
-        let place = "\(briefing ? "the Briefing's" : "the Pane's") bar, sideways, \(size)"
-        if briefing {
-            let modes = app.segmentedControls["paneModeToggle"]
-            XCTAssertTrue(modes.waitForExistence(timeout: 10), "\(place): no Briefing and Terminal choice")
-            modes.buttons["Briefing"].tap()
-            XCTAssertTrue(element(app, "paneBriefingView").waitForExistence(timeout: 5), "\(place): no Briefing")
-        }
-        XCUIDevice.shared.orientation = .landscapeLeft
-        defer {
-            XCUIDevice.shared.orientation = .portrait
-            _ = waitFor(timeout: 10) { app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width }
-        }
-        let window = app.windows.firstMatch
-        XCTAssertTrue(waitFor(timeout: 10) { window.frame.width > window.frame.height }, "\(place): the app didn't turn sideways")
-        sleep(1)
-        let panel = element(app, "agentAnswerPanel")
-        XCTAssertTrue(panel.waitForExistence(timeout: 15), "\(place): no answer panel")
-        XCTAssertTrue(waitForText(element(app, "answerPosition"), "Question 2 of 2", timeout: 10), "\(place): not on question 2")
-
-        let option = optionButton(app, 2)
-        revealInBar(app, option)
-        XCTAssertTrue(waitEnabled(option), "\(place): option 2 never took a tick")
-        option.tap()
-        XCTAssertTrue(waitFor(timeout: 5) { option.value as? String == "checked" }, "\(place): option 2 didn't tick")
-        let submit = app.buttons.matching(identifier: "answerSubmit").firstMatch
-        XCTAssertTrue(waitEnabled(submit), "\(place): Submit All Answers stays off with an option ticked")
-        XCTAssertTrue(isPinned(app, submit), "\(place): Submit isn't in view under the options: \(submit.frame)")
-        let pressedAt = submit.frame
-        submit.tap()
-        XCTAssertTrue(waitForSend(app, count: 1), "\(place): Submit sent nothing")
-        XCTAssertEqual(sends(app)?.last, "options 2 #2")
-        let note = element(app, "answerNote")
-        XCTAssertTrue(waitForText(note, Self.notShowing), "\(place): the note reads \(text(of: note))")
-        // Past any animation.
-        sleep(1)
-
-        let openPane = app.buttons.matching(identifier: "answerOpenPane").firstMatch
-        var kept: [(String, XCUIElement)] = [("the note", note), ("Submit", submit)]
-        if briefing {
-            kept.append(("Open Pane", openPane))
-        } else {
-            XCTAssertFalse(openPane.exists, "\(place): Open Pane in the Pane's own bar")
-        }
-        for (name, shown) in kept {
-            XCTAssertTrue(shown.exists && shown.isHittable, "\(place): \(name) isn't on screen after the refusal: \(shown.frame)")
-            XCTAssertTrue(isPinned(app, shown), "\(place): \(name) isn't pinned under the options: it is at \(shown.frame), "
-                          + "the panel at \(panel.frame), the options at \(scrolled(app).frame)")
-            XCTAssertLessThanOrEqual(shown.frame.maxY, window.frame.maxY + 0.5, "\(place): \(name) is off the bottom: \(shown.frame)")
-        }
-        XCTAssertEqual(submit.frame.minY, pressedAt.minY, accuracy: 1, "\(place): the refusal moved Submit from \(pressedAt) to \(submit.frame)")
-        XCTAssertTrue(submit.isEnabled, "\(place): Submit takes no second press after not_showing")
-        XCTAssertLessThanOrEqual(panel.frame.height, 220.5, "\(place): the panel (\(panel.frame)) is taller than its limit")
-        let navigation = app.navigationBars.firstMatch
-        if navigation.exists {
-            XCTAssertGreaterThanOrEqual(panel.frame.minY, navigation.frame.maxY - 0.5,
-                                        "\(place): the panel (\(panel.frame)) is under the navigation bar (\(navigation.frame))")
-        }
-        XCTAssertGreaterThanOrEqual(scrolled(app).frame.height, 43.5, "\(place): no room left for the options: \(scrolled(app).frame)")
-        attachScreen("answer steps refused, \(briefing ? "Briefing" : "Pane") bar sideways, \(size)")
-        XCTAssertEqual(sends(app)?.count, 1, "\(place): a refused answer was sent again by itself")
     }
 
     /// Whether the element sits in the panel under its scrolling question (Submit, Skip, the note), in view.

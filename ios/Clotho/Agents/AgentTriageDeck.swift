@@ -351,6 +351,15 @@ private struct TriageDeckCardView: View {
                 )
             }
 
+            // The answer panel's status line, pinned under the card: what a press came to, and Open Pane, are
+            // always in view, however far the card is scrolled, and as tall whatever they say.
+            if holdsPickerQuestion {
+                AgentAnswerStatusLine(info: row.info, pane: row.pane, connection: connection, style: .deck,
+                                      onOpenPane: onOpenPane)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 4)
+            }
+
             // Thumb-zone action dock
             thumbDock
         }

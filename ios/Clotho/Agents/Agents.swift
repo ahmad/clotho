@@ -240,8 +240,8 @@ extension MachineConnection {
     /// next question of the call shows, or, after the last, the `question` goes. `steps-busy` refuses the
     /// first send for each step with `busy`, `steps-busy2` every one; `steps-stale` refuses step 1 with
     /// `stale` and shows step 2 after the gap; `steps-back` goes back to step 1 a second after step 2
-    /// shows; `steps-slow` replies 2 s after the step was taken back; `steps-refused` refuses every answer
-    /// with `not_showing`. The made-up agents bypass the
+    /// shows; `steps-slow` replies 2 s after the step was taken back; `steps-refused` and `steps-refused1`
+    /// refuse every answer with `not_showing`, 2.5 s after it was sent. The made-up agents bypass the
     /// model store, so every change here brings the answer center up to date itself.
     func fakeAnswer(_ scenario: String, pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer) async throws {
         fakeAnswerCount += 1
@@ -263,7 +263,9 @@ extension MachineConnection {
         guard let step = held.step, target.index == step.index else {
             throw BackendError(code: "stale", message: "question \(target.index.map(String.init) ?? "-") is not the one showing")
         }
-        if scenario == "steps-refused" {
+        if scenario == "steps-refused" || scenario == "steps-refused1" {
+            // A moment on the way first, so the tests see the panel while the answer is sending.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             throw BackendError(code: "not_showing", message: "made-up refusal: the picker isn't on the Pane's screen")
         }
         let tries = fakeBusyCounts[target, default: 0] + 1
@@ -417,12 +419,13 @@ enum FakeAgents {
     /// - `steps-slow`: the reply comes 2 s after the step was taken back.
     /// - `steps-offline`: `steps`, on a machine that can't take `agent.answer`.
     /// - `steps-refused`: starts at question 2 (multi-select), and every answer is refused `not_showing`,
-    ///   which offers Open Pane.
+    ///   which offers Open Pane, 2.5 s after it was sent (so the answer is seen on its way).
+    /// - `steps-refused1`: the same, starting at question 1 (single-select, with the Write-in).
     static let answerScenarios = ["options", "long", "viewonly", "multi", "several", "running", "offline", "slow",
                                   "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy",
                                   "steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
                                   "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline",
-                                  "steps-refused"]
+                                  "steps-refused", "steps-refused1"]
 
     /// The error code every answer is refused with in a `refuse-<code>` scenario; nil in any other.
     static func refusalCode(_ scenario: String) -> String? {

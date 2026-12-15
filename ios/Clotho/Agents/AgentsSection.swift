@@ -884,11 +884,15 @@ struct TriageActionButtonStyle: ButtonStyle {
     let text: Color
     @Environment(\.isEnabled) private var enabled
 
+    /// The words' font and side padding, for a view that keeps a button's place without one.
+    static let font = Font.subheadline.weight(.semibold)
+    static let horizontalPadding: CGFloat = 12
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.subheadline.weight(.semibold))
+            .font(Self.font)
             .foregroundStyle(text)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, Self.horizontalPadding)
             .background(fill, in: RoundedRectangle(cornerRadius: 10))
             .opacity(configuration.isPressed || !enabled ? 0.6 : 1)
             .contentShape(RoundedRectangle(cornerRadius: 10))

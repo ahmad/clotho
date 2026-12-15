@@ -970,16 +970,20 @@ struct InPaneAgentBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if showsAnswerPanel {
-                AgentAnswerPanel(info: agent, pane: pane.id, connection: connection, scopeKey: scopeKey,
-                                 style: .bar, onOpenPane: onOpenPane)
+                // Resolve above the panel, not under it: the bar is pinned to the bottom of the screen, so
+                // Resolve going (a tap on it, or the agent's attention changing while an answer is on its way)
+                // moves only what is above it, never the panel's controls. At most the panel's largest text size.
                 if agent.needsAttention {
                     Button { connection.ackAgent(pane.id) } label: {
                         Label("Resolve", systemImage: "checkmark")
                             .frame(maxWidth: .infinity, minHeight: 40)
                     }
                     .buttonStyle(TriageActionButtonStyle(fill: Color(.tertiarySystemFill), text: .primary))
+                    .dynamicTypeSize(...AgentAnswerPanel.barLargestType)
                     .accessibilityIdentifier("paneBarResolve")
                 }
+                AgentAnswerPanel(info: agent, pane: pane.id, connection: connection, scopeKey: scopeKey,
+                                 style: .bar, onOpenPane: onOpenPane)
             } else {
                 standardContent
             }
