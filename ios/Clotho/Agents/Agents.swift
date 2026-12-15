@@ -240,7 +240,8 @@ extension MachineConnection {
     /// next question of the call shows, or, after the last, the `question` goes. `steps-busy` refuses the
     /// first send for each step with `busy`, `steps-busy2` every one; `steps-stale` refuses step 1 with
     /// `stale` and shows step 2 after the gap; `steps-back` goes back to step 1 a second after step 2
-    /// shows; `steps-slow` replies 2 s after the step was taken back. The made-up agents bypass the
+    /// shows; `steps-slow` replies 2 s after the step was taken back; `steps-refused` refuses every answer
+    /// with `not_showing`. The made-up agents bypass the
     /// model store, so every change here brings the answer center up to date itself.
     func fakeAnswer(_ scenario: String, pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer) async throws {
         fakeAnswerCount += 1
@@ -261,6 +262,9 @@ extension MachineConnection {
         }
         guard let step = held.step, target.index == step.index else {
             throw BackendError(code: "stale", message: "question \(target.index.map(String.init) ?? "-") is not the one showing")
+        }
+        if scenario == "steps-refused" {
+            throw BackendError(code: "not_showing", message: "made-up refusal: the picker isn't on the Pane's screen")
         }
         let tries = fakeBusyCounts[target, default: 0] + 1
         fakeBusyCounts[target] = tries
@@ -353,6 +357,17 @@ enum FakeAgents {
         #endif
     }
 
+    /// With `-FakeAgentBriefing YES` as well (DEBUG builds), a Pane whose only agent is the made-up picker
+    /// agent offers the Briefing, as a Pane with an agent of its own does, so the Briefing's answer bar can be
+    /// tested. Off by default: the other answer tests' Panes keep the layout they were written for.
+    static var briefing: Bool {
+        #if DEBUG
+        answerScenario != nil && UserDefaults.standard.bool(forKey: "FakeAgentBriefing")
+        #else
+        false
+        #endif
+    }
+
     /// With `-AnswerSettle <seconds>` (DEBUG builds), how long a newly shown picker question takes no
     /// press, in place of `DecisionGuard.defaultSettleDelay` (the settle test).
     static var answerSettle: TimeInterval? {
@@ -401,10 +416,13 @@ enum FakeAgents {
     /// - `steps-busy2`: every send is refused `busy`.
     /// - `steps-slow`: the reply comes 2 s after the step was taken back.
     /// - `steps-offline`: `steps`, on a machine that can't take `agent.answer`.
+    /// - `steps-refused`: starts at question 2 (multi-select), and every answer is refused `not_showing`,
+    ///   which offers Open Pane.
     static let answerScenarios = ["options", "long", "viewonly", "multi", "several", "running", "offline", "slow",
                                   "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy",
                                   "steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
-                                  "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline"]
+                                  "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline",
+                                  "steps-refused"]
 
     /// The error code every answer is refused with in a `refuse-<code>` scenario; nil in any other.
     static func refusalCode(_ scenario: String) -> String? {
@@ -425,7 +443,7 @@ enum FakeAgents {
     /// Which question of the call the scenario's picker shows first; 0 is no step.
     static func firstStep(_ scenario: String) -> Int {
         switch scenario {
-        case "steps-skiponly": return 2
+        case "steps-skiponly", "steps-refused": return 2
         case "steps-pagenotshowing": return 0
         case "steps-notlisted": return 5
         default: return 1

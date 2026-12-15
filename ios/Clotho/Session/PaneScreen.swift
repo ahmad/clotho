@@ -120,7 +120,7 @@ struct PaneScreen: View {
             ProgressStrip(reserving: tab.flatMap { store.tabProgress($0) })
                 .accessibilityIdentifier("tabProgress")
             if panes.count > 1 { paneStrip }
-            if pane?.agent != nil && !store.isSaved { modeToggleBar }
+            if hasAgent(pane) && !store.isSaved { modeToggleBar }
             if finding && displayMode == .terminal {
                 FindBar(find: find, machine: connection.machine.displayName) { stopFinding() }
             }
@@ -214,10 +214,10 @@ struct PaneScreen: View {
         .onChange(of: currentPane) { _, newPane in
             connections.setActivePane(machine: connection.id, pane: newPane, owner: presenceToken)
             if finding { attachFind() }
-            if store.state.pane(newPane)?.agent == nil { displayMode = .terminal }
+            if !hasAgent(store.state.pane(newPane)) { displayMode = .terminal }
             syncHostIndicators()
         }
-        .onChange(of: pane?.agent == nil) { _, noAgent in
+        .onChange(of: !hasAgent(pane)) { _, noAgent in
             if noAgent { displayMode = .terminal }
         }
         .sheet(isPresented: $showingChangesSheet) {
@@ -322,6 +322,13 @@ struct PaneScreen: View {
         }
     }
 
+    /// Whether the Pane has an agent to brief (the Briefing and Terminal choice): its own, or under
+    /// `-FakeAgentBriefing` (DEBUG) the made-up picker agent.
+    private func hasAgent(_ pane: Pane?) -> Bool {
+        guard let pane else { return false }
+        return pane.agent != nil || (FakeAgents.briefing && connection.shownAgent(pane) != nil)
+    }
+
     private var modeToggleBar: some View {
         Picker("View Mode", selection: $displayMode) {
             ForEach(PaneDisplayMode.allCases) { mode in
@@ -338,7 +345,7 @@ struct PaneScreen: View {
 
     @ViewBuilder
     private var primaryPaneArea: some View {
-        if displayMode == .briefing, let pane, pane.agent != nil {
+        if displayMode == .briefing, let pane, hasAgent(pane) {
             PaneBriefingView(
                 connection: connection,
                 paneID: pane.id,

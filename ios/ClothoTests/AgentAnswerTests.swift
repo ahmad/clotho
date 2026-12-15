@@ -775,7 +775,8 @@ final class AgentAnswerTests: XCTestCase {
 
     func testTheStepsScenarios() {
         XCTAssertEqual(Self.stepsScenarios, ["steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
-                                             "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline"])
+                                             "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline",
+                                             "steps-refused"])
         for name in FakeAgents.answerScenarios {
             XCTAssertEqual(FakeAgents.answersSteps(name), name.hasPrefix("steps"), name)
         }
@@ -798,7 +799,7 @@ final class AgentAnswerTests: XCTestCase {
         let reasons: [String: AgentAnswerPolicy.ViewOnlyReason?] = [
             "steps": nil, "steps-skiponly": nil, "steps-pagenotshowing": .pageNotShowing, "steps-notlisted": .notListed,
             "steps-notanswerable": .notAnswerable, "steps-back": nil, "steps-stale": nil, "steps-busy": nil, "steps-busy2": nil,
-            "steps-slow": nil, "steps-offline": .daemonTooOld,
+            "steps-slow": nil, "steps-offline": .daemonTooOld, "steps-refused": nil,
         ]
         XCTAssertEqual(Set(reasons.keys), Set(Self.stepsScenarios))
         for (name, reason) in reasons {
@@ -838,6 +839,13 @@ final class AgentAnswerTests: XCTestCase {
         XCTAssertTrue(skipOnly.optionsReadOnly)
         XCTAssertTrue(skipOnly.canSkip)
         XCTAssertFalse(skipOnly.allowsSubmit)
+
+        // Starts on question 2, to submit (each answer is refused `not_showing`, which offers Open Pane).
+        let refused = try XCTUnwrap(FakeAgents.answerAgent("steps-refused", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
+        XCTAssertEqual(refused.stepIndex, 2)
+        XCTAssertTrue(refused.allowsSubmit)
+        XCTAssertTrue(refused.allowsSkip)
+        XCTAssertTrue(AgentAnswerFailure(BackendError(code: "not_showing", message: "")).offersOpenPane)
 
         let notListed = try XCTUnwrap(FakeAgents.answerAgent("steps-notlisted", pane: 3).answerPolicy(canAnswer: true, steps: true, known: .init()))
         XCTAssertEqual(notListed.prompt, "")

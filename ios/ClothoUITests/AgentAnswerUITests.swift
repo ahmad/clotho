@@ -917,6 +917,34 @@ final class AgentAnswerUITests: XCTestCase {
         closeTab(app)
     }
 
+    /// A refusal never moves the user's controls or hides its own explanation: whatever the screen size, after a
+    /// press is refused the note saying why, Open Pane where it is offered, and the control pressed stay on screen.
+    /// `steps-refused` starts on question 2 of 2 (four boxes and Submit All Answers) and refuses every answer with
+    /// `not_showing`, which offers Open Pane. Held sideways, at the usual text size and at an accessibility one, on
+    /// the Briefing's bar (which offers Open Pane) and on the Pane's own (which is the Pane, so has none): a tick and
+    /// Submit, refused. Then Submit is where it was, and it, the note and Open Pane are in view and take a tap,
+    /// pinned under the options, with the panel within its limit and under the navigation bar. Screenshots of each.
+    /// (The Pane is made and closed at the usual size: the Pane's menu is long at the large one.)
+    func testStepsRefusedSidewaysKeepsTheNoteAndControls() throws {
+        executionTimeAllowance = 900
+        var app = launch(scenario: "steps-refused")
+        newPane(app)
+        app.terminate()
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let large = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        for (size, extra) in [("usual text", [String]()), ("large text", large)] {
+            for briefing in [true, false] {
+                app = launch(scenario: "steps-refused", extra: ["-FakeAgentBriefing", "YES"] + extra)
+                reopenNewestPane(app)
+                assertRefusalKeepsItsPlace(app, briefing: briefing, size: size)
+                app.terminate()
+            }
+        }
+        app = launch(scenario: "steps-refused")
+        if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
+        closeNewestWorkspace(app)
+    }
+
     /// Each step settles on its own (`-AnswerSettle 2`): question 2's boxes and Submit take no tap for about 2 s
     /// after it shows, though question 1's settle is long over.
     func testStepsSettleRestartsOnEachStep() throws {
@@ -1458,6 +1486,85 @@ final class AgentAnswerUITests: XCTestCase {
             XCTAssertLessThanOrEqual(button.frame.maxY, window.frame.maxY + 0.5, "held sideways, \(action) is off the bottom: \(button.frame)")
         }
         attachScreen("answer steps question 2 of 2 sideways")
+    }
+
+    /// Back on the Pane this test made, after a relaunch: the app may come back on it, or else it is the newest
+    /// Workspace on Machines. The keyboard put away.
+    private func reopenNewestPane(_ app: XCUIApplication) {
+        let actions = app.buttons["Pane actions"].firstMatch
+        if !actions.waitForExistence(timeout: 5) {
+            app.showTab("Machines")
+            app.newestWorkspaceRow().tap()
+            XCTAssertTrue(actions.waitForExistence(timeout: 15), "couldn't reopen the test's Pane")
+        }
+        hideKeyboard(app)
+    }
+
+    /// `testStepsRefusedSidewaysKeepsTheNoteAndControls` on one bar at one text size: held sideways, question 2
+    /// of `steps-refused` gets a tick and Submit, which is refused; the note, Submit and (on the Briefing) Open Pane
+    /// stay in view and take a tap, pinned under the options, Submit where it was, and the panel within its limit
+    /// and under the navigation bar. Then upright again.
+    private func assertRefusalKeepsItsPlace(_ app: XCUIApplication, briefing: Bool, size: String) {
+        let place = "\(briefing ? "the Briefing's" : "the Pane's") bar, sideways, \(size)"
+        if briefing {
+            let modes = app.segmentedControls["paneModeToggle"]
+            XCTAssertTrue(modes.waitForExistence(timeout: 10), "\(place): no Briefing and Terminal choice")
+            modes.buttons["Briefing"].tap()
+            XCTAssertTrue(element(app, "paneBriefingView").waitForExistence(timeout: 5), "\(place): no Briefing")
+        }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer {
+            XCUIDevice.shared.orientation = .portrait
+            _ = waitFor(timeout: 10) { app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width }
+        }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(waitFor(timeout: 10) { window.frame.width > window.frame.height }, "\(place): the app didn't turn sideways")
+        sleep(1)
+        let panel = element(app, "agentAnswerPanel")
+        XCTAssertTrue(panel.waitForExistence(timeout: 15), "\(place): no answer panel")
+        XCTAssertTrue(waitForText(element(app, "answerPosition"), "Question 2 of 2", timeout: 10), "\(place): not on question 2")
+
+        let option = optionButton(app, 2)
+        revealInBar(app, option)
+        XCTAssertTrue(waitEnabled(option), "\(place): option 2 never took a tick")
+        option.tap()
+        XCTAssertTrue(waitFor(timeout: 5) { option.value as? String == "checked" }, "\(place): option 2 didn't tick")
+        let submit = app.buttons.matching(identifier: "answerSubmit").firstMatch
+        XCTAssertTrue(waitEnabled(submit), "\(place): Submit All Answers stays off with an option ticked")
+        XCTAssertTrue(isPinned(app, submit), "\(place): Submit isn't in view under the options: \(submit.frame)")
+        let pressedAt = submit.frame
+        submit.tap()
+        XCTAssertTrue(waitForSend(app, count: 1), "\(place): Submit sent nothing")
+        XCTAssertEqual(sends(app)?.last, "options 2 #2")
+        let note = element(app, "answerNote")
+        XCTAssertTrue(waitForText(note, Self.notShowing), "\(place): the note reads \(text(of: note))")
+        // Past any animation.
+        sleep(1)
+
+        let openPane = app.buttons.matching(identifier: "answerOpenPane").firstMatch
+        var kept: [(String, XCUIElement)] = [("the note", note), ("Submit", submit)]
+        if briefing {
+            kept.append(("Open Pane", openPane))
+        } else {
+            XCTAssertFalse(openPane.exists, "\(place): Open Pane in the Pane's own bar")
+        }
+        for (name, shown) in kept {
+            XCTAssertTrue(shown.exists && shown.isHittable, "\(place): \(name) isn't on screen after the refusal: \(shown.frame)")
+            XCTAssertTrue(isPinned(app, shown), "\(place): \(name) isn't pinned under the options: it is at \(shown.frame), "
+                          + "the panel at \(panel.frame), the options at \(scrolled(app).frame)")
+            XCTAssertLessThanOrEqual(shown.frame.maxY, window.frame.maxY + 0.5, "\(place): \(name) is off the bottom: \(shown.frame)")
+        }
+        XCTAssertEqual(submit.frame.minY, pressedAt.minY, accuracy: 1, "\(place): the refusal moved Submit from \(pressedAt) to \(submit.frame)")
+        XCTAssertTrue(submit.isEnabled, "\(place): Submit takes no second press after not_showing")
+        XCTAssertLessThanOrEqual(panel.frame.height, 220.5, "\(place): the panel (\(panel.frame)) is taller than its limit")
+        let navigation = app.navigationBars.firstMatch
+        if navigation.exists {
+            XCTAssertGreaterThanOrEqual(panel.frame.minY, navigation.frame.maxY - 0.5,
+                                        "\(place): the panel (\(panel.frame)) is under the navigation bar (\(navigation.frame))")
+        }
+        XCTAssertGreaterThanOrEqual(scrolled(app).frame.height, 43.5, "\(place): no room left for the options: \(scrolled(app).frame)")
+        attachScreen("answer steps refused, \(briefing ? "Briefing" : "Pane") bar sideways, \(size)")
+        XCTAssertEqual(sends(app)?.count, 1, "\(place): a refused answer was sent again by itself")
     }
 
     /// Whether the element sits in the panel under its scrolling question (Submit, Skip, the note), in view.
