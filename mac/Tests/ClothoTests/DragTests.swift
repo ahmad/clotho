@@ -241,4 +241,101 @@ final class DragTests: XCTestCase {
         }
         XCTAssertEqual(index, expected)
     }
+
+    /// Scrolls the list so the bottom `hidden` part (0...1) of `id`'s row is under the Agents divider.
+    private func scroll(_ sidebar: SidebarView, hiding hidden: CGFloat, of id: WorkspaceID) throws {
+        let scroll = try XCTUnwrap(sidebar.workspacesScroll)
+        let clip = scroll.contentView
+        let row = try XCTUnwrap(sidebar.workspaceRows(of: "local").first { $0.id == id }).row
+        let inClip = clip.convert(row.bounds, from: row)
+        let edge = clip.isFlipped ? inClip.maxY - hidden * inClip.height : inClip.minY + hidden * inClip.height
+        clip.scroll(to: NSPoint(x: 0, y: clip.isFlipped ? edge - clip.bounds.height : edge))
+        scroll.reflectScrolledClipView(clip)
+        sidebar.layoutSubtreeIfNeeded()
+    }
+
+    /// A Tab over the half that shows of a row running on under the Agents divider: the highlight is
+    /// only that half, and stops at the divider.
+    func testDropHighlightStaysInsideTheList() throws {
+        let sidebar = crowdedSidebar()
+        try scroll(sidebar, hiding: 0.5, of: 12)
+        let (_, visible) = windowRects(sidebar)
+        let row = try XCTUnwrap(sidebar.workspaceRows(of: "local").first { $0.id == 12 }).row
+        let frame = row.convert(row.bounds, to: nil)
+        // Window y runs up: the row's bottom is below the list's.
+        XCTAssertLessThan(frame.minY, visible.minY - 2, "W12 runs on under the divider")
+        XCTAssertGreaterThan(frame.maxY, visible.minY + 2, "W12's top half shows")
+
+        let tab = ChromeDrag.Payload(kind: .tab, machine: "local", id: 10, workspace: 1)
+        let point = NSPoint(x: frame.midX, y: (visible.minY + frame.maxY) / 2)
+        guard case .moveTab("local", 10, 12, let target)? = sidebar.drop(tab, at: point) else {
+            return XCTFail("a Tab onto the half of W12 that shows")
+        }
+        // The sidebar sits at the window's origin, so its coordinates are the window's.
+        XCTAssertTrue(visible.insetBy(dx: -0.5, dy: -0.5).contains(target), "\(target) inside the list \(visible)")
+        XCTAssertLessThan(target.height, frame.height - 2, "only the part that shows")
+
+        ChromeDrag.begin(tab)
+        defer { ChromeDrag.end() }
+        XCTAssertEqual(sidebar.draggingUpdated(FakeDrag(at: point)), .move)
+        XCTAssertEqual(sidebar.dropTarget.target, 12)
+        XCTAssertFalse(sidebar.dropTarget.isHidden)
+        let divider = sidebar.agentsDivider.frame
+        XCTAssertGreaterThanOrEqual(sidebar.dropTarget.frame.minY, divider.maxY - 0.5,
+                                    "the highlight \(sidebar.dropTarget.frame) stops at the divider \(divider)")
+    }
+
+    /// The last of a machine's Workspaces with its bottom under the divider: a Workspace dropped after
+    /// it gets its line at the list's edge, not over the divider.
+    func testReorderLineStaysInsideTheList() throws {
+        let sidebar = crowdedSidebar()
+        try scroll(sidebar, hiding: 0.25, of: 30)
+        let (_, visible) = windowRects(sidebar)
+        let row = try XCTUnwrap(sidebar.workspaceRows(of: "local").last).row
+        let frame = row.convert(row.bounds, to: nil)
+        XCTAssertLessThan(frame.minY, visible.minY - 1, "W30's bottom is under the divider")
+        XCTAssertGreaterThan(frame.midY, visible.minY + 1, "W30's middle shows")
+
+        // W1 (scrolled out above), just below W30's middle: to the end.
+        let w1 = ChromeDrag.Payload(kind: .workspace, machine: "local", id: 1, workspace: 1)
+        let point = NSPoint(x: frame.midX, y: (visible.minY + frame.midY) / 2)
+        guard case .reorder("local", 1, 29, let lineY, _, _)? = sidebar.drop(w1, at: point) else {
+            return XCTFail("W1 after W30")
+        }
+        XCTAssertGreaterThanOrEqual(lineY - 1, visible.minY, "the line's bottom at y \(lineY - 1) is inside \(visible)")
+        XCTAssertLessThanOrEqual(lineY + 1, visible.maxY)
+
+        ChromeDrag.begin(w1)
+        defer { ChromeDrag.end() }
+        XCTAssertEqual(sidebar.draggingUpdated(FakeDrag(at: point)), .move)
+        XCTAssertFalse(sidebar.dropLine.isHidden)
+        XCTAssertGreaterThanOrEqual(sidebar.dropLine.frame.minY, sidebar.agentsDivider.frame.maxY,
+                                    "the line \(sidebar.dropLine.frame) stays above the divider")
+    }
+}
+
+/// Just enough of a drag for the sidebar's dragging callbacks: where it is. The payload comes from
+/// `ChromeDrag.current`, so the pasteboard stays empty. (NSObject already answers the deprecated
+/// `namesOfPromisedFilesDropped(atDestination:)`.)
+private final class FakeDrag: NSObject, NSDraggingInfo {
+    let draggingLocation: NSPoint
+    let draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("app.clotho.tests.drag"))
+
+    init(at point: NSPoint) { draggingLocation = point }
+
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggingSourceOperationMask: NSDragOperation { .move }
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass],
+                                searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
+                                using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    func resetSpringLoading() {}
 }

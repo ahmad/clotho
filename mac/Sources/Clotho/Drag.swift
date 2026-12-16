@@ -196,7 +196,9 @@ extension SidebarView {
         switch payload.kind {
         case .tab:
             guard let row = rows.first(where: { $0.frame.contains(at) }), row.id != payload.workspace else { return nil }
-            return .moveTab(payload.machine, payload.id, to: row.id, frame: row.frame)
+            // Only the part of the row that shows: a row half under the Agents divider is highlighted down
+            // to the list's edge, never over the divider or the panel.
+            return .moveTab(payload.machine, payload.id, to: row.id, frame: row.frame.intersection(visible))
         case .workspace:
             guard let from = rows.firstIndex(where: { $0.id == payload.id }) else { return nil }
             // Only within the machine's own rows, give or take half a row.
@@ -216,8 +218,11 @@ extension SidebarView {
                 let last = others[others.count - 1].frame
                 lineY = (isFlipped ? last.maxY : last.minY) + (isFlipped ? 1 : -1) * Self.rowSpacing / 2
             }
+            // The 2 pt line stays inside the list, so a gap scrolled under the divider or the top inset
+            // draws it at the list's edge instead.
+            let clamped = min(max(lineY, visible.minY + 1), visible.maxY - 1)
             let span = rows[0].frame
-            return .reorder(payload.machine, payload.id, index: index, lineY: lineY, minX: span.minX + s(4), maxX: span.maxX - s(4))
+            return .reorder(payload.machine, payload.id, index: index, lineY: clamped, minX: span.minX + s(4), maxX: span.maxX - s(4))
         }
     }
 
