@@ -1,4 +1,5 @@
 import ClothoKit
+import UIKit
 import XCTest
 @testable import Clotho
 
@@ -1010,5 +1011,25 @@ final class AgentAnswerTests: XCTestCase {
     func testAnOptionIsSpokenWithItsTag() throws {
         let policy = try XCTUnwrap(Self.agy().answerPolicy(canAnswer: true))
         XCTAssertEqual(policy.options.map { AgentAnswerOptionLabel.spoken($0) }, ["SQLite, Recommended", "PostgreSQL", "Plain JSON files"])
+    }
+
+    /// The bar's limit is worked out anew when the room the terminal gives changes (the height shared, or the
+    /// terminal's font, which sets `least` and `keep`), and not when only the bar's own height does (Resolve, a note).
+    func testTheBarsRoomIsWorkedOutAnewForTheTerminalsFont() {
+        let line = { (size: CGFloat) in UIFont.monospacedSystemFont(ofSize: size, weight: .regular).lineHeight }
+        func room(shared: CGFloat = 600, font: CGFloat = 13, bar: CGFloat = 0, compact: Bool = false) -> AnswerBarRoom {
+            var room = AnswerBarRoom(shared: shared, least: ceil(line(font) * 2) + 8,
+                                     page: ceil(line(font) * AnswerBarRoom.pageLines) + 8, compactHeight: compact)
+            room.bar = bar
+            return room
+        }
+        XCTAssertFalse(AnswerBarRoom.worksOutAnew(from: room(), to: room()))
+        XCTAssertFalse(AnswerBarRoom.worksOutAnew(from: room(bar: 200), to: room(bar: 260)), "the bar's own height")
+        XCTAssertTrue(AnswerBarRoom.worksOutAnew(from: room(), to: room(shared: 400)), "the height shared")
+        XCTAssertTrue(AnswerBarRoom.worksOutAnew(from: room(font: 13), to: room(font: 20)), "a larger terminal font")
+        XCTAssertTrue(AnswerBarRoom.worksOutAnew(from: room(font: 13, compact: true), to: room(font: 10, compact: true)),
+                      "a smaller terminal font, held sideways")
+        XCTAssertTrue(AnswerBarRoom.worksOutAnew(from: nil, to: room()), "the first room")
+        XCTAssertTrue(AnswerBarRoom.worksOutAnew(from: room(), to: nil), "no room any more")
     }
 }

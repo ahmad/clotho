@@ -120,6 +120,16 @@ final class SplitPaneHostView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Whether `host` is the Pane its split focuses, or sits in no split.
+    static func focuses(_ host: PaneHostView) -> Bool {
+        var view = host.superview
+        while let current = view {
+            if let split = current as? SplitPaneHostView { return split.focusedPane == host.paneID }
+            view = current.superview
+        }
+        return true
+    }
+
     func update(layout: ClothoKit.Layout, focusedPane: PaneID?, hosts: [PaneID: PaneHostView], interactivePanes: Set<PaneID>) {
         self.layout = layout
         let focusChanged = focusedPane != prevFocusedPane

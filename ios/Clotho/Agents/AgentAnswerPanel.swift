@@ -54,10 +54,8 @@ struct AgentAnswerPanel: View {
     @State private var writeInQuestion: String?
     /// Whether the Write-in field has the keyboard (the field clears it as soon as it ends editing).
     @State private var writeInFocused = false
-    /// Whether the Write-in took the keyboard and nothing else has taken it since: what gives it to the Pane's
-    /// terminal once the panel stops taking typing for good (`handBackKeyboard`). Kept apart from
-    /// `writeInFocused`, which is already false by the time the field is gone or has been made to give it up.
-    @State private var writeInHadKeyboard = false
+    /// Whether the Write-in took the keyboard and nothing else has taken it since (`WriteInKeyboard`).
+    @State private var keyboard = WriteInKeyboard()
     /// The step as it was last drawn while it took an answer, with the Pane and step it is (`drawn`).
     @State private var kept: KeptStep?
     /// Counts the steps shown: a new one starts the bar's question at its top.
@@ -65,8 +63,8 @@ struct AgentAnswerPanel: View {
     /// The room the Pane gives the bar (`AnswerBarRoom`), as last seen: read when the limit is worked out.
     @Environment(\.answerBarRoom) private var room
     @State private var lastRoom: AnswerBarRoom?
-    /// The most the bar's panel may be, worked out from `room` once per step and per height the bar and the
-    /// terminal share (`workOutRoom`): as a rule (`AnswerBarRoom.keep`), and at the very most
+    /// The most the bar's panel may be, worked out from `room` once per step and per room the terminal gives
+    /// (`workOutRoom`, `AnswerBarRoom.worksOutAnew`): as a rule (`AnswerBarRoom.keep`), and at the very most
     /// (`AnswerBarRoom.least`). Nil where the Pane gives no room (the static limits apply).
     @State private var roomLimit: CGFloat?
     @State private var roomMost: CGFloat?
@@ -214,7 +212,8 @@ struct AgentAnswerPanel: View {
     // - The Write-in keeps the keyboard while an answer is on its way and after it, so the keyboard doesn't
     //   move the bar either. It takes no typing then and looks it (its words dimmed, the status line saying
     //   why); a key pressed then is refused with a warning tap. The keyboard goes to the Pane's terminal as
-    //   soon as the Write-in can take no more typing for good (`handBackKeyboard`).
+    //   soon as the Write-in can take no more typing for good (`handBackKeyboard`), and only while that Pane is
+    //   the one the screen shows and focuses; otherwise it goes down (`MachineConnection.returnKeyboard`).
     // - Outside the panel, the bar's Resolve sits above it (`InPaneAgentBar`), where its coming and going
     //   moves nothing of the panel.
     var body: some View {
@@ -305,17 +304,17 @@ struct AgentAnswerPanel: View {
             }
             // The room is worked out again for another step drawn (never between a press and the next step:
             // the step drawn stays the same then), and when the height the bar and the terminal share changes
-            // (the iPhone turned, the keyboard came or went).
+            // (the iPhone turned, the keyboard came or went) or the terminal's font does (`AnswerBarRoom.worksOutAnew`).
             .onChange(of: "\(scopeKey)|\(Self.draftKey(drawn) ?? "")") { _, _ in workOutRoom() }
             .onChange(of: room) { _, now in
-                let shared = lastRoom?.shared
+                let was = lastRoom
                 lastRoom = now
-                if now?.shared != shared { workOutRoom() } else { settleRoom() }
+                if AnswerBarRoom.worksOutAnew(from: was, to: now) { workOutRoom() } else { settleRoom() }
             }
             .onChange(of: writeInFocused) { _, focused in
                 // Typing a Write-in: the question makes room for the terminal (`minScroll`), the field in view.
-                if focused, !writeInHadKeyboard {
-                    writeInHadKeyboard = true
+                if focused, !keyboard.held {
+                    keyboard.held = true
                     workOutRoom()
                 }
             }
@@ -329,11 +328,12 @@ struct AgentAnswerPanel: View {
             }
             .onDisappear {
                 // The question ended, or the panel left the screen (another Pane or Tab, the Briefing, the Pane
-                // closed). The field normally hands the keyboard over itself as it goes (`AnswerWriteInTextField`);
-                // this is for a field that gave it up first.
-                if writeInHadKeyboard {
-                    writeInHadKeyboard = false
-                    returnKeyboardSoon()
+                // closed). The field normally hands the keyboard over itself as it goes (`AnswerWriteInTextField`,
+                // which clears `keyboard.held`); this is for a panel that goes before its field does. Either way
+                // one hand-off, and only to the Pane the screen then shows and focuses (`returnKeyboard`).
+                if keyboard.held {
+                    keyboard.held = false
+                    returnKeyboard()
                 }
             }
         }
@@ -346,19 +346,11 @@ struct AgentAnswerPanel: View {
     }
 
     /// The panel takes no more typing for good: where the Write-in had the keyboard, it goes to the Pane's
-    /// terminal (`MachineConnection.returnKeyboard`), or, where that takes no typing (not on screen, only
-    /// glanced at, read-only, the triage deck), it goes away.
+    /// terminal (`MachineConnection.returnKeyboard`), or, where that takes no typing (not the Pane the screen
+    /// shows and focuses, not on screen, only glanced at, read-only, the triage deck), it goes away.
     private func handBackKeyboard() {
-        guard writeInHadKeyboard else { return }
-        writeInHadKeyboard = false
+        guard keyboard.held else { return }
         leaveWriteIn()
-    }
-
-    /// `returnKeyboard`, on the next turn of the main queue, once the panel has gone.
-    private func returnKeyboardSoon() {
-        guard style == .bar else { return }
-        let connection = connection, pane = pane
-        DispatchQueue.main.async { connection.returnKeyboard(to: pane) }
     }
 
     /// Works the room out anew (`roomLimit`), once the layout has caught up.
@@ -386,7 +378,7 @@ struct AgentAnswerPanel: View {
         let open = room.shared - max(0, room.bar - panelHeight)
         roomLimit = max(0, (open - room.keep).rounded(.down))
         roomMost = max(0, (open - room.least).rounded(.down))
-        roomTyping = writeInFocused || writeInHadKeyboard
+        roomTyping = writeInFocused || keyboard.held
         if roomTyping { revealWriteIn += 1 }
     }
 
@@ -673,8 +665,14 @@ struct AgentAnswerPanel: View {
             // and the field keeps it while the answer is on its way (the rule in `body`).
             AnswerWriteInField(text: $writeIn, focused: $writeInFocused, takesText: on, placeholder: policy.writeInPlaceholder,
                                minHeight: controlHeight,
-                               onGone: style == .bar ? { [connection, pane] in connection.returnKeyboard(to: pane) } : nil,
-                               onGaveUpKeyboard: { writeInHadKeyboard = false }) {
+                               onGone: style == .bar ? { [connection, pane, keyboard] in
+                                   // Inside SwiftUI's update (the field leaving its window): the box, not state, and a
+                                   // hand-off that waits for the next turn (`returnKeyboard`).
+                                   guard keyboard.held else { return }
+                                   keyboard.held = false
+                                   connection.returnKeyboard(to: pane)
+                               } : nil,
+                               onGaveUpKeyboard: { [keyboard] in keyboard.held = false }) {
                 sendWriteIn()
             }
             .padding(.horizontal, 10)
@@ -747,12 +745,13 @@ struct AgentAnswerPanel: View {
     }
 
     private func leaveWriteIn() {
-        writeInHadKeyboard = false
+        keyboard.held = false
         writeInFocused = false
         returnKeyboard()
     }
 
-    /// In the Pane's bar the Write-in took the keyboard from the terminal: it goes back there.
+    /// In the Pane's bar the Write-in took the keyboard from the terminal: it goes back there, on the next turn
+    /// and only if that Pane is still the one the screen shows and focuses then (`MachineConnection.returnKeyboard`).
     private func returnKeyboard() {
         guard style == .bar else { return }
         connection.returnKeyboard(to: pane)
@@ -944,6 +943,15 @@ struct AgentAnswerStatusLine: View {
 
 }
 
+/// Whether the Write-in took the keyboard and nothing else has taken it since: what gives it to the Pane's terminal
+/// once the panel stops taking typing for good (`AgentAnswerPanel.handBackKeyboard`). Kept apart from
+/// `writeInFocused`, which is already false by the time the field is gone or has been made to give it up. A box, not
+/// state: the field clears it as it leaves its window, inside SwiftUI's update, where state isn't written; and nothing
+/// is drawn from it.
+private final class WriteInKeyboard {
+    var held = false
+}
+
 /// The Write-in's field. It never holds more than the daemon takes (`AgentAnswer.writeInLimit`): what is
 /// typed or pasted past the limit is cut where it went in (`AgentAnswer.clampedWriteIn`), before the field
 /// shows it. A UIKit field, because a SwiftUI `TextField` cut from `onChange` or from its binding keeps
@@ -958,8 +966,8 @@ private struct AnswerWriteInField: UIViewRepresentable {
     /// where that is taller.
     let minHeight: CGFloat
     /// Called as the field leaves the screen while it holds the keyboard (the question ended, the panel went),
-    /// before UIKit takes the keyboard from it: the Pane's bar gives it to the terminal there, so it passes
-    /// straight over.
+    /// inside SwiftUI's update: the Pane's bar hands the keyboard to the terminal on the next turn, where the
+    /// Pane is still the one the screen shows and focuses.
     var onGone: (() -> Void)?
     /// Called when the field gave the keyboard up while still on screen and nothing of the panel asked it to
     /// (the user tapped the terminal, or something put the keyboard away).
@@ -1111,7 +1119,7 @@ private struct AnswerWriteInField: UIViewRepresentable {
 }
 
 /// The Write-in's UIKit field: it tells as it leaves the screen while holding the keyboard (`onGone`), so the
-/// keyboard can pass to the terminal before UIKit puts it away.
+/// panel can hand the keyboard to the terminal once the update is over.
 final class AnswerWriteInTextField: UITextField {
     var onGone: (() -> Void)?
 
@@ -1145,6 +1153,14 @@ struct AnswerBarRoom: Equatable {
         self.shared = shared
         self.least = least
         keep = compactHeight ? least : max(least, page, (shared / 3).rounded())
+    }
+
+    /// Whether the panel's limit is worked out anew going from `old` to `new`: the height shared, or what the
+    /// terminal never takes or keeps as a rule (the terminal's font changed: a pinch, Command-plus or -minus).
+    /// Not for the bar's own height (`bar`), which Resolve or a note changes. None of these changes between a press
+    /// and the next step.
+    static func worksOutAnew(from old: AnswerBarRoom?, to new: AnswerBarRoom?) -> Bool {
+        old?.shared != new?.shared || old?.least != new?.least || old?.keep != new?.keep
     }
 }
 

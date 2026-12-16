@@ -710,11 +710,23 @@ final class MachineConnection: ObservableObject, Identifiable {
         }
     }
 
-    /// Gives the keyboard back to the Pane's terminal after a field in its bar had it (the Write-in).
-    /// Nothing for a Pane that isn't on screen, is only glanced at, or is read-only.
+    /// The Pane the screen shows and focuses on this machine (`PaneScreen`'s Pane, kept by
+    /// `Connections.setActivePane`), nil while it shows none of this machine's: the only Pane whose terminal a
+    /// field of its bar gives the keyboard to (`returnKeyboard`).
+    var screenPane: PaneID?
+
+    /// Gives the keyboard back to the Pane's terminal after a field in its bar had it (the Write-in), on the next
+    /// turn of the main queue: never inside a SwiftUI update, where a first-responder change crashed the iPad app
+    /// (see `SplitPaneHostView.update`), so it may be called from anywhere, a field leaving its window included.
+    /// Only to the Pane the screen shows and focuses when it runs (`screenPane`, and in a split the Pane the split
+    /// focuses), on screen, interactive and not read-only. Anything else gets nothing: the keyboard goes down with
+    /// the field, or stays where the screen put it (another split Pane's terminal).
     func returnKeyboard(to pane: PaneID) {
-        guard let host = panes[pane], host.window != nil, !host.glanceMode, !host.readOnly else { return }
-        _ = host.terminal.becomeFirstResponder()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.screenPane == pane, let host = self.panes[pane], host.window != nil,
+                  !host.glanceMode, !host.readOnly, SplitPaneHostView.focuses(host) else { return }
+            _ = host.terminal.becomeFirstResponder()
+        }
     }
 
     // MARK: Commands
@@ -767,6 +779,7 @@ final class Connections: ObservableObject {
             self.sendPresence(to: connection)
         }
         connections[machine.id] = connection
+        if let activePane, activePane.machine == machine.id { connection.screenPane = activePane.pane }
         watchers[machine.id] = [
             connection.store.objectWillChange.sink { [weak self] in self?.scheduleRecompute() },
             connection.objectWillChange.sink { [weak self] in self?.scheduleRecompute() },
@@ -783,6 +796,7 @@ final class Connections: ObservableObject {
             activePaneOwner = owner
             let changed = activePane?.machine != machine || activePane?.pane != pane
             activePane = (machine, pane)
+            for (id, connection) in connections { connection.screenPane = id == machine ? pane : nil }
             AgentNotifier.shared.activePane = activePane
             if changed { syncPresenceAll() }
         } else {
@@ -794,6 +808,7 @@ final class Connections: ObservableObject {
     func clearActivePane(owner: UUID) {
         guard activePaneOwner == owner else { return }
         activePaneOwner = nil
+        for connection in connections.values { connection.screenPane = nil }
         guard activePane != nil else { return }
         activePane = nil
         AgentNotifier.shared.activePane = nil

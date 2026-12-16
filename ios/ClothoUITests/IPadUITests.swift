@@ -616,6 +616,112 @@ final class IPadUITests: XCTestCase {
         XCTAssertFalse(actions.exists, "Close tab didn't close the tab")
     }
 
+    /// The Write-in's keyboard goes only to the terminal of the Pane the screen shows and focuses: a Tab split in two,
+    /// both Panes' made-up agents asking (`-FakeAgentAnswer options`); the user types in Pane 1's Write-in and moves
+    /// the focus to Pane 2, by the Pane strip, by Command-] (Next Pane) and by Command-Option-Right. Pane 1's bar goes
+    /// with its focus. The keyboard is then Pane 2's terminal's or nobody's (never a Write-in's), and what is typed
+    /// next never reaches Pane 1's shell: each shell tells itself apart by writing its `$CLOTHO_PANE` to a file.
+    /// (Named to run last: it closes its tab.)
+    func testWriteInKeyboardStaysWithTheFocusedPane() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("needs an iPad simulator") }
+        executionTimeAllowance = 600
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let dir = "/tmp/cki-ios-keys"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        func written(_ name: String, timeout: TimeInterval = 10) -> String? {
+            let deadline = Date().addingTimeInterval(timeout)
+            repeat {
+                if let text = try? String(contentsOfFile: "\(dir)/\(name)", encoding: .utf8),
+                   text.hasSuffix("\n") { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                usleep(200_000)
+            } while Date() < deadline
+            return nil
+        }
+        func hasKeyboard(_ element: XCUIElement) -> Bool {
+            element.exists && (element.value(forKey: "hasKeyboardFocus") as? Bool ?? false)
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", "options"]
+        app.launch()
+        let overview = app.buttons.containing(.staticText, identifier: "Overview").firstMatch
+        let newWorkspace = app.buttons["New Workspace"].firstMatch
+        let actions = app.buttons["Pane actions"].firstMatch
+        XCTAssertTrue(overview.waitForExistence(timeout: 30), "no Overview in the sidebar")
+        hideKeyboard(app)
+        scrollSidebar(app, to: overview)
+        overview.tap()
+        XCTAssertTrue(newWorkspace.waitForExistence(timeout: 15), "Overview didn't show the machine")
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: newWorkspace)], timeout: 15)
+        XCTAssertTrue(actions.waitForNonExistence(timeout: 10), "a pane is still showing beside the Overview")
+        newWorkspace.tap()
+        XCTAssertTrue(actions.waitForExistence(timeout: 30), "the new tab didn't open beside the sidebar")
+        sleep(2)
+        // Pane 1's shell, before the split: which Pane it is.
+        app.typeText("echo \"$CLOTHO_PANE\" > \(dir)/first\n")
+        let first = written("first")
+        XCTAssertNotNil(first, "Pane 1's shell wrote nothing")
+        split(app, "Split right", panes: 2, note: "keyboard")
+
+        let one = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '1 '")).firstMatch
+        let two = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '2 '")).firstMatch
+        let field = app.descendants(matching: .any).matching(identifier: "answerWriteInField").firstMatch
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true")).firstMatch
+        func selected(_ chip: XCUIElement) -> Bool {
+            XCTWaiter().wait(for: [expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: chip)],
+                             timeout: 10) == .completed
+        }
+        for (way, name) in [("the Pane strip", "strip"), ("Command-]", "next"), ("Command-Option-Right", "arrow")] {
+            // Pane 1 focused, its bar's Write-in typed in.
+            XCTAssertTrue(one.waitForExistence(timeout: 10), "\(way): no Pane 1 in the Pane strip")
+            one.tap()
+            XCTAssertTrue(selected(one), "\(way): Pane 1 never took the focus")
+            sleep(1)
+            hideKeyboard(app)
+            guard let input = revealInBar(app, "answerWriteInField") else {
+                XCTFail("\(way): no Write-in in Pane 1's bar")
+                continue
+            }
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: input)], timeout: 15)
+            input.tap()
+            input.typeText("zq")
+            XCTAssertTrue(hasKeyboard(input), "\(way): Pane 1's Write-in doesn't have the keyboard")
+
+            // The focus to Pane 2, without touching Pane 1's terminal.
+            switch way {
+            case "the Pane strip": two.tap()
+            case "Command-]": app.typeKey("]", modifierFlags: .command)
+            default: app.typeKey(.rightArrow, modifierFlags: [.command, .option])
+            }
+            XCTAssertTrue(selected(two), "\(way): Pane 2 never took the focus")
+            // Every hand-off waits a turn of the main queue, and the split's own a turn: well past both.
+            sleep(2)
+            attach(app, "ipad write-in keyboard after \(way)")
+            XCTAssertFalse(hasKeyboard(field), "\(way): a Write-in has the keyboard after the focus moved")
+
+            // Whatever has the keyboard now takes a line: never Pane 1's shell.
+            if focused.exists {
+                app.typeText("echo \"$CLOTHO_PANE\" > \(dir)/after-\(name)\n")
+                let pane = written("after-\(name)")
+                XCTAssertNotNil(pane, "\(way): the line typed after the focus moved reached no shell")
+                if let pane, let first {
+                    XCTAssertNotEqual(pane, first, "\(way): what was typed in Pane 2 reached Pane 1's shell")
+                }
+            }
+        }
+
+        hideKeyboard(app)
+        for attempt in 1...3 {
+            openMenu(app, item: "Close tab")
+            if actions.waitForNonExistence(timeout: 10) { break }
+            attach(app, "attempt \(attempt): tab still open")
+        }
+        XCTAssertFalse(actions.exists, "Close tab didn't close the tab")
+    }
+
     /// Light, Dark or System from the Pane's menu (as AppearanceUITests does it): the iPad has no Settings tab.
     private func appearance(_ app: XCUIApplication, _ choice: String) {
         openMenu(app, item: "Appearance")
