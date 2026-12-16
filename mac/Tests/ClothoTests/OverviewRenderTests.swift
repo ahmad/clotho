@@ -252,9 +252,46 @@ final class OverviewRenderTests: XCTestCase {
                 XCTAssertEqual(overview.emptyTitle.stringValue, "No agents")
                 XCTAssertGreaterThanOrEqual(overview.emptyTitle.frame.minY, overview.laneViews[.done]?.frame.maxY ?? .infinity, "under the lanes, \(size)")
                 saveSnapshot(of: app.container, to: "\(name)-empty.png")
-                app.updateOverview(agents: app.agentEntries(monitoredOnly: false))
+                app.updateOverview(agents: app.agentEntries())
                 app.closeOverview()
             }
+        }
+
+        // devbox's "monitor agents" switch off: its cards go, and with one machine left, the machine pills
+        // too. The lanes stay. Switched back on, its two agents at work come back.
+        do {
+            defer { UserDefaults.standard.removeObject(forKey: "MonitorAgents.devbox") }
+            app.setMonitorsAgents("devbox", false)
+            for (size, width, height) in [("narrow", 760, 520), ("wide", 1280, 800)] as [(String, CGFloat, CGFloat)] {
+                app.window.setContentSize(NSSize(width: width, height: height))
+                for mode in [Theme.Mode.light, .dark] {
+                    app.setAppearance(mode)
+                    try await settle()
+                    app.appearanceChanged()
+                    app.showOverview()
+                    try await ChangesFixture.wait("the peeks, devbox off, \(size) \(mode.rawValue)") {
+                        card(clotho.pane)?.peekRows.first?.stringValue == "● Bash(cargo test -p clothod)"
+                    }
+                    try await settle()
+                    XCTAssertFalse(overview.cardViews.keys.contains { $0.machine == "devbox" }, "no devbox card, \(size) \(mode.rawValue)")
+                    XCTAssertFalse(OverviewModel.cards(overview.lanes).contains { $0.key.machine == "devbox" })
+                    XCTAssertTrue(overview.machinePillButtons.isEmpty, "no machine pills with one machine, \(size) \(mode.rawValue)")
+                    XCTAssertEqual(overview.title, "Overview · 4 agents on 1 machine")
+                    XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done])
+                    XCTAssertEqual(overview.shownLanes.map(\.cards.count), [2, 1, 1])
+                    saveSnapshot(of: app.container, to: "\(folder)/overview-\(size)-\(mode.rawValue)-devbox-off.png")
+                    app.closeOverview()
+                }
+            }
+            app.setMonitorsAgents("devbox", true)
+            app.showOverview()
+            try await settle()
+            XCTAssertNotNil(card(ios.pane, on: "devbox"), "devbox's agents come back")
+            XCTAssertNotNil(card(relay.pane, on: "devbox"))
+            XCTAssertEqual(overview.lanes.first { $0.lane == .working }?.cards.filter { $0.key.machine == "devbox" }.count, 2)
+            XCTAssertEqual(overview.title, "Overview · 6 agents on 2 machines")
+            XCTAssertFalse(overview.machinePillButtons.isEmpty)
+            app.closeOverview()
         }
 
         // View ▸ Zoom, every step: the card whose message takes two lines ("notes › plan") shows both.

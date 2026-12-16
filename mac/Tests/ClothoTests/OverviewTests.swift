@@ -1097,19 +1097,142 @@ final class OverviewTests: XCTestCase {
         assertTheLanesAndTheMessageApart(overview)
     }
 
-    /// The Overview is of every machine: one whose agents aren't monitored (no inbox rows, no
-    /// notifications) still has its cards.
-    func testAMachineThatIsNotMonitoredStillHasItsCards() async throws {
+    // MARK: The machine's "monitor agents" switch
+
+    /// The switch is the one gate: a machine whose agents aren't monitored has no cards, as it has no
+    /// inbox rows and no notifications. The rest of the Overview is as with no agents there.
+    func testAMachineThatIsNotMonitoredHasNoCards() async throws {
         let world = try await launch()
-        let app = world.app
+        let app = world.app, overview = world.overview
         defer {
             UserDefaults.standard.removeObject(forKey: "MonitorAgents.\(Self.devbox)")
             ChangesFixture.quit(app)
         }
         app.setMonitorsAgents(Self.devbox, false)
         XCTAssertFalse(app.agentEntries().contains { $0.machine == Self.devbox })
-        XCTAssertTrue(app.agentEntries(monitoredOnly: false).contains { $0.machine == Self.devbox })
         app.showOverview()
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertNil(world.card(world.far, on: Self.devbox))
+        XCTAssertFalse(overview.cardViews.keys.contains { $0.machine == Self.devbox }, "no card view of it")
+        XCTAssertFalse(OverviewModel.cards(overview.lanes).contains { $0.key.machine == Self.devbox }, "in no lane")
+        XCTAssertEqual(overview.laneViews[.working]?.title, "Working · 1", "only this Mac's agent at work")
+        XCTAssertEqual(overview.title, "Overview · 3 agents on 1 machine")
+        XCTAssertTrue(overview.machinePillButtons.isEmpty, "one machine: no machine pills")
+        XCTAssertEqual(overview.shownLanes.map(\.lane), [.needsYou, .working, .done], "the three lanes still show")
+        assertTheLanesAndTheMessageApart(overview)
+    }
+
+    /// Turning the switch off or on changes the Overview, the inbox, the menu-bar count and its popover
+    /// in the same pass: no tick, no wait for the 30 s clock.
+    func testTheMonitorSwitchUpdatesTheOverviewAtOnce() async throws {
+        let world = try await launch()
+        let app = world.app, overview = world.overview
+        defer {
+            UserDefaults.standard.removeObject(forKey: "MonitorAgents.\(Self.devbox)")
+            ChangesFixture.quit(app)
+        }
+        let remoteStore = try XCTUnwrap(app.connections[Self.devbox]?.store)
+        world.remote.setAgent(world.far, AgentInfo(kind: "claude", state: .waiting, source: "hook", message: "Claude needs your permission to use Bash",
+                                                   since: Date().timeIntervalSince1970 - 60,
+                                                   requests: [PermissionRequest(id: "far1", tool: "Bash", summary: "xcodebuild test")]))
+        try await ChangesFixture.wait("devbox's agent asks") { remoteStore.state.pane(world.far)?.agent?.needsAttention == true }
+        app.showOverview()
+        app.window.contentView?.layoutSubtreeIfNeeded()
         XCTAssertNotNil(world.card(world.far, on: Self.devbox))
+        XCTAssertFalse(overview.machinePillButtons.isEmpty, "two machines: the machine pills")
+        XCTAssertEqual(overview.title, "Overview · 4 agents on 2 machines")
+        XCTAssertEqual(overview.laneViews[.needsYou]?.title, "Needs you · 2")
+        XCTAssertTrue(app.sidebar.order.contains(.agent(Self.devbox, world.far)))
+        XCTAssertEqual(MenuBarController.statusPresentation(entries: app.agentEntries()).title, " 2")
+        let popover = TriagePopoverController(app: app)
+        _ = popover.view
+        popover.reload()
+        XCTAssertEqual(popover.renderedNeedsYouCount, 2)
+
+        // Off: gone everywhere, straight away.
+        app.setMonitorsAgents(Self.devbox, false)
+        XCTAssertNil(world.card(world.far, on: Self.devbox), "the card goes at once")
+        XCTAssertEqual(overview.title, "Overview · 3 agents on 1 machine")
+        XCTAssertEqual(overview.laneViews[.needsYou]?.title, "Needs you · 1")
+        XCTAssertEqual(overview.laneViews[.working]?.title, "Working · 1")
+        XCTAssertTrue(overview.machinePillButtons.isEmpty)
+        XCTAssertFalse(app.sidebar.order.contains { if case .agent(Self.devbox, _) = $0 { return true } else { return false } },
+                       "no inbox row of devbox")
+        XCTAssertEqual(MenuBarController.statusPresentation(entries: app.agentEntries()).title, " 1")
+        popover.reload()
+        XCTAssertEqual(popover.renderedNeedsYouCount, 1)
+        let texts = popover.view.descendants(of: NSTextField.self).map(\.stringValue)
+        XCTAssertFalse(texts.contains { $0.contains(Self.devbox) || $0.contains("xcodebuild") }, "no card of devbox: \(texts)")
+
+        // On again: back at once.
+        app.setMonitorsAgents(Self.devbox, true)
+        XCTAssertNotNil(world.card(world.far, on: Self.devbox), "the card is back at once")
+        XCTAssertEqual(overview.title, "Overview · 4 agents on 2 machines")
+        XCTAssertEqual(overview.laneViews[.needsYou]?.title, "Needs you · 2")
+        XCTAssertFalse(overview.machinePillButtons.isEmpty)
+        XCTAssertTrue(app.sidebar.order.contains(.agent(Self.devbox, world.far)))
+    }
+
+    /// A machine pill on a machine that is then switched off clears in the same pass: no "No agents in
+    /// this filter" with no pill left to unselect.
+    func testAMachineFilterClearsWhenItsMachineIsSwitchedOff() async throws {
+        let world = try await launch()
+        let app = world.app, overview = world.overview
+        defer {
+            UserDefaults.standard.removeObject(forKey: "MonitorAgents.\(Self.devbox)")
+            UserDefaults.standard.removeObject(forKey: "MonitorAgents.macbook")
+            ChangesFixture.quit(app)
+        }
+        // A third machine, so the pills stay with two left.
+        let other = FakeBackend()
+        let connection = MachineConnection(machine: Machine(id: "macbook", label: "macbook", target: "macbook.example"), backend: other)
+        app.addSession(connection)
+        try await connection.store.start()
+        let before = try await other.getState().workspaces.map(\.id)
+        let web = try await other.createWorkspace(name: "website", spawn: SpawnOptions(command: ["/bin/sleep", "600"], cwd: "/tmp"))
+        for id in before { try await other.closeWorkspace(id) }
+        other.setAgent(web.pane, AgentInfo(kind: "claude", state: .running, source: "hook", message: "Deploying the preview.",
+                                           since: Date().timeIntervalSince1970 - 200))
+        try await ChangesFixture.wait("the third machine's agent") { connection.store.state.pane(web.pane)?.agent != nil }
+
+        app.showOverview()
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(overview.title, "Overview · 5 agents on 3 machines")
+        overview.setMachineFilter(Self.devbox)
+        XCTAssertEqual(overview.shownCards.map(\.key), [world.key(world.far, on: Self.devbox)])
+
+        app.setMonitorsAgents(Self.devbox, false)
+        app.window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertNil(overview.machineFilter, "the pill's machine has no cards: the filter clears")
+        XCTAssertEqual(Set(overview.shownCards.map(\.key.machine)), [AppDelegate.localKey, "macbook"])
+        XCTAssertEqual(overview.shownCards.count, 4)
+        XCTAssertTrue(overview.emptyTitle.isHidden, "no \u{201C}\(OverviewView.noneInFilter)\u{201D}")
+        XCTAssertFalse(overview.machinePillButtons.isEmpty, "two machines left: the pills stay")
+    }
+
+    /// ⌘P's Tab row says what its agent does only when its machine's agents are monitored, as its mark.
+    func testCommandBarTabDetailFollowsTheSwitch() async throws {
+        let world = try await launch()
+        let app = world.app
+        let local = AppDelegate.localKey
+        defer {
+            UserDefaults.standard.removeObject(forKey: "MonitorAgents.\(local)")
+            ChangesFixture.quit(app)
+        }
+        // This Mac's "build" Tab, with its agent at work: ⌘P lists the Tabs of the machines in the sidebar.
+        let tab = try XCTUnwrap(app.store.state.location(of: world.working)?.tab.id)
+        let id = "tab|\(local)|\(tab)"
+
+        app.setMonitorsAgents(local, false)
+        let off = try XCTUnwrap(app.commandBarModel().all.first { $0.item.id == id })
+        XCTAssertNil(off.detail)
+        XCTAssertNil(off.mark)
+        XCTAssertFalse(app.commandBarModel().all.contains { $0.item.kind == .agent && $0.item.id.hasPrefix("agent|\(local)|") },
+                       "no agent rows of it")
+
+        app.setMonitorsAgents(local, true)
+        let on = try XCTUnwrap(app.commandBarModel().all.first { $0.item.id == id })
+        XCTAssertTrue(on.detail?.hasPrefix("running") == true, on.detail ?? "no detail")
+        XCTAssertNotNil(on.mark)
     }
 }

@@ -54,7 +54,7 @@ extension AppDelegate {
         view.onFilterChange = { [weak self] in self?.syncOverviewPeeks() }
         view.onTick = { [weak self] in
             guard let self, isOverviewShown else { return }
-            updateOverview(agents: agentEntries(monitoredOnly: false))
+            updateOverview(agents: agentEntries())
         }
         container.addSubview(view)
         overview = view
@@ -97,7 +97,7 @@ extension AppDelegate {
                 }
             }
         }
-        updateOverview(agents: agentEntries(monitoredOnly: false))
+        updateOverview(agents: agentEntries())
         window.contentView?.layoutSubtreeIfNeeded()
         // The command bar, the shortcuts card or the file browser, when one is up, is above it and keeps
         // the keyboard; it gives it to the Overview when it closes (`returnKeyboardToPanes`).
@@ -149,8 +149,8 @@ extension AppDelegate {
         }
     }
 
-    /// The cards, from every connected machine's agents (`agentEntries(monitoredOnly: false)`: the
-    /// Overview is of every machine, whatever its "monitor agents" switch says). Every sync while it shows.
+    /// The cards, from the agents of the machines whose "monitor agents" switch is on (`agentEntries()`, as
+    /// everywhere else). Every sync while it shows.
     func updateOverview(agents: [AgentEntry]) {
         guard isOverviewShown else { return }
         var source = OverviewSource()

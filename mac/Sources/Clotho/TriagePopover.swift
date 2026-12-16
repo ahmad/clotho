@@ -235,7 +235,7 @@ final class TriagePopoverController: NSViewController, NSTextFieldDelegate {
     func reload(force: Bool = false) {
         guard isViewLoaded else { return }
         rebuildPauseMenu()
-        let entries = app?.agentEntries(monitoredOnly: false) ?? []
+        let entries = app?.agentEntries() ?? []
         let sections = AgentInbox.sections(entries)
         renderedNeedsYouCount = sections.needsYou.count
         renderedDoneCount = sections.done.count

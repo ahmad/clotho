@@ -250,7 +250,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         switch mode {
         case .overview:
-            let agents = app.agentEntries(monitoredOnly: false)
+            let agents = app.agentEntries()
             var source = OverviewSource()
             for (key, session) in app.connections {
                 source.features[key] = session.store.features

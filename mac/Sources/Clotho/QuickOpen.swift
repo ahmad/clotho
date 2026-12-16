@@ -713,7 +713,8 @@ extension AppDelegate {
                 for tab in workspace.tabs {
                     let id = "tab|\(key)|\(tab.id)"
                     let panes = tab.layout.panes
-                    let agent = Self.mostUrgent(panes.compactMap { state.pane($0)?.agent })
+                    // Gated as its mark is: a machine whose agents aren't monitored shows none.
+                    let agent = monitorsAgents(key) ? Self.mostUrgent(panes.compactMap { state.pane($0)?.agent }) : nil
                     let tabGit = git(of: tab, in: store)
                     all.append(CommandBarEntry(item: QuickOpenItem(kind: .tab, title: store.displayTitle(of: tab),
                                                                    subtitle: ([session.title, workspace.name] + [tabGit?.searchText].compactMap { $0 }).joined(separator: " · "), id: id),

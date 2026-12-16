@@ -146,7 +146,7 @@ final class MenuBarController: NSObject {
                 item.button?.toolTip = "Clotho Command Center"
                 statusItem = item
             }
-            update(entries: app?.agentEntries(monitoredOnly: false) ?? [])
+            update(entries: app?.agentEntries() ?? [])
             if Bundle.main.bundleURL.pathExtension == "app" {
                 globalHotKey.register(preset: GlobalHotKeyPreset.current) { [weak self] in
                     self?.togglePopover(nil)
@@ -241,7 +241,7 @@ extension AppDelegate {
         for (key, session) in connections where session.store.features.contains(.alertsV2) {
             snoozeNotify(scope: .machine, id: nil, on: key, minutes: minutes)
         }
-        menuBarController?.update(entries: agentEntries(monitoredOnly: false))
+        menuBarController?.update(entries: agentEntries())
         settingsWindow?.reload()
     }
 
@@ -250,7 +250,7 @@ extension AppDelegate {
         for (key, session) in connections where session.store.features.contains(.alertsV2) {
             setNotifyPolicy(scope: .machine, id: nil, on: key, mode: nil, watchOnce: nil, snoozeUntil: .some(nil))
         }
-        menuBarController?.update(entries: agentEntries(monitoredOnly: false))
+        menuBarController?.update(entries: agentEntries())
         settingsWindow?.reload()
     }
 

@@ -414,7 +414,7 @@ final class MachinesSettingsController: NSViewController, NSTableViewDataSource,
             app?.setMonitorsAgents(key, on)
         }
         targets.append(agentsTarget)
-        let agentsRow = FormRow("Show its agents", caption: "In the sidebar, ⌘P and notifications", control: agents)
+        let agentsRow = FormRow("Show its agents", caption: "In the sidebar, Overview, menu bar, ⌘P and notifications", control: agents)
 
         let scrollbackRow: FormRow
         if unavailable == nil, hello?.features.contains(.settings) == true, let settings = session?.store.settings {

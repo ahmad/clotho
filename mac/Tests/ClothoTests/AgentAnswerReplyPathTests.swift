@@ -34,7 +34,7 @@ final class AgentAnswerReplyPathTests: XCTestCase {
 
         var key: PaneKey { PaneKey(machine: AppDelegate.localKey, pane: pane) }
         var host: PaneHostView? { app.paneHosts[key] }
-        var entry: AgentEntry? { app.agentEntries(monitoredOnly: false).first { $0.pane == pane } }
+        var entry: AgentEntry? { app.agentEntries().first { $0.pane == pane } }
 
         func close() {
             ChangesFixture.quit(app)

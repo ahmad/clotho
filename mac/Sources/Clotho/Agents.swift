@@ -134,7 +134,8 @@ extension AgentInfo {
 extension AppDelegate {
     // MARK: Collecting
 
-    /// Whether a machine's agents show in the sidebar's inbox, notify and count toward the dock badge.
+    /// Whether a machine's agents show at all: in the sidebar, the Overview, the menu bar and ⌘P, in the
+    /// Dock badge and in notifications. The one gate; `agentEntries()` reads it.
     func monitorsAgents(_ key: MachineKey) -> Bool {
         UserDefaults.standard.object(forKey: "MonitorAgents.\(key)") as? Bool ?? true
     }
@@ -144,11 +145,11 @@ extension AppDelegate {
         sync()
     }
 
-    /// Every agent on every monitored machine, most urgent first. With `monitoredOnly` false, on every
-    /// connected machine: the Overview shows them all, whatever the machine's "monitor agents" switch says.
-    func agentEntries(monitoredOnly: Bool = true) -> [AgentEntry] {
+    /// Every agent on every machine whose "monitor agents" switch is on, most urgent first. Every surface
+    /// that lists or counts agents reads this, so they all agree.
+    func agentEntries() -> [AgentEntry] {
         var entries: [AgentEntry] = []
-        for (key, session) in connections where !monitoredOnly || monitorsAgents(key) {
+        for (key, session) in connections where monitorsAgents(key) {
             let state = session.store.state
             for pane in state.panes where pane.exited == nil {
                 guard let info = pane.agent else { continue }
@@ -549,6 +550,8 @@ extension AppDelegate {
 
     func postAgentNotice(machine: MachineKey, pane: PaneID, info after: AgentInfo) {
         guard let session = connections[machine] else { return }
+        // A banner held for its summary doesn't post once the machine's agents stopped being monitored.
+        guard monitorsAgents(machine) else { return log("agent \(machine)/\(pane): agents not monitored") }
         if let pausedUntil = globalAlertsPausedUntil, pausedUntil > Date() {
             return log("agent \(machine)/\(pane): alerts globally paused")
         }

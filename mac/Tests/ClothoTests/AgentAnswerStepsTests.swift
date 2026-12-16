@@ -711,7 +711,7 @@ final class AgentAnswerStepsTests: XCTestCase {
             AppDelegate.openingAgentBringsAppForward = bringsForward
         }
 
-        func currentEntry() -> AgentEntry? { app.agentEntries(monitoredOnly: false).first { $0.pane == pane } }
+        func currentEntry() -> AgentEntry? { app.agentEntries().first { $0.pane == pane } }
     }
 
     private func scene(_ info: AgentInfo) async throws -> Scene {
@@ -724,7 +724,7 @@ final class AgentAnswerStepsTests: XCTestCase {
         let pane = try XCTUnwrap(app.store.focusedPane?.id)
         fake.setAgent(pane, info)
         try await ChangesFixture.wait("agent synced") { app.store.state.pane(pane)?.agent?.question == info.question }
-        let entry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        let entry = try XCTUnwrap(app.agentEntries().first { $0.pane == pane })
         let popover = TriagePopoverController(app: app)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 480), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

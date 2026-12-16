@@ -387,7 +387,7 @@ final class PaneHeaderTests: XCTestCase {
         }
 
         // The inbox row and the Overview card: the text as it came.
-        let entry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        let entry = try XCTUnwrap(app.agentEntries().first { $0.pane == pane })
         XCTAssertEqual(entry.offersReplies, replies, file: file, line: line)
         XCTAssertEqual(entry.info.inboxText, text, file: file, line: line)
         XCTAssertEqual(AgentRow.description(entry), "Needs you: Antigravity, \(entry.place) on \(entry.machineName). \(text)", file: file, line: line)

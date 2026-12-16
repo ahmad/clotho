@@ -540,7 +540,7 @@ final class Phase2MacTests: XCTestCase {
         fake.setAgent(pane, info)
         try await ChangesFixture.wait("request synced") { app.store.state.pane(pane)?.agent?.pendingRequests.first?.id == req.id }
 
-        let liveEntry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        let liveEntry = try XCTUnwrap(app.agentEntries().first { $0.pane == pane })
         let popover = TriagePopoverController(app: app)
         _ = popover.view
         let cardKey = "\(liveEntry.machine)|\(liveEntry.pane)"

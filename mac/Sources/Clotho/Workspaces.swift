@@ -72,9 +72,8 @@ extension AppDelegate {
             sidebar.update(agents: agents, groups: sidebarGroups())
         }
         updateDockBadge(agents)
-        menuBarController?.update(entries: agentEntries(monitoredOnly: false))
-        // The Overview's cards, while it shows: every machine's agents, monitored or not.
-        if isOverviewShown { updateOverview(agents: agentEntries(monitoredOnly: false)) }
+        menuBarController?.update(entries: agents)
+        if isOverviewShown { updateOverview(agents: agents) }
         syncSecondaryWindows()
         let tabs = (workspace?.tabs ?? []).map {
             (id: $0.id, title: store.displayTitle(of: $0), custom: $0.title, maximized: maximized[tabKey($0.id)] != nil,

@@ -76,7 +76,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
             return agent?.kind == info.kind && agent?.state == .waiting && agent?.questions == info.questions
                 && agent?.question == info.question
         }
-        let entry = try XCTUnwrap(app.agentEntries(monitoredOnly: false).first { $0.pane == pane })
+        let entry = try XCTUnwrap(app.agentEntries().first { $0.pane == pane })
 
         let popover = TriagePopoverController(app: app)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 372, height: 420), styleMask: [.titled],
@@ -176,7 +176,7 @@ final class AgentAnswerPopoverTests: XCTestCase {
         XCTAssertNil(after.skipButton)
         XCTAssertEqual(after.viewOnlyLabel?.stringValue, "Answered. Waiting for Antigravity.")
         XCTAssertNil(s.popover.guards[s.cardKey]?.requestID, "nothing left to settle")
-        let stale = try XCTUnwrap(s.app.agentEntries(monitoredOnly: false).first { $0.pane == s.pane })
+        let stale = try XCTUnwrap(s.app.agentEntries().first { $0.pane == s.pane })
         XCTAssertFalse(s.popover.performQuestionAnswer(cardKey: s.cardKey, entry: stale, target: Self.q1, .option(3),
                                                        now: Date().addingTimeInterval(5)))
         try await Task.sleep(nanoseconds: 100_000_000)

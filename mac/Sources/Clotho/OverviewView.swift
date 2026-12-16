@@ -727,6 +727,12 @@ final class OverviewView: NSView, NSSearchFieldDelegate {
     }
 
     private func apply() {
+        // A machine pill on a machine with no cards left (its switch turned off, or it went away) clears
+        // in this pass: no "No agents in this filter" with no pill to unselect. Not through
+        // `onFilterChange`: the caller already brought the peeks up to date.
+        if let machine = machineFilter, !OverviewModel.cards(lanes).contains(where: { $0.key.machine == machine }) {
+            machineFilter = nil
+        }
         shownLanes = OverviewModel.shown(lanes, lane: laneFilter, machine: machineFilter, query: query)
         let cards = shownCards
         let keys = cards.map(\.key)
