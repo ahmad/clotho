@@ -139,6 +139,57 @@ final class AgentStatusAppTests: XCTestCase {
         XCTAssertTrue(app.sidebar.agentRows.isEmpty)
     }
 
+    /// A banner held for its summary doesn't go out when the machine's "monitor agents" switch was turned
+    /// off while it waited; with the switch on, the same held banner goes out when its summary lands.
+    func testAHeldBannerFollowsTheMonitorSwitch() async throws {
+        let (app, fake) = try await launch()
+        let local = AppDelegate.localKey
+        defer {
+            UserDefaults.standard.removeObject(forKey: "MonitorAgents.\(local)")
+            ChangesFixture.quit(app)
+        }
+        let workspace = try XCTUnwrap(app.store.focusedWorkspace?.id)
+        let first = try XCTUnwrap(app.store.focusedPane?.id)
+        // Its own Tab, not the one in front: a notification is never for the pane being looked at.
+        let pane = try await fake.createTab(in: workspace, spawn: SpawnOptions(command: ["/bin/sleep", "600"], cwd: "/tmp")).pane
+        try await fake.focus(.pane(first))
+        try await ChangesFixture.wait("the first Tab in front") { app.store.focusedPane?.id == first && app.store.state.pane(pane) != nil }
+        var posted: [UNNotificationRequest] = []
+        app.postUserNotification = { posted.append($0) }
+        app.summaryHold.wait = 30
+        let key = PaneKey(machine: local, pane: pane)
+        let id = AlertCoordinator.notificationIdentifier(machine: local, pane: pane)
+        func turn(pending: Bool) -> AgentInfo {
+            AgentInfo(kind: "claude", state: .waiting, source: "hook", message: "Which file?", since: Date().timeIntervalSince1970,
+                      attention: true, summary: pending ? nil : "Asks which file to edit.", summaryPending: pending, needsUser: true)
+        }
+        func running() -> AgentInfo {
+            AgentInfo(kind: "claude", state: .running, source: "hook", since: Date().timeIntervalSince1970, attention: false)
+        }
+
+        // Held for its summary; the switch goes off; the summary lands: nothing is posted.
+        fake.setAgent(pane, turn(pending: true))
+        try await ChangesFixture.wait("the banner held") { app.summaryHold.isHolding(key) }
+        app.setMonitorsAgents(local, false)
+        fake.setAgent(pane, turn(pending: false))
+        try await ChangesFixture.wait("the hold released") {
+            !app.summaryHold.isHolding(key) && app.store.state.pane(pane)?.agent?.isSummaryPending == false
+        }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(posted.isEmpty, "nothing posted with the switch off: \(posted.map(\.content.title))")
+
+        // The switch back on, and a new turn held the same way: it goes out when its summary lands.
+        app.setMonitorsAgents(local, true)
+        fake.setAgent(pane, running())
+        try await ChangesFixture.wait("running") { app.store.state.pane(pane)?.agent?.state == .running }
+        fake.setAgent(pane, turn(pending: true))
+        try await ChangesFixture.wait("the banner held again") { app.summaryHold.isHolding(key) }
+        XCTAssertTrue(posted.isEmpty, "held, not posted yet")
+        fake.setAgent(pane, turn(pending: false))
+        try await ChangesFixture.wait("the banner posted") { posted.contains { $0.identifier == id } }
+        XCTAssertEqual(posted.count, 1)
+    }
+
     /// Progress reaches the Tab, the pane header, the row and the card from the model, and only on a
     /// machine with the feature; it raises nothing.
     func testProgressShowsOnTheTabTheHeaderTheRowAndTheCard() async throws {
