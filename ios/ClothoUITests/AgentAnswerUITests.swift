@@ -510,6 +510,63 @@ final class AgentAnswerUITests: XCTestCase {
         closeTab(app)
     }
 
+    /// The Write-in's keyboard: the field keeps it while its answer is on its way and after it went (taking no typing,
+    /// the terminal's key bar not up), and the Pane's terminal gets it as soon as the panel takes no more typing for
+    /// good: when the question ends after the answer (`ends`: the agent runs on and the panel goes), when the next step
+    /// shows (`steps`: question 2 has no Write-in), and when a refusal ends the question (`refuse-stale`). The Pane
+    /// was made on the phone, so its terminal takes typing.
+    func testTheWriteInsKeyboardGoesToTheTerminal() throws {
+        executionTimeAllowance = 720
+        for scenario in ["ends", "steps", "refuse-stale"] {
+            let app = launch(scenario: scenario, extra: ["-FakeStepGap", "3"])
+            newPane(app)
+            let keyBar = app.buttons.matching(identifier: "key.hideKeyboard").firstMatch
+            XCTAssertTrue(element(app, "agentAnswerPanel").waitForExistence(timeout: 15), "\(scenario): the Pane's bar has no answer panel")
+            let field = element(app, "answerWriteInField")
+            revealInBar(app, field)
+            XCTAssertTrue(waitEnabled(field), "\(scenario): the Write-in field never took the keyboard")
+            field.tap()
+            field.typeText("staging42")
+            XCTAssertTrue(hasKeyboard(field), "\(scenario): the Write-in field doesn't have the keyboard")
+            XCTAssertFalse(keyBar.exists, "\(scenario): the terminal's key bar is up while the Write-in has the keyboard")
+            let send = app.buttons.matching(identifier: "answerWriteInSend").firstMatch
+            revealInBar(app, send)
+            XCTAssertTrue(waitEnabled(send), "\(scenario): Send stays off with a Write-in typed")
+            send.tap()
+            XCTAssertTrue(waitForSend(app, count: 1), "\(scenario): Send sent nothing")
+            XCTAssertEqual(sends(app)?.last, scenario == "steps" ? "text staging42 #1" : "text staging42")
+            let note = element(app, "answerNote")
+            switch scenario {
+            case "refuse-stale":
+                // The question is over at once: nothing to wait for.
+                XCTAssertTrue(waitForText(note, Self.changed), "\(scenario): the bar doesn't say the question is gone: \(text(of: note))")
+            default:
+                // Sent, and the panel is waiting: the field keeps the keyboard and takes no typing.
+                let waiting = scenario == "ends" ? Self.answered : Self.awaitingNext
+                XCTAssertTrue(waitForText(note, waiting, timeout: 5), "\(scenario): the bar doesn't say the answer went: \(text(of: note))")
+                XCTAssertTrue(hasKeyboard(field), "\(scenario): the field gave up the keyboard before the panel was done with it")
+                XCTAssertFalse(field.isEnabled, "\(scenario): the field takes typing after its answer went")
+                XCTAssertFalse(keyBar.exists, "\(scenario): the terminal's key bar came up before the panel was done")
+                attachScreen("answer write-in \(scenario), sent, the field keeps the keyboard")
+                if scenario == "ends" {
+                    XCTAssertTrue(element(app, "agentAnswerPanel").waitForNonExistence(timeout: 15), "\(scenario): the question never ended")
+                } else {
+                    XCTAssertTrue(waitForText(element(app, "answerPosition"), "Question 2 of 2", timeout: 15), "\(scenario): question 2 never came")
+                }
+            }
+            XCTAssertTrue(keyBar.waitForExistence(timeout: 5), "\(scenario): the terminal didn't get the keyboard")
+            XCTAssertFalse(field.exists && hasKeyboard(field), "\(scenario): the Write-in field still has the keyboard")
+            attachScreen("answer write-in \(scenario), the terminal has the keyboard")
+            closeTab(app)
+            app.terminate()
+        }
+    }
+
+    /// Whether the element has the keyboard.
+    private func hasKeyboard(_ element: XCUIElement) -> Bool {
+        element.exists && (element.value(forKey: "hasKeyboardFocus") as? Bool ?? false)
+    }
+
     // MARK: Made-up agents: the settle
 
     /// A question that just appeared takes no tap for a moment (`-AnswerSettle` makes it long enough to see): the
@@ -926,7 +983,8 @@ final class AgentAnswerUITests: XCTestCase {
     /// of `steps-refused` (multi-select, its options scroll upright and sideways): a tick on the lowest box in view, then
     /// Submit All Answers, refused `not_showing`, then pressed again (`assertAPressMovesNothing`). On the Pane's bar
     /// and the Briefing's (which offers Open Pane), upright and sideways, at the usual text size and at Accessibility
-    /// L; and sideways at Accessibility XXXL, where the bar draws at Accessibility L and stays within 220 pt.
+    /// L; and sideways at Accessibility XXXL, where the bar draws at Accessibility L and stays within 220 pt. On the
+    /// Pane's bar the terminal keeps two lines, and "Fit to phone" lies over nothing above it.
     func testStepsAPressMovesNothingOnQuestion2() throws {
         try pressMovesNothingMatrix(scenario: "steps-refused", single: false)
     }
@@ -950,7 +1008,7 @@ final class AgentAnswerUITests: XCTestCase {
         let large = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
         for (scenario, single) in [("steps-refused1", true), ("steps-refused", false)] {
             for (size, extra) in [("usual text", [String]()), ("large text", large)] {
-                app = launch(scenario: scenario, extra: extra)
+                app = launch(scenario: scenario, extra: AnswerLayoutProbe.gated + extra)
                 if app.buttons["Pane actions"].firstMatch.waitForExistence(timeout: 5) { leavePane(app) }
                 app.showTab("Agents")
                 let triage = app.buttons["triageDeckButton"]
@@ -993,7 +1051,7 @@ final class AgentAnswerUITests: XCTestCase {
             let place = "question \(single ? 1 : 2), \(path.briefing ? "the Briefing's" : "the Pane's") bar, "
                 + "\(path.sideways ? "sideways" : "upright"), \(path.size)"
             XCUIDevice.shared.orientation = .portrait
-            app = launch(scenario: scenario, extra: ["-FakeAgentBriefing", "YES"] + path.extra)
+            app = launch(scenario: scenario, extra: ["-FakeAgentBriefing", "YES"] + AnswerLayoutProbe.gated + path.extra)
             reopenNewestPane(app)
             if path.briefing {
                 let modes = app.segmentedControls["paneModeToggle"]
@@ -1008,11 +1066,12 @@ final class AgentAnswerUITests: XCTestCase {
             }
             sleep(1)
             hideKeyboard(app)
-            // Sideways the bar stays within 220 pt at every text size; upright within 280 at the usual size (at a
-            // large one its options keep their 170 pt, and it grows past that).
-            let limit: CGFloat? = path.sideways ? 220 : (path.extra.isEmpty ? 280 : nil)
+            // Sideways the bar stays within 220 pt at every text size. Upright it takes what the terminal leaves (a
+            // third of the height, at least), and the terminal keeps its two lines either way.
+            let limit: CGFloat? = path.sideways ? 220 : nil
             assertAPressMovesNothing(app, in: element(app, "paneAgentBar"), single: single, openPane: path.briefing,
                                      limit: limit, place: place)
+            if !path.briefing { assertTerminalKeepsItsRoom(app, place: place) }
             if !path.sideways, !path.extra.isEmpty {
                 let scroll = app.scrollViews.matching(identifier: "answerPanelScroll").firstMatch
                 let panel = element(app, "agentAnswerPanel")
@@ -1233,6 +1292,68 @@ final class AgentAnswerUITests: XCTestCase {
         sleep(1)
         XCTAssertEqual(keys(), "1" + "23\r", "the picker got more than the two answers")
         attachScreen("answer e2e quiz answered")
+        closeTab(app)
+    }
+
+    /// Through the Mac's dev clothod with `agent.answer.steps`: the stand-in asks its one question (`!ask`) with agy's
+    /// picker (`?quiz ... post s3`). A Write-in typed in the Pane's bar and sent reaches the picker as agy's own Write-in
+    /// (agy reports `A1: text staging42`), and the stand-in then reports the call over (its PostToolUse), so the question
+    /// ends and the panel goes. The Write-in kept the keyboard until then; then the Pane's terminal has it: a line typed
+    /// goes to the stand-in.
+    func testEndToEndWriteInThenTheTerminalHasTheKeyboard() throws {
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.standIn + "/has-steps"),
+                          "this clothod has no agent.answer.steps (build.sh wrote no \(Self.standIn)/has-steps): test a dist built from main")
+        executionTimeAllowance = 480
+        let result = Self.standIn + "/agy.result"
+        try? FileManager.default.removeItem(atPath: result)
+        let app = launch(["-UITesting"])
+        newPane(app)
+        let tag = "t\(Int.random(in: 100_000...999_999))"
+        typeLine(app, "clear; \(Self.standIn)/agy \(tag)")
+        XCTAssertTrue(waitForStandIn(tag, "ready"), "the stand-in didn't start: \(standInLog())")
+        typeLine(app, "!ask")
+        XCTAssertTrue(waitForStandIn(tag, "line !ask"), "the stand-in's hook didn't run: \(standInLog())")
+        let blocked = "7501;state=blocked:kind=question:app=antigravity:msg=" + Data(Self.standInQuestion.utf8).base64EncodedString()
+        typeLine(app, blocked)
+        XCTAssertTrue(waitForStandIn(tag, "line " + blocked), "the stand-in didn't say blocked: \(standInLog())")
+        typeLine(app, "?quiz kitty paste post s3")
+        hideKeyboard(app)
+        XCTAssertTrue(waitForStandIn(tag, "quiz 1"), "the stand-in never drew its picker: \(standInLog())")
+        // The app's own banner for the wait covers the navigation bar for a moment: let it go.
+        let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard").descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == 'NotificationShortLookView'")).firstMatch
+        if banner.waitForExistence(timeout: 3) { _ = banner.waitForNonExistence(timeout: 15) }
+
+        let keyBar = app.buttons.matching(identifier: "key.hideKeyboard").firstMatch
+        let field = element(app, "answerWriteInField")
+        XCTAssertTrue(field.waitForExistence(timeout: 30), "the bar offers no Write-in for the question")
+        XCTAssertFalse(element(app, "fakeAnswerLog").exists, "the made-up sender is on in a run without made-up agents")
+        revealInBar(app, field)
+        XCTAssertTrue(waitEnabled(field, timeout: 15), "the Write-in field never took the keyboard")
+        field.tap()
+        field.typeText("staging42")
+        XCTAssertTrue(hasKeyboard(field), "the Write-in field doesn't have the keyboard")
+        XCTAssertFalse(keyBar.exists, "the terminal's key bar is up while the Write-in has the keyboard")
+        XCTAssertEqual(keys(), "", "typing the Write-in reached the picker")
+        attachScreen("answer e2e write-in typed")
+        let send = app.buttons.matching(identifier: "answerWriteInSend").firstMatch
+        let taps = tapUntilTaken(app, send, "Send") { !self.keys().isEmpty }
+        XCTAssertTrue(waitFor(timeout: 10) { !self.keys().isEmpty }, "nothing reached the picker after \(taps) tap(s): \(text(of: element(app, "answerNote")))")
+
+        // What agy got, and what it reports; then its PostToolUse ends the question.
+        XCTAssertTrue(waitFor(timeout: 15) {
+            ((try? String(contentsOfFile: result, encoding: .utf8)) ?? "").trimmingCharacters(in: .newlines) == "A1: text staging42"
+        }, "the picker reports \((try? String(contentsOfFile: result, encoding: .utf8)) ?? "nothing"); it got \(keys().debugDescription)")
+        XCTAssertTrue(waitForStandIn(tag, "posted"), "the stand-in didn't report the call over: \(standInLog())")
+        XCTAssertTrue(element(app, "agentAnswerPanel").waitForNonExistence(timeout: 20), "the question never ended in the app")
+        XCTAssertTrue(keyBar.waitForExistence(timeout: 5), "the question ended and the terminal didn't get the keyboard")
+        XCTAssertFalse(field.exists && hasKeyboard(field), "the Write-in field still has the keyboard")
+        attachScreen("answer e2e write-in, question over, the terminal has the keyboard")
+
+        // The terminal takes the typing: a line goes to the stand-in, which takes lines again.
+        let line = "typed-after-\(tag)"
+        app.typeText(line + "\n")
+        XCTAssertTrue(waitForStandIn(tag, "line " + line), "a line typed once the question ended didn't reach the terminal: \(standInLog())")
         closeTab(app)
     }
 
@@ -1542,7 +1663,7 @@ final class AgentAnswerUITests: XCTestCase {
     }
 
     /// Held sideways (a short height), the bar's panel stays within the window, under the navigation bar: the
-    /// step's position is in view, and so are Submit and Skip. Then upright again.
+    /// step's position is in view, and so are Submit and Skip, and the terminal keeps two lines. Then upright again.
     private func assertFitsSideways(_ app: XCUIApplication, position: XCUIElement) {
         XCUIDevice.shared.orientation = .landscapeLeft
         defer {
@@ -1567,6 +1688,7 @@ final class AgentAnswerUITests: XCTestCase {
             XCTAssertTrue(isPinned(app, button), "held sideways, \(action) isn't in view under the options: it is at \(button.frame), the panel at \(element(app, "agentAnswerPanel").frame)")
             XCTAssertLessThanOrEqual(button.frame.maxY, window.frame.maxY + 0.5, "held sideways, \(action) is off the bottom: \(button.frame)")
         }
+        assertTerminalKeepsItsRoom(app, place: "held sideways")
         attachScreen("answer steps question 2 of 2 sideways")
     }
 

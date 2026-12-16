@@ -24,6 +24,9 @@ struct PaneBriefingView: View {
     @State private var commentTarget: DiffCommentTarget?
     @State private var copiedTurnID: UInt64?
     @State private var toast: String?
+    /// The height the cards share with the bar under them (`AnswerBarRoom`).
+    @State private var sharedHeight: CGFloat = 0
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     init(
         connection: MachineConnection,
@@ -198,6 +201,12 @@ struct PaneBriefingView: View {
                     onReply: { onReplySheet?() },
                     onOpenPane: onSwitchToTerminal
                 )
+                // The cards keep a line's room (upright, a third of the height as a rule) whatever the bar holds. One bar
+                // per Pane: another Pane's starts with nothing of this one's.
+                .environment(\.answerBarRoom, sharedHeight > 0
+                    ? AnswerBarRoom(shared: sharedHeight, least: 44, compactHeight: verticalSizeClass == .compact)
+                    : nil)
+                .id(pane.id)
             } else if !store.isSaved {
                 PromptComposerBar(
                     paneID: paneID,
@@ -208,6 +217,7 @@ struct PaneBriefingView: View {
                 )
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sharedHeight = $0 }
         .overlay(alignment: .bottom) {
             if let toast {
                 Text(toast)

@@ -52,6 +52,12 @@ struct PaneScreen: View {
     }
     /// Tracks whether the user has scrolled back in the terminal (shows floating "↓ Bottom").
     @State private var isScrolledBack = false
+    /// How tall the terminal is, and the height it shares with the bar under it (`answerBarRoom`).
+    @State private var terminalHeight: CGFloat = 0
+    @State private var sharedHeight: CGFloat = 0
+    /// How tall the floating "Bottom" and "Fit to phone" are, with their margin, as last shown.
+    @State private var floatingHeight: CGFloat = 44
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// Panes spawned from this phone right now (New Workspace / New Tab / Split) start interactive immediately.
     @State private var interactivePanes: Set<PaneID>
     /// Armed when `PaneScreen` was opened for a newly spawned pane whose pane ID may not be in `store.state`
@@ -125,39 +131,48 @@ struct PaneScreen: View {
                 FindBar(find: find, machine: connection.machine.displayName) { stopFinding() }
             }
             statusBar
-            HStack(spacing: 0) {
-                primaryPaneArea
-                if sizeClass == .regular, showingChangesDrawer, let pane,
-                   pane.git != nil, store.features.contains(.gitChanges) {
-                    Divider()
-                    GitDiffView(
+            // What the terminal and the bar under it share: the bar's answer panel takes no more of it than
+            // leaves the terminal its room (`AnswerBarRoom`).
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    primaryPaneArea
+                    if sizeClass == .regular, showingChangesDrawer, let pane,
+                       pane.git != nil, store.features.contains(.gitChanges) {
+                        Divider()
+                        GitDiffView(
+                            connection: connection,
+                            paneID: pane.id,
+                            embeddedDrawer: true,
+                            onOpenWorktreeSheet: store.features.contains(.worktree) ? { showingNewWorktree = true } : nil,
+                            onOpenWorktreesManager: store.features.contains(.gitV2) ? { showingWorktreesManager = true } : nil
+                        )
+                        .frame(width: 380)
+                        .accessibilityIdentifier("ipadChangesDrawer")
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { terminalHeight = $0 }
+                // Non-blocking large paste choice bar (>10 KiB: Paste inline | Paste as File; >2 MiB: Paste as File only).
+                if let prompt = largePastePrompt, let pane {
+                    largePasteBar(prompt: prompt, pane: pane)
+                }
+                // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode, or
+                // holds a picker question (also while it runs or is muted: its options stay readable there). One per
+                // Pane: another Pane's bar starts with nothing of this one's.
+                if displayMode == .terminal, let pane, let agent = connection.shownAgent(pane),
+                   agent.needsAttention || agent.holdsPickerQuestion, !store.isSaved {
+                    InPaneAgentBar(
+                        pane: pane,
+                        agent: agent,
                         connection: connection,
-                        paneID: pane.id,
-                        embeddedDrawer: true,
-                        onOpenWorktreeSheet: store.features.contains(.worktree) ? { showingNewWorktree = true } : nil,
-                        onOpenWorktreesManager: store.features.contains(.gitV2) ? { showingWorktreesManager = true } : nil
+                        onReply: {
+                            if let row = currentAgentRow { replyingRow = row }
+                        }
                     )
-                    .frame(width: 380)
-                    .accessibilityIdentifier("ipadChangesDrawer")
+                    .environment(\.answerBarRoom, answerBarRoom)
+                    .id(pane.id)
                 }
             }
-            // Non-blocking large paste choice bar (>10 KiB: Paste inline | Paste as File; >2 MiB: Paste as File only).
-            if let prompt = largePastePrompt, let pane {
-                largePasteBar(prompt: prompt, pane: pane)
-            }
-            // Pinned In-Pane Agent Action Bar whenever the open pane's agent needs attention in Terminal mode, or
-            // holds a picker question (also while it runs or is muted: its options stay readable there).
-            if displayMode == .terminal, let pane, let agent = connection.shownAgent(pane),
-               agent.needsAttention || agent.holdsPickerQuestion, !store.isSaved {
-                InPaneAgentBar(
-                    pane: pane,
-                    agent: agent,
-                    connection: connection,
-                    onReply: {
-                        if let row = currentAgentRow { replyingRow = row }
-                    }
-                )
-            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sharedHeight = $0 }
             // Git strip (tappable to open Changes & Diff, with page dots + one-handed Tab swipe), or slim Tab pager strip outside git.
             if let git = pane?.git {
                 GitStrip(git: git, tabCount: workspaceTabs.count, tabIndex: currentTabIndex,
@@ -474,8 +489,32 @@ struct PaneScreen: View {
         isScrolledBack = host.isScrolledBack
     }
 
+    /// The room the bar's answer panel gets: the height the terminal and the bar share, less about two of the
+    /// terminal's lines at its font (upright, as a rule, a third of that height and the picker's page). See
+    /// `AnswerBarRoom`.
+    private var answerBarRoom: AnswerBarRoom? {
+        guard sharedHeight > 0 else { return nil }
+        let line = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular).lineHeight
+        return AnswerBarRoom(shared: sharedHeight, least: ceil(line * 2) + PaneHostView.padding * 2,
+                             page: ceil(line * AnswerBarRoom.pageLines) + PaneHostView.padding * 2,
+                             compactHeight: verticalSizeClass == .compact)
+    }
+
+    /// Whether the floating controls fit in the terminal: where it is shorter than they are (an answer bar
+    /// held sideways), they would draw over what is above it, so they don't show.
+    private var floatingControlsFit: Bool { terminalHeight >= floatingHeight + 8 }
+
     @ViewBuilder
     private func floatingTerminalControls(for host: PaneHostView) -> some View {
+        if floatingControlsFit {
+            floatingTerminalButtons(for: host)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if $0 > 20 { floatingHeight = $0 } }
+        }
+    }
+
+    /// "Bottom" and "Fit to phone", at most at the answer bar's largest text size.
+    @ViewBuilder
+    private func floatingTerminalButtons(for host: PaneHostView) -> some View {
         HStack(spacing: 8) {
             if isScrolledBack {
                 Button {
@@ -508,6 +547,7 @@ struct PaneScreen: View {
                 .accessibilityIdentifier("fitToPhone")
             }
         }
+        .dynamicTypeSize(...AgentAnswerPanel.barLargestType)
         .padding(.trailing, 10)
         .padding(.bottom, 10)
     }
@@ -930,6 +970,9 @@ struct InPaneAgentBar: View {
     var onOpenPane: (() -> Void)? = nil
 
     @StateObject private var guardModel = DecisionGuardModel()
+    /// The room the Pane gives the bar, and how tall the bar is, for the answer panel (`AnswerBarRoom`).
+    @Environment(\.answerBarRoom) private var room
+    @State private var barHeight: CGFloat = 0
     @State private var denyingWithReason: PermissionRequest?
     @State private var denyReasonText = ""
     @State private var note: String?
@@ -984,6 +1027,11 @@ struct InPaneAgentBar: View {
                 }
                 AgentAnswerPanel(info: agent, pane: pane.id, connection: connection, scopeKey: scopeKey,
                                  style: .bar, onOpenPane: onOpenPane)
+                    .environment(\.answerBarRoom, room.map { room in
+                        var room = room
+                        room.bar = barHeight
+                        return room
+                    })
             } else {
                 standardContent
             }
@@ -997,6 +1045,7 @@ struct InPaneAgentBar: View {
         .frame(maxWidth: .infinity)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("paneAgentBar")
         .onAppear { guardModel.sync(requestID: activeRequest?.id, scopeKey: scopeKey) }

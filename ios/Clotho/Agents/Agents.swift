@@ -203,7 +203,7 @@ extension MachineConnection {
         if let scenario = FakeAgents.answerScenario {
             return FakeAgents.answerAgent(scenario, pane: pane.id, answered: fakeAnswered.contains(pane.id),
                                           acked: fakeAcked.contains(pane.id), muted: fakeMuted.contains(pane.id),
-                                          step: fakeStep[pane.id])
+                                          step: fakeStep[pane.id], ended: fakeEnded.contains(pane.id))
         }
         #endif
         let states: [AgentInfo.State] = [.waiting, .running, .done, .error, .starting]
@@ -241,7 +241,8 @@ extension MachineConnection {
     /// first send for each step with `busy`, `steps-busy2` every one; `steps-stale` refuses step 1 with
     /// `stale` and shows step 2 after the gap; `steps-back` goes back to step 1 a second after step 2
     /// shows; `steps-slow` replies 2 s after the step was taken back; `steps-refused` and `steps-refused1`
-    /// refuse every answer with `not_showing`, 2.5 s after it was sent. The made-up agents bypass the
+    /// refuse every answer with `not_showing` once the test lets them (`refusalGate`), or 2.5 s after it was
+    /// sent. `ends` takes the answer, and `stepGap` later the question ends. The made-up agents bypass the
     /// model store, so every change here brings the answer center up to date itself.
     func fakeAnswer(_ scenario: String, pane: PaneID, target: AgentAnswerTarget, _ answer: AgentAnswer) async throws {
         fakeAnswerCount += 1
@@ -258,14 +259,20 @@ extension MachineConnection {
             objectWillChange.send()
             answers.sync(pane, with: answerAgent(pane))
             if scenario == "slow" { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+            if scenario == "ends" { fakeEnd(pane) }
             return
         }
         guard let step = held.step, target.index == step.index else {
             throw BackendError(code: "stale", message: "question \(target.index.map(String.init) ?? "-") is not the one showing")
         }
         if scenario == "steps-refused" || scenario == "steps-refused1" {
-            // A moment on the way first, so the tests see the panel while the answer is sending.
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            // On its way until the test lets the refusal come (`-FakeRefusalGate`), so it sees the panel while
+            // the answer is sending however slow the simulator is; without a gate, 2.5 s.
+            if let gate = FakeAgents.refusalGate {
+                await FakeAgents.waitForGate(gate)
+            } else {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
             throw BackendError(code: "not_showing", message: "made-up refusal: the picker isn't on the Pane's screen")
         }
         let tries = fakeBusyCounts[target, default: 0] + 1
@@ -287,6 +294,18 @@ extension MachineConnection {
             fakeMoveStep(pane, to: nil, from: 0)
         } else {
             fakeMoveStep(pane, to: next, from: 0, thenBackTo: scenario == "steps-back" && next == 2 ? 1 : nil)
+        }
+    }
+
+    /// After `FakeAgents.stepGap`, the made-up agent's question ends: it runs on, asking nothing (`ends`).
+    private func fakeEnd(_ pane: PaneID) {
+        let gap = FakeAgents.stepGap
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(gap * 1_000_000_000))
+            guard let self else { return }
+            self.fakeEnded.insert(pane)
+            self.objectWillChange.send()
+            self.answers.sync(pane, with: self.answerAgent(pane))
         }
     }
 
@@ -381,6 +400,27 @@ enum FakeAgents {
         #endif
     }
 
+    /// With `-FakeRefusalGate <path>` (DEBUG builds), a `steps-refused` answer stays on its way until a file is
+    /// at that path (the UI test makes it), which it then takes away, and only then is refused. A test that
+    /// never makes it gets the refusal after a minute.
+    static var refusalGate: String? {
+        #if DEBUG
+        guard let path = UserDefaults.standard.string(forKey: "FakeRefusalGate"), path.hasPrefix("/tmp/") else { return nil }
+        return path
+        #else
+        return nil
+        #endif
+    }
+
+    /// Waits until the file at `path` is there, then takes it away (`refusalGate`); a minute at most.
+    static func waitForGate(_ path: String) async {
+        let deadline = Date().addingTimeInterval(60)
+        while !FileManager.default.fileExists(atPath: path), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
     /// With `-FakeStepGap <seconds>` (DEBUG builds), how long a made-up picker of several questions shows
     /// no step after an answer before the next question (or none) shows; 1 s otherwise.
     static var stepGap: TimeInterval {
@@ -419,10 +459,14 @@ enum FakeAgents {
     /// - `steps-slow`: the reply comes 2 s after the step was taken back.
     /// - `steps-offline`: `steps`, on a machine that can't take `agent.answer`.
     /// - `steps-refused`: starts at question 2 (multi-select), and every answer is refused `not_showing`,
-    ///   which offers Open Pane, 2.5 s after it was sent (so the answer is seen on its way).
+    ///   which offers Open Pane, once the test lets it (`refusalGate`) or 2.5 s after it was sent (so the
+    ///   answer is seen on its way).
     /// - `steps-refused1`: the same, starting at question 1 (single-select, with the Write-in).
+    ///
+    /// - `ends`: `options`, and `stepGap` after an answer went the question ends: the agent runs on, asking
+    ///   nothing, and the panel goes.
     static let answerScenarios = ["options", "long", "viewonly", "multi", "several", "running", "offline", "slow",
-                                  "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy",
+                                  "refuse-stale", "refuse-not_showing", "refuse-unsupported", "refuse-busy", "ends",
                                   "steps", "steps-skiponly", "steps-pagenotshowing", "steps-notlisted", "steps-notanswerable",
                                   "steps-back", "steps-stale", "steps-busy", "steps-busy2", "steps-slow", "steps-offline",
                                   "steps-refused", "steps-refused1"]
@@ -494,9 +538,14 @@ enum FakeAgents {
     /// The scenario's agent for `pane`: a hook-reported Antigravity with `questions`, and the `question`
     /// its picker would be answered by unless the scenario has none or it was `answered` from here.
     /// `step`: in a `steps` scenario, which question of the call the picker shows (0: none, so no
-    /// `question.step`); nil is the scenario's first (`firstStep`).
+    /// `question.step`); nil is the scenario's first (`firstStep`). `ended`: the question is over, and the
+    /// agent runs on asking nothing.
     static func answerAgent(_ scenario: String, pane: PaneID, answered: Bool = false, acked: Bool = false,
-                            muted: Bool = false, step: Int? = nil) -> AgentInfo {
+                            muted: Bool = false, step: Int? = nil, ended: Bool = false) -> AgentInfo {
+        if ended {
+            return AgentInfo(kind: "antigravity", state: .running, source: "hook", message: "Writing the notes app",
+                             since: started - Double(pane) * 90, attention: false, muted: muted, needsUser: nil)
+        }
         let all = ["option", "text", "skip"]
         func ask(_ text: String, _ labels: [String], multiSelect: Bool = false) -> AskQuestion {
             AskQuestion(question: text, multiSelect: multiSelect, options: labels.map { AskQuestionOption(label: $0) })

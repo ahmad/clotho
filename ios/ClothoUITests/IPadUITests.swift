@@ -569,7 +569,7 @@ final class IPadUITests: XCTestCase {
             // Opened from the sidebar in landscape, where the sidebar is beside the Pane.
             XCUIDevice.shared.orientation = .landscapeLeft
             app.launchArguments = ["-UITesting", "-FakeAgents", "YES", "-FakeAgentAnswer", path.scenario, "-FakeAgentBriefing", "YES"]
-                + path.extra
+                + AnswerLayoutProbe.gated + path.extra
             app.launch()
             if !actions.waitForExistence(timeout: 5) {
                 hideKeyboard(app)

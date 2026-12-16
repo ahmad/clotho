@@ -356,6 +356,8 @@ private struct TriageDeckCardView: View {
             if holdsPickerQuestion {
                 AgentAnswerStatusLine(info: row.info, pane: row.pane, connection: connection, style: .deck,
                                       onOpenPane: onOpenPane)
+                    // As the bar's: past Accessibility L it would take most of the card's room.
+                    .dynamicTypeSize(...AgentAnswerPanel.barLargestType)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 4)
             }

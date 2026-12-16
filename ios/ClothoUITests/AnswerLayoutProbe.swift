@@ -5,6 +5,13 @@ import XCTest
 /// Skip Question, the Write-in and its Send, every option in view and the bar's Resolve are taken from one snapshot
 /// before the press, while the answer is on its way, and after it was refused, and must not change.
 enum AnswerLayoutProbe {
+    /// The file that lets a made-up `steps-refused` answer come back refused (`-FakeRefusalGate`): the answer stays on
+    /// its way until the test makes it, so the test sees it sending however slow the simulator is. On the Mac's `/tmp`,
+    /// where the runner and the app both are.
+    static let refusalGate = "/tmp/cki-ios-refusal-gate"
+    /// The launch arguments that hold the made-up refusal at `refusalGate`.
+    static let gated = ["-FakeRefusalGate", refusalGate]
+
     /// Whether the element with this identifier is one whose place is checked.
     static func isChecked(_ identifier: String) -> Bool {
         identifier.hasPrefix("answerOption-")
@@ -38,7 +45,8 @@ enum AnswerLayoutProbe {
 extension XCTestCase {
     /// The rule on one path. The panel under `root` (the Pane's or the Briefing's bar, or the deck's card) shows
     /// `steps-refused` (question 2 of 2, multi-select: `single` false) or `steps-refused1` (question 1 of 2,
-    /// single-select, with the Write-in), whose answers are refused `not_showing` 2.5 s after they go. The control
+    /// single-select, with the Write-in), launched with `AnswerLayoutProbe.gated`: each answer is on its way until this
+    /// lets it be refused `not_showing` (`refusalGate`), once the frames while sending are taken. The control
     /// pressed is as far down as can be: on question 1 the lowest option in view, on question 2 a tick on the lowest
     /// box in view, then Submit All Answers. Before the press, while it is on its way (Sending), after the refusal,
     /// and the same again for a second press, nothing checked (`AnswerLayoutProbe`) moved; the note says why and is
@@ -129,12 +137,17 @@ extension XCTestCase {
 
         for round in 1...2 {
             let when = round == 1 ? "" : " (pressed again)"
+            try? FileManager.default.removeItem(atPath: AnswerLayoutProbe.refusalGate)
             pressed.tap()
             let sending = part("answerSending")
-            XCTAssertTrue(sending.waitForExistence(timeout: 2), "\(place)\(when): nothing says the answer is on its way")
+            // The answer stays on its way until the gate is made below, however long a query takes.
+            XCTAssertTrue(sending.waitForExistence(timeout: 10), "\(place)\(when): nothing says the answer is on its way")
             let whileSending = AnswerLayoutProbe.frames(root)
             if round == 1 { attachScreen("answer press moves nothing, \(place), sending") }
             assertSameFrames(before, whileSending, "\(place), sending\(when)")
+            XCTAssertTrue(sending.exists, "\(place)\(when): the answer was no longer on its way when its frames were taken")
+            XCTAssertTrue(FileManager.default.createFile(atPath: AnswerLayoutProbe.refusalGate, contents: Data()),
+                          "\(place)\(when): couldn't let the refusal come (\(AnswerLayoutProbe.refusalGate))")
 
             let note = part("answerNote")
             XCTAssertTrue(waitFor(15) { text(note) == notShowing }, "\(place)\(when): the note reads \(text(note))")
@@ -173,6 +186,33 @@ extension XCTestCase {
                 XCTAssertGreaterThanOrEqual(scroll.frame.height, 43.5, "\(place)\(when): no room left for the options: \(scroll.frame)")
             }
             if round == 1 { attachScreen("answer press moves nothing, \(place), refused") }
+        }
+    }
+
+    /// Where the Pane's bar is up, in Terminal: the terminal, between what is above it (the navigation bar, the Briefing
+    /// and Terminal choice) and the bar, keeps at least two lines (of the app's usual 11 pt font: 2 × 13 pt), and the
+    /// floating "Fit to phone" and "Bottom", where they show, lie over neither the choice nor the navigation bar.
+    func assertTerminalKeepsItsRoom(_ app: XCUIApplication, place: String) {
+        let bar = app.descendants(matching: .any).matching(identifier: "paneAgentBar").firstMatch
+        let navigation = app.navigationBars.firstMatch
+        let modes = app.segmentedControls["paneModeToggle"]
+        guard bar.exists, navigation.exists else {
+            XCTFail("\(place): no bar or navigation bar to measure the terminal between")
+            return
+        }
+        let top = max(navigation.frame.maxY, modes.exists ? modes.frame.maxY : 0)
+        let terminal = bar.frame.minY - top
+        XCTAssertGreaterThanOrEqual(terminal, 26, "\(place): the terminal has \(terminal) pt between \(top) and the bar (\(bar.frame)), under two lines")
+        for identifier in ["fitToPhone", "scrollToBottom"] {
+            let control = app.buttons.matching(identifier: identifier).firstMatch
+            guard control.exists, !control.frame.isEmpty else { continue }
+            XCTAssertFalse(control.frame.intersects(navigation.frame),
+                           "\(place): \(identifier) (\(control.frame)) lies over the navigation bar (\(navigation.frame))")
+            if modes.exists {
+                XCTAssertFalse(control.frame.intersects(modes.frame),
+                               "\(place): \(identifier) (\(control.frame)) lies over the Briefing and Terminal choice (\(modes.frame))")
+            }
+            XCTAssertLessThanOrEqual(control.frame.maxY, bar.frame.minY + 0.5, "\(place): \(identifier) (\(control.frame)) lies over the bar")
         }
     }
 

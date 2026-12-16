@@ -27,9 +27,9 @@ import UIKit
 struct AgentAnswerPanel: View {
     /// Where the panel sits. Only spacing and fonts differ, and the bar scrolls its question.
     enum Style {
-        /// The Pane's bar and the Briefing's bar: tight, at most `barMaxHeight` tall (more where the Pane
-        /// has the room, less where the height is short), with Submit, Skip and the status line always
-        /// pinned under the question as it scrolls.
+        /// The Pane's bar and the Briefing's bar: tight, as tall as the room the Pane gives it (`AnswerBarRoom`;
+        /// within `barMaxHeightShort` where the height is short and `barMaxHeightRoomy` on the iPad), with
+        /// Submit, Skip and the status line always pinned under the question as it scrolls.
         case bar
         /// The triage deck's card.
         case deck
@@ -52,12 +52,32 @@ struct AgentAnswerPanel: View {
     @State private var ticked: Set<Int> = []
     /// The step the Write-in's text and the ticks are for (`draftKey`).
     @State private var writeInQuestion: String?
-    /// Whether the Write-in field has the keyboard.
+    /// Whether the Write-in field has the keyboard (the field clears it as soon as it ends editing).
     @State private var writeInFocused = false
-    /// The step as it was last drawn while it took an answer (`drawn`).
-    @State private var lastAnswerable: AgentAnswerPolicy?
+    /// Whether the Write-in took the keyboard and nothing else has taken it since: what gives it to the Pane's
+    /// terminal once the panel stops taking typing for good (`handBackKeyboard`). Kept apart from
+    /// `writeInFocused`, which is already false by the time the field is gone or has been made to give it up.
+    @State private var writeInHadKeyboard = false
+    /// The step as it was last drawn while it took an answer, with the Pane and step it is (`drawn`).
+    @State private var kept: KeptStep?
     /// Counts the steps shown: a new one starts the bar's question at its top.
     @State private var stepsShown = 0
+    /// The room the Pane gives the bar (`AnswerBarRoom`), as last seen: read when the limit is worked out.
+    @Environment(\.answerBarRoom) private var room
+    @State private var lastRoom: AnswerBarRoom?
+    /// The most the bar's panel may be, worked out from `room` once per step and per height the bar and the
+    /// terminal share (`workOutRoom`): as a rule (`AnswerBarRoom.keep`), and at the very most
+    /// (`AnswerBarRoom.least`). Nil where the Pane gives no room (the static limits apply).
+    @State private var roomLimit: CGFloat?
+    @State private var roomMost: CGFloat?
+    /// Whether the limits were worked out while the Write-in had the keyboard: the question then gets only the
+    /// field's room for its least (`minScroll`), and the field is scrolled into view (`revealWriteIn`).
+    @State private var roomTyping = false
+    @State private var revealWriteIn = 0
+    /// Whether `roomLimit` is still to be worked out for the step drawn and the height shared.
+    @State private var roomPending = true
+    /// How tall the whole panel is now.
+    @State private var panelHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
     /// Where the bottom of the bar's question is, from the top of what shows of it: at most the scrolling
     /// part's height once it is scrolled to its end.
@@ -69,8 +89,9 @@ struct AgentAnswerPanel: View {
     @Environment(\.scenePhase) private var scenePhase
 
     /// How tall the bar's panel grows before its question scrolls (as the structured question's bar), at
-    /// the usual text size: the scrolling part's least (`barMinScroll`) and what sits under it fit. At a
-    /// large text size the scrolling part keeps its least and the panel grows past this.
+    /// the usual text size, where the Pane gives no room of its own (`AnswerBarRoom`): the scrolling part's
+    /// least (`barMinScroll`) and what sits under it fit. At a large text size the scrolling part keeps its
+    /// least and the panel grows past this.
     static let barMaxHeight: CGFloat = 280
     /// The same where the Pane has the room (a regular width and height).
     static let barMaxHeightRoomy: CGFloat = 400
@@ -133,15 +154,42 @@ struct AgentAnswerPanel: View {
         policy.questionID.map { id in policy.stepIndex.map { "\(id)#\($0)" } ?? id }
     }
 
+    /// A step as it was drawn while it took an answer, and whose it is: the Pane (`scope`, "<machine>/<pane>"),
+    /// the question's id and the step's index. Only that Pane's same step is ever drawn from it.
+    struct KeptStep: Equatable {
+        let scope: String
+        let questionID: String
+        let stepIndex: Int?
+        let policy: AgentAnswerPolicy
+
+        /// The step `policy` shows in the Pane `scope`, when it takes an answer; nil otherwise.
+        init?(_ policy: AgentAnswerPolicy, scope: String) {
+            guard policy.canAnswer, let id = policy.questionID else { return nil }
+            self.scope = scope
+            questionID = id
+            stepIndex = policy.stepIndex
+            self.policy = policy
+        }
+
+        /// Whether `policy`, in the Pane `scope`, shows this step: the same Pane, and the same question and step,
+        /// or no question at all (the daemon took it back while an answer of ours is on its way). Another Pane's
+        /// policy never is, whatever it holds.
+        func isShown(by policy: AgentAnswerPolicy, scope: String) -> Bool {
+            guard scope == self.scope else { return false }
+            guard let id = policy.questionID else { return true }
+            return id == questionID && policy.stepIndex == stepIndex
+        }
+    }
+
     /// What the question and its controls are drawn from: `policy`, or, while the step it shows takes no
     /// answer (one is on its way or went, the page is changing, the daemon took the question back), that
     /// step as it was last drawn while it took one, with every control off. So an answer going, coming back
     /// refused or going through leaves every option, box, the Write-in, Submit and Skip where they were,
-    /// and they come and go only with another step. A step that never took an answer here is drawn as it is.
-    static func drawn(_ policy: AgentAnswerPolicy, lastAnswerable: AgentAnswerPolicy?) -> AgentAnswerPolicy {
-        guard !policy.canAnswer, let kept = lastAnswerable, let key = draftKey(kept),
-              (draftKey(policy) ?? key) == key else { return policy }
-        return kept
+    /// and they come and go only with another step. A step that never took an answer here, and another
+    /// Pane's, is drawn as it is.
+    static func drawn(_ policy: AgentAnswerPolicy, kept: KeptStep?, scope: String) -> AgentAnswerPolicy {
+        guard !policy.canAnswer, let kept, kept.isShown(by: policy, scope: scope) else { return policy }
+        return kept.policy
     }
 
     private var settleDelay: TimeInterval { FakeAgents.answerSettle ?? DecisionGuard.defaultSettleDelay }
@@ -160,15 +208,18 @@ struct AgentAnswerPanel: View {
     //   words at its width (two to three lines) whether it says anything or not; longer words are cut and
     //   shown whole with a tap. Open Pane has its place at its end wherever the panel offers it, shown or not.
     // - So the panel is as tall before a press as after it: the bar, pinned to the bottom of the screen,
-    //   keeps its top, and the question's scrolling part keeps its height and where it is scrolled to.
-    // - The Write-in keeps the keyboard while an answer is on its way and after it (taking no typing while
-    //   the controls are off), so the keyboard doesn't move the bar either; it goes back to the terminal
-    //   with the next step.
+    //   keeps its top, and the question's scrolling part keeps its height and where it is scrolled to. Its
+    //   limit (`barLimit`) is worked out once per step from the room the Pane has (`AnswerBarRoom`), never
+    //   from what a press or a note does.
+    // - The Write-in keeps the keyboard while an answer is on its way and after it, so the keyboard doesn't
+    //   move the bar either. It takes no typing then and looks it (its words dimmed, the status line saying
+    //   why); a key pressed then is refused with a warning tap. The keyboard goes to the Pane's terminal as
+    //   soon as the Write-in can take no more typing for good (`handBackKeyboard`).
     // - Outside the panel, the bar's Resolve sits above it (`InPaneAgentBar`), where its coming and going
     //   moves nothing of the panel.
     var body: some View {
         if let policy = policy {
-            let drawn = Self.drawn(policy, lastAnswerable: lastAnswerable)
+            let drawn = Self.drawn(policy, kept: kept, scope: scopeKey)
             Group {
                 if style == .bar {
                     // Only the question and its options scroll. Submit, Skip and the status line sit under them,
@@ -200,6 +251,11 @@ struct AgentAnswerPanel: View {
                                 // Another step starts at its top: its position and its question first.
                                 scroll.scrollTo(Self.topID, anchor: .top)
                             }
+                            .onChange(of: revealWriteIn) { _, _ in
+                                // The keyboard came up for the Write-in and the question got less room: the field
+                                // stays in view.
+                                scroll.scrollTo(Self.writeInID, anchor: .bottom)
+                            }
                         }
                         actions(policy, drawn: drawn)
                             .background(GeometryReader { proxy in
@@ -221,56 +277,156 @@ struct AgentAnswerPanel: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(policy.positionText.map { "Agent question, \($0)" } ?? "Agent question")
             .accessibilityIdentifier("agentAnswerPanel")
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0; settleRoom() }
             .onAppear {
                 writeInQuestion = Self.draftKey(policy)
-                if policy.canAnswer { lastAnswerable = policy }
+                kept = KeptStep(policy, scope: scopeKey)
+                lastRoom = room
                 syncGuard(policy)
+                workOutRoom()
             }
             .onChange(of: self.policy) { _, now in
-                if let now, now.canAnswer { lastAnswerable = now }
+                if let now, let step = KeptStep(now, scope: scopeKey) { kept = step }
             }
             .onChange(of: "\(scopeKey)|\(Self.guardID(policy) ?? "")|\(Self.draftKey(policy) ?? "")") { _, _ in
-                // Another question, or another step of it: what was typed or ticked for the last one isn't
-                // an answer to this one, and the keyboard the Write-in kept goes back to the terminal. The
-                // moment between two steps (no step, the same `stepIndex`) keeps all of it.
+                // Another Pane, question or step: the step kept for the last one isn't this one's, what was
+                // typed or ticked for it isn't an answer to this one, and the keyboard the Write-in kept goes to
+                // the terminal. The moment between two steps (no step, the same `stepIndex`) keeps all of it.
+                if let step = kept, !step.isShown(by: policy, scope: scopeKey) { kept = KeptStep(policy, scope: scopeKey) }
                 if let key = Self.draftKey(policy), key != writeInQuestion {
                     writeInQuestion = key
                     writeIn = ""
                     ticked = []
                     stepsShown += 1
-                    if writeInFocused { leaveWriteIn() }
+                    handBackKeyboard()
                 }
                 // Each step settles on its own: id#1, then id between the steps, then id#2 each re-arm.
                 syncGuard(policy)
             }
+            // The room is worked out again for another step drawn (never between a press and the next step:
+            // the step drawn stays the same then), and when the height the bar and the terminal share changes
+            // (the iPhone turned, the keyboard came or went).
+            .onChange(of: "\(scopeKey)|\(Self.draftKey(drawn) ?? "")") { _, _ in workOutRoom() }
+            .onChange(of: room) { _, now in
+                let shared = lastRoom?.shared
+                lastRoom = now
+                if now?.shared != shared { workOutRoom() } else { settleRoom() }
+            }
+            .onChange(of: writeInFocused) { _, focused in
+                // Typing a Write-in: the question makes room for the terminal (`minScroll`), the field in view.
+                if focused, !writeInHadKeyboard {
+                    writeInHadKeyboard = true
+                    workOutRoom()
+                }
+            }
+            .onChange(of: writeInClosed(policy)) { _, closed in
+                // A refusal that ends the question (stale), or the daemon refusing the Write-in: it takes no
+                // more typing for this step.
+                if closed { handBackKeyboard() }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { guardModel.becameActive(settleDelay: settleDelay) }
+            }
+            .onDisappear {
+                // The question ended, or the panel left the screen (another Pane or Tab, the Briefing, the Pane
+                // closed). The field normally hands the keyboard over itself as it goes (`AnswerWriteInTextField`);
+                // this is for a field that gave it up first.
+                if writeInHadKeyboard {
+                    writeInHadKeyboard = false
+                    returnKeyboardSoon()
+                }
             }
         }
     }
 
+    /// Whether the Write-in takes no more typing on this step, whatever comes next: the question was answered
+    /// elsewhere or is gone (`stale`), or the daemon refused the Write-in for it.
+    private func writeInClosed(_ policy: AgentAnswerPolicy) -> Bool {
+        answers.failure(for: pane)?.locksQuestion == true || (policy.allowsWriteIn && !policy.canSendWriteIn)
+    }
+
+    /// The panel takes no more typing for good: where the Write-in had the keyboard, it goes to the Pane's
+    /// terminal (`MachineConnection.returnKeyboard`), or, where that takes no typing (not on screen, only
+    /// glanced at, read-only, the triage deck), it goes away.
+    private func handBackKeyboard() {
+        guard writeInHadKeyboard else { return }
+        writeInHadKeyboard = false
+        leaveWriteIn()
+    }
+
+    /// `returnKeyboard`, on the next turn of the main queue, once the panel has gone.
+    private func returnKeyboardSoon() {
+        guard style == .bar else { return }
+        let connection = connection, pane = pane
+        DispatchQueue.main.async { connection.returnKeyboard(to: pane) }
+    }
+
+    /// Works the room out anew (`roomLimit`), once the layout has caught up.
+    private func workOutRoom() {
+        guard style == .bar else { return }
+        roomPending = true
+        DispatchQueue.main.async { settleRoom() }
+    }
+
+    /// The most the panel may be: the height the bar and the terminal share, less what of the bar isn't the panel
+    /// (Resolve, its padding) and what the terminal keeps (`AnswerBarRoom.keep`). Counted as they are when the
+    /// step shows (or the shared height changes): Resolve going later gives its room to the terminal, not the
+    /// panel. Neither height depends on the limit, so a terminal squeezed for a moment (the iPhone just turned)
+    /// doesn't skew it.
+    private func settleRoom() {
+        guard roomPending, style == .bar else { return }
+        guard let room = lastRoom else {
+            roomLimit = nil
+            roomMost = nil
+            roomPending = false
+            return
+        }
+        guard room.shared > 0, room.bar > 0, panelHeight > 0 else { return }
+        roomPending = false
+        let open = room.shared - max(0, room.bar - panelHeight)
+        roomLimit = max(0, (open - room.keep).rounded(.down))
+        roomMost = max(0, (open - room.least).rounded(.down))
+        roomTyping = writeInFocused || writeInHadKeyboard
+        if roomTyping { revealWriteIn += 1 }
+    }
+
     private static let topID = "answerTop"
+    private static let writeInID = "answerWriteInRow"
     /// The bar's scrolling question, as a coordinate space: where its content's bottom is says whether it
     /// is scrolled to its end, on every iOS the app runs on.
     private static let scrollSpace = "answerPanelScrollSpace"
 
-    /// How tall the bar's whole panel grows before its question scrolls: more where the Pane has the room
-    /// (a regular width and height, as the iPad's), less where the height is short.
+    /// How tall the bar's whole panel grows before its question scrolls. Where the Pane gives its room
+    /// (`AnswerBarRoom`): what the terminal leaves, at most `barMaxHeightShort` where the height is short and
+    /// `barMaxHeightRoomy` where the Pane has the room (a regular width and height, as the iPad's), and no more
+    /// upright on the iPhone than the room. Elsewhere the fixed limits.
     private var barLimit: CGFloat {
-        if verticalSizeClass == .compact { return Self.barMaxHeightShort }
-        return horizontalSizeClass == .regular && verticalSizeClass == .regular ? Self.barMaxHeightRoomy : Self.barMaxHeight
+        let fixed: CGFloat
+        if verticalSizeClass == .compact {
+            fixed = Self.barMaxHeightShort
+        } else if horizontalSizeClass == .regular && verticalSizeClass == .regular {
+            fixed = Self.barMaxHeightRoomy
+        } else {
+            fixed = roomLimit == nil ? Self.barMaxHeight : .infinity
+        }
+        return min(fixed, roomLimit ?? .infinity)
     }
 
     /// The least the question scrolls in: less where the height is short, so the panel stays within its
-    /// limit there.
-    private var minScroll: CGFloat { verticalSizeClass == .compact ? Self.barMinScrollShort : Self.barMinScroll }
+    /// limit there, and while the Write-in has the keyboard in a Pane that gives its room (the field is what
+    /// matters then, and the terminal keeps the picker's page).
+    private var minScroll: CGFloat {
+        verticalSizeClass == .compact || (roomTyping && roomLimit != nil) ? Self.barMinScrollShort : Self.barMinScroll
+    }
 
     /// The scrolling part's height in the bar: all of the question while it fits, else what the limit
-    /// leaves beside what sits under it (always pinned there), and never under `minScroll`. Neither the
-    /// question drawn nor what sits under it changes height between a press and the next step, so neither
-    /// does this.
+    /// leaves beside what sits under it (always pinned there), and not under `minScroll` where the terminal
+    /// keeps its least room (`roomMost`) with that, nor under one option's room in any case. Neither the
+    /// question drawn, nor what sits under it, nor the limits change between a press and the next step, so
+    /// neither does this.
     private var scrollHeight: CGFloat {
-        min(max(contentHeight, 44), max(barLimit - actionsHeight - spacing, minScroll))
+        let least = min(minScroll, max((roomMost ?? .infinity) - actionsHeight - spacing, Self.barMinScrollShort))
+        return min(max(contentHeight, 44), max(barLimit - actionsHeight - spacing, least))
     }
 
     /// Whether the fold fades: the question runs past it, and it isn't scrolled to its end (its bottom,
@@ -513,8 +669,12 @@ struct AgentAnswerPanel: View {
     private func writeInRow(_ policy: AgentAnswerPolicy, on: Bool) -> some View {
         let trimmed = writeIn.trimmingCharacters(in: .whitespacesAndNewlines)
         return HStack(spacing: 8) {
-            AnswerWriteInField(text: $writeIn, focused: $writeInFocused, placeholder: policy.writeInPlaceholder,
-                               minHeight: controlHeight) {
+            // Off by `takesText`, never by `.disabled`: SwiftUI takes the keyboard from a disabled field it hosts,
+            // and the field keeps it while the answer is on its way (the rule in `body`).
+            AnswerWriteInField(text: $writeIn, focused: $writeInFocused, takesText: on, placeholder: policy.writeInPlaceholder,
+                               minHeight: controlHeight,
+                               onGone: style == .bar ? { [connection, pane] in connection.returnKeyboard(to: pane) } : nil,
+                               onGaveUpKeyboard: { writeInHadKeyboard = false }) {
                 sendWriteIn()
             }
             .padding(.horizontal, 10)
@@ -537,10 +697,10 @@ struct AgentAnswerPanel: View {
                     .frame(minHeight: controlHeight)
             }
             .buttonStyle(TriageActionButtonStyle(fill: Color.accentColor, text: .white))
-            .disabled(trimmed.isEmpty)
+            .disabled(trimmed.isEmpty || !on)
             .accessibilityIdentifier("answerWriteInSend")
         }
-        .disabled(!on)
+        .id(Self.writeInID)
     }
 
     /// One press: one `agent.answer`, for the step on screen now, when it can take it. Never sent again
@@ -567,10 +727,10 @@ struct AgentAnswerPanel: View {
     }
 
     /// Send, or Return in the field: the trimmed text as a Write-in. The text stays after a refusal and
-    /// goes once the answer went. The field keeps the keyboard throughout (it takes no typing while the
-    /// answer is on its way, nor after it went): the keyboard going, or going to the terminal with its key
-    /// bar, would move the whole bar. It goes back to the terminal with the next step, or on Return in the
-    /// empty field.
+    /// goes once the answer went. The field keeps the keyboard while the answer is on its way and after it
+    /// went (it takes no typing then, and looks it): the keyboard going, or going to the terminal with its key
+    /// bar, would move the whole bar. It goes to the terminal with the next step, when the question ends, when
+    /// a refusal closes the Write-in (`writeInClosed`), or on Return in the empty field.
     private func sendWriteIn() {
         guard let policy else { return }
         // Cut once more on the way out: whatever the field did, nothing over the limit is sent.
@@ -587,6 +747,7 @@ struct AgentAnswerPanel: View {
     }
 
     private func leaveWriteIn() {
+        writeInHadKeyboard = false
         writeInFocused = false
         returnKeyboard()
     }
@@ -613,6 +774,7 @@ struct AgentAnswerStatusLine: View {
     let onOpenPane: (() -> Void)?
     /// Whether all of a note too long for the line is shown (a popover).
     @State private var showingFullNote = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     init(info: AgentInfo, pane: PaneID, connection: MachineConnection, style: AgentAnswerPanel.Style,
          onOpenPane: (() -> Void)?) {
@@ -689,12 +851,15 @@ struct AgentAnswerStatusLine: View {
     }
 
     /// The status line's room for words, unseen: `noteLeastLines` lines, or what the longest refusal's words
-    /// take at this width and text size, up to `noteMostLines`.
+    /// take at this width and text size, up to `noteMostLines`. On the deck's card at an accessibility text size,
+    /// `noteLeastLines`: the line is pinned under the card whatever it says, and two lines of that size are what
+    /// any of its notes shows before a tap shows all of it; three would keep a third of the card's room empty.
     private var noteRoom: some View {
         ZStack(alignment: .topLeading) {
             Text(Array(repeating: "A", count: AgentAnswerPanel.noteLeastLines).joined(separator: "\n"))
             Text(AgentAnswerFailure.notShowing.message)
-                .lineLimit(AgentAnswerPanel.noteMostLines)
+                .lineLimit(style == .deck && typeSize.isAccessibilitySize ? AgentAnswerPanel.noteLeastLines
+                                                                          : AgentAnswerPanel.noteMostLines)
         }
         .font(.caption)
         .fixedSize(horizontal: false, vertical: true)
@@ -786,16 +951,26 @@ struct AgentAnswerStatusLine: View {
 private struct AnswerWriteInField: UIViewRepresentable {
     @Binding var text: String
     @Binding var focused: Bool
+    /// Whether the field takes text now (the row is on).
+    let takesText: Bool
     let placeholder: String
     /// The row's control height: the field is this tall, so all of it takes the tap, or a line of its font
     /// where that is taller.
     let minHeight: CGFloat
+    /// Called as the field leaves the screen while it holds the keyboard (the question ended, the panel went),
+    /// before UIKit takes the keyboard from it: the Pane's bar gives it to the terminal there, so it passes
+    /// straight over.
+    var onGone: (() -> Void)?
+    /// Called when the field gave the keyboard up while still on screen and nothing of the panel asked it to
+    /// (the user tapped the terminal, or something put the keyboard away).
+    var onGaveUpKeyboard: () -> Void = {}
     let onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextField {
-        let field = UITextField()
+        let field = AnswerWriteInTextField()
+        field.onGone = { [weak coordinator = context.coordinator] in coordinator?.parent.onGone?() }
         field.delegate = context.coordinator
         field.addTarget(context.coordinator, action: #selector(Coordinator.edited(_:)), for: .editingChanged)
         // The text size is the panel's, which the bar caps (and `updateUIView` follows).
@@ -828,7 +1003,7 @@ private struct AnswerWriteInField: UIViewRepresentable {
         let coordinator = context.coordinator
         field.placeholder = placeholder
         if field.text != text, field.markedTextRange == nil { field.text = text }
-        coordinator.enabled = context.environment.isEnabled
+        coordinator.enabled = takesText && context.environment.isEnabled
         let size = context.environment.dynamicTypeSize.contentSizeCategory
         if coordinator.size != size {
             coordinator.size = size
@@ -850,6 +1025,10 @@ private struct AnswerWriteInField: UIViewRepresentable {
         } else if field.isEnabled != coordinator.enabled {
             field.isEnabled = coordinator.enabled
         }
+        // Off, its words read as off too: a field that keeps the keyboard while it takes no typing doesn't look
+        // as if it took any.
+        field.textColor = coordinator.enabled ? .label : .tertiaryLabel
+        if coordinator.enabled { coordinator.warned = false }
         field.accessibilityTraits = coordinator.enabled ? coordinator.traits : coordinator.traits.union(.notEnabled)
     }
 
@@ -857,6 +1036,8 @@ private struct AnswerWriteInField: UIViewRepresentable {
         var parent: AnswerWriteInField
         /// Whether the row lets the field take text now.
         var enabled = true
+        /// Whether a key refused while the field is off was already told (one warning tap per time it is off).
+        var warned = false
         /// The text size the field's font is for.
         var size: UIContentSizeCategory?
         /// The field's own accessibility traits, before "not enabled" is added while the row is off.
@@ -867,8 +1048,14 @@ private struct AnswerWriteInField: UIViewRepresentable {
         func textFieldShouldBeginEditing(_ field: UITextField) -> Bool { enabled }
 
         func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
-            // Off, while it keeps the keyboard: nothing typed goes in.
-            guard enabled else { return false }
+            // Off, while it keeps the keyboard: nothing typed goes in, and the first key says so with a tap.
+            guard enabled else {
+                if !warned {
+                    warned = true
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
+                return false
+            }
             let current = (field.text ?? "") as NSString
             guard range.location != NSNotFound, NSMaxRange(range) <= current.length else { return true }
             let proposed = current.replacingCharacters(in: range, with: string)
@@ -907,12 +1094,69 @@ private struct AnswerWriteInField: UIViewRepresentable {
 
         func textFieldDidEndEditing(_ field: UITextField) {
             if parent.focused { parent.focused = false }
+            // Once the keyboard settled: a field still on screen that holds it no more gave it up to something
+            // else (or it was put away), so the panel has none to hand back. One that left the screen is the
+            // panel's to deal with (`onGone`, `AgentAnswerPanel`'s onDisappear).
+            DispatchQueue.main.async { [weak field, weak self] in
+                guard let field, let self, field.window != nil, !field.isFirstResponder else { return }
+                self.parent.onGaveUpKeyboard()
+            }
         }
 
         func textFieldShouldReturn(_ field: UITextField) -> Bool {
             parent.onSubmit()
             return false
         }
+    }
+}
+
+/// The Write-in's UIKit field: it tells as it leaves the screen while holding the keyboard (`onGone`), so the
+/// keyboard can pass to the terminal before UIKit puts it away.
+final class AnswerWriteInTextField: UITextField {
+    var onGone: (() -> Void)?
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil, window != nil, isFirstResponder { onGone?() }
+        super.willMove(toWindow: newWindow)
+    }
+}
+
+/// The room a Pane gives its answer bar, for `AgentAnswerPanel`'s limit: the height the bar and what sits
+/// above it share (`shared`, the terminal on the Pane, the Briefing's cards in the Briefing; it changes when the
+/// iPhone turns or the keyboard comes or goes), how tall the bar is now (`bar`, which `InPaneAgentBar` fills in:
+/// what of it isn't the panel, Resolve and its padding, is out of the panel's room), what of the part above the
+/// bar never takes (`least`: about two of the terminal's lines) and what it leaves it as a rule (`keep`). Where the
+/// height is short `keep` is `least`. Upright it is a third of `shared`, and at least `page`: the terminal's room
+/// for Antigravity's picker page (`pageLines`), which the daemon must see whole on the Pane's screen to answer it
+/// (with this iPhone sizing the terminal, the keyboard up for the Write-in). Only the question's least room
+/// (`AgentAnswerPanel.barMinScroll`) takes from `keep`, down to `least`.
+struct AnswerBarRoom: Equatable {
+    var shared: CGFloat
+    var bar: CGFloat = 0
+    var least: CGFloat
+    var keep: CGFloat
+
+    /// agy's page for one question, from its heading to the line under its foot: the heading, a blank line, the
+    /// options (three, four), the Write-in's line, a blank line, the keys, "esc to cancel" and the cursor's line,
+    /// with one to spare.
+    static let pageLines: CGFloat = 12
+
+    init(shared: CGFloat, least: CGFloat, page: CGFloat = 0, compactHeight: Bool) {
+        self.shared = shared
+        self.least = least
+        keep = compactHeight ? least : max(least, page, (shared / 3).rounded())
+    }
+}
+
+private struct AnswerBarRoomKey: EnvironmentKey {
+    static let defaultValue: AnswerBarRoom? = nil
+}
+
+extension EnvironmentValues {
+    /// The room the Pane gives its answer bar; nil where the panel isn't in a Pane's bar.
+    var answerBarRoom: AnswerBarRoom? {
+        get { self[AnswerBarRoomKey.self] }
+        set { self[AnswerBarRoomKey.self] = newValue }
     }
 }
 

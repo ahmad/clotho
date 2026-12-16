@@ -208,6 +208,9 @@ final class MachineConnection: ObservableObject, Identifiable {
     var fakeStep: [PaneID: Int] = [:]
     /// How many sends each question of a made-up call took, for the `steps-busy` scenarios.
     var fakeBusyCounts: [AgentAnswerTarget: Int] = [:]
+    /// Made-up picker agents whose question has ended (the `ends` scenario, `FakeAgents.stepGap` after its
+    /// answer): the agent runs on, asking nothing.
+    var fakeEnded: Set<PaneID> = []
     #endif
 
     /// What is known about answering each Pane's picker question (`agent.answer`): every surface that

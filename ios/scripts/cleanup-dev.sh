@@ -36,7 +36,7 @@ rm -rf "$HOME/.local/share/clotho-ios-dev" "$rt" "$old"
 # With them, what UI tests leave in /tmp when they fail before their own cleanup: the git repo of
 # Phase23UITests.testBriefingModeAndGitChange and the go files of IdleAgentUITests.
 [ "${CKI:-}" = 1 ] && rm -rf /tmp/cki-ios /tmp/cki-ios-bin /tmp/cki-ios.sh /tmp/cki-ios.sh.* \
-  /tmp/cki-ios-agy /tmp/cki-ios-p2-diff /tmp/cki-ios-idle-go-*
+  /tmp/cki-ios-agy /tmp/cki-ios-p2-diff /tmp/cki-ios-idle-go-* /tmp/cki-ios-refusal-gate
 if mine; then echo "!! iOS test daemons still running"; else echo "no iOS test daemons"; fi
 echo "all clothod:"
 all
