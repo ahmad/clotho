@@ -951,7 +951,8 @@ final class SidebarView: NSView {
         case agent(MachineKey, PaneID)
         case workspace(MachineKey, WorkspaceID)
     }
-    /// The rows in order, top to bottom, as the arrow keys walk them: the inbox's, then the workspaces'.
+    /// The rows in order, top to bottom as they show, as the arrow keys walk them: the Workspaces' in the top
+    /// part, then the Agents panel's (listed while the panel is collapsed too; the keyboard opens it).
     private(set) var order: [Item] = []
     private var itemRows: [Item: ChromeItem] = [:]
     /// The selected row: the focused workspace's.
@@ -993,18 +994,72 @@ final class SidebarView: NSView {
     private(set) var footer: SidebarFooter!
     var machineMenu: ((MachineKey) -> NSMenu)?
 
-    // One scrolling column: the inbox on top (the agents that need the user, the finished ones, the working
-    // ones), then every machine (this Mac, then each saved SSH machine) with its workspaces. The footer
-    // is pinned under it.
+    // Two parts, top to bottom: every machine (this Mac, then each saved SSH machine) with its workspaces in
+    // `column`, which scrolls on its own; then, under a divider that drags, the Agents panel: its header over
+    // `agentsColumn` (the agents that need the user, the finished ones, the working ones), which scrolls on its
+    // own too. The footer is pinned under them.
     private let column = NSStackView()
+    /// The Agents panel's rows (tests).
+    let agentsColumn = NSStackView()
     /// Optional subtle sidebar vibrancy backdrop (disabled by default for solid chrome).
     private let vibrancyView = NSVisualEffectView()
     /// Whether subtle sidebar vibrancy is currently active (tests).
     private(set) var vibrancyEnabled = false
-    /// The scrolling list (tests).
+    /// The top part's scrolling list of machines and Workspaces (tests).
     private(set) var workspacesScroll: NSScrollView!
     /// Whether the inbox's Working section is open; closed unless opened.
     static let workingExpandedKey = "InboxWorkingExpanded"
+
+    // MARK: The Agents panel
+
+    /// The panel's height as the user dragged it (absent: a third of the sidebar), and whether it is
+    /// collapsed to its header. New keys: the old panel's are wiped at every launch (main.swift).
+    static let agentsHeightKey = "AgentsDockHeight"
+    static let agentsCollapsedKey = "AgentsDockCollapsed"
+    /// The Agents panel: its header over `agentsScroll`, or over the empty line (tests).
+    private(set) var agentsPanel: AgentsPanelView!
+    private(set) var agentsScroll: NSScrollView!
+    private(set) var agentsDivider: AgentsDivider!
+    private(set) var agentsHeader: AgentsPanelHeader!
+    /// "Nothing needs you": the panel's one quiet line while it has no rows.
+    private(set) var agentsEmptyLine: PassthroughLabel!
+    /// Collapsed: only the header shows. The rows are still built (the keyboard and the tests use them).
+    private(set) var isAgentsCollapsed = UserDefaults.standard.bool(forKey: SidebarView.agentsCollapsedKey)
+    /// The height the user chose by dragging the divider; nil: the default third.
+    private(set) var chosenAgentsHeight: CGFloat? = {
+        let saved = UserDefaults.standard.double(forKey: SidebarView.agentsHeightKey)
+        return saved > 0 ? CGFloat(saved) : nil
+    }()
+    /// Whether the panel has no rows (no agent needs the user, finished or works, or none are watched).
+    private(set) var isAgentsEmpty = true
+    /// The least the top part keeps while the panel is dragged or the window shrinks: a machine's header and
+    /// about three rows.
+    static var agentsTopMinimum: CGFloat { s(120) }
+    /// The least the open panel takes: its header, the column's top inset, the NEEDS YOU title and one card
+    /// whole under it.
+    static var agentsPanelMinimum: CGFloat {
+        AgentsPanelHeader.height + s(6) + SectionHeader.height + rowSpacing + AgentRow.cardHeight + s(4)
+    }
+    /// The divider's height (its line is 1 pt in the middle; the rest is room to grab it).
+    static var agentsDividerHeight: CGFloat { s(9) }
+    /// The empty line's room under the header.
+    static var agentsEmptyLineHeight: CGFloat { s(24) }
+    // The panel's sizes are wishes, below the window's own size priorities (500), like the tab widths: a
+    // window too short for them breaks one (and logs nothing) instead of growing, or refusing to shrink.
+    /// The open panel's height: the chosen one, or a third (450: it gives way first).
+    private var expandedHeight: NSLayoutConstraint!
+    /// The open panel's minimum (455: over its height, so a short window's default third still fits a card).
+    private var panelMinimum: NSLayoutConstraint!
+    /// The top part's minimum (460: it wins over the panel's when the window is short).
+    private var topMinimum: NSLayoutConstraint!
+    /// A collapsed or empty panel: the header (and the empty line) only (480).
+    private var shrunkHeight: NSLayoutConstraint!
+    private var dividerHeight: NSLayoutConstraint!
+    private var headerHeight: NSLayoutConstraint!
+    /// The panel's own constraints that follow the zoom, with their sizes at 100%.
+    private var panelScaled: [(NSLayoutConstraint, CGFloat)] = []
+    /// The last collapsed and empty state applied, to tell VoiceOver only when it changes.
+    private var appliedAgentsState: (collapsed: Bool, empty: Bool)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1023,28 +1078,101 @@ final class SidebarView: NSView {
         setVibrancy(Theme.sidebarVibrancy)
 
         let scroll = Self.scrollingColumn(column)
+        let panelScroll = Self.scrollingColumn(agentsColumn)
+        let divider = AgentsDivider()
+        divider.onDrag = { [weak self] y in self?.setAgentsHeight(pointerY: y) }
+        divider.onEnd = { [weak self] in self?.saveAgentsHeight() }
+        divider.onStep = { [weak self] delta in
+            guard let self else { return }
+            setAgentsHeight(agentsPanel.frame.height + delta)
+            layoutSubtreeIfNeeded()
+            saveAgentsHeight()
+        }
+        divider.heightValue = { [weak self] in self?.agentsPanel.frame.height ?? 0 }
+        let panel = AgentsPanelView()
+        let header = AgentsPanelHeader(frame: .zero)
+        header.onToggle = { [weak self] in
+            guard let self else { return }
+            setAgentsCollapsed(!isAgentsCollapsed)
+        }
+        header.contextMenu = { [weak self] in self?.agentsMenu?() }
+        let empty = PassthroughLabel(labelWithString: "Nothing needs you")
+        empty.textColor = Theme.dimText
+        empty.lineBreakMode = .byTruncatingTail
+        empty.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        empty.toolTip = "Agents that need you, finish or are working show here"
         footer = SidebarFooter(frame: .zero)
         footer.onMachines = { [weak self] in self?.onManageMachines?() }
-        for view in [scroll, footer!] {
+        // Top to bottom, so VoiceOver reads them in the order they show.
+        for view in [scroll, divider, panel, footer!] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
+        for view in [header, empty, panelScroll] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            panel.addSubview(view)
+        }
         // Rows that scroll under a still pointer get no enter or exit events.
-        scroll.contentView.postsBoundsChangedNotifications = true
-        hoverObservers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshHover() }
-        })
+        for clip in [scroll.contentView, panelScroll.contentView] {
+            clip.postsBoundsChangedNotifications = true
+            hoverObservers.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshHover() }
+            })
+        }
         workspacesScroll = scroll
-        NSLayoutConstraint.activate([
+        agentsScroll = panelScroll
+        agentsDivider = divider
+        agentsPanel = panel
+        agentsHeader = header
+        agentsEmptyLine = empty
+
+        // Below required, so a window too short for all of it logs nothing: the header, the divider and the two
+        // lists' floors at 999; the panel's sizes below the window's 500 (see `expandedHeight`).
+        func priority(_ constraint: NSLayoutConstraint, _ value: Float) -> NSLayoutConstraint {
+            constraint.priority = NSLayoutConstraint.Priority(value)
+            return constraint
+        }
+        dividerHeight = priority(divider.heightAnchor.constraint(equalToConstant: Self.agentsDividerHeight), 999)
+        headerHeight = priority(header.heightAnchor.constraint(equalToConstant: AgentsPanelHeader.height), 999)
+        expandedHeight = priority(panel.heightAnchor.constraint(equalToConstant: chosenAgentsHeight ?? defaultAgentsHeight(for: frame.height)), 450)
+        panelMinimum = priority(panel.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsPanelMinimum), 455)
+        topMinimum = priority(scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsTopMinimum), 460)
+        shrunkHeight = priority(panel.heightAnchor.constraint(equalToConstant: AgentsPanelHeader.height), 480)
+        panelScaled = [
+            (empty.leadingAnchor.constraint(equalTo: panel.leadingAnchor), AgentsPanelHeader.titleInset),
+            (empty.trailingAnchor.constraint(lessThanOrEqualTo: panel.trailingAnchor), -AgentsPanelHeader.trailingInset),
+            (empty.centerYAnchor.constraint(equalTo: header.bottomAnchor), 12),
+        ]
+        NSLayoutConstraint.activate(panelScaled.map(\.0) + [
             scroll.topAnchor.constraint(equalTo: topAnchor, constant: Self.topInset),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor),
-            // Always visible, outside the scrolling list.
+            scroll.bottomAnchor.constraint(equalTo: divider.topAnchor),
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            divider.bottomAnchor.constraint(equalTo: panel.topAnchor),
+            panel.leadingAnchor.constraint(equalTo: leadingAnchor),
+            panel.trailingAnchor.constraint(equalTo: trailingAnchor),
+            panel.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            header.topAnchor.constraint(equalTo: panel.topAnchor),
+            header.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            panelScroll.topAnchor.constraint(equalTo: header.bottomAnchor),
+            panelScroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            panelScroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            panelScroll.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
+            // Neither list goes below nothing in a short window.
+            priority(panelScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 0), 999),
+            priority(scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 0), 999),
+            dividerHeight, headerHeight, topMinimum,
+            // Always visible, outside the scrolling lists.
             footer.leadingAnchor.constraint(equalTo: leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        applyPanelScale()
+        header.configure(needsYou: 0, done: 0, working: 0, collapsed: isAgentsCollapsed)
+        applyAgentsLayout()
 
         for overlay in [dropTarget, dropLine] as [NSView] { addSubview(overlay) }
         registerForDraggedTypes([ChromeDrag.type])
@@ -1085,11 +1213,103 @@ final class SidebarView: NSView {
         }
     }
 
-    /// Re-applies the app zoom to the column, which is built once; its rows are rebuilt by update.
+    /// Re-applies the app zoom to the columns and the Agents panel, which are built once; the rows are rebuilt
+    /// by update.
     func applyScale() {
         footer.applyScale()
-        column.spacing = Self.rowSpacing
-        column.edgeInsets = NSEdgeInsets(top: s(6), left: s(8), bottom: s(12), right: s(8))
+        for stack in [column, agentsColumn] {
+            stack.spacing = Self.rowSpacing
+            stack.edgeInsets = NSEdgeInsets(top: s(6), left: s(8), bottom: s(12), right: s(8))
+        }
+        agentsHeader.applyScale()
+        applyPanelScale()
+        applyAgentsLayout()
+    }
+
+    /// The panel's sizes at the zoom of the moment (the user's chosen height is a height, and stays).
+    private func applyPanelScale() {
+        for (constraint, points) in panelScaled { constraint.constant = s(points) }
+        agentsEmptyLine.font = NSFont.systemFont(ofSize: s(12))
+        dividerHeight.constant = Self.agentsDividerHeight
+        headerHeight.constant = AgentsPanelHeader.height
+        panelMinimum.constant = Self.agentsPanelMinimum
+        topMinimum.constant = Self.agentsTopMinimum
+        if chosenAgentsHeight == nil { expandedHeight.constant = defaultAgentsHeight(for: bounds.height) }
+    }
+
+    /// A third of what the top part and the panel share at this sidebar height, until the user drags.
+    private func defaultAgentsHeight(for height: CGFloat) -> CGFloat {
+        max(0, ((height - Self.topInset - SidebarFooter.height - Self.agentsDividerHeight) / 3).rounded())
+    }
+
+    /// The default third follows the sidebar's height until the user chooses one. Not in `layout()`: that
+    /// pass doesn't change constraints. A window resize needs nothing else: the priorities shrink the panel
+    /// before the top part, and give back the chosen height when the window grows.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard chosenAgentsHeight == nil, let expandedHeight else { return }
+        let height = defaultAgentsHeight(for: newSize.height)
+        if expandedHeight.constant != height { expandedHeight.constant = height }
+    }
+
+    /// The divider dragged to `pointerY` (the sidebar's coordinates): the panel reaches up to the divider's
+    /// middle, from the top of the footer. Kept between the panel's minimum and what leaves the top part its own.
+    func setAgentsHeight(pointerY: CGFloat) {
+        setAgentsHeight(pointerY - footer.frame.maxY - Self.agentsDividerHeight / 2)
+    }
+
+    private func setAgentsHeight(_ proposed: CGFloat) {
+        let least = Self.agentsPanelMinimum
+        let most = max(least, bounds.height - Self.topInset - Self.agentsTopMinimum - Self.agentsDividerHeight - SidebarFooter.height)
+        let height = min(max(proposed, least), most).rounded()
+        chosenAgentsHeight = height
+        expandedHeight.constant = height
+        needsLayout = true
+    }
+
+    /// The drag ended: the height is remembered across launches.
+    private func saveAgentsHeight() {
+        guard let chosenAgentsHeight else { return }
+        UserDefaults.standard.set(Double(chosenAgentsHeight), forKey: Self.agentsHeightKey)
+    }
+
+    /// Collapses the panel to its header, or opens it again at its height. Nothing is rebuilt: the rows stay,
+    /// hidden with their scroll view.
+    func setAgentsCollapsed(_ collapsed: Bool, animated: Bool = true) {
+        guard collapsed != isAgentsCollapsed else { return }
+        isAgentsCollapsed = collapsed
+        // The chevron turns as the machine groups' do; the panel changes at once.
+        agentsHeader.chevron.setExpanded(!collapsed, animated: animated)
+        UserDefaults.standard.set(collapsed, forKey: Self.agentsCollapsedKey)
+        let counts = agentsHeader.counts
+        agentsHeader.configure(needsYou: counts.needsYou, done: counts.done, working: counts.working, collapsed: collapsed)
+        applyAgentsLayout()
+    }
+
+    /// The panel's size and parts for its state: open with rows (the chosen height, the divider drags),
+    /// collapsed (the header only), or empty (the header and its quiet line).
+    private func applyAgentsLayout() {
+        let collapsed = isAgentsCollapsed, empty = isAgentsEmpty
+        let open = !collapsed && !empty
+        shrunkHeight.constant = AgentsPanelHeader.height + (empty && !collapsed ? Self.agentsEmptyLineHeight : 0)
+        if open {
+            shrunkHeight.isActive = false
+            NSLayoutConstraint.activate([expandedHeight, panelMinimum])
+        } else {
+            NSLayoutConstraint.deactivate([expandedHeight, panelMinimum])
+            shrunkHeight.isActive = true
+        }
+        agentsScroll.isHidden = !open
+        agentsEmptyLine.isHidden = !(empty && !collapsed)
+        agentsDivider.isEnabled = open
+        // One line between the two parts either way: the divider's while it drags, else the header's.
+        agentsHeader.showsTopLine = !open
+        window?.invalidateCursorRects(for: agentsDivider)
+        needsLayout = true
+        if appliedAgentsState.map({ $0.collapsed != collapsed || $0.empty != empty }) ?? false {
+            NSAccessibility.post(element: self, notification: .layoutChanged)
+        }
+        appliedAgentsState = (collapsed, empty)
     }
 
     /// A vertical stack in a scroll view that hides its scroller when idle.
@@ -1127,7 +1347,7 @@ final class SidebarView: NSView {
     static var rowHeight: CGFloat { s(28) }
     static var rowSpacing: CGFloat { s(2) }
     static var groupSpacing: CGFloat { s(18) }
-    /// Between the inbox's sections, and before the Workspaces title.
+    /// Between the Agents panel's sections.
     static var sectionSpacing: CGFloat { s(12) }
 
     var onOpenAgent: ((MachineKey, PaneID) -> Void)?
@@ -1158,11 +1378,15 @@ final class SidebarView: NSView {
         // Keep the Overview button's live Tier-1 badge always up to date.
         let tier1Count = AlertCoordinator.badgeCount(of: agents.map(\.info))
         footer.setUrgentCount(tier1Count)
+        // And the Agents panel's header counts, which show while it is collapsed too.
+        let inbox = AgentInbox.sections(agents)
+        agentsHeader.configure(needsYou: inbox.needsYou.count, done: inbox.done.count, working: inbox.working.count,
+                               collapsed: isAgentsCollapsed)
 
         // A click changes only the selection: move it on the rows there are rather than building them
         // all again (a rebuild costs tens of milliseconds, and it delayed the click's highlight).
         let signature = layoutSignature(agents: agents, groups: groups)
-        if signature == lastSignature, column.arrangedSubviews.count > 0 {
+        if signature == lastSignature, column.arrangedSubviews.count > 0 || agentsColumn.arrangedSubviews.count > 0 {
             applySelection(groups)
             return
         }
@@ -1182,72 +1406,26 @@ final class SidebarView: NSView {
         itemRows = [:]
         selectedItem = nil
 
-        var newOrder: [(view: NSView, height: CGFloat?, spacingAfter: CGFloat?)] = []
+        // Two lists, built top to bottom, so `order` is the Workspaces' rows and then the panel's.
+        var topEntries: [SidebarEntry] = []
+        var panelEntries: [SidebarEntry] = []
         var usedAgentItems = Set<Item>()
         var usedWorkspaceKeys = Set<String>()
 
-        func appendItem(_ view: NSView, height: CGFloat? = nil, spacingBefore: CGFloat? = nil, spacingAfter: CGFloat? = nil) {
-            if let spacingBefore, !newOrder.isEmpty {
-                newOrder[newOrder.count - 1].spacingAfter = spacingBefore
+        /// `spacingBefore` goes between the view and the one before it in the same list (none for the first).
+        func appendItem(_ list: inout [SidebarEntry], _ view: NSView, height: CGFloat? = nil, spacingBefore: CGFloat? = nil,
+                        spacingAfter: CGFloat? = nil) {
+            if let spacingBefore, !list.isEmpty {
+                list[list.count - 1].spacingAfter = spacingBefore
             }
-            newOrder.append((view, height, spacingAfter))
-        }
-
-        // The inbox: Needs you (calm 2-line triage cards), Done (1-line), Working (compact 1-line).
-        let inbox = AgentInbox.sections(agents)
-        if !inbox.needsYou.isEmpty {
-            let header = SectionHeader(title: AgentStatusGroup.needsYou.title, count: inbox.needsYou.count)
-            header.contextMenu = { [weak self] in self?.agentsMenu?() }
-            appendItem(header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
-            for entry in inbox.needsYou {
-                let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
-                usedAgentItems.insert(.agent(entry.machine, entry.pane))
-                appendItem(row, height: AgentRow.cardHeight)
-            }
-        }
-        if !inbox.done.isEmpty {
-            let header = SectionHeader(title: AgentStatusGroup.done.title, count: inbox.done.count)
-            header.contextMenu = { [weak self] in self?.agentsMenu?() }
-            appendItem(header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
-            for entry in inbox.done {
-                let row = reusedAgentRow(entry, twoLineCard: false, actions: true)
-                usedAgentItems.insert(.agent(entry.machine, entry.pane))
-                appendItem(row, height: AgentRow.height)
-            }
-        }
-        if !inbox.working.isEmpty {
-            let expanded = UserDefaults.standard.bool(forKey: Self.workingExpandedKey)
-            let section = DisclosureRow(title: AgentStatusGroup.working.title, count: inbox.working.count, expanded: expanded)
-            section.toolTip = "Agents that are running"
-            section.contextMenu = { [weak self] in self?.agentsMenu?() }
-            section.onClick = { [weak self, weak section] in
-                section?.chevron.setExpanded(!expanded, animated: true) {
-                    UserDefaults.standard.set(!expanded, forKey: Self.workingExpandedKey)
-                    self?.latest?()
-                }
-            }
-            appendItem(section, height: AgentRow.height, spacingBefore: Self.sectionSpacing)
-            if expanded {
-                for entry in inbox.working {
-                    let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
-                    usedAgentItems.insert(.agent(entry.machine, entry.pane))
-                    appendItem(row, height: AgentRow.height)
-                }
-            }
-        }
-        if UserDefaults.standard.bool(forKey: "LogSidebar") {
-            let names = { (list: [AgentEntry]) in list.map { "\($0.pane):\($0.info.state.rawValue)" }.joined(separator: " ") }
-            log("inbox: needs you [\(names(inbox.needsYou))] done [\(names(inbox.done))] working [\(names(inbox.working))]")
-        }
-        if !newOrder.isEmpty {
-            let wsHeader = SectionHeader(title: "Workspaces", count: nil)
-            appendItem(wsHeader, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+            list.append((view, height, spacingAfter))
         }
 
         // Urgent agent counts per machine for collapsed `MachineHeader` badges.
         var urgentByMachine: [MachineKey: Int] = [:]
         for entry in inbox.needsYou { urgentByMachine[entry.machine, default: 0] += 1 }
 
+        // The top part: every machine with its Workspaces.
         for (index, group) in groups.enumerated() {
             let key = group.key
             let isCollapsed = collapsed.contains(key)
@@ -1263,32 +1441,78 @@ final class SidebarView: NSView {
                 header?.chevron?.setExpanded(isCollapsed, animated: true) { self?.toggleCollapsed(key) }
             }
             header.contextMenu = { [weak self] in self?.machineMenu?(key) }
-            appendItem(header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(4))
+            appendItem(&topEntries, header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(4))
             if isCollapsed {
                 if UserDefaults.standard.bool(forKey: "LogSidebar") { log("sidebar: \(group.title) collapsed (\(group.workspaces.count))") }
                 continue
             }
             guard group.isConnected else {
-                appendItem(actionButton("Connect", symbol: "arrow.right", tooltip: "Connect to \(group.title) and show its workspaces",
-                                        inset: MachineHeader.nameInset - 2) { [weak self] in
+                appendItem(&topEntries, actionButton("Connect", symbol: "arrow.right", tooltip: "Connect to \(group.title) and show its workspaces",
+                                                     inset: MachineHeader.nameInset - 2) { [weak self] in
                     self?.onConnect?(key)
                 })
                 continue
             }
             if let reason = group.retryPaused {
-                appendItem(actionButton("Reconnect", symbol: "arrow.clockwise", tooltip: "Try \(group.title) again. \(reason)",
-                                        inset: MachineHeader.nameInset - 2) { [weak self] in
+                appendItem(&topEntries, actionButton("Reconnect", symbol: "arrow.clockwise", tooltip: "Try \(group.title) again. \(reason)",
+                                                     inset: MachineHeader.nameInset - 2) { [weak self] in
                     self?.onReconnect?(key)
                 })
             }
             for workspace in group.workspaces {
                 let row = reusedWorkspaceRow(workspace, of: group)
                 usedWorkspaceKeys.insert(Self.rowKey(key, workspace.id))
-                appendItem(row, height: Self.rowHeight)
+                appendItem(&topEntries, row, height: Self.rowHeight)
             }
             if group.workspaces.isEmpty, group.retryPaused == nil {
-                appendItem(makeCreateWorkspaceRow(for: group), height: Self.quietRowHeight)
+                appendItem(&topEntries, makeCreateWorkspaceRow(for: group), height: Self.quietRowHeight)
             }
+        }
+
+        // The Agents panel: Needs you (calm 2-line triage cards), Done (1-line), Working (compact 1-line).
+        if !inbox.needsYou.isEmpty {
+            let header = SectionHeader(title: AgentStatusGroup.needsYou.title, count: inbox.needsYou.count)
+            header.contextMenu = { [weak self] in self?.agentsMenu?() }
+            appendItem(&panelEntries, header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+            for entry in inbox.needsYou {
+                let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                appendItem(&panelEntries, row, height: AgentRow.cardHeight)
+            }
+        }
+        if !inbox.done.isEmpty {
+            let header = SectionHeader(title: AgentStatusGroup.done.title, count: inbox.done.count)
+            header.contextMenu = { [weak self] in self?.agentsMenu?() }
+            appendItem(&panelEntries, header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+            for entry in inbox.done {
+                let row = reusedAgentRow(entry, twoLineCard: false, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                appendItem(&panelEntries, row, height: AgentRow.height)
+            }
+        }
+        if !inbox.working.isEmpty {
+            let expanded = UserDefaults.standard.bool(forKey: Self.workingExpandedKey)
+            let section = DisclosureRow(title: AgentStatusGroup.working.title, count: inbox.working.count, expanded: expanded)
+            section.toolTip = "Agents that are running"
+            section.contextMenu = { [weak self] in self?.agentsMenu?() }
+            section.onClick = { [weak self, weak section] in
+                section?.chevron.setExpanded(!expanded, animated: true) {
+                    UserDefaults.standard.set(!expanded, forKey: Self.workingExpandedKey)
+                    self?.latest?()
+                }
+            }
+            appendItem(&panelEntries, section, height: AgentRow.height, spacingBefore: Self.sectionSpacing)
+            if expanded {
+                for entry in inbox.working {
+                    let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
+                    usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                    appendItem(&panelEntries, row, height: AgentRow.height)
+                }
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "LogSidebar") {
+            let names = { (list: [AgentEntry]) in list.map { "\($0.pane):\($0.info.state.rawValue)" }.joined(separator: " ") }
+            log("inbox: needs you [\(names(inbox.needsYou))] done [\(names(inbox.done))] working [\(names(inbox.working))]")
         }
 
         // Prune departed rows from the keyed pools.
@@ -1303,28 +1527,10 @@ final class SidebarView: NSView {
             }
         }
 
-        // Reconcile `column` arranged subviews in place, preserving reused `NSView` instances.
-        let desiredViews = newOrder.map(\.view)
-        if !desiredViews.elementsEqual(column.arrangedSubviews, by: ===) {
-            for existing in column.arrangedSubviews {
-                column.removeArrangedSubview(existing)
-                existing.removeFromSuperview()
-            }
-            for entry in newOrder {
-                add(entry.view, height: entry.height)
-            }
-        } else {
-            for entry in newOrder {
-                if let h = entry.height, let c = rowHeightConstraints[ObjectIdentifier(entry.view)], c.constant != h {
-                    c.constant = h
-                }
-            }
-        }
-        for entry in newOrder {
-            if let spacing = entry.spacingAfter {
-                column.setCustomSpacing(spacing, after: entry.view)
-            }
-        }
+        reconcile(column, topEntries)
+        reconcile(agentsColumn, panelEntries)
+        isAgentsEmpty = panelEntries.isEmpty
+        applyAgentsLayout()
         if let cursor, !order.contains(cursor) { self.cursor = selectedItem ?? order.first }
         updateCursor()
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
@@ -1628,11 +1834,19 @@ final class SidebarView: NSView {
     override var acceptsFirstResponder: Bool { wantsKeyboard }
     var hasKeyboard: Bool { window?.firstResponder === self }
 
-    /// Takes the keyboard, with the cursor on the selected workspace's row (not on the inbox above it).
+    /// Takes the keyboard, with the cursor on the selected workspace's row (not in the Agents panel below).
     func takeKeyboard() {
         wantsKeyboard = true
         cursor = selectedItem ?? order.first { if case .workspace = $0 { return true } else { return false } } ?? order.first
+        if let cursor { reveal(cursor) }
         window?.makeFirstResponder(self)
+    }
+
+    /// An agent's row the cursor reaches while the panel is collapsed: the panel opens, so it can be seen.
+    private func reveal(_ item: Item) {
+        guard case .agent = item, isAgentsCollapsed else { return }
+        setAgentsCollapsed(false, animated: false)
+        layoutSubtreeIfNeeded()
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -1653,9 +1867,9 @@ final class SidebarView: NSView {
         if let shown, let row = itemRows[shown] { row.scrollToVisible(row.bounds) }
     }
 
-    /// ↑ ↓ move through the inbox's rows and the workspace rows. A workspace is selected as the cursor
-    /// reaches it and Return renames it; an agent's row only takes the cursor, and Return opens its pane.
-    /// Esc goes back to the terminal.
+    /// ↑ ↓ move through the workspace rows and then the Agents panel's rows, in the order they show. A
+    /// workspace is selected as the cursor reaches it and Return renames it; an agent's row only takes the
+    /// cursor (opening a collapsed panel), and Return opens its pane. Esc goes back to the terminal.
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 126: move(by: -1)
@@ -1684,6 +1898,7 @@ final class SidebarView: NSView {
 
     private func go(to item: Item) {
         cursor = item
+        reveal(item)
         updateCursor()
         if case .workspace(let key, let id) = item { onSelect?(key, id) }
     }
@@ -1775,10 +1990,40 @@ final class SidebarView: NSView {
         }
     }
 
-    private func add(_ view: NSView, height: CGFloat? = nil) {
-        column.addArrangedSubview(view)
-        // Everything spans the column, so it follows the sidebar's width.
-        view.widthAnchor.constraint(equalTo: column.widthAnchor, constant: s(-16)).isActive = true
+    /// A view for one of the columns, its height (nil: its own) and the spacing after it.
+    private typealias SidebarEntry = (view: NSView, height: CGFloat?, spacingAfter: CGFloat?)
+
+    /// Puts `entries` in `stack` in place: the same views in the same order only get their heights checked,
+    /// so reused rows aren't taken out and put back.
+    private func reconcile(_ stack: NSStackView, _ entries: [SidebarEntry]) {
+        if !entries.map(\.view).elementsEqual(stack.arrangedSubviews, by: ===) {
+            for existing in stack.arrangedSubviews {
+                stack.removeArrangedSubview(existing)
+                existing.removeFromSuperview()
+            }
+            for entry in entries {
+                add(entry.view, height: entry.height, to: stack)
+            }
+        } else {
+            for entry in entries {
+                if let h = entry.height, let c = rowHeightConstraints[ObjectIdentifier(entry.view)], c.constant != h {
+                    c.constant = h
+                }
+            }
+        }
+        for entry in entries {
+            if let spacing = entry.spacingAfter {
+                stack.setCustomSpacing(spacing, after: entry.view)
+            }
+        }
+    }
+
+    /// Adds `view` to `stack` (nil: the top part's column).
+    private func add(_ view: NSView, height: CGFloat? = nil, to stack: NSStackView? = nil) {
+        let stack = stack ?? column
+        stack.addArrangedSubview(view)
+        // Everything spans its column, so it follows the sidebar's width.
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: s(-16)).isActive = true
         if let height {
             let id = ObjectIdentifier(view)
             if let existing = rowHeightConstraints[id] {
@@ -1925,7 +2170,7 @@ final class MachineHeader: NSView {
     }
 }
 
-/// A section's title in the sidebar's column ("NEEDS YOU", "DONE", "WORKSPACES"): small, uppercase and dim,
+/// A section's title in the Agents panel ("NEEDS YOU", "DONE"): small, uppercase and dim,
 /// with the section's count at the trailing edge.
 final class SectionHeader: NSView {
     static var height: CGFloat { s(22) }
@@ -1968,6 +2213,225 @@ final class SectionHeader: NSView {
 
     // Like the rest of the sidebar's empty space, it drags the window.
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+}
+
+/// The Agents panel at the bottom of the sidebar: its header over its own scrolling rows. Hidden parts (the
+/// rows while it is collapsed) are out of the accessibility tree, and its empty space drags the window.
+final class AgentsPanelView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Agents")
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func accessibilityChildren() -> [Any]? {
+        super.accessibilityChildren()?.filter { !(($0 as? NSView)?.isHiddenOrHasHiddenAncestor ?? false) }
+    }
+
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+}
+
+/// The Agents panel's title: its chevron, "AGENTS", and on the trailing edge the amber Needs-you chip (while
+/// any agent needs the user, collapsed or not) and how many agents the panel lists. A click collapses or opens
+/// the panel; right-click has the notification switches. One element for VoiceOver: a disclosure triangle.
+final class AgentsPanelHeader: NSView {
+    static var height: CGFloat { s(26) }
+    /// Where the title starts and the count ends, at 100%: in line with the machines' names (their rows are
+    /// inset 8 pt in the column) and the section counts.
+    static let titleInset: CGFloat = 38
+    static let trailingInset: CGFloat = 18
+
+    var onToggle: (() -> Void)?
+    var contextMenu: (() -> NSMenu?)?
+    private(set) var chevron = DisclosureChevron(expanded: true)
+    let title = NSTextField(labelWithString: "AGENTS")
+    /// The panel's total, dim; hidden at 0.
+    let count = NSTextField(labelWithString: "")
+    /// How many need the user, in amber; hidden at 0.
+    private(set) var needsYouChip = AgentChip(AgentMarkCount(mark: .needsYou, count: 1))
+    private(set) var counts = (needsYou: 0, done: 0, working: 0)
+    private(set) var isCollapsed = false
+    /// A line along the top, where the divider's is when it drags (the panel collapsed or empty).
+    var showsTopLine = false { didSet { topLine.isHidden = !showsTopLine } }
+    private let topLine = NSView()
+    private let trailing = NSStackView()
+    private var scaled: [(NSLayoutConstraint, CGFloat)] = []
+    private var chevronConstraints: [NSLayoutConstraint] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title.textColor = Theme.dimText
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        count.textColor = Theme.dimText
+        count.isHidden = true
+        count.setContentHuggingPriority(.required, for: .horizontal)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        needsYouChip.isHidden = true
+        trailing.orientation = .horizontal
+        trailing.alignment = .centerY
+        trailing.addArrangedSubview(needsYouChip)
+        trailing.addArrangedSubview(count)
+        topLine.wantsLayer = true
+        topLine.isHidden = true
+        withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
+        for view in [topLine, title, trailing] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        scaled = [
+            (title.leadingAnchor.constraint(equalTo: leadingAnchor), Self.titleInset),
+            (trailing.trailingAnchor.constraint(equalTo: trailingAnchor), -Self.trailingInset),
+            (title.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor), -6),
+        ]
+        NSLayoutConstraint.activate(scaled.map(\.0) + [
+            title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            trailing.centerYAnchor.constraint(equalTo: centerYAnchor),
+            topLine.topAnchor.constraint(equalTo: topAnchor),
+            topLine.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topLine.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topLine.heightAnchor.constraint(equalToConstant: 1),
+        ])
+        applyScale()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// The counts of the panel's sections, and whether it is collapsed.
+    func configure(needsYou: Int, done: Int, working: Int, collapsed: Bool) {
+        counts = (needsYou, done, working)
+        isCollapsed = collapsed
+        if chevron.isExpanded == collapsed { chevron.setExpanded(!collapsed, animated: false) }
+        if needsYou > 0 { needsYouChip.value = AgentMarkCount(mark: .needsYou, count: needsYou) }
+        needsYouChip.isHidden = needsYou == 0
+        let total = needsYou + done + working
+        count.stringValue = "\(total)"
+        count.isHidden = total == 0
+        toolTip = collapsed ? "Show the Agents panel" : "Hide the Agents panel"
+    }
+
+    /// "Agents, 3 need you, 1 done, 2 working": the title and each count there is.
+    static func spokenText(needsYou: Int, done: Int, working: Int) -> String {
+        var parts = ["Agents"]
+        if needsYou > 0 { parts.append("\(needsYou) \(needsYou == 1 ? "needs" : "need") you") }
+        if done > 0 { parts.append("\(done) done") }
+        if working > 0 { parts.append("\(working) working") }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Re-applies the app zoom: fonts, insets, and the chevron and chip (whose glyphs are made at a size).
+    func applyScale() {
+        for (constraint, points) in scaled { constraint.constant = s(points) }
+        title.font = NSFont.systemFont(ofSize: s(10.5), weight: .semibold)
+        count.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .semibold)
+        trailing.spacing = s(6)
+        let chip = AgentChip(needsYouChip.value)
+        chip.isHidden = needsYouChip.isHidden
+        trailing.removeArrangedSubview(needsYouChip)
+        needsYouChip.removeFromSuperview()
+        trailing.insertArrangedSubview(chip, at: 0)
+        needsYouChip = chip
+        let expanded = chevron.isExpanded
+        NSLayoutConstraint.deactivate(chevronConstraints)
+        chevron.removeFromSuperview()
+        chevron = DisclosureChevron(expanded: expanded)
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(chevron)
+        chevronConstraints = [
+            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(18)),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: DisclosureChevron.size),
+            chevron.heightAnchor.constraint(equalToConstant: DisclosureChevron.size),
+        ]
+        NSLayoutConstraint.activate(chevronConstraints)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onToggle?() }
+    override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() }
+
+    // One element: what it says is its label, so its parts aren't read on their own.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .disclosureTriangle }
+    override func accessibilityLabel() -> String? {
+        Self.spokenText(needsYou: counts.needsYou, done: counts.done, working: counts.working)
+    }
+    override func accessibilityValue() -> Any? { isCollapsed ? "collapsed" : "expanded" }
+    override func accessibilityChildren() -> [Any]? { [] }
+    override func accessibilityPerformPress() -> Bool {
+        onToggle?()
+        return true
+    }
+}
+
+/// The line between the Workspaces and the Agents panel. Drag it, while the panel is open with rows, to set
+/// the panel's height; VoiceOver's increment and decrement step it a row at a time.
+final class AgentsDivider: NSView {
+    /// The pointer's y in the sidebar, while dragging.
+    var onDrag: ((CGFloat) -> Void)?
+    var onEnd: (() -> Void)?
+    /// VoiceOver: the panel taller (positive) or shorter by this much.
+    var onStep: ((CGFloat) -> Void)?
+    /// The panel's height now, for VoiceOver.
+    var heightValue: (() -> CGFloat)?
+    /// Whether it drags (and draws its line): the panel is open and has rows.
+    var isEnabled = true {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isEnabled else { return }
+        Theme.divider.setFill()
+        NSRect(x: 0, y: (bounds.height / 2).rounded(.down), width: bounds.width, height: 1).fill()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func resetCursorRects() {
+        if isEnabled { addCursorRect(bounds, cursor: .resizeUpDown) }
+    }
+
+    // Taken, so a press here never moves the window.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled, let sidebar = superview else { return }
+        onDrag?(sidebar.convert(event.locationInWindow, from: nil).y)
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
+        onEnd?()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .splitter }
+    override func accessibilityLabel() -> String? { "Agents panel height" }
+    override func isAccessibilityEnabled() -> Bool { isEnabled }
+    override func accessibilityValue() -> Any? { heightValue.map { NSNumber(value: Double($0())) } }
+    override func accessibilityPerformIncrement() -> Bool {
+        guard isEnabled else { return false }
+        onStep?(AgentRow.height)
+        return true
+    }
+    override func accessibilityPerformDecrement() -> Bool {
+        guard isEnabled else { return false }
+        onStep?(-AgentRow.height)
+        return true
+    }
 }
 
 /// The sidebar's draggable right edge.

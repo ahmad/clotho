@@ -4,30 +4,33 @@ import ClothoKit
 import XCTest
 @testable import Clotho
 
-/// The sidebar's inbox: above the machines, the agents that need the user, the finished ones and (closed
-/// unless opened) the working ones, each on one line. With no agent to show, the sidebar is the workspace
-/// list alone.
+/// The sidebar's inbox, in the Agents panel below the machines: the agents that need the user, the
+/// finished ones and (closed unless opened) the working ones, each on one line. With no agent to show, the
+/// panel is its header and one quiet line.
 @MainActor
 final class SidebarInboxTests: XCTestCase {
     private var window: NSWindow!
     private var sidebar: SidebarView!
-    private var savedExpanded: Any?
-    private var savedCollapsed: Any?
+    /// The user's own: put back after each test.
+    private static let keys = [SidebarView.workingExpandedKey, "CollapsedMachines", SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey]
+    private var saved: [String: Any] = [:]
 
     override func setUp() {
         _ = NSApplication.shared
-        savedExpanded = UserDefaults.standard.object(forKey: SidebarView.workingExpandedKey)
-        savedCollapsed = UserDefaults.standard.object(forKey: "CollapsedMachines")
-        UserDefaults.standard.removeObject(forKey: SidebarView.workingExpandedKey)
-        UserDefaults.standard.removeObject(forKey: "CollapsedMachines")
+        saved = [:]
+        for key in Self.keys {
+            saved[key] = UserDefaults.standard.object(forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         make(width: 236)
     }
 
     override func tearDown() {
         Pointer.simulation = .off
         window.close()
-        UserDefaults.standard.set(savedExpanded, forKey: SidebarView.workingExpandedKey)
-        UserDefaults.standard.set(savedCollapsed, forKey: "CollapsedMachines")
+        for key in Self.keys {
+            if let value = saved[key] { UserDefaults.standard.set(value, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
     }
 
     private func make(width: CGFloat, appearance: NSAppearance? = nil) {
@@ -74,6 +77,8 @@ final class SidebarInboxTests: XCTestCase {
 
     private var headers: [String] { all(SectionHeader.self).map { [$0.title.stringValue, $0.count.isHidden ? nil : $0.count.stringValue].compactMap { $0 }.joined(separator: " ") } }
     private var agentRows: [AgentRow] { all(AgentRow.self) }
+    /// The agents' items in `order`, top to bottom.
+    private var agentItems: [SidebarView.Item] { sidebar.order.filter { if case .agent = $0 { return true } else { return false } } }
 
     /// One of each: two that need the user (a wait and a failure), one finished turn that asks, one plain
     /// finished turn, and two working.
@@ -108,34 +113,39 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertTrue(headers.isEmpty, "no inbox titles and no Workspaces title")
         XCTAssertTrue(agentRows.isEmpty)
         XCTAssertTrue(all(DisclosureRow.self).isEmpty)
+        XCTAssertFalse(sidebar.agentsEmptyLine.isHidden, "the panel's quiet line instead")
+        XCTAssertEqual(sidebar.agentsEmptyLine.stringValue, "Nothing needs you")
         XCTAssertEqual(all(SidebarRow.self).map(\.label.stringValue), ["clotho", "docs"], "the workspace list as before")
         XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2)])
     }
 
-    func testEachSectionOnlyWhenItHasRows() {
+    func testEachSectionOnlyWhenItHasRows() throws {
         update([entry(1, .waiting, needsUser: true)])
-        XCTAssertEqual(headers, ["NEEDS YOU 1", "WORKSPACES"])
+        XCTAssertEqual(headers, ["NEEDS YOU 1"])
         XCTAssertTrue(all(DisclosureRow.self).isEmpty)
 
         update([entry(1, .done, needsUser: false)])
-        XCTAssertEqual(headers, ["DONE 1", "WORKSPACES"])
+        XCTAssertEqual(headers, ["DONE 1"])
 
         update([entry(1, .running, attention: nil)])
-        XCTAssertEqual(headers, ["WORKSPACES"], "Working is a disclosure row, not a title")
+        XCTAssertEqual(headers, [], "Working is a disclosure row, not a title")
         XCTAssertEqual(all(DisclosureRow.self).map(\.label.stringValue), ["Working"])
 
         update(mixed)
-        XCTAssertEqual(headers, ["NEEDS YOU 3", "DONE 1", "WORKSPACES"])
-        // The inbox is above the first machine.
-        let machine = all(MachineHeader.self)[0], workspaces = all(SectionHeader.self).last!
+        XCTAssertEqual(headers, ["NEEDS YOU 3", "DONE 1"], "no Workspaces title: the panel parts them")
+        // The inbox is below the last machine's rows, in the Agents panel's own scroll view.
+        let lastWorkspace = try XCTUnwrap(all(SidebarRow.self).last)
         let y = { (view: NSView) in view.convert(NSPoint.zero, to: nil).y }
-        XCTAssertGreaterThan(y(workspaces), y(machine))
-        XCTAssertTrue(agentRows.allSatisfy { y($0) > y(workspaces) })
+        XCTAssertTrue(agentRows.allSatisfy { y($0) < y(lastWorkspace) })
+        XCTAssertTrue(all(SectionHeader.self).allSatisfy { y($0) < y(lastWorkspace) })
+        XCTAssertTrue(agentRows.allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
+        XCTAssertTrue(all(SectionHeader.self).allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
+        XCTAssertTrue(all(DisclosureRow.self).allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
     }
 
     func testNeedsYouHoldsWaitsErrorsAndTurnsThatAskOldestFirst() {
         update(mixed)
-        XCTAssertEqual(sidebar.order.prefix(4), [.agent("local", 5), .agent("local", 4), .agent("local", 3), .agent("local", 2)],
+        XCTAssertEqual(agentItems.prefix(4), [.agent("local", 5), .agent("local", 4), .agent("local", 3), .agent("local", 2)],
                        "the longest wait first, then Done")
         XCTAssertEqual(agentRows.prefix(3).map(\.mark.mark), [.needsYou, .error, .needsYou])
         XCTAssertEqual(agentRows.prefix(3).map(\.summary.stringValue), ["Should I push it?", "The build failed.", "Run: cargo test"])
@@ -144,7 +154,7 @@ final class SidebarInboxTests: XCTestCase {
     func testDoneHoldsPlainFinishedTurnsWithAttention() {
         update([entry(1, .done, needsUser: false, message: "All 212 tests pass."), entry(2, .done, attention: false, needsUser: false),
                 entry(3, .done)])
-        XCTAssertEqual(headers, ["DONE 2", "WORKSPACES"], "a resolved one is gone; an older daemon's done counts")
+        XCTAssertEqual(headers, ["DONE 2"], "a resolved one is gone; an older daemon's done counts")
         XCTAssertEqual(Set(agentRows.map(\.mark.mark)), [.done])
     }
 
@@ -163,7 +173,7 @@ final class SidebarInboxTests: XCTestCase {
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertTrue(UserDefaults.standard.bool(forKey: SidebarView.workingExpandedKey), "remembered")
         XCTAssertEqual(agentRows.count, 6)
-        XCTAssertEqual(sidebar.order.prefix(6).suffix(2), [.agent("local", 6), .agent("local", 1)], "the most recent first")
+        XCTAssertEqual(agentItems.suffix(2), [.agent("local", 6), .agent("local", 1)], "the most recent first")
         XCTAssertEqual(agentRows.suffix(2).map(\.mark.mark), [.working, .working])
         XCTAssertTrue(agentRows.suffix(2).allSatisfy { $0.actions == nil }, "nothing to resolve on a working agent")
         XCTAssertTrue(try XCTUnwrap(all(DisclosureRow.self).first).chevron.isExpanded)
@@ -204,8 +214,8 @@ final class SidebarInboxTests: XCTestCase {
 
         // Beside a waiting one, only that one shows.
         update([idle, entry(3, .waiting, needsUser: true)])
-        XCTAssertEqual(headers, ["NEEDS YOU 1", "WORKSPACES"])
-        XCTAssertEqual(sidebar.order.first, .agent("local", 3))
+        XCTAssertEqual(headers, ["NEEDS YOU 1"])
+        XCTAssertEqual(agentItems, [.agent("local", 3)])
     }
 
     /// In the app: a waiting agent with a request, then the daemon's idle (the fake sends `agent` and then
@@ -271,10 +281,11 @@ final class SidebarInboxTests: XCTestCase {
         let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                      windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         let titles = all(SectionHeader.self)
+        XCTAssertEqual(titles.count, 2)
         XCTAssertTrue(titles[0].menu(for: event) === menu)
         XCTAssertTrue(titles[1].menu(for: event) === menu)
-        XCTAssertNil(titles[2].menu(for: event), "Workspaces has none")
         XCTAssertTrue(try XCTUnwrap(all(DisclosureRow.self).first).menu(for: event) === menu)
+        XCTAssertTrue(sidebar.agentsHeader.menu(for: event) === menu, "the Agents panel's header too")
     }
 
     // MARK: Rows
@@ -336,7 +347,7 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertEqual(agentRows[3].accessibilityLabel(), "Done: Claude Code, web › tests on devbox. All 212 tests pass.")
         XCTAssertEqual(agentRows[4].accessibilityLabel(), "Working: Claude Code, infra › plan on devbox", "nothing said: no text")
         XCTAssertTrue(agentRows.allSatisfy { $0.isAccessibilityElement() })
-        XCTAssertEqual(all(SectionHeader.self).map { $0.accessibilityLabel() }, ["Needs you, 3 agents", "Done, 1 agent", "Workspaces"])
+        XCTAssertEqual(all(SectionHeader.self).map { $0.accessibilityLabel() }, ["Needs you, 3 agents", "Done, 1 agent"])
         XCTAssertEqual(agentRows[0].mark.accessibilityLabel(), "Needs you")
     }
 
@@ -411,26 +422,24 @@ final class SidebarInboxTests: XCTestCase {
         sidebar.onSelect = { selected.append($1) }
         sidebar.onOpenAgent = { opened.append($1) }
         sidebar.takeKeyboard()
-        XCTAssertEqual(sidebar.cursor, .workspace("local", 1), "it starts on the selected workspace, not in the inbox")
-        try press(126)  // ↑ to the last inbox row (Done)
-        XCTAssertEqual(sidebar.cursor, .agent("local", 2))
-        XCTAssertTrue(agentRows[3].showsCursor)
-        XCTAssertTrue(selected.isEmpty, "an agent's row only takes the cursor")
+        XCTAssertEqual(sidebar.cursor, .workspace("local", 1), "it starts on the selected workspace, not in the panel")
+        try press(125)  // ↓ to Workspace 2: selected as the cursor reaches it
+        XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
+        XCTAssertEqual(selected, [2])
+        try press(125)  // ↓ into the Agents panel: the first Needs-you card
+        XCTAssertEqual(sidebar.cursor, .agent("local", 5))
+        XCTAssertTrue(agentRows[0].showsCursor)
+        XCTAssertEqual(selected, [2], "an agent's row only takes the cursor")
         XCTAssertTrue(opened.isEmpty, "and nothing opens until Return")
-        try press(126)  // ↑ into Needs you
-        XCTAssertEqual(sidebar.cursor, .agent("local", 3))
         try press(36)   // Return
-        XCTAssertEqual(opened, [3])
-        try press(125)  // ↓
-        try press(125)  // ↓ back on the workspace: selected as the cursor reaches it
-        XCTAssertEqual(sidebar.cursor, .workspace("local", 1))
-        XCTAssertEqual(selected, [1])
-        try press(125)
-        XCTAssertEqual(selected, [1, 2])
+        XCTAssertEqual(opened, [5])
+        try press(126)  // ↑ back on Workspace 2
+        XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
+        XCTAssertEqual(selected, [2, 2])
         // Return on a workspace still renames it.
         try press(36)
         XCTAssertTrue(sidebar.isEditing)
-        XCTAssertEqual(opened, [3])
+        XCTAssertEqual(opened, [5])
         all(SidebarRow.self).forEach { $0.endEditing(commit: false) }
     }
 

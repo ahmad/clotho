@@ -52,15 +52,30 @@ final class SidebarToggleTests: XCTestCase {
         XCTAssertEqual(toggled, 1, "it toggles")
     }
 
-    /// The Agents panel is gone (the inbox is part of the one list), and its View menu command with it:
-    /// the list reaches the footer.
-    func testNoAgentsPanel() throws {
+    /// The Workspaces list ends at the Agents panel's divider, and the panel sits on the footer. The panel
+    /// has no View menu command of its own (its header collapses it).
+    func testTheWorkspacesListEndsAtTheAgentsPanel() throws {
         _ = NSApplication.shared
+        let keys = [SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, saved) {
+                if let value { UserDefaults.standard.set(value, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+            }
+        }
         let sidebar = SidebarView(frame: NSRect(x: 0, y: 0, width: 240, height: 700))
         sidebar.layoutSubtreeIfNeeded()
-        XCTAssertEqual(sidebar.workspacesScroll.frame.minY, sidebar.footer.frame.maxY, accuracy: 0.5, "the list reaches the footer")
+        let divider = try XCTUnwrap(sidebar.agentsDivider), panel = try XCTUnwrap(sidebar.agentsPanel)
+        XCTAssertEqual(sidebar.workspacesScroll.frame.minY, divider.frame.maxY, accuracy: 0.5, "the list reaches the divider")
         XCTAssertEqual(sidebar.workspacesScroll.frame.maxY, 700 - SidebarView.topInset, accuracy: 0.5)
-        XCTAssertEqual(sidebar.subviews.compactMap { $0 as? NSScrollView }.count, 1, "one scrolling list")
+        XCTAssertEqual(divider.frame.minY, panel.frame.maxY, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.minY, sidebar.footer.frame.maxY, accuracy: 0.5, "the panel sits on the footer")
+        func scrolls(_ view: NSView) -> [NSScrollView] { view.subviews.flatMap { ($0 as? NSScrollView).map { [$0] } ?? scrolls($0) } }
+        let lists = scrolls(sidebar)
+        XCTAssertEqual(lists.count, 2, "two scrolling lists")
+        XCTAssertTrue(lists[0] === sidebar.workspacesScroll)
+        XCTAssertTrue(lists[1] === sidebar.agentsScroll)
         let menu = AppDelegate.makeMainMenu()
         let titles = menu.items.compactMap(\.submenu).flatMap(\.items).map(\.title)
         XCTAssertFalse(titles.contains("Show Agents Panel"))

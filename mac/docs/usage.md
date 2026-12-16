@@ -73,13 +73,15 @@ Changes and Activity need clothod 0.1.32 or later on the pane's machine. Against
 
 ## Agents
 
-The top of the sidebar is an inbox of the coding agents (Claude Code, Codex, Antigravity, GitHub Copilot CLI, OpenCode, Aider, Amp, Cursor Agent) and of any program that reports its status (see [Status from any program](#status-from-any-program)) running in panes on every connected machine, in three sections above the workspaces:
+The machines and their workspaces fill the sidebar. Under them, just above the **Machines** and **Settings** buttons at the bottom, is the **Agents** panel: an inbox of the coding agents (Claude Code, Codex, Antigravity, GitHub Copilot CLI, OpenCode, Aider, Amp, Cursor Agent) and of any program that reports its status (see [Status from any program](#status-from-any-program)) running in panes on every connected machine, in three sections:
 
 - **Needs you**: agents that wait for you (a permission request, a question, a bell) and ones whose turn failed, the longest wait first.
 - **Done**: agents that finished since you last looked, the most recent first.
 - **Working**: agents that are running. This section is closed until you click its header.
 
-A section with no agents isn't shown, and with no agent in any of them the sidebar is the workspace list alone. An agent that is idle, resolved or muted has no row; its pane's header still shows it.
+A section with no agents isn't shown. An agent that is idle, resolved or muted has no row; its pane's header still shows it. With no agent in any section the panel shrinks to its header and one line, **Nothing needs you**, and the workspaces get the room.
+
+Drag the line above the panel to make it taller or shorter; Clotho remembers the height. The workspaces scroll on their own above it, and the panel's rows scroll inside it. Click the panel's **Agents** header to collapse it to just the header, and click it again to open it. A collapsed panel still shows in amber how many agents need you, and it stays collapsed when one does: it never opens by itself. With the keyboard in the sidebar (**⌥⌘S**), **↑** and **↓** go through the workspaces and then the agents' rows, and moving onto an agent opens a collapsed panel.
 
 Each row is one line: the agent's mark, where it runs (workspace › tab), and what it asks or last said. A pending permission request reads as the request itself (**Allow Bash: npm test**). Hover for the machine, which agent it is and the full text. Click a row to open its pane. Under the pointer, a Needs you or Done row shows **Mute** and **Resolve** at its end: Resolve hides the agent until it needs you again, on every device, and Mute keeps it from coming back until you unmute it (Mute shows when that machine's clothod can mute agents). Right-click a row for the same, **History…**, and its answers.
 

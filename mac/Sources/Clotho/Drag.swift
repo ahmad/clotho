@@ -177,11 +177,20 @@ extension SidebarView {
 
     /// What dropping `payload` at `point` (window coordinates) would do; nil for nothing (another
     /// machine, its own place, its own workspace, or outside its machine's rows).
+    ///
+    /// Drops land only in the top part, the scrolling list of machines and Workspaces: a point over
+    /// the Agents panel, its divider or the footer is never a drop, and neither is a row scrolled
+    /// out of sight under them.
     func drop(_ payload: ChromeDrag.Payload?, at point: NSPoint) -> Drop? {
         guard let payload else { return nil }
+        let at = convert(point, from: nil)
+        let clip = workspacesScroll.contentView
+        let visible = clip.convert(clip.bounds, to: self)
+        guard visible.contains(at) else { return nil }
+        // Every row, so a reorder's index counts the rows scrolled out too; a pointer inside
+        // `visible` can only be over the part of a row that shows.
         let rows = workspaceRows(of: payload.machine).map { (id: $0.id, frame: $0.row.convert($0.row.bounds, to: self)) }
         guard !rows.isEmpty else { return nil }
-        let at = convert(point, from: nil)
         // Down the column, whichever way the view's y runs.
         let down: (CGFloat) -> CGFloat = { [isFlipped] in isFlipped ? $0 : -$0 }
         switch payload.kind {
