@@ -152,7 +152,8 @@ pub fn report(args: &[String]) -> i32 {
         return 0;
     }
     // When the hook started, before its stdin is read: agent.report's `at`, which lets the daemon
-    // tell a late Interrupt from one about the turn that is running now.
+    // tell a late Interrupt from one about the turn that is running now, and a stopped turn's
+    // late hooks from new work.
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let by_hand = args.iter().any(|a| a == "--state");
     match try_report(args, std::env::var("CLOTHO_PANE").ok(), at, daemon_sockets) {
@@ -233,8 +234,11 @@ fn report_params(args: &[String], pane: Option<String>, at: f64, stdin: impl FnO
     let mut choices: Vec<String> = Vec::new();
     let mut questions: Vec<AgentQuestion> = Vec::new();
     let mut question: Option<Value> = None;
-    // agent.report's `interrupted` and `at`: a Claude turn the user (or something) stopped.
-    let mut interrupted_at: Option<f64> = None;
+    // agent.report's `interrupted`: a Claude turn the user (or something) stopped.
+    let mut interrupted = false;
+    // agent.report's `at`, on every Claude Code hook report: it tells the hooks of a turn an
+    // Interrupt stopped (which can come after the Interrupt's report) from new work.
+    let mut hook_at: Option<f64> = None;
     match hook {
         Some(HookInput::Claude) => {
             let Some(v) = stdin() else { return Ok(None) };
@@ -244,10 +248,11 @@ fn report_params(args: &[String], pane: Option<String>, at: f64, stdin: impl FnO
             message = v["message"].as_str().map(String::from);
             session = v["session_id"].as_str().filter(|s| safe_session(s)).map(String::from);
             let (m, e) = claude_hook_context(&v);
+            hook_at = Some(at);
             if v["hook_event_name"] == "Interrupt" {
                 // A stopped turn: only a stop the user didn't make (`source: system`) needs them,
                 // and only that one says anything.
-                interrupted_at = Some(at);
+                interrupted = true;
                 needs_user = Some(v["source"] == "system");
                 message = m;
             } else if m.is_some() {
@@ -319,8 +324,10 @@ fn report_params(args: &[String], pane: Option<String>, at: f64, stdin: impl FnO
     if let Some(n) = needs_user {
         params["needs_user"] = json!(n);
     }
-    if let Some(at) = interrupted_at {
+    if interrupted {
         params["interrupted"] = json!(true);
+    }
+    if let Some(at) = hook_at {
         params["at"] = json!(at);
     }
     for (k, v) in extra {
@@ -345,6 +352,9 @@ fn report_params(args: &[String], pane: Option<String>, at: f64, stdin: impl FnO
 /// when the request is retired, the user answered in the terminal, or there's no daemon.
 fn try_permission() -> Result<()> {
     let Some(pane) = std::env::var("CLOTHO_PANE").ok().and_then(|p| p.parse::<u64>().ok()) else { return Ok(()) };
+    // When the hook started (agent.permission's `at`): a request from a turn an Interrupt
+    // already ended is told by it, and left to Claude's own dialog.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let mut input = String::new();
     std::io::stdin().take(1 << 20).read_to_string(&mut input)?;
     let v: Value = serde_json::from_str(&input)?;
@@ -360,6 +370,7 @@ fn try_permission() -> Result<()> {
         "tool": tool.chars().take(64).collect::<String>(),
         "req_kind": req_kind,
         "key": tool_key(tool, &v["tool_input"]),
+        "at": at,
     });
     if let Some(i) = tool_input(tool, &v["tool_input"]) {
         params["tool_input"] = json!(i);
@@ -1258,11 +1269,42 @@ fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
 
 /// This machine's Claude Code version, or None when it can't be found. `$CLOTHOD_CLAUDE_VERSION`
 /// overrides finding it (tests): a value that isn't `X.Y.Z` means unknown.
+#[cfg(not(test))]
 fn claude_code_version() -> Option<(u32, u32, u32)> {
     claude_code_version_with(std::env::var_os("CLOTHOD_CLAUDE_VERSION"), find_claude_version)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Claude Code version unit tests run with, on their own thread (`with_claude_version`).
+    static TEST_CLAUDE_VERSION: std::cell::Cell<Option<Option<(u32, u32, u32)>>> = const { std::cell::Cell::new(None) };
+}
+
+/// In unit tests the version is only ever the one the test gave (`with_claude_version`): never
+/// the host's own `claude` under the real HOME (which finding it may run), and never through a
+/// process-wide variable that tests running at once would race on. A test that reaches here
+/// without giving one fails.
+#[cfg(test)]
+fn claude_code_version() -> Option<(u32, u32, u32)> {
+    TEST_CLAUDE_VERSION.with(std::cell::Cell::get).expect("a unit test reached Claude Code's version detection: run it in `with_claude_version`")
+}
+
+/// Runs `f` with Claude Code `v` as this machine's (on this thread), as `claude_code_version`
+/// says it in unit tests.
+#[cfg(test)]
+fn with_claude_version<R>(v: Option<(u32, u32, u32)>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Option<(u32, u32, u32)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_CLAUDE_VERSION.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_CLAUDE_VERSION.with(|c| c.replace(Some(v))));
+    f()
+}
+
 /// [`claude_code_version`] with the variable's value given: `find` runs only without one.
+#[cfg_attr(test, allow(dead_code))]
 fn claude_code_version_with(env: Option<std::ffi::OsString>, find: impl FnOnce() -> Option<(u32, u32, u32)>) -> Option<(u32, u32, u32)> {
     match env {
         Some(v) => parse_claude_version(&v.to_string_lossy()),
@@ -1277,7 +1319,9 @@ const CLAUDE_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 /// the app's own clothod have different PATHs, so the usual install places come first and the
 /// PATH after them: the first `claude` found is the one asked. Its symlink's target names the
 /// version (the native installer's `versions/X.Y.Z`); otherwise it is run, for at most
-/// CLAUDE_VERSION_TIMEOUT.
+/// CLAUDE_VERSION_TIMEOUT. Unit tests never call it (see the tests' `claude_code_version`); the
+/// e2e tests run it in homes of their own with a bare PATH.
+#[cfg_attr(test, allow(dead_code))]
 fn find_claude_version() -> Option<(u32, u32, u32)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(home) = home() {
@@ -3058,23 +3102,44 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
-    /// Removing ours leaves what the user had as it was, empty lists included.
+    /// Removing ours leaves what the user had as it was, empty lists included, for a Claude
+    /// Code with `Interrupt` and one without.
     #[test]
     fn removing_our_hooks_keeps_what_the_user_left_empty() {
-        let mut s = json!({"hooks": {"Stop": [], "PreToolUse": [{"matcher": "*", "hooks": []}], "disabled": ["x"]}, "model": "opus"});
-        let before = s.clone();
-        assert!(!claude_remove(&mut s));
-        assert_eq!(s, before);
-        let snippet = claude_install(&json!({})).0;
-        for (event, groups) in snippet["hooks"].as_object().unwrap() {
-            let list = s["hooks"].as_object_mut().unwrap().entry(event.clone()).or_insert_with(|| json!([]));
-            list.as_array_mut().unwrap().extend(groups.as_array().unwrap().iter().cloned());
+        for v in [NEW_CLAUDE, OLD_CLAUDE] {
+            with_claude_version(v, || {
+                let mut s = json!({"hooks": {"Stop": [], "PreToolUse": [{"matcher": "*", "hooks": []}], "disabled": ["x"]}, "model": "opus"});
+                let before = s.clone();
+                assert!(!claude_remove(&mut s));
+                assert_eq!(s, before);
+                let snippet = claude_install(&json!({})).0;
+                assert_eq!(snippet["hooks"].get("Interrupt").is_some(), v == NEW_CLAUDE, "{v:?}: {snippet}");
+                for (event, groups) in snippet["hooks"].as_object().unwrap() {
+                    let list = s["hooks"].as_object_mut().unwrap().entry(event.clone()).or_insert_with(|| json!([]));
+                    list.as_array_mut().unwrap().extend(groups.as_array().unwrap().iter().cloned());
+                }
+                assert_eq!(claude_status(&s), "installed", "{v:?}");
+                assert!(claude_remove(&mut s));
+                assert_eq!(s["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
+                assert_eq!(s["hooks"]["disabled"], json!(["x"]));
+                assert_eq!(s["hooks"].as_object().unwrap().len(), 2, "`Stop` held only ours after install, so it goes: {s}");
+            });
         }
-        assert_eq!(claude_status(&s), "installed");
-        assert!(claude_remove(&mut s));
-        assert_eq!(s["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
-        assert_eq!(s["hooks"]["disabled"], json!(["x"]));
-        assert_eq!(s["hooks"].as_object().unwrap().len(), 2, "`Stop` held only ours after install, so it goes: {s}");
+    }
+
+    /// Unit tests never look for the host's Claude Code: without a version given, reaching the
+    /// detection fails the test instead of reading the real `~/.local/bin/claude` or running it.
+    #[test]
+    fn unit_tests_never_detect_the_hosts_claude_code() {
+        assert!(std::panic::catch_unwind(claude_code_version).is_err());
+        assert_eq!(with_claude_version(OLD_CLAUDE, claude_code_version), OLD_CLAUDE);
+        assert_eq!(with_claude_version(None, claude_code_version), None);
+        // Nested: the outer one is back after the inner.
+        with_claude_version(NEW_CLAUDE, || {
+            assert_eq!(with_claude_version(OLD_CLAUDE, claude_code_version), OLD_CLAUDE);
+            assert_eq!(claude_code_version(), NEW_CLAUDE);
+        });
+        assert!(std::panic::catch_unwind(claude_code_version).is_err());
     }
 
     /// The Claude Code versions on the three machines when `Interrupt` came in (2.1.335).
@@ -3296,15 +3361,20 @@ mod tests {
             assert_eq!(p["message"], message, "{reason:?}");
             assert!(p["at"].is_f64() && p.get("tail").is_none() && p.get("full_reply").is_none(), "{reason:?}: {p}");
         }
-        // A plain Stop is not an interrupt.
+        // A plain Stop is not an interrupt, and has `at` as every Claude hook report does.
         let p = sent(json!({"hook_event_name": "Stop", "last_assistant_message": "ok"}));
-        assert!(p.get("interrupted").is_none() && p.get("at").is_none() && p.get("needs_user").is_none(), "{p}");
+        assert!(p.get("interrupted").is_none() && p.get("needs_user").is_none(), "{p}");
+        for event in ["Stop", "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Notification", "SessionEnd", "StopFailure"] {
+            let p = sent(json!({"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": "ls"}, "is_interrupt": true, "message": "Claude needs your permission to use Bash"}));
+            assert_eq!(p["at"].as_f64(), Some(1765000000.25), "{event}: {p}");
+            assert!(p.get("interrupted").is_none(), "{event}: {p}");
+        }
 
         // StopFailure: an error, with what Claude last said, else the details, else the type.
         let failed = |v: Value| {
             let p = sent(v);
             assert_eq!((&p["state"], &p["retire"]), (&json!("error"), &json!("all")), "{p}");
-            assert!(p.get("interrupted").is_none() && p.get("at").is_none() && p.get("needs_user").is_none(), "{p}");
+            assert!(p.get("interrupted").is_none() && p["at"].is_f64() && p.get("needs_user").is_none(), "{p}");
             p["message"].as_str().unwrap().to_string()
         };
         let base = json!({"hook_event_name": "StopFailure", "error": "rate_limit", "error_details": "429 Too Many Requests", "last_assistant_message": "API Error: Rate limited"});
@@ -3370,6 +3440,10 @@ mod tests {
 
     #[test]
     fn hooks_rpc_status_install_uninstall_preserves_modes_and_backups() {
+        with_claude_version(NEW_CLAUDE, hooks_rpc_status_install_uninstall);
+    }
+
+    fn hooks_rpc_status_install_uninstall() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let claude_path = home.path().join(".claude").join("settings.json");

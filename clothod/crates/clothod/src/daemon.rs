@@ -388,6 +388,11 @@ struct Agent {
     /// follows it the agent comes to rest (`rest_after_start`). Never for a pane-bound agent,
     /// and it means nothing in any other state.
     session_start: bool,
+    /// This `done` is Claude Code's `Interrupt` (at rest or not), and when it came: the
+    /// Interrupt hook's own start (agent.report's `at`), else when the daemon took it. Hook
+    /// reports from the turn it stopped can still come after it, and must not start that turn
+    /// again (`from_interrupted_turn`). Gone with the next hook report that is applied.
+    interrupted_at: Option<f64>,
 }
 
 /// An Antigravity `ask_question` call whose picker is, or is about to be, on the pane's screen.
@@ -663,6 +668,35 @@ fn nested_agent(pid: u32, leader: u32) -> bool {
     agents >= 2
 }
 
+/// Whether Claude Code's hook report `p` (state `state`) is from the turn an Interrupt ended at
+/// `since` (unix seconds, the Interrupt hook's own start), so it must not move the agent. Every
+/// Claude hook report carries `at`, when its hook started; the hooks of a stopped turn started
+/// before its Interrupt, whenever their reports arrive. By what the report is:
+/// - a session's start or end (`starting`, `clear`), and a prompt (`UserPromptSubmit`, the only
+///   report with `prompt`): never, they are new work or the session's end, whenever they came;
+/// - a tool's end (`tool_event` `post` or `fail`: PostToolUse, PostToolUseFailure, whether its
+///   `is_interrupt` says so or not): always. It ends a call that began before the Interrupt
+///   (new work after it begins with a PreToolUse, which moves the agent first), so it says
+///   nothing of new work;
+/// - everything else (a PreToolUse, a Notification's or PermissionRequest's wait, a Stop, a
+///   StopFailure, another Interrupt): when its hook started at or before `since`. One that
+///   started later is new work (Claude carrying on by itself, with no prompt: a PreToolUse) and
+///   applies as it always did. A report with no `at` (by hand, or a reporter older than
+///   0.1.42) applies too.
+/// Reports of other kinds are not Claude Code's, and are never held back.
+fn from_interrupted_turn(p: &Value, state: &str, since: f64) -> bool {
+    if p.get("kind").and_then(Value::as_str) != Some("claude") {
+        return false;
+    }
+    let before = p.get("at").and_then(Value::as_f64).is_some_and(|at| at <= since);
+    match (state, p.get("tool_event").and_then(Value::as_str)) {
+        ("starting" | "clear", _) => false,
+        ("running", _) if p.get("prompt").is_some() => false,
+        ("running", Some("post" | "fail")) => true,
+        _ => before,
+    }
+}
+
 use crate::kinds::agent_kind;
 use crate::owner::{self, Owner};
 
@@ -714,6 +748,7 @@ impl Agent {
             stalled_alerted: false,
             last_turn_id: None,
             session_start: false,
+            interrupted_at: None,
         }
     }
 
@@ -879,6 +914,8 @@ impl Agent {
         a.session_start = hooked
             && a.state == "starting"
             && v.get("session_start").and_then(Value::as_bool).unwrap_or_else(|| crate::kinds::hooks_report_session_start(&a.kind));
+        // An upgrade right after an Interrupt still tells the stopped turn's late hooks from new work.
+        a.interrupted_at = v.get("interrupted_at").and_then(Value::as_f64).filter(|_| hooked && a.state == "done");
         // An in-place upgrade during the wait keeps the question, answered or not.
         a.question = v.get("question").filter(|_| hooked && a.kind == "antigravity" && !a.questions.is_empty()).and_then(PendingQuestion::parse);
         // 0.1.38 did not store `worked`, and took every `done` as a turn's end. What it stored
@@ -953,6 +990,9 @@ impl Agent {
         }
         if let Some(n) = self.needs_user_fixed {
             v["needs_user_fixed"] = json!(n);
+        }
+        if let Some(t) = self.interrupted_at {
+            v["interrupted_at"] = json!(t);
         }
         if self.message_from_output {
             v["message_from_output"] = json!(true);
@@ -5208,8 +5248,9 @@ impl Daemon {
                 Pending { tx, client, tool: tool_for_pending },
             )),
         )?;
-        if r.get("ignored").is_some() {
-            return Err(err("ignored", "nested agent"));
+        if let Some(why) = r.get("ignored").and_then(Value::as_str) {
+            // A nested agent's, or one from a turn an Interrupt already ended (its dialog is gone).
+            return Err(err("ignored", if why == "interrupted" { "the turn was interrupted" } else { "nested agent" }));
         }
         Ok(rx)
     }
@@ -5547,6 +5588,20 @@ impl Daemon {
                 }
             }
         }
+        // The turn an Interrupt ended can still send hooks after it: each hook is a process of
+        // its own, so the stopped tool's PostToolUse or PostToolUseFailure (`is_interrupt` or
+        // not), a permission prompt's Notification or PermissionRequest can reach the daemon
+        // after the Interrupt's report. Taken as they come, the first would start the turn again
+        // (a `running` after a `done`), and it would run until the stall alert. So after an
+        // Interrupt only a report of new work moves the agent; the rest are dropped, and change
+        // neither its state nor its turns (`from_interrupted_turn` has the rule).
+        if let Some(since) = pp.agent.as_ref().filter(|a| a.source == "hook" && !a.pane_bound && a.state == "done").and_then(|a| a.interrupted_at) {
+            if from_interrupted_turn(p, raw_state, since) {
+                let what = p.get("tool_event").and_then(Value::as_str).unwrap_or(raw_state);
+                log(format_args!("interrupted: pane {pane} ignored a late `{what}` of the stopped turn"));
+                return Ok((json!({"ignored": "interrupted"}), None));
+            }
+        }
         // Any real hook report resets stall inactivity timer.
         pp.agent_last_activity = Instant::now();
         // The turn moved on: requests it settled (the user answered in the terminal: a
@@ -5877,6 +5932,8 @@ impl Daemon {
             // At rest (`idle` for clients): `set_agent` raises, settles, rewrites and pushes
             // nothing for it, and clears what a wait had raised.
             silent: rest,
+            // The stopped turn's own late hooks are told from new work by this time.
+            interrupted_at: interrupted.then(|| p.get("at").and_then(Value::as_f64).unwrap_or(now)),
             ..Agent::blank("", "", "hook")
         };
         let before = keeps_wait.then(|| pp.agent.clone());
@@ -9735,6 +9792,157 @@ mod tests {
             assert_eq!(report_into(&d, v), json!({}));
             assert!(agent().is_idle());
         });
+    }
+
+    /// Which Claude hook reports after an Interrupt at `since` are the stopped turn's own
+    /// (`from_interrupted_turn`), event by event, before, at and after it, and with no `at`.
+    #[test]
+    fn which_reports_after_an_interrupt_belong_to_the_stopped_turn() {
+        let since = 1000.0;
+        let claude = |more: Value| {
+            let mut v = json!({"kind": "claude"});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let tool = |event: &str| claude(json!({"tool": "Bash", "tool_input": "cargo test", "tool_event": event}));
+        // (event, state, report, stopped turn's at: before, at, after, without `at`)
+        let cases: Vec<(&str, &str, Value, [bool; 4])> = vec![
+            ("SessionStart", "starting", claude(json!({"session_start": true})), [false; 4]),
+            ("SessionEnd", "clear", claude(json!({})), [false; 4]),
+            ("UserPromptSubmit", "running", claude(json!({"prompt": "again", "retire": "all"})), [false; 4]),
+            ("PreToolUse", "running", tool("pre"), [true, true, false, false]),
+            ("PostToolUse", "running", tool("post"), [true; 4]),
+            ("PostToolUseFailure", "running", tool("fail"), [true; 4]),
+            ("Notification", "waiting", claude(json!({})), [true, true, false, false]),
+            ("PermissionRequest", "waiting", claude(json!({"tool": "Bash", "key": "k1"})), [true, true, false, false]),
+            ("Stop", "done", claude(json!({"message": "ok", "retire": "all"})), [true, true, false, false]),
+            ("StopFailure", "error", claude(json!({"message": "API error", "retire": "all"})), [true, true, false, false]),
+            ("Interrupt", "done", claude(json!({"interrupted": true, "needs_user": false})), [true, true, false, false]),
+        ];
+        for (event, state, report, want) in cases {
+            for (i, at) in [Some(since - 1.0), Some(since), Some(since + 1.0), None].into_iter().enumerate() {
+                let mut p = report.clone();
+                if let Some(at) = at {
+                    p["at"] = json!(at);
+                }
+                assert_eq!(from_interrupted_turn(&p, state, since), want[i], "{event} at {at:?}");
+            }
+        }
+        // Not Claude Code's: never held back.
+        for kind in [json!("codex"), json!("antigravity"), json!("other"), Value::Null] {
+            let p = json!({"kind": kind, "state": "running", "tool_event": "post", "at": since - 1.0});
+            assert!(!from_interrupted_turn(&p, "running", since), "{kind}");
+        }
+    }
+
+    /// The stopped turn's own hooks can reach the daemon after the Interrupt's (each hook is a
+    /// process of its own): the stopped tool's PostToolUseFailure (`is_interrupt`) or
+    /// PostToolUse, and a Notification, PermissionRequest, PreToolUse, Stop or StopFailure that
+    /// began before the Interrupt. None of them moves the agent off its rest, or touches its
+    /// turns, its requests or its stall timer; so the stall check has nothing to say long after.
+    /// Then new work does: a PreToolUse that began after the Interrupt (Claude carrying on by
+    /// itself) runs a new turn, and so does the next prompt. An Interrupt that alerts keeps its
+    /// alert the same way, and the time it came survives a restart.
+    #[test]
+    fn late_hooks_of_an_interrupted_turn_leave_it_at_rest() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path());
+        let p = interrupt_pane(&d);
+        let agent = || p.lock().unwrap().agent.clone().unwrap();
+        let turns = || p.lock().unwrap().turns.len();
+        let pushes = || rt.block_on(d.push.request("push.log", &json!({}))).ok().unwrap()["entries"].as_array().unwrap().len();
+        let bash = |event: &str, at: f64| json!({"state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": event, "retire": "k1", "at": at});
+        let late = |at: f64| -> Vec<(&str, Value)> {
+            let mut failed = bash("fail", at);
+            failed["tool_error"] = json!("Interrupted");
+            vec![
+                ("PostToolUseFailure (is_interrupt)", failed),
+                ("PostToolUse", bash("post", at)),
+                ("PostToolUse begun after", bash("post", at + 10.0)),
+                ("PreToolUse", bash("pre", at)),
+                ("Notification", json!({"state": "waiting", "kind": "claude", "message": "Claude needs your permission to use Bash", "at": at})),
+                ("Stop", json!({"state": "done", "kind": "claude", "message": "Stopped.", "retire": "all", "at": at})),
+                ("StopFailure", json!({"state": "error", "kind": "claude", "message": "API Error", "retire": "all", "at": at})),
+            ]
+        };
+
+        // The turn, in a tool, and Esc. The hooks' own times are later than the daemon's (a turn
+        // starts at the daemon's time, and an Interrupt older than the running turn is stale).
+        let t0 = unix_now() + 100.0;
+        report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "fix the build", "session": "s1", "at": t0}));
+        report_into(&d, bash("pre", t0 + 1.0));
+        report_into(&d, interrupt(false, t0 + 2.0));
+        let rested = agent();
+        assert!(rested.is_idle() && rested.interrupted_at == Some(t0 + 2.0), "{}", rested.saved());
+        let (closed, before) = (turns(), pushes());
+        let last_activity = p.lock().unwrap().agent_last_activity;
+        for (what, v) in late(t0 + 1.5) {
+            assert_eq!(report_into(&d, v), json!({"ignored": "interrupted"}), "{what}");
+            assert!(agent() == rested, "{what}: {}", agent().saved());
+        }
+        // Its PermissionRequest: refused, so its hook leaves the answer to Claude's own dialog.
+        let e = d.agent_permission(1, &json!({"pane": 7, "kind": "claude", "tool": "Bash", "key": "k2", "tool_input": "rm -rf build", "at": t0 + 1.5})).err().unwrap();
+        assert_eq!((e.code, e.message.as_str()), ("ignored", "the turn was interrupted"));
+        {
+            let g = p.lock().unwrap();
+            assert!(g.pending.is_empty() && g.turns.active.is_none(), "{:?}", g.agent.as_ref().map(Agent::saved));
+            assert_eq!((g.turns.len(), g.agent_last_activity), (closed, last_activity));
+        }
+        assert_eq!(pushes(), before);
+        // Long after: at rest, not stalled.
+        d.stall_timeout_ms.store(1, Ordering::Relaxed);
+        {
+            let mut g = p.lock().unwrap();
+            g.agent_last_activity = Instant::now() - Duration::from_secs(5);
+            d.check_stall(&mut g);
+        }
+        assert!(agent() == rested, "the stall check moved an agent at rest: {}", agent().saved());
+        d.stall_timeout_ms.store(0, Ordering::Relaxed);
+
+        // Over a restart, the time it came is kept, and still holds the late hooks back.
+        let saved = rested.saved();
+        assert_eq!(saved["interrupted_at"], json!(t0 + 2.0), "{saved}");
+        assert!(rested.json().get("interrupted_at").is_none(), "clients don't get it");
+        assert_eq!(Agent::from_saved(&saved).unwrap().interrupted_at, Some(t0 + 2.0));
+
+        // Claude carries on by itself: a PreToolUse that began after the Interrupt runs a new turn.
+        assert_eq!(report_into(&d, bash("pre", t0 + 3.0)), json!({}));
+        let a = agent();
+        assert!(a.state == "running" && !a.silent && a.interrupted_at.is_none() && a.prompt.is_none() && a.tool.as_deref() == Some("Bash"), "{}", a.saved());
+        assert!(a.turn_started.is_some() && p.lock().unwrap().turns.active.is_some(), "{}", a.saved());
+        // That turn's tool ends as any does.
+        report_into(&d, bash("post", t0 + 4.0));
+        assert_eq!(agent().state, "running");
+
+        // Interrupt, then the next prompt: a new turn, whatever came late before it.
+        report_into(&d, interrupt(false, t0 + 5.0));
+        report_into(&d, bash("fail", t0 + 4.5));
+        assert!(agent().is_idle());
+        assert_eq!(report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "again", "retire": "all", "at": t0 + 6.0})), json!({}));
+        let a = agent();
+        assert!(a.state == "running" && a.prompt.as_deref() == Some("again") && a.interrupted_at.is_none(), "{}", a.saved());
+
+        // An Interrupt that alerts keeps its alert through the late hooks of its turn.
+        report_into(&d, bash("pre", t0 + 7.0));
+        report_into(&d, interrupt(true, t0 + 8.0));
+        let stopped = agent();
+        assert!(stopped.state == "done" && !stopped.silent && stopped.interrupted_at == Some(t0 + 8.0), "{}", stopped.saved());
+        for (what, v) in late(t0 + 7.5) {
+            assert_eq!(report_into(&d, v), json!({"ignored": "interrupted"}), "{what}");
+            assert!(agent() == stopped, "{what}: {}", agent().saved());
+        }
+
+        // An Interrupt with no time is taken at the daemon's: the hooks begun before it are late.
+        report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "more", "at": unix_now()}));
+        report_into(&d, bash("pre", unix_now()));
+        let mut v = interrupt(false, 0.0);
+        v.as_object_mut().unwrap().remove("at");
+        report_into(&d, v);
+        assert!(agent().interrupted_at.is_some_and(|t| t <= unix_now()));
+        assert_eq!(report_into(&d, bash("fail", unix_now() - 1.0)), json!({"ignored": "interrupted"}));
+        assert!(agent().is_idle());
     }
 
     /// An interrupt the user did not make (a hook, a plugin, a policy stopped the turn) is a

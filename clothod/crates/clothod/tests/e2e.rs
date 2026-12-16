@@ -11412,6 +11412,95 @@ async fn claude_interrupt_from_another_session_or_system() {
     assert!(push_lines_for(&t.env, q).is_empty(), "{}", t.env.log());
 }
 
+/// A hook of the turn an Interrupt stopped whose report comes after the Interrupt's: its
+/// `clothod report` starts (and takes its `at`) before the Interrupt, and gets its payload a
+/// second later, in the background. `mode` is `--claude-hook` or `--claude-permission`.
+fn late_claude_hook(dir: &std::path::Path, name: &str, mode: &str, session: &str, v: Value) -> String {
+    let mut payload = json!({"session_id": session, "transcript_path": "/t.jsonl", "cwd": "/p"});
+    payload.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+    let f = dir.join(format!("{name}.json"));
+    std::fs::write(&f, payload.to_string()).unwrap();
+    format!("(sleep 1; cat '{}') | '{}' report {mode} > '{}' &", f.display(), test_bin(), dir.join(format!("{name}.out")).display())
+}
+
+/// The stopped turn's own hooks reach the daemon after the Interrupt (each is a process of its
+/// own): the interrupted tool's PostToolUseFailure (`is_interrupt`) and PostToolUse, a
+/// permission prompt's Notification and its PermissionRequest. The agent stays at rest through
+/// them all, with nothing raised or pushed, and serve.log says what it dropped. Then new work
+/// moves it: a PreToolUse begun after the Interrupt (Claude carrying on by itself) runs, and
+/// after another Interrupt the next prompt starts a turn.
+#[tokio::test]
+async fn late_hooks_of_an_interrupted_claude_turn_leave_it_at_rest() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let (p, dir) = (t.p, t.env.dir.path().to_path_buf());
+    let bash = json!({"tool_name": "Bash", "tool_input": {"command": "npm test", "description": "Run tests"}});
+    let with = |more: Value| {
+        let mut v = bash.clone();
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    let prompt = claude_hook(&dir, "prompt", "s1", json!({"hook_event_name": "UserPromptSubmit", "prompt": "x"}));
+    let pre = claude_hook(&dir, "pre", "s1", with(json!({"hook_event_name": "PreToolUse", "tool_use_id": "toolu_1"})));
+    let late = [
+        late_claude_hook(&dir, "fail", "--claude-hook", "s1", with(json!({"hook_event_name": "PostToolUseFailure", "tool_use_id": "toolu_1", "error": "Interrupted", "is_interrupt": true}))),
+        late_claude_hook(&dir, "post", "--claude-hook", "s1", with(json!({"hook_event_name": "PostToolUse", "tool_use_id": "toolu_1", "tool_response": {"stdout": ""}}))),
+        late_claude_hook(
+            &dir,
+            "note",
+            "--claude-hook",
+            "s1",
+            json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash", "notification_type": "permission_prompt"}),
+        ),
+        late_claude_hook(&dir, "perm", "--claude-permission", "s1", with(json!({"hook_event_name": "PermissionRequest"}))),
+    ]
+    .join("\n");
+    let stop = claude_hook(&dir, "interrupt", "s1", json!({"hook_event_name": "Interrupt", "source": "user", "reason": "stop", "via": "terminal"}));
+    let pre2 = claude_hook(&dir, "pre2", "s1", json!({"hook_event_name": "PreToolUse", "tool_use_id": "toolu_2", "tool_name": "Bash", "tool_input": {"command": "make lint"}}));
+    let stop2 = claude_hook(&dir, "interrupt2", "s1", json!({"hook_event_name": "Interrupt", "source": "user", "reason": "stop", "via": "terminal"}));
+    let prompt2 = claude_hook(&dir, "prompt2", "s1", json!({"hook_event_name": "UserPromptSubmit", "prompt": "go on"}));
+    // The late reporters start, then the Interrupt runs, then their payloads come.
+    run_script(&t.env, &t.c, p, "claude", &format!("{prompt}\n{pre}\nread a\n{late}\nsleep 0.3\n{stop}\nread b\n{pre2}\nread c\n{stop2}\n{prompt2}\nsleep 60"));
+    wait_agent(&t.c, p, "the tool", |a| a["state"] == "running" && a["tool"] == "Bash").await;
+    let _ = t.events();
+
+    t.c.input(p, b"a\r");
+    wait_agent(&t.c, p, "at rest", |a| a["idle"] == true).await;
+    let deadline = Instant::now() + T;
+    while t.env.log().matches(&format!("interrupted: pane {p} ignored a late")).count() < 4 {
+        assert!(Instant::now() < deadline, "the late hooks were not all dropped:\n{}", t.env.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for what in ["`fail`", "`post`", "`waiting`"] {
+        assert!(t.env.log().contains(&format!("interrupted: pane {p} ignored a late {what} of the stopped turn")), "{what}: {}", t.env.log());
+    }
+    // Well past the settle window, at rest still, and nothing rose or was pushed.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let a = pane_agent(&t.c, p).await;
+    assert_eq!((a["state"].clone(), a["idle"].clone(), a["attention"].clone(), a["requests"].clone()), (json!("done"), json!(true), json!(false), json!([])), "{a}");
+    let seen = t.events();
+    assert!(rises(&seen, p).is_empty(), "{seen:?}");
+    assert!(named(&seen, "agent", p).iter().all(|e| e["agent"]["state"] != "running"), "it ran again: {seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+    // The PermissionRequest hook printed nothing: Claude's own dialog (gone) decides.
+    assert_eq!(std::fs::read_to_string(dir.join("perm.out")).unwrap(), "");
+    // One turn, closed by the Interrupt, with the stopped call not done.
+    let turns = t.c.request("agent.turns", json!({"pane": p})).await.unwrap()["turns"].clone();
+    assert_eq!(turns.as_array().map(Vec::len), Some(1), "{turns}");
+    assert_eq!(turns[0]["tools"].as_array().unwrap().iter().map(|t| t["ok"].clone()).collect::<Vec<_>>(), vec![json!(false)], "{turns}");
+
+    // Claude carries on by itself: a PreToolUse begun after the Interrupt runs.
+    t.c.input(p, b"b\r");
+    let a = wait_agent(&t.c, p, "carrying on", |a| a["state"] == "running" && a["tool_input"] == "make lint").await;
+    not_idle(&a, "carrying on");
+
+    // Stopped again, and the next prompt is a turn.
+    t.c.input(p, b"c\r");
+    let a = wait_agent(&t.c, p, "the next prompt", |a| a["state"] == "running" && a["prompt"] == "go on").await;
+    not_idle(&a, "the next prompt");
+    wait_log(&t.env, &format!("interrupted: pane {p} at rest")).await;
+}
+
 /// `clothod report` by hand, from a script or a prompt: what calls the user outlives the script
 /// and goes when seen, `--needs-user` decides a finished step's label, `--kind` names it,
 /// `running` ends with the script, and errors are said with an exit status.
