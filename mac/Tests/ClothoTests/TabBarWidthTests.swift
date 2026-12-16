@@ -21,6 +21,7 @@ final class TabBarWidthTests: XCTestCase {
     }
 
     override func tearDown() {
+        ChromeItem.keyWindowOverride = nil
         window.close()
     }
 
@@ -149,8 +150,16 @@ final class TabBarWidthTests: XCTestCase {
         XCTAssertTrue(label.isHidden)
     }
 
-    /// Review images of the bar with every mark and the breadcrumb, light and dark. Runs only with
-    /// CLOTHO_SNAPSHOT_DIR set.
+    /// The selected Tab's title is semibold, the rest regular; only the weight changes, never the size.
+    func testTheSelectedTitleIsSemibold() {
+        _ = show(["zsh", "zsh", "zsh"], selected: 2)
+        XCTAssertEqual(items.map { $0.label.font }, [.regular, .semibold, .regular].map { NSFont.systemFont(ofSize: s(13), weight: $0) })
+        _ = show(["zsh", "zsh", "zsh"], selected: 3)
+        XCTAssertEqual(items.map { $0.label.font }, [.regular, .regular, .semibold].map { NSFont.systemFont(ofSize: s(13), weight: $0) })
+    }
+
+    /// Review images of the bar with every mark and the breadcrumb, light and dark, in an active window and
+    /// an inactive one. Runs only with CLOTHO_SNAPSHOT_DIR set.
     func testSnapshotsForReview() throws {
         guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
         let saved = NSApp.appearance
@@ -162,14 +171,20 @@ final class TabBarWidthTests: XCTestCase {
             NSApp.appearance = NSAppearance(named: appearance)
             Theme.followAppAppearance()
             window.appearance = NSApp.appearance
-            bar.breadcrumb = (machine: "devbox", workspace: "clotho", tab: "alerts")
-            _ = show(["alerts", "build", "tests", "deploy", "zsh"], marks: [0: .needsYou, 1: .error, 2: .done, 3: .working])
-            bar.viewDidChangeEffectiveAppearance()
-            for (label, tabs) in [("marks", 5), ("two", 2)] {
-                if tabs == 2 { _ = show(["alerts", "zsh"], marks: [0: .needsYou]) }
-                guard let rep = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) else { return XCTFail("no image") }
-                bar.cacheDisplay(in: bar.bounds, to: rep)
-                try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/tab-bar-\(label)-\(name).png"))
+            for active in [true, false] {
+                ChromeItem.keyWindowOverride = active
+                let state = active ? "" : "-inactive"
+                bar.breadcrumb = (machine: "devbox", workspace: "clotho", tab: "alerts")
+                _ = show(["alerts", "build", "tests", "deploy", "zsh"], marks: [0: .needsYou, 1: .error, 2: .done, 3: .working])
+                bar.viewDidChangeEffectiveAppearance()
+                for (label, tabs) in [("marks", 5), ("two", 2)] {
+                    if tabs == 2 { _ = show(["alerts", "zsh"], marks: [0: .needsYou]) }
+                    // A selection-only update keeps the items, so they redraw for the key state here.
+                    items.forEach { $0.viewDidChangeEffectiveAppearance() }
+                    guard let rep = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) else { return XCTFail("no image") }
+                    bar.cacheDisplay(in: bar.bounds, to: rep)
+                    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/tab-bar-\(label)-\(name)\(state).png"))
+                }
             }
         }
     }

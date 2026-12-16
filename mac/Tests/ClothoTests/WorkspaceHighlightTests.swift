@@ -63,9 +63,11 @@ final class WorkspaceHighlightTests: XCTestCase {
     }
 
     /// The tint under a highlighted row, in light and dark: faint at rest, a bit stronger on hover.
-    /// Selected, the colour stays (stronger) and the selection shows as on every row: the bar and the
-    /// bold title.
+    /// Selected, the selection's fill lies over the resting tint as one colour, so the row keeps its colour
+    /// and is stronger than both; the selection shows as on every row: the bar and the bold title.
     func testTheRowTintAndTheSelectionOnTop() throws {
+        ChromeItem.keyWindowOverride = true
+        defer { ChromeItem.keyWindowOverride = nil }
         for name in [NSAppearance.Name.aqua, .darkAqua] {
             let appearance = try XCTUnwrap(NSAppearance(named: name))
             let dark = name == .darkAqua
@@ -86,11 +88,24 @@ final class WorkspaceHighlightTests: XCTestCase {
 
             row.isSelected = true
             plain.isSelected = true
-            let selected = try XCTUnwrap(fill(row))
-            XCTAssertEqual(selected.alphaComponent, resting.alphaComponent + WorkspaceHighlights.selectedBoost, accuracy: 0.01,
-                           "selected keeps its colour, stronger (\(name))")
-            XCTAssertEqual(selected.usingColorSpace(.sRGB)?.redComponent ?? 0, resting.usingColorSpace(.sRGB)?.redComponent ?? 1, accuracy: 0.01)
-            XCTAssertNotEqual(fill(row), fill(plain), "not the plain selection tint")
+            let selected = try XCTUnwrap(fill(row)?.usingColorSpace(.sRGB))
+            let base = try XCTUnwrap(resting.usingColorSpace(.sRGB))
+            var accent: NSColor!
+            appearance.performAsCurrentDrawingAppearance { accent = Theme.accent.usingColorSpace(.sRGB) }
+            let a2 = Theme.selectionAlpha, a1 = base.alphaComponent
+            let alpha = a2 + a1 * (1 - a2)
+            XCTAssertEqual(selected.alphaComponent, alpha, accuracy: 0.01, "the accent over the tint, one colour (\(name))")
+            XCTAssertGreaterThan(selected.alphaComponent, resting.alphaComponent, "stronger than the tint")
+            for (mixed, top, under) in [(selected.redComponent, accent.redComponent, base.redComponent),
+                                        (selected.greenComponent, accent.greenComponent, base.greenComponent),
+                                        (selected.blueComponent, accent.blueComponent, base.blueComponent)] {
+                XCTAssertEqual(mixed, (top * a2 + under * a1 * (1 - a2)) / alpha, accuracy: 0.01, "keeps the highlight's colour under it (\(name))")
+            }
+            XCTAssertNotEqual(fill(row), fill(plain), "not the plain selection fill")
+            let selectedLayer = row.layer?.backgroundColor
+            row.setHovering(true)
+            XCTAssertEqual(row.layer?.backgroundColor, selectedLayer, "hover changes nothing on the selected row")
+            row.setHovering(false)
             XCTAssertEqual(row.label.textColor, plain.label.textColor, "the same text colour as any selected row")
             XCTAssertEqual(row.label.font, plain.label.font, "and the same bold title")
             let bar = { (item: ChromeItem) in item.subviews.first { $0.layer?.cornerRadius == s(1.5) } }

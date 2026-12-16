@@ -79,10 +79,9 @@ enum WorkspaceHighlights {
         return gone.count
     }
 
-    /// How much stronger the tint is on the selected row (which also shows its selection bar and bold title).
-    static let selectedBoost: CGFloat = 0.10
-
-    /// The tint's opacity under a row: enough to tell colours apart, faint enough to read through.
+    /// The tint's opacity under a row: enough to tell colours apart, faint enough to read through. Selected,
+    /// the row lays the selection's fill over its resting tint (`ChromeItem.look`), so it keeps its colour
+    /// and reads as selected by brightness, its bar and its semibold title. ⌘P's rows use this too.
     static func alpha(dark: Bool, hovering: Bool) -> CGFloat {
         (dark ? 0.20 : 0.16) + (hovering ? 0.08 : 0)
     }

@@ -116,7 +116,8 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertFalse(sidebar.agentsEmptyLine.isHidden, "the panel's quiet line instead")
         XCTAssertEqual(sidebar.agentsEmptyLine.stringValue, "Nothing needs you")
         XCTAssertEqual(all(SidebarRow.self).map(\.label.stringValue), ["clotho", "docs"], "the workspace list as before")
-        XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2)])
+        XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agentsHeader],
+                       "the Agents header stays a keyboard stop with no agents")
     }
 
     func testEachSectionOnlyWhenItHasRows() throws {
@@ -426,6 +427,9 @@ final class SidebarInboxTests: XCTestCase {
         try press(125)  // ↓ to Workspace 2: selected as the cursor reaches it
         XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
         XCTAssertEqual(selected, [2])
+        try press(125)  // ↓ onto the Agents panel's header
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        XCTAssertEqual(selected, [2], "the header selects nothing")
         try press(125)  // ↓ into the Agents panel: the first Needs-you card
         XCTAssertEqual(sidebar.cursor, .agent("local", 5))
         XCTAssertTrue(agentRows[0].showsCursor)
@@ -433,6 +437,8 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertTrue(opened.isEmpty, "and nothing opens until Return")
         try press(36)   // Return
         XCTAssertEqual(opened, [5])
+        try press(126)  // ↑ back on the header
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
         try press(126)  // ↑ back on Workspace 2
         XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
         XCTAssertEqual(selected, [2, 2])

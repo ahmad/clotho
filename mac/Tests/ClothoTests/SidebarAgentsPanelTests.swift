@@ -104,9 +104,18 @@ final class SidebarAgentsPanelTests: XCTestCase {
         ((height - SidebarView.topInset - SidebarFooter.height - SidebarView.agentsDividerHeight) / 3).rounded()
     }
 
-    private func mouse(_ type: NSEvent.EventType, y: CGFloat = 0) throws -> NSEvent {
-        try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 100, y: y), modifierFlags: [], timestamp: 0,
-                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    private func mouse(_ type: NSEvent.EventType, x: CGFloat = 100, y: CGFloat = 0, clickCount: Int = 1) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clickCount, pressure: 1))
+    }
+
+    /// A press and release in the middle of `view` (the `clickCount`th click of a run); `inside` false: the
+    /// release is well above it, off the view.
+    private func click(_ view: NSView, clickCount: Int = 1, inside: Bool = true) throws {
+        let middle = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        view.mouseDown(with: try mouse(.leftMouseDown, x: middle.x, y: middle.y, clickCount: clickCount))
+        let up = inside ? middle.y : middle.y + view.bounds.height * 4
+        view.mouseUp(with: try mouse(.leftMouseUp, x: middle.x, y: up, clickCount: clickCount))
     }
 
     private func press(_ code: UInt16) throws {
@@ -196,6 +205,33 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(sidebar.chosenAgentsHeight, SidebarView.agentsPanelMinimum.rounded())
     }
 
+    /// A drag keeps the point it grabbed under the pointer: the divider doesn't jump to put its middle there
+    /// first (at 160% the divider is 14.4 pt tall, so a grab near its edge jumped 7.2 pt).
+    func testDividerDragKeepsTheGrabPoint() throws {
+        let savedScale = UIScale.factor
+        defer { UIScale.factor = savedScale }
+        for zoom in [1, 1.6] as [CGFloat] {
+            UIScale.factor = zoom
+            UserDefaults.standard.removeObject(forKey: SidebarView.agentsHeightKey)
+            make()
+            update(mixed)
+            let what = "at \(Int(zoom * 100))%"
+            let height = panel.frame.height, middle = divider.frame.midY
+            let grab = middle + 3
+            divider.mouseDown(with: try mouse(.leftMouseDown, y: grab))
+            divider.mouseDragged(with: try mouse(.leftMouseDragged, y: grab))
+            sidebar.layoutSubtreeIfNeeded()
+            XCTAssertEqual(panel.frame.height, height, accuracy: 0.5, "a drag that hasn't moved changes nothing \(what)")
+            XCTAssertEqual(divider.frame.midY, middle, accuracy: 0.5, what)
+
+            divider.mouseDragged(with: try mouse(.leftMouseDragged, y: grab + 60))
+            sidebar.layoutSubtreeIfNeeded()
+            XCTAssertEqual(divider.frame.midY, grab + 60 - 3, accuracy: 0.5, "the grabbed point stays under the pointer \(what)")
+            XCTAssertEqual(panel.frame.height, height + 60, accuracy: 0.5, what)
+            divider.mouseUp(with: try mouse(.leftMouseUp, y: grab + 60))
+        }
+    }
+
     func testHeightAndCollapsedPersist() throws {
         update(mixed)
         sidebar.setAgentsHeight(pointerY: sidebar.footer.frame.maxY + 300 + SidebarView.agentsDividerHeight / 2)
@@ -240,7 +276,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
     func testCollapseAndExpand() throws {
         update(mixed)
         let header = sidebar.agentsHeader!
-        header.mouseDown(with: try mouse(.leftMouseDown))
+        try click(header)
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertTrue(sidebar.isAgentsCollapsed)
         XCTAssertEqual(panel.frame.height, AgentsPanelHeader.height, accuracy: 0.5, "the header alone")
@@ -251,7 +287,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(top.frame.minY, divider.frame.maxY, accuracy: 0.5, "the Workspaces take the room")
         XCTAssertEqual(sidebar.agentRows.count, 3, "the rows are still built")
 
-        header.mouseDown(with: try mouse(.leftMouseDown))
+        try click(header)
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertFalse(sidebar.isAgentsCollapsed)
         XCTAssertEqual(panel.frame.height, third(700), accuracy: 0.5, "back to its height")
@@ -259,6 +295,60 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertTrue(divider.isEnabled)
         XCTAssertFalse(UserDefaults.standard.bool(forKey: SidebarView.agentsCollapsedKey))
         XCTAssertEqual(header.accessibilityValue() as? String, "expanded")
+    }
+
+    /// A double-click is one toggle: the second click doesn't flip the panel back. A press that moves off the
+    /// header before it lets go does nothing.
+    func testDoubleClickTogglesOnce() throws {
+        update(mixed)
+        let header = sidebar.agentsHeader!
+        try click(header, clickCount: 1)
+        try click(header, clickCount: 2)
+        XCTAssertTrue(sidebar.isAgentsCollapsed, "collapsed once, not back open")
+        try click(header, inside: false)
+        XCTAssertTrue(sidebar.isAgentsCollapsed, "a release off the header does nothing")
+        try click(header)
+        XCTAssertFalse(sidebar.isAgentsCollapsed)
+
+        // A machine's header toggles the same way.
+        let machine = try XCTUnwrap(all(MachineHeader.self).first)
+        var toggles = 0
+        machine.onToggle = { toggles += 1 }
+        try click(machine, clickCount: 1)
+        try click(machine, clickCount: 2)
+        XCTAssertEqual(toggles, 1, "a machine's double-click is one toggle")
+        try click(machine, inside: false)
+        XCTAssertEqual(toggles, 1)
+    }
+
+    /// Collapsing the panel never leaves the keyboard's cursor on a row it hid: the cursor goes to the
+    /// header, so Return toggles the panel rather than opening an agent the user can't see.
+    func testCollapseMovesTheCursorOffAHiddenRow() throws {
+        update(mixed)
+        var opened: [PaneID] = []
+        sidebar.onOpenAgent = { opened.append($1) }
+        sidebar.takeKeyboard()
+        try press(125)  // ↓ Workspace 2
+        try press(125)  // ↓ the header
+        try press(125)  // ↓ the first agent
+        XCTAssertEqual(sidebar.cursor, .agent("local", 5))
+        XCTAssertTrue(sidebar.agentRows[0].showsCursor)
+
+        try click(sidebar.agentsHeader)
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        XCTAssertEqual(sidebar.cursor, .agentsHeader, "the cursor moves up to the header")
+        XCTAssertTrue(sidebar.agentsHeader.showsCursor)
+        XCTAssertFalse(sidebar.agentRows.contains { $0.showsCursor }, "no hidden row shows the ring")
+
+        try press(36)   // Return
+        XCTAssertFalse(sidebar.isAgentsCollapsed, "Return on the header toggles the panel")
+        XCTAssertTrue(opened.isEmpty, "and opens no agent")
+
+        // VoiceOver's press moves it too.
+        try press(124)  // → onto the first agent
+        XCTAssertEqual(sidebar.cursor, .agent("local", 5))
+        XCTAssertTrue(sidebar.agentsHeader.accessibilityPerformPress())
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
     }
 
     func testCollapsedShowsTheNeedsYouCountInAmberAndStaysCollapsed() {
@@ -344,8 +434,11 @@ final class SidebarAgentsPanelTests: XCTestCase {
 
     func testArrowOrderIsWorkspacesThenAgents() {
         update(mixed)
-        XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agent("local", 5), .agent("local", 3), .agent("local", 2)],
-                       "on-screen order: the Workspaces, then the panel's Needs you and Done (Working is closed)")
+        XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agentsHeader,
+                                       .agent("local", 5), .agent("local", 3), .agent("local", 2)],
+                       "on-screen order: the Workspaces, the panel's header, then its Needs you and Done (Working is closed)")
+        update([])
+        XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agentsHeader], "the header is always there")
         let y = { (view: NSView) in view.convert(NSPoint.zero, to: nil).y }
         let rows = sidebar.agentRows
         XCTAssertTrue(zip(rows, rows.dropFirst()).allSatisfy { y($0) > y($1) }, "top to bottom")
@@ -364,9 +457,14 @@ final class SidebarAgentsPanelTests: XCTestCase {
         try press(125)
         XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
         XCTAssertTrue(sidebar.isAgentsCollapsed)
-        try press(125)  // ↓ from the last Workspace into the panel
+        try press(125)  // ↓ from the last Workspace onto the panel's header
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        XCTAssertTrue(sidebar.isAgentsCollapsed, "the header's cursor leaves it collapsed")
+        XCTAssertTrue(sidebar.agentsHeader.showsCursor)
+        try press(125)  // ↓ into the panel
         XCTAssertEqual(sidebar.cursor, .agent("local", 1))
         XCTAssertFalse(sidebar.isAgentsCollapsed, "the panel opens")
+        XCTAssertFalse(sidebar.agentsHeader.showsCursor)
         XCTAssertFalse(sidebar.agentsScroll.isHidden)
         let rows = sidebar.agentRows
         XCTAssertTrue(rows[0].showsCursor)
@@ -375,6 +473,58 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(sidebar.cursor, .agent("local", 30))
         XCTAssertTrue(showsInPanel(rows[29]), "the last row was scrolled into view")
         XCTAssertFalse(showsInPanel(rows[0]), "past the first")
+    }
+
+    /// On the header, as in an outline: ← collapses, → opens and then goes to the first row, Return and Space
+    /// toggle. ← on an agent's row collapses the panel and leaves the cursor on the header.
+    func testLeftRightOnTheHeader() throws {
+        update(mixed)
+        sidebar.takeKeyboard()
+        let header = sidebar.agentsHeader!
+        try press(125)  // ↓ Workspace 2
+        XCTAssertFalse(header.showsCursor)
+        XCTAssertTrue(header.cursorRing.isHidden)
+        try press(125)  // ↓ the header
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        XCTAssertTrue(header.showsCursor, "the header's ring follows the cursor")
+        XCTAssertFalse(header.cursorRing.isHidden)
+        XCTAssertEqual(header.cursorRing.layer?.borderWidth, 1.5)
+        XCTAssertFalse(sidebar.isAgentsCollapsed)
+
+        try press(123)  // ← collapses
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        try press(123)  // ← again: still collapsed
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        try press(124)  // → opens
+        XCTAssertFalse(sidebar.isAgentsCollapsed)
+        XCTAssertEqual(sidebar.cursor, .agentsHeader, "opening leaves the cursor on the header")
+        try press(124)  // → again: the first agent's row
+        XCTAssertEqual(sidebar.cursor, .agent("local", 5))
+        XCTAssertTrue(sidebar.agentRows[0].showsCursor)
+        XCTAssertFalse(header.showsCursor)
+
+        try press(123)  // ← on an agent's row
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        XCTAssertTrue(header.showsCursor)
+
+        var opened: [PaneID] = []
+        sidebar.onOpenAgent = { opened.append($1) }
+        try press(36)   // Return toggles
+        XCTAssertFalse(sidebar.isAgentsCollapsed)
+        try press(76)   // keypad Enter too
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        try press(49)   // Space toggles
+        XCTAssertFalse(sidebar.isAgentsCollapsed)
+        try press(49)
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
+        XCTAssertTrue(opened.isEmpty)
+
+        try press(126)  // ↑ back to Workspace 2: the ring leaves the header
+        XCTAssertEqual(sidebar.cursor, .workspace("local", 2))
+        XCTAssertFalse(header.showsCursor)
+        XCTAssertTrue(sidebar.isAgentsCollapsed)
     }
 
     func testTakeKeyboardStartsOnTheSelectedWorkspace() {
@@ -487,7 +637,8 @@ final class SidebarAgentsPanelTests: XCTestCase {
     }
 
     /// The sidebar with its Agents panel, light and dark: by default, collapsed with agents that need the user,
-    /// dragged tall and short, empty, and in a small window. Runs only with CLOTHO_SNAPSHOT_DIR set.
+    /// dragged tall and short, empty, in a small window, and with the keyboard's cursor on the panel's header.
+    /// Runs only with CLOTHO_SNAPSHOT_DIR set.
     func testSnapshotsForReview() throws {
         guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
         let savedAppearance = NSApp.appearance
@@ -495,7 +646,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
             NSApp.appearance = savedAppearance
             Theme.followAppAppearance()
         }
-        let states = ["default", "collapsed-needsyou", "tall", "short", "empty", "small-window"]
+        let states = ["default", "collapsed-needsyou", "tall", "short", "empty", "small-window", "header-cursor"]
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             NSApp.appearance = NSAppearance(named: appearance)
             Theme.followAppAppearance()
@@ -511,6 +662,11 @@ final class SidebarAgentsPanelTests: XCTestCase {
                 case "collapsed-needsyou": sidebar.setAgentsCollapsed(true, animated: false)
                 case "tall": sidebar.setAgentsHeight(pointerY: 10_000)
                 case "short": sidebar.setAgentsHeight(pointerY: -500)
+                case "header-cursor":
+                    // The keyboard in the sidebar, its cursor walked down to the panel's header.
+                    sidebar.takeKeyboard()
+                    for _ in 0..<10 where sidebar.cursor != .agentsHeader { try press(125) }
+                    XCTAssertTrue(sidebar.agentsHeader.showsCursor)
                 default: break
                 }
                 sidebar.layoutSubtreeIfNeeded()

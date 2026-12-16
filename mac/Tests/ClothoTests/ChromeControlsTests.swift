@@ -164,4 +164,143 @@ final class ChromeControlsTests: XCTestCase {
         button.performClick(nil)
         XCTAssertEqual(asked, ["devbox"])
     }
+
+    // MARK: The footer at the sidebar's minimum width
+
+    /// A footer of `width` laid out at the current zoom (rescaled, as the app does when it zooms).
+    private func layOut(_ footer: SidebarFooter, width: CGFloat) {
+        footer.applyScale()
+        footer.frame = NSRect(x: 0, y: 0, width: width, height: SidebarFooter.height)
+        footer.layoutSubtreeIfNeeded()
+    }
+
+    /// The Overview count is a corner badge on the Overview icon, so it takes no width: at the sidebar's
+    /// minimum width, at any zoom and with any count, the four buttons stay apart and the badge stays in the
+    /// footer, on Overview and nothing else.
+    func testFooterNothingOverlapsAtTheMinimumWidth() {
+        let saved = UIScale.factor
+        defer { UIScale.factor = saved }
+        UIScale.factor = 1
+        let footer = SidebarFooter(frame: NSRect(x: 0, y: 0, width: 220, height: SidebarFooter.height))
+        for factor in [1, 1.25, 1.6] as [CGFloat] {
+            UIScale.factor = factor
+            let width = AppDelegate.sidebarMinimumWidth
+            layOut(footer, width: width)
+            for count in [0, 1, 12, 128] {
+                footer.setUrgentCount(count)
+                footer.layoutSubtreeIfNeeded()
+                let what = "at \(Int(factor * 100)) %, \(Int(width)) pt, count \(count)"
+                let buttons: [(String, NSButton)] = [("machines", footer.machinesButton), ("settings", footer.settingsButton),
+                                                     ("appearance", footer.appearanceButton), ("overview", footer.overviewButton)]
+                let frames = buttons.map { ($0.0, $0.1.convert($0.1.bounds, to: footer)) }
+                for (index, (name, frame)) in frames.enumerated() {
+                    XCTAssertTrue(footer.bounds.contains(frame), "\(name) inside the footer, \(what)")
+                    XCTAssertEqual(frame.width, s(24), accuracy: 1, "\(name) at its size (frames are on whole points), \(what)")
+                    for (other, otherFrame) in frames[(index + 1)...] {
+                        XCTAssertFalse(frame.intersects(otherFrame), "\(name) and \(other) apart, \(what)")
+                    }
+                }
+                XCTAssertGreaterThanOrEqual(frames[3].1.minX - frames[2].1.maxX, s(6) - 1, "a gap before Overview, \(what)")
+                XCTAssertEqual(footer.overviewBadge.isHidden, count == 0, what)
+                guard count > 0 else { continue }
+                XCTAssertEqual(footer.overviewBadge.stringValue, " \(count) ")
+                // The frame is what shows (the layer's pill); constraints place the narrower alignment rect.
+                let badge = footer.overviewBadge.frame
+                XCTAssertTrue(footer.bounds.contains(badge), "the badge inside the footer, \(what): \(badge)")
+                XCTAssertLessThanOrEqual(badge.maxX, footer.bounds.maxX - s(2) + 0.5, "clear of the edge, \(what)")
+                XCTAssertGreaterThanOrEqual(footer.overviewBadge.alignmentRect(forFrame: badge).width, footer.overviewBadge.intrinsicContentSize.width - 0.01,
+                                            "the whole count shows, \(what)")
+                XCTAssertTrue(badge.intersects(frames[3].1), "on the Overview button, \(what)")
+                for (name, frame) in frames.dropLast() {
+                    XCTAssertFalse(badge.intersects(frame), "the badge clear of \(name), \(what)")
+                }
+                let index = { (view: NSView) in footer.subviews.firstIndex(of: view) ?? -1 }
+                XCTAssertGreaterThan(index(footer.overviewBadge), index(footer.overviewButton), "drawn over the button")
+                XCTAssertNil(footer.overviewBadge.hitTest(NSPoint(x: badge.midX, y: badge.midY)), "a click on it goes to Overview")
+            }
+        }
+    }
+
+    /// 150 pt at 100 %; at a larger zoom, at least what the footer needs.
+    func testSidebarMinimumGrowsWithZoom() {
+        let saved = UIScale.factor
+        defer { UIScale.factor = saved }
+        UIScale.factor = 1
+        XCTAssertEqual(AppDelegate.sidebarMinimumWidth, 150)
+        XCTAssertLessThanOrEqual(SidebarFooter.minimumWidth, 150, "the footer fits the old minimum at 100 %")
+        UIScale.factor = 0.8
+        XCTAssertEqual(AppDelegate.sidebarMinimumWidth, 150, "never narrower than 150")
+        UIScale.factor = 1.6
+        XCTAssertEqual(SidebarFooter.minimumWidth, 144 * 1.6, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(AppDelegate.sidebarMinimumWidth, SidebarFooter.minimumWidth)
+        XCTAssertLessThan(AppDelegate.sidebarMinimumWidth, AppDelegate.sidebarMaximumWidth)
+    }
+
+    /// Zooming in widens a sidebar the user dragged to its minimum, shown or hidden, without saving that: zooming
+    /// back out returns the user's own width.
+    func testZoomRaisesTheSidebarToItsMinimumAndBack() async throws {
+        let saved = ChangesFixture.prepare(features: "")
+        let savedFactor = UIScale.factor, savedDefault = UserDefaults.standard.object(forKey: UIScale.defaultsKey)
+        UserDefaults.standard.set(150.0, forKey: "SidebarWidth")
+        UIScale.factor = 1
+        let app = ChangesFixture.launch()
+        defer {
+            app.setUIScale(savedFactor)
+            UserDefaults.standard.set(savedDefault, forKey: UIScale.defaultsKey)
+            ChangesFixture.quit(app)
+            ChangesFixture.restore(saved)
+        }
+        XCTAssertEqual(app.sidebarWidth.constant, 150)
+        app.setUIScale(1.6)
+        XCTAssertEqual(app.sidebarWidth.constant, SidebarFooter.minimumWidth, accuracy: 0.001, "wide enough for the footer")
+        XCTAssertEqual(UserDefaults.standard.double(forKey: "SidebarWidth"), 150, "the user's width is kept")
+        app.setUIScale(1)
+        XCTAssertEqual(app.sidebarWidth.constant, 150, "back to the user's width")
+
+        app.showOrHideSidebar(nil)
+        XCTAssertTrue(app.isSidebarHidden)
+        app.setUIScale(1.6)
+        XCTAssertTrue(app.isSidebarHidden, "a hidden sidebar stays hidden")
+        XCTAssertEqual(app.sidebarLeading.constant, -app.sidebarWidth.constant, "all of it out of view")
+        app.showOrHideSidebar(nil)
+        XCTAssertEqual(app.sidebarLeading.constant, 0)
+        XCTAssertEqual(app.sidebarWidth.constant, SidebarFooter.minimumWidth, accuracy: 0.001)
+    }
+
+    /// The footer at 150 pt, light and dark, with a one-digit and a three-digit badge, and at 160 % zoom at
+    /// its minimum. Runs only with CLOTHO_SNAPSHOT_DIR set.
+    func testFooterSnapshotsForReview() throws {
+        guard let folder = ProcessInfo.processInfo.environment["CLOTHO_SNAPSHOT_DIR"] else { throw XCTSkip("no CLOTHO_SNAPSHOT_DIR") }
+        let savedAppearance = NSApp.appearance, savedFactor = UIScale.factor
+        defer {
+            NSApp.appearance = savedAppearance
+            Theme.followAppAppearance()
+            UIScale.factor = savedFactor
+        }
+        UIScale.factor = 1
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            NSApp.appearance = NSAppearance(named: appearance)
+            Theme.followAppAppearance()
+            for (factor, counts) in [(1, [3, 128]), (1.6, [128])] as [(CGFloat, [Int])] {
+                UIScale.factor = factor
+                let width = AppDelegate.sidebarMinimumWidth
+                let back = NSView(frame: NSRect(x: 0, y: 0, width: width, height: SidebarFooter.height))
+                back.appearance = NSApp.appearance
+                back.wantsLayer = true
+                back.withAppearance { back.layer?.backgroundColor = Theme.sidebar.cgColor }
+                let footer = SidebarFooter(frame: back.bounds)
+                back.addSubview(footer)
+                footer.viewDidChangeEffectiveAppearance()
+                for count in counts {
+                    footer.setUrgentCount(count)
+                    back.layoutSubtreeIfNeeded()
+                    guard let rep = back.bitmapImageRepForCachingDisplay(in: back.bounds) else { return XCTFail("no image") }
+                    back.cacheDisplay(in: back.bounds, to: rep)
+                    let file = "\(folder)/footer-\(Int(width))pt-\(Int((factor * 100).rounded()))pct-badge\(count)-\(name).png"
+                    try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: file))
+                }
+                UIScale.factor = 1
+            }
+        }
+    }
 }

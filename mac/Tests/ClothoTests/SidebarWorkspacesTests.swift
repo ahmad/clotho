@@ -152,9 +152,13 @@ final class SidebarWorkspacesTests: XCTestCase {
             sidebar.keyDown(with: event)
         }
         try press(125)  // ↓ to Docs
+        try press(125)  // ↓ to the Agents header, after the last Workspace
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
         try press(125)  // ↓ stays at the end
+        XCTAssertEqual(sidebar.cursor, .agentsHeader)
+        try press(126)  // ↑ back to Docs
         try press(126)  // ↑ back to Platform
-        XCTAssertEqual(went, [2, 1])
+        XCTAssertEqual(went, [2, 2, 1])
         XCTAssertEqual(sidebar.cursor, .workspace("local", 1))
         var toTerminal = false
         sidebar.onFocusTerminal = { toTerminal = true }

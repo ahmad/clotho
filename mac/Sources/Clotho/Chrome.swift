@@ -58,7 +58,8 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
     var contextMenu: (() -> NSMenu?)?
     var isSelected = false { didSet { updateColors() } }
     /// A highlight colour (a workspace's, WorkspaceHighlight.swift): a faint tint under the row. Selected,
-    /// the row keeps its colour, a little stronger, and shows the selection by its bar and bold title.
+    /// the selection's fill lies over the resting tint, so the row keeps its colour, and shows the selection
+    /// by brightness, its bar and its semibold title.
     var highlight: NSColor? {
         didSet { if highlight != oldValue { updateColors() } }
     }
@@ -93,9 +94,9 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
     /// Called whenever the close button is shown or hidden.
     func closeVisibilityChanged() {}
 
-    /// How selection shows. `.row` (workspaces): an accent tint, a bar on the leading edge and a semibold
-    /// title. `.tab`: an accent tint and an underline. Both turn grey while the window isn't key, as macOS
-    /// does. `.plain` keeps the old look (selectedColor).
+    /// How selection shows. `.row` (workspaces): the selection fill, a bar on the leading edge and a semibold
+    /// title. `.tab`: the selection fill, an underline and a semibold title. Both turn grey while the window
+    /// isn't key, as macOS does (`look`). `.plain` keeps the old look (selectedColor), and only hovers.
     enum SelectionStyle { case plain, row, tab }
     var selectionStyle = SelectionStyle.plain {
         didSet { installMarker(); updateColors() }
@@ -306,35 +307,92 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
         withAppearance { updateColors() }
     }
 
+    /// Tests only, like `Pointer.simulation`: whether items draw as in the key window (nil: ask the window).
+    static var keyWindowOverride: Bool?
+
+    /// Dynamic colours (the theme's, the system's) resolve for this view's appearance, also when `isSelected`
+    /// or `highlight` changes outside drawing.
     private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance { applyColors() }
+    }
+
+    private func applyColors() {
         closeButton.isHidden = !(hovering || (isSelected && closeShowsWhenSelected)) || !hasTrailingAction || editor != nil
         closeVisibilityChanged()
+        let active = Self.keyWindowOverride ?? window?.isKeyWindow ?? true
+        let look = Self.look(style: selectionStyle, selected: isSelected, hovering: hovering, active: active,
+                             highlight: highlight, dark: effectiveAppearance.isDark, restingText: restingTextColor,
+                             plain: (selectedColor, hoverColor))
+        layer?.backgroundColor = look.fill.cgColor
         guard selectionStyle != .plain else {
-            layer?.backgroundColor = (isSelected ? selectedColor : hovering ? hoverColor : .clear).cgColor
-            if !colorsOwnTitle { label.textColor = isSelected ? Theme.foreground : Theme.dimText }
+            if !colorsOwnTitle { label.textColor = look.text }
             return
         }
-        // The accent while the window is key; grey (still visible) while it isn't.
-        let active = window?.isKeyWindow ?? true
-        let tint = active ? Theme.accent : Theme.dimText
-        let dark = effectiveAppearance.isDark
-        let highlighted = highlight.map {
-            $0.withAlphaComponent(WorkspaceHighlights.alpha(dark: dark, hovering: hovering) + (isSelected ? WorkspaceHighlights.selectedBoost : 0))
-        }
-        let fill: NSColor = highlighted ?? (isSelected ? tint.withAlphaComponent(active ? Self.tintAlpha : 0.16)
-            : hovering ? hoverColor : .clear)
-        layer?.backgroundColor = fill.cgColor
-        marker.isHidden = !isSelected
-        marker.layer?.backgroundColor = tint.cgColor
-        if !colorsOwnTitle { label.textColor = isSelected ? Theme.foreground : restingTextColor ?? Theme.dimText }
-        if selectionStyle == .row, let size = label.font?.pointSize {
-            label.font = NSFont.systemFont(ofSize: size, weight: isSelected ? .semibold : .regular)
+        marker.isHidden = look.marker == nil
+        if let color = look.marker { marker.layer?.backgroundColor = color.cgColor }
+        if !colorsOwnTitle { label.textColor = look.text }
+        // Only the weight changes: Tab widths are constraints and row names truncate, so nothing moves.
+        if let size = label.font?.pointSize {
+            let font = NSFont.systemFont(ofSize: size, weight: look.weight)
+            if label.font != font { label.font = font }
         }
         if showsCursor { layer?.borderColor = Theme.accent.withAlphaComponent(0.8).cgColor }
     }
 
-    /// The selection tint's opacity over the sidebar and tab bar.
-    static let tintAlpha: CGFloat = 0.22
+    /// How an item looks in one state.
+    struct ChromeLook: Equatable {
+        /// The layer's fill. A selected fill is already composited into one sRGB colour for the current
+        /// appearance; the rest are the tokens themselves (clear at rest).
+        var fill: NSColor
+        /// The selection bar or underline; nil hides it.
+        var marker: NSColor?
+        var text: NSColor
+        /// The title's weight (`.row` and `.tab`; `.plain` items keep their font).
+        var weight: NSFont.Weight
+    }
+
+    /// The look of an item. Call it with the item's appearance current: a selected fill is resolved here.
+    /// - `.plain` (agent rows, disclosure rows, New Workspace): its own `plain` colours, as before; hover only
+    ///   in practice.
+    /// - Resting: clear, the resting text (dim by default), regular.
+    /// - Hovered: the faint neutral `Theme.hover`; the text stays.
+    /// - Selected, hovered or not: the accent at `Theme.selectionAlpha` (dimText at
+    ///   `inactiveSelectionAlpha` while the window isn't key) over the highlight's resting tint, or over
+    ///   nothing; the foreground text, semibold on rows and Tabs, and the marker in the accent (dimText
+    ///   inactive). The fill differs from hover by brightness, never by hue alone.
+    /// - A highlight, not selected: the highlight at its resting or hover opacity, key window or not.
+    static func look(style: SelectionStyle, selected: Bool, hovering: Bool, active: Bool, highlight: NSColor?,
+                     dark: Bool, restingText: NSColor? = nil,
+                     plain: (selected: NSColor, hover: NSColor) = (Theme.background, Theme.hover)) -> ChromeLook {
+        guard style != .plain else {
+            return ChromeLook(fill: selected ? plain.selected : hovering ? plain.hover : .clear, marker: nil,
+                              text: selected ? Theme.foreground : Theme.dimText, weight: .regular)
+        }
+        if selected {
+            let tint = active ? Theme.accent : Theme.dimText
+            let base = highlight?.withAlphaComponent(WorkspaceHighlights.alpha(dark: dark, hovering: false)) ?? .clear
+            let fill = composite(tint, alpha: active ? Theme.selectionAlpha : Theme.inactiveSelectionAlpha, over: base)
+            return ChromeLook(fill: fill, marker: tint, text: Theme.foreground, weight: .semibold)
+        }
+        let fill = highlight.map { $0.withAlphaComponent(WorkspaceHighlights.alpha(dark: dark, hovering: hovering)) }
+            ?? (hovering ? Theme.hover : .clear)
+        return ChromeLook(fill: fill, marker: nil, text: restingText ?? Theme.dimText, weight: .regular)
+    }
+
+    /// `top` at `alpha` laid over `base` (which carries its own alpha), as one sRGB colour: the "over"
+    /// operator, alpha a2 + a1(1 − a2).
+    static func composite(_ top: NSColor, alpha: CGFloat, over base: NSColor) -> NSColor {
+        let t = top.usingColorSpace(.sRGB) ?? top, b = base.usingColorSpace(.sRGB) ?? base
+        let a2 = alpha * t.alphaComponent, a1 = b.alphaComponent
+        let a = a2 + a1 * (1 - a2)
+        guard a > 0 else { return NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0) }
+        func mix(_ x: CGFloat, _ y: CGFloat) -> CGFloat { (x * a2 + y * a1 * (1 - a2)) / a }
+        return NSColor(srgbRed: mix(t.redComponent, b.redComponent), green: mix(t.greenComponent, b.greenComponent),
+                       blue: mix(t.blueComponent, b.blueComponent), alpha: a)
+    }
+
+    /// VoiceOver says "selected" on the selected Tab and Workspace row, as on the Overview's cards.
+    override func isAccessibilitySelected() -> Bool { selectionStyle != .plain && isSelected }
 
     private func installMarker() {
         guard selectionStyle != .plain, marker.superview == nil else { return }
@@ -352,12 +410,12 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
                 marker.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-6)),
             ])
         case .tab:
-            // A 2 pt underline along the bottom edge.
+            // A 3 pt underline along the bottom edge.
             marker.layer?.cornerRadius = s(1)
             NSLayoutConstraint.activate([
                 marker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(8)),
                 marker.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
-                marker.heightAnchor.constraint(equalToConstant: s(2)),
+                marker.heightAnchor.constraint(equalToConstant: s(3)),
                 marker.bottomAnchor.constraint(equalTo: bottomAnchor),
             ])
         case .plain:
@@ -950,9 +1008,12 @@ final class SidebarView: NSView {
         /// An agent's row in the inbox.
         case agent(MachineKey, PaneID)
         case workspace(MachineKey, WorkspaceID)
+        /// The Agents panel's header: ← collapses the panel, → opens it, Return or Space toggles it.
+        case agentsHeader
     }
     /// The rows in order, top to bottom as they show, as the arrow keys walk them: the Workspaces' in the top
-    /// part, then the Agents panel's (listed while the panel is collapsed too; the keyboard opens it).
+    /// part, the Agents panel's header (always there), then the panel's rows (listed while the panel is
+    /// collapsed too; the keyboard opens it).
     private(set) var order: [Item] = []
     private var itemRows: [Item: ChromeItem] = [:]
     /// The selected row: the focused workspace's.
@@ -1252,8 +1313,9 @@ final class SidebarView: NSView {
         if expandedHeight.constant != height { expandedHeight.constant = height }
     }
 
-    /// The divider dragged to `pointerY` (the sidebar's coordinates): the panel reaches up to the divider's
-    /// middle, from the top of the footer. Kept between the panel's minimum and what leaves the top part its own.
+    /// The divider dragged so its middle is at `pointerY` (the sidebar's coordinates; the divider passes the
+    /// pointer less where on it the drag began): the panel reaches up to the divider's middle, from the top of
+    /// the footer. Kept between the panel's minimum and what leaves the top part its own.
     func setAgentsHeight(pointerY: CGFloat) {
         setAgentsHeight(pointerY - footer.frame.maxY - Self.agentsDividerHeight / 2)
     }
@@ -1284,6 +1346,13 @@ final class SidebarView: NSView {
         let counts = agentsHeader.counts
         agentsHeader.configure(needsYou: counts.needsYou, done: counts.done, working: counts.working, collapsed: collapsed)
         applyAgentsLayout()
+        // The keyboard's cursor never stays on a row that is now hidden: it moves up to the header (however
+        // the panel was collapsed: a click, the keyboard or VoiceOver), so Return toggles rather than opening
+        // an agent the user can't see.
+        if collapsed, case .agent = cursor {
+            cursor = .agentsHeader
+            updateCursor()
+        }
     }
 
     /// The panel's size and parts for its state: open with rows (the chosen height, the divider drags),
@@ -1469,7 +1538,9 @@ final class SidebarView: NSView {
             }
         }
 
-        // The Agents panel: Needs you (calm 2-line triage cards), Done (1-line), Working (compact 1-line).
+        // The Agents panel: its header, then Needs you (calm 2-line triage cards), Done (1-line), Working
+        // (compact 1-line).
+        order.append(.agentsHeader)
         if !inbox.needsYou.isEmpty {
             let header = SectionHeader(title: AgentStatusGroup.needsYou.title, count: inbox.needsYou.count)
             header.contextMenu = { [weak self] in self?.agentsMenu?() }
@@ -1536,7 +1607,7 @@ final class SidebarView: NSView {
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
             log("sidebar: " + rows.values.map(\.name).sorted().joined(separator: ", "))
             log("sidebar rows: " + order.map { item in
-                let row = itemRows[item]!
+                guard let row = itemRows[item] else { return "AGENTS" }
                 return row.label.stringValue + (row.isSelected ? "*" : "")
             }.joined(separator: " | "))
         }
@@ -1864,20 +1935,44 @@ final class SidebarView: NSView {
     private func updateCursor() {
         let shown = hasKeyboard ? cursor : nil
         for (item, row) in itemRows { row.showsCursor = item == shown }
+        // The header never scrolls: it is outside both lists.
+        agentsHeader.showsCursor = shown == .agentsHeader
         if let shown, let row = itemRows[shown] { row.scrollToVisible(row.bounds) }
     }
 
-    /// ↑ ↓ move through the workspace rows and then the Agents panel's rows, in the order they show. A
-    /// workspace is selected as the cursor reaches it and Return renames it; an agent's row only takes the
-    /// cursor (opening a collapsed panel), and Return opens its pane. Esc goes back to the terminal.
+    /// ↑ ↓ move through the workspace rows, the Agents panel's header and then its rows, in the order they
+    /// show. A workspace is selected as the cursor reaches it and Return renames it; an agent's row only takes
+    /// the cursor (opening a collapsed panel), and Return opens its pane. On the header, as in an outline,
+    /// ← collapses the panel, → opens it (and, open, moves to its first row), and Return or Space toggles it;
+    /// ← on an agent's row collapses the panel and leaves the cursor on the header. Esc goes back to the
+    /// terminal.
     override func keyDown(with event: NSEvent) {
         switch event.keyCode {
         case 126: move(by: -1)
         case 125: move(by: 1)
+        case 123:  // ←
+            switch cursor {
+            case .agentsHeader: setAgentsCollapsed(true)
+            case .agent:
+                setAgentsCollapsed(true)
+                go(to: .agentsHeader)
+            case .workspace, nil: super.keyDown(with: event)
+            }
+        case 124:  // →
+            guard cursor == .agentsHeader else { return super.keyDown(with: event) }
+            if isAgentsCollapsed {
+                setAgentsCollapsed(false)
+            } else if let first = order.first(where: { if case .agent = $0 { return true } else { return false } }) {
+                go(to: first)
+            }
+        case 49:  // Space
+            guard cursor == .agentsHeader else { return super.keyDown(with: event) }
+            setAgentsCollapsed(!isAgentsCollapsed)
         case 36, 76:
             switch cursor {
             case .workspace(let key, let id): beginRename(key, id)
             case .agent(let key, let pane): onOpenAgent?(key, pane)
+            case .agentsHeader: setAgentsCollapsed(!isAgentsCollapsed)
             case nil: break
             }
         case 53:
@@ -2164,8 +2259,15 @@ final class MachineHeader: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    // A header that toggles takes the press (it doesn't drag the window) and toggles on the release, once:
+    // the second click of a double-click doesn't flip it back, and a press that leaves the header does nothing.
+    // One that doesn't toggle drags the window, like the sidebar's empty space.
     override func mouseDown(with event: NSEvent) {
-        guard let onToggle else { return window?.performDrag(with: event) ?? () }
+        if onToggle == nil { window?.performDrag(with: event) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let onToggle, event.clickCount <= 1, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
         onToggle()
     }
 }
@@ -2256,6 +2358,20 @@ final class AgentsPanelHeader: NSView {
     private(set) var isCollapsed = false
     /// A line along the top, where the divider's is when it drags (the panel collapsed or empty).
     var showsTopLine = false { didSet { topLine.isHidden = !showsTopLine } }
+    /// The keyboard's cursor ring (the sidebar has the keyboard and the cursor is on the header), drawn as a
+    /// row's: 1.5 pt of the accent at 0.8, inset as the rows are in their column.
+    var showsCursor = false {
+        didSet {
+            guard showsCursor != oldValue else { return }
+            cursorRing.isHidden = !showsCursor
+            applyCursorRing()
+        }
+    }
+    /// The cursor ring (tests). Clicks go through it to the header.
+    let cursorRing: NSView = {
+        final class Ring: NSView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
+        return Ring()
+    }()
     private let topLine = NSView()
     private let trailing = NSStackView()
     private var scaled: [(NSLayoutConstraint, CGFloat)] = []
@@ -2278,6 +2394,10 @@ final class AgentsPanelHeader: NSView {
         topLine.wantsLayer = true
         topLine.isHidden = true
         withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
+        // Laid out by hand (`layout()`), under the title.
+        cursorRing.wantsLayer = true
+        cursorRing.isHidden = true
+        addSubview(cursorRing)
         for view in [topLine, title, trailing] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
@@ -2347,15 +2467,38 @@ final class AgentsPanelHeader: NSView {
             chevron.heightAnchor.constraint(equalToConstant: DisclosureChevron.size),
         ]
         NSLayoutConstraint.activate(chevronConstraints)
+        applyCursorRing()
+        needsLayout = true
+    }
+
+    /// The ring's look at this zoom and appearance.
+    private func applyCursorRing() {
+        withAppearance {
+            cursorRing.layer?.borderWidth = showsCursor ? s(1.5) : 0
+            cursorRing.layer?.borderColor = Theme.accent.withAlphaComponent(0.8).cgColor
+            cursorRing.layer?.cornerRadius = s(6)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        cursorRing.frame = bounds.insetBy(dx: s(8), dy: s(1))
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
+        applyCursorRing()
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { onToggle?() }
+    // The press is taken (it doesn't drag the window) and the release toggles, once: the second click of a
+    // double-click doesn't flip the panel back, and a press that moves off the header does nothing.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        guard event.clickCount <= 1, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onToggle?()
+    }
     override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() }
 
     // One element: what it says is its label, so its parts aren't read on their own.
@@ -2375,7 +2518,8 @@ final class AgentsPanelHeader: NSView {
 /// The line between the Workspaces and the Agents panel. Drag it, while the panel is open with rows, to set
 /// the panel's height; VoiceOver's increment and decrement step it a row at a time.
 final class AgentsDivider: NSView {
-    /// The pointer's y in the sidebar, while dragging.
+    /// Where the divider's middle goes, in the sidebar, while dragging: the pointer's y less how far from the
+    /// middle it was grabbed, so the divider doesn't jump to the pointer when the drag starts.
     var onDrag: ((CGFloat) -> Void)?
     var onEnd: (() -> Void)?
     /// VoiceOver: the panel taller (positive) or shorter by this much.
@@ -2406,11 +2550,18 @@ final class AgentsDivider: NSView {
         if isEnabled { addCursorRect(bounds, cursor: .resizeUpDown) }
     }
 
+    /// How far above the divider's middle the press was (the sidebar's points).
+    private var grabOffset: CGFloat = 0
+
     // Taken, so a press here never moves the window.
-    override func mouseDown(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let sidebar = superview else { return }
+        // The frame is in the sidebar's coordinates already.
+        grabOffset = sidebar.convert(event.locationInWindow, from: nil).y - frame.midY
+    }
     override func mouseDragged(with event: NSEvent) {
         guard isEnabled, let sidebar = superview else { return }
-        onDrag?(sidebar.convert(event.locationInWindow, from: nil).y)
+        onDrag?(sidebar.convert(event.locationInWindow, from: nil).y - grabOffset)
     }
     override func mouseUp(with event: NSEvent) {
         guard isEnabled else { return }
@@ -2545,6 +2696,11 @@ class SidebarRow: ChromeItem {
         applyTabCount()
         setAccessibilityLabel(Self.accessibilityText(name: label.stringValue, mark: mark, tabs: tabs))
         closeVisibilityChanged()
+    }
+
+    /// Selected, the tab count steps up to secondaryText: dimText reads at only about 2.5:1 on the selection's fill.
+    override var isSelected: Bool {
+        didSet { tabCount.textColor = isSelected ? Theme.secondaryText : Theme.dimText }
     }
 
     /// Whether the row is too narrow for "3 tabs" and shows "3".
@@ -2782,14 +2938,21 @@ final class SidebarFooter: NSView {
     private(set) var settingsButton: QuietButton!
     /// A click switches between Light and Dark; its right-click menu also offers Match System.
     private(set) var appearanceButton: QuietButton!
-    /// Visible Overview (`⌘O`) button with live Tier-1 badge pill at the trailing end of the footer.
+    /// Visible Overview (`⌘O`) button at the trailing end of the footer. Its live Tier-1 count is a corner
+    /// badge on the icon, so it takes no width of its own; clicks on the badge go to the button.
     private(set) var overviewButton: QuietButton!
-    private(set) var overviewBadge = NSTextField(labelWithString: "")
+    private(set) var overviewBadge: NSTextField = PassthroughLabel(labelWithString: "")
     private let separator = NSView()
     private let row = NSStackView()
     private var heightConstraint: NSLayoutConstraint!
     private var leading: NSLayoutConstraint!
-    private var buttonSizes: [NSLayoutConstraint] = []
+    /// Every constraint with a size in it, remade at each zoom.
+    private var scaled: [NSLayoutConstraint] = []
+
+    /// The narrowest the footer lays out in without anything overlapping: the leading inset, the three
+    /// buttons and their gaps, the least gap before Overview, Overview and its trailing inset. (The badge
+    /// sits on Overview's corner and adds nothing.) The sidebar never gets narrower than this.
+    static var minimumWidth: CGFloat { s(12) + 3 * s(24) + 2 * s(10) + s(6) + s(24) + s(10) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -2803,18 +2966,19 @@ final class SidebarFooter: NSView {
         overviewButton = QuietButton(symbol: "square.grid.2x2", label: "Overview", pointSize: s(12)) { [weak self] in self?.onOverview?() }
         overviewButton.toolTip = "Overview (\(Shortcut.overviewKeys))"
 
-        overviewBadge.font = NSFont.monospacedDigitSystemFont(ofSize: s(9.5), weight: .bold)
         overviewBadge.textColor = .black
         overviewBadge.alignment = .center
         overviewBadge.wantsLayer = true
         overviewBadge.layer?.backgroundColor = Theme.caution.cgColor
-        overviewBadge.layer?.cornerRadius = s(6.5)
         overviewBadge.layer?.masksToBounds = true
+        // Never clipped: pushed against the footer's edge, a long count moves left instead.
+        overviewBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         overviewBadge.isHidden = true
 
         row.orientation = .horizontal
         row.alignment = .centerY
         for button in [machinesButton!, settingsButton!, appearanceButton!] { row.addArrangedSubview(button) }
+        // The badge last, so it draws over the button it sits on.
         for view in [separator, row, overviewButton!, overviewBadge] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
@@ -2828,12 +2992,7 @@ final class SidebarFooter: NSView {
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
             separator.heightAnchor.constraint(equalToConstant: 1),
             row.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 0.5),
-            overviewButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-10)),
             overviewButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 0.5),
-            overviewBadge.trailingAnchor.constraint(equalTo: overviewButton.leadingAnchor, constant: s(-2)),
-            overviewBadge.centerYAnchor.constraint(equalTo: overviewButton.centerYAnchor),
-            overviewBadge.heightAnchor.constraint(equalToConstant: s(13)),
-            overviewBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: s(16)),
         ])
         applyScale()
     }
@@ -2855,7 +3014,10 @@ final class SidebarFooter: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        withAppearance { separator.layer?.backgroundColor = Theme.divider.cgColor }
+        withAppearance {
+            separator.layer?.backgroundColor = Theme.divider.cgColor
+            overviewBadge.layer?.backgroundColor = Theme.caution.cgColor
+        }
         updateAppearanceButton()
     }
 
@@ -2900,11 +3062,29 @@ final class SidebarFooter: NSView {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: button.accessibilityLabel())?
                 .withSymbolConfiguration(.init(pointSize: s(12), weight: .medium))
         }
-        NSLayoutConstraint.deactivate(buttonSizes)
-        buttonSizes = [machinesButton!, settingsButton!, appearanceButton!, overviewButton!].flatMap {
+        overviewBadge.font = NSFont.monospacedDigitSystemFont(ofSize: s(9.5), weight: .bold)
+        overviewBadge.layer?.cornerRadius = s(6.5)
+        NSLayoutConstraint.deactivate(scaled)
+        scaled = [machinesButton!, settingsButton!, appearanceButton!, overviewButton!].flatMap {
             [$0.widthAnchor.constraint(equalToConstant: s(24)), $0.heightAnchor.constraint(equalToConstant: s(24))]
         }
-        NSLayoutConstraint.activate(buttonSizes)
+        // On Overview's top-trailing corner, high and out enough to cover only the icon's corner. A long count
+        // moves left rather than past the footer's edge (the pill drawn is the label's frame, wider than its
+        // alignment rect by the label's insets).
+        let badgeCenter = overviewBadge.centerXAnchor.constraint(equalTo: overviewButton.trailingAnchor, constant: s(-2))
+        badgeCenter.priority = .init(999)
+        // Below its minimum width the footer lets the buttons meet Overview rather than log a conflict.
+        let gap = row.trailingAnchor.constraint(lessThanOrEqualTo: overviewButton.leadingAnchor, constant: s(-6))
+        gap.priority = .init(999)
+        scaled += [
+            overviewButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-10)),
+            badgeCenter, gap,
+            overviewBadge.centerYAnchor.constraint(equalTo: overviewButton.topAnchor, constant: s(3)),
+            overviewBadge.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -s(2) - overviewBadge.alignmentRectInsets.right),
+            overviewBadge.heightAnchor.constraint(equalToConstant: s(13)),
+            overviewBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: s(16)),
+        ]
+        NSLayoutConstraint.activate(scaled)
         updateAppearanceButton()
     }
 }

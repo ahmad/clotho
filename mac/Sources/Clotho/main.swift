@@ -55,6 +55,14 @@ enum Theme {
     static let divider = token(\.divider)
     static let dimText = token(\.dimText)
 
+    /// A selected Tab or sidebar row: the accent at this opacity over the chrome, while the window is key.
+    /// Hover is the faint neutral `hover`; selection is clearly stronger than it (about 1.5:1 against it)
+    /// and also shows by a semibold title and a marker, never by hue alone.
+    static let selectionAlpha: CGFloat = 0.38
+    /// The same selection while the window isn't key: dimText at this opacity, so it greys as macOS does
+    /// and stays clearly stronger than hover.
+    static let inactiveSelectionAlpha: CGFloat = 0.30
+
     /// Text a step down from foreground: file sizes, breadcrumbs, quiet agents' titles.
     static let secondaryText = color(dark: 0x9AA3AA, light: 0x52595F)
     /// The faintest text: separators, counts.
@@ -811,7 +819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                                           constant: UserDefaults.standard.bool(forKey: "HideSidebar") ? -savedSidebarWidth : 0)
         sidebar.onResize = { [weak self] width in
             guard let self else { return }
-            sidebarWidth.constant = min(max(width.rounded(), Self.sidebarWidthRange.lowerBound), Self.sidebarWidthRange.upperBound)
+            sidebarWidth.constant = min(max(width.rounded(), Self.sidebarMinimumWidth), Self.sidebarMaximumWidth)
         }
         // Slid out, it's hidden too, so nothing of it draws or takes clicks.
         sidebar.isHidden = isSidebarHidden
@@ -1989,12 +1997,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // Wide enough to read long agent titles in the sidebar's inbox (rows stay one line each).
-    static let sidebarWidthRange: ClosedRange<CGFloat> = 150...640
+    static let sidebarMaximumWidth: CGFloat = 640
 
-    /// The width the sidebar was last dragged to.
+    /// 150 pt, or more when the zoom makes the footer's buttons need more (so nothing in it overlaps).
+    static var sidebarMinimumWidth: CGFloat { max(150, SidebarFooter.minimumWidth) }
+
+    /// The width the sidebar was last dragged to, raised to the zoom's minimum. (The raise isn't saved, so
+    /// zooming back out returns the user's own width.)
     var savedSidebarWidth: CGFloat {
         let saved = CGFloat(UserDefaults.standard.double(forKey: "SidebarWidth"))
-        return saved > 0 ? min(max(saved, Self.sidebarWidthRange.lowerBound), Self.sidebarWidthRange.upperBound) : SidebarView.width
+        return min(max(saved > 0 ? saved : SidebarView.width, Self.sidebarMinimumWidth), Self.sidebarMaximumWidth)
     }
 
     // With the sidebar hidden, the tab bar starts after the window buttons.
@@ -2119,6 +2131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateTabBarInset()
         tabBar.applyScale()
         sidebar.applyScale()
+        // At a larger zoom the footer may need more than the saved width; a hidden sidebar stays out of view.
+        sidebarWidth.constant = savedSidebarWidth
+        if isSidebarHidden { sidebarLeading.constant = -sidebarWidth.constant }
         if let noticeBar { splitTop.constant = noticeBar.fittingSize.height }
         overview?.applyScale()
         secondaryWindows.forEach { $0.applyScale() }
