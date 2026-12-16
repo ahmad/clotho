@@ -688,3 +688,14 @@ The iPhone and iPad get the same model after the Mac ships.
   mechanism that can be verified against the installed tool, removal of Clotho's Gemini entries), then the Mac and
   the iPhone. Clotho's Gemini hook entries on the three machines are removed (the user asked); installing an
   Antigravity hook on them is a new kind of hook and waits for the user's click in Agent Status.
+
+## Answering Antigravity, interrupts, the Overview (user, 2026-12-13 to 2026-12-16)
+
+- Antigravity's questions are answered from the apps (2026-12-13, "options aren't picked up for agy"), including
+  several-question and multi-select asks a step at a time (2026-12-14, "Not clickable"). An answer goes only to
+  the question provably on screen; anything not provable stays view-only and says why.
+- The Overview always shows its three sections, Needs you, Working and Done (2026-12-14). The title stays
+  "Needs you", matching the sidebar, notifications and the phone.
+- Clotho installs Claude Code's `Interrupt` and `StopFailure` hooks next to its others (2026-12-16, "yes"), so an
+  Esc mid-turn reads Idle at once and an API error reads as an error, instead of Working until the stall alert.
+- The Overview hides machines whose "monitor agents" switch is off (2026-12-16, "yes"), as the Pane header does.
