@@ -151,8 +151,11 @@ pub fn report(args: &[String]) -> i32 {
         let _ = try_permission();
         return 0;
     }
+    // When the hook started, before its stdin is read: agent.report's `at`, which lets the daemon
+    // tell a late Interrupt from one about the turn that is running now.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let by_hand = args.iter().any(|a| a == "--state");
-    match try_report(args, std::env::var("CLOTHO_PANE").ok(), daemon_sockets) {
+    match try_report(args, std::env::var("CLOTHO_PANE").ok(), at, daemon_sockets) {
         Err(f) if by_hand => {
             eprintln!("clothod report: {}", f.message);
             f.code
@@ -173,10 +176,10 @@ fn stdin_json() -> Option<Value> {
 const REPORT_ROUNDS: usize = 4;
 const REPORT_ROUND_GAP: Duration = Duration::from_millis(25);
 
-/// `pane` is `$CLOTHO_PANE`; `sockets` lists the daemons to try (only called once there is
-/// something to send).
-fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> Vec<PathBuf>) -> Result<(), Failure> {
-    let Some((params, by_hand)) = report_params(args, pane, stdin_json)? else { return Ok(()) };
+/// `pane` is `$CLOTHO_PANE`; `at` is when the hook started (unix seconds); `sockets` lists the
+/// daemons to try (only called once there is something to send).
+fn try_report(args: &[String], pane: Option<String>, at: f64, sockets: impl FnOnce() -> Vec<PathBuf>) -> Result<(), Failure> {
+    let Some((params, by_hand)) = report_params(args, pane, at, stdin_json)? else { return Ok(()) };
     let sockets = sockets();
     // What the last daemon that answered said against the report.
     let mut refused: Option<String> = None;
@@ -216,9 +219,10 @@ fn try_report(args: &[String], pane: Option<String>, sockets: impl FnOnce() -> V
 }
 
 /// agent.report's params for these arguments, and whether the report was made by hand. None when
-/// there is nothing to report. `stdin` reads the hook's JSON, and only a hook form calls it.
-fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> Option<Value>) -> Result<Option<(Value, bool)>, Failure> {
-    let ReportArgs { mut state, mut kind, mut message, mut session, tail, needs_user, hook, by_hand } = parse_report(args)?;
+/// there is nothing to report. `at` is when the hook started (unix seconds), sent with an
+/// Interrupt. `stdin` reads the hook's JSON, and only a hook form calls it.
+fn report_params(args: &[String], pane: Option<String>, at: f64, stdin: impl FnOnce() -> Option<Value>) -> Result<Option<(Value, bool)>, Failure> {
+    let ReportArgs { mut state, mut kind, mut message, mut session, tail, mut needs_user, hook, by_hand } = parse_report(args)?;
     let pane = match pane.as_deref().map(str::parse::<u64>) {
         Some(Ok(p)) => p,
         Some(Err(_)) => return Err(failed("CLOTHO_PANE is not a pane id")),
@@ -229,6 +233,8 @@ fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> 
     let mut choices: Vec<String> = Vec::new();
     let mut questions: Vec<AgentQuestion> = Vec::new();
     let mut question: Option<Value> = None;
+    // agent.report's `interrupted` and `at`: a Claude turn the user (or something) stopped.
+    let mut interrupted_at: Option<f64> = None;
     match hook {
         Some(HookInput::Claude) => {
             let Some(v) = stdin() else { return Ok(None) };
@@ -238,7 +244,13 @@ fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> 
             message = v["message"].as_str().map(String::from);
             session = v["session_id"].as_str().filter(|s| safe_session(s)).map(String::from);
             let (m, e) = claude_hook_context(&v);
-            if m.is_some() {
+            if v["hook_event_name"] == "Interrupt" {
+                // A stopped turn: only a stop the user didn't make (`source: system`) needs them,
+                // and only that one says anything.
+                interrupted_at = Some(at);
+                needs_user = Some(v["source"] == "system");
+                message = m;
+            } else if m.is_some() {
                 message = m;
             }
             if v["hook_event_name"] == "PreToolUse" {
@@ -306,6 +318,10 @@ fn report_params(args: &[String], pane: Option<String>, stdin: impl FnOnce() -> 
     }
     if let Some(n) = needs_user {
         params["needs_user"] = json!(n);
+    }
+    if let Some(at) = interrupted_at {
+        params["interrupted"] = json!(true);
+        params["at"] = json!(at);
     }
     for (k, v) in extra {
         params[k] = json!(v);
@@ -462,7 +478,11 @@ fn claude_hook_state(v: &Value) -> Option<&'static str> {
             None if v["message"] == CLAUDE_IDLE_MESSAGE => return None,
             _ => "waiting",
         },
-        "Stop" => "done",
+        // A turn the user (or a hook, a permission check, a service) stopped: it is over. Whether
+        // it needs the user is the report's `needs_user` (see `report_params`).
+        "Stop" | "Interrupt" => "done",
+        // The turn ended on an API error (rate limit, auth, billing, the server).
+        "StopFailure" => "error",
         "SessionEnd" => "clear",
         _ => return None,
     })
@@ -798,6 +818,32 @@ fn claude_hook_context(v: &Value) -> (Option<String>, Vec<(&'static str, String)
             e.extend(reply.and_then(reply_tail).map(|t| ("tail", t)));
             e.extend(reply.and_then(crate::turns::sanitize_full_reply).map(|r| ("full_reply", r)));
             (reply.map(|m| one_line(m, RESULT_MAX)).filter(|m| !m.is_empty()), e)
+        }
+        // Claude Code 2.1.335+: the turn was stopped. The user's own stop (`user`), another
+        // session's (`session`) or one this build doesn't know says nothing; a stop by a hook, a
+        // plugin, a permission check or a service (`system`) says what stopped it.
+        "Interrupt" => {
+            let message = (v["source"] == "system").then(|| {
+                let why = match v["reason"].as_str() {
+                    None | Some("stop") => "",
+                    Some("permission_denied") => " (permission denied)",
+                    Some("rewind") => " (rewind)",
+                    Some(_) => " (other)",
+                };
+                one_line(&format!("Claude Code stopped this turn{why}"), RESULT_MAX)
+            });
+            (message, vec![("retire", "all".into())])
+        }
+        // The turn ended on an API error: what Claude last said, else the error's details, else
+        // its type. The daemon cuts a message to length but doesn't clean it, so it's done here.
+        "StopFailure" => {
+            let clean = |t: &str| Some(clotho_vt::printable(&one_line(t, RESULT_MAX), RESULT_MAX)).filter(|t| !t.is_empty());
+            let text = |k: &str| v[k].as_str().and_then(clean);
+            let m = text("last_assistant_message")
+                .or_else(|| text("error_details"))
+                .or_else(|| text("error").and_then(|e| clean(&format!("API error: {e}"))))
+                .unwrap_or_else(|| "API error".into());
+            (Some(m), vec![("retire", "all".into())])
         }
         _ => (None, vec![]),
     }
@@ -1176,8 +1222,9 @@ fn codex_config() -> Result<PathBuf> {
     Ok(codex_config_in(&home()?))
 }
 
-/// Claude Code events and their matcher (tool events need one).
-const CLAUDE_EVENTS: [(&str, Option<&str>); 9] = [
+/// Claude Code events and their matcher (tool events need one). `Interrupt` goes in only for a
+/// Claude Code that knows it (see [`CLAUDE_INTERRUPT_MIN`]).
+const CLAUDE_EVENTS: [(&str, Option<&str>); 11] = [
     ("SessionStart", None),
     ("UserPromptSubmit", None),
     ("PreToolUse", Some("*")),
@@ -1186,17 +1233,136 @@ const CLAUDE_EVENTS: [(&str, Option<&str>); 9] = [
     ("PermissionRequest", Some("*")),
     ("Notification", None),
     ("Stop", None),
+    ("StopFailure", None),
+    ("Interrupt", None),
     ("SessionEnd", None),
 ];
+
+/// The first Claude Code with the `Interrupt` hook event: "Requires Claude Code v2.1.335 or
+/// later" (https://code.claude.com/docs/en/hooks.md). An older one doesn't just ignore an event
+/// it doesn't know: it skips the entry and shows a Settings Warning dialog on every interactive
+/// start (https://code.claude.com/docs/en/settings.md, "Fix a broken settings file"; from
+/// 2.1.101 on, per its CHANGELOG, only the unknown entry is dropped and the other hooks still
+/// run). So `Interrupt` is written only for a Claude Code known to be this new. `StopFailure`
+/// needs no such check: it came in 2.1.78 (CHANGELOG).
+const CLAUDE_INTERRUPT_MIN: (u32, u32, u32) = (2, 1, 335);
+
+/// A Claude Code version, `X.Y.Z`, from the start of `s`: `claude --version` prints
+/// `2.1.347 (Claude Code)`, and its installer names each version's binary `2.1.347`.
+fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
+    let token = s.split_whitespace().next()?;
+    let mut parts = token.split('.').map(|p| if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) { p.parse::<u32>().ok() } else { None });
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// This machine's Claude Code version, or None when it can't be found. `$CLOTHOD_CLAUDE_VERSION`
+/// overrides finding it (tests): a value that isn't `X.Y.Z` means unknown.
+fn claude_code_version() -> Option<(u32, u32, u32)> {
+    claude_code_version_with(std::env::var_os("CLOTHOD_CLAUDE_VERSION"), find_claude_version)
+}
+
+/// [`claude_code_version`] with the variable's value given: `find` runs only without one.
+fn claude_code_version_with(env: Option<std::ffi::OsString>, find: impl FnOnce() -> Option<(u32, u32, u32)>) -> Option<(u32, u32, u32)> {
+    match env {
+        Some(v) => parse_claude_version(&v.to_string_lossy()),
+        None => find(),
+    }
+}
+
+/// How long `claude --version` may take.
+const CLAUDE_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The installed Claude Code's version. The daemon (launchd's bare PATH), the CLI over SSH and
+/// the app's own clothod have different PATHs, so the usual install places come first and the
+/// PATH after them: the first `claude` found is the one asked. Its symlink's target names the
+/// version (the native installer's `versions/X.Y.Z`); otherwise it is run, for at most
+/// CLAUDE_VERSION_TIMEOUT.
+fn find_claude_version() -> Option<(u32, u32, u32)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = home() {
+        candidates.push(home.join(".local/bin/claude"));
+        candidates.push(home.join(".claude/local/claude"));
+    }
+    candidates.push("/opt/homebrew/bin/claude".into());
+    candidates.push("/usr/local/bin/claude".into());
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("claude")));
+    }
+    let bin = candidates.into_iter().find(|p| p.is_file())?;
+    if let Some(v) = std::fs::read_link(&bin).ok().and_then(|t| t.file_name().and_then(|n| n.to_str()).and_then(parse_claude_version)) {
+        return Some(v);
+    }
+    let mut child = std::process::Command::new(&bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // The first line is the version. It is read on a thread, so a child that leaves something
+    // holding its stdout open (a background process it started) can't hold us.
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout.take(4096)), &mut out);
+        let _ = tx.send(out);
+    });
+    let deadline = std::time::Instant::now() + CLAUDE_VERSION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(100))).ok()?;
+    parse_claude_version(&out)
+}
+
+/// Why `Interrupt` was left out of the hooks for Claude Code `v`, or None when it is in.
+fn claude_interrupt_note(v: Option<(u32, u32, u32)>) -> Option<String> {
+    match v {
+        Some(v) if v >= CLAUDE_INTERRUPT_MIN => None,
+        Some((a, b, c)) => {
+            let (x, y, z) = CLAUDE_INTERRUPT_MIN;
+            Some(format!("Interrupt left out: Claude Code {a}.{b}.{c} is older than {x}.{y}.{z}; run this again after updating it"))
+        }
+        None => Some("Interrupt left out: Claude Code's version was not found".into()),
+    }
+}
 
 /// How long Claude lets the PermissionRequest hook wait for an answer from a phone or the app.
 /// Its own dialog shows all the while, so a long wait costs nothing: at the end Claude stops
 /// the hook and the dialog stays.
 const PERMISSION_TIMEOUT_S: u64 = 3600;
 
+/// What `hooks install claude` adds for this machine's Claude Code: print, install, status and
+/// the `hooks.*` RPC all take it from here, so they agree.
 fn claude_snippet() -> Value {
+    claude_snippet_for(claude_code_version())
+}
+
+/// The hooks for Claude Code `v` (None: unknown), and why `Interrupt` isn't among them, if it
+/// isn't: for install and print, which say so.
+fn claude_install() -> (Value, Option<String>) {
+    let v = claude_code_version();
+    (claude_snippet_for(v), claude_interrupt_note(v))
+}
+
+/// The hooks for Claude Code `v`: every event but `Interrupt` for one older than
+/// CLAUDE_INTERRUPT_MIN, or of unknown version.
+fn claude_snippet_for(v: Option<(u32, u32, u32)>) -> Value {
     let mut hooks = Map::new();
     for (event, matcher) in CLAUDE_EVENTS {
+        if event == "Interrupt" && claude_interrupt_note(v).is_some() {
+            continue;
+        }
         let mut group = Map::new();
         if let Some(m) = matcher {
             group.insert("matcher".into(), json!(m));
@@ -1403,7 +1569,14 @@ fn codex_chained(notify: &[String]) -> Option<(usize, Vec<String>)> {
 }
 
 fn install_claude() -> Result<String> {
-    install_hooks(&claude_settings()?, &claude_snippet())
+    Ok(install_claude_at(&claude_settings()?)?.0)
+}
+
+/// Install this machine's Claude hooks at `path`; the message says when `Interrupt` was left
+/// out, and why.
+fn install_claude_at(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
+    let (snippet, note) = claude_install();
+    install_hooks_detail(path, &snippet, note.as_deref())
 }
 
 fn uninstall_claude() -> Result<String> {
@@ -1411,12 +1584,12 @@ fn uninstall_claude() -> Result<String> {
 }
 
 /// Merge `snippet`'s hooks into the settings file at `path` (Claude Code's), keeping
-/// everything else in it, after a backup.
-fn install_hooks(path: &Path, snippet: &Value) -> Result<String> {
-    Ok(install_hooks_detail(path, snippet)?.0)
-}
-
-fn install_hooks_detail(path: &Path, snippet: &Value) -> Result<(String, bool, Option<PathBuf>)> {
+/// everything else in it, after a backup. `note` goes in brackets after what was done.
+fn install_hooks_detail(path: &Path, snippet: &Value, note: Option<&str>) -> Result<(String, bool, Option<PathBuf>)> {
+    let done = |what: &str| match note {
+        Some(n) => format!("{}: {what} ({n})", path.display()),
+        None => format!("{}: {what}", path.display()),
+    };
     let mut settings = read_json(path)?;
     if !settings.is_object() {
         bail!("{} is not a JSON object; not touching it", path.display());
@@ -1432,14 +1605,14 @@ fn install_hooks_detail(path: &Path, snippet: &Value) -> Result<(String, bool, O
         list.extend(groups.as_array().unwrap().iter().cloned());
     }
     if settings == before {
-        return Ok((format!("{}: already installed", path.display()), false, None));
+        return Ok((done("already installed"), false, None));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let bak = backup(path)?;
     write_atomic(path, format!("{}\n", serde_json::to_string_pretty(&settings)?).as_bytes())?;
-    Ok((format!("{}: installed", path.display()), true, bak))
+    Ok((done("installed"), true, bak))
 }
 
 fn uninstall_hooks(path: &Path) -> Result<String> {
@@ -1842,7 +2015,7 @@ fn hooks_request_in(base: &Path, honor_copilot: bool, op: &str, params: &Value) 
                 let path = agent_hook_path(agent, base, honor_copilot);
                 let res = if op == "install" {
                     match agent {
-                        "claude" => install_hooks_detail(&path, &claude_snippet()),
+                        "claude" => install_claude_at(&path),
                         "codex" => install_codex_at(&path),
                         "antigravity" => install_antigravity_detail(&path),
                         "copilot" => install_copilot_detail(&path),
@@ -1893,7 +2066,14 @@ pub fn hooks(args: &[String], install_self: impl Fn() -> Result<()>) -> Result<(
     let action = args.first().map(String::as_str).unwrap_or("status");
     let agent = args.get(1).map(String::as_str);
     match (action, agent) {
-        ("print", Some("claude")) => println!("{}", serde_json::to_string_pretty(&claude_snippet())?),
+        ("print", Some("claude")) => {
+            // Stdout is only the JSON (the Mac app shows it as the preview); the note goes to stderr.
+            let (snippet, note) = claude_install();
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
+            println!("{}", serde_json::to_string_pretty(&snippet)?);
+        }
         ("print" | "install", Some("gemini")) => bail!(GEMINI_RETIRED),
         ("print", Some("antigravity")) => println!("{}", serde_json::to_string_pretty(&json!({ANTIGRAVITY_HOOK_NAME: antigravity_snippet()}))?),
         ("print", Some("copilot")) => println!("{}", serde_json::to_string_pretty(&copilot_snippet())?),
@@ -2163,7 +2343,7 @@ mod tests {
     #[test]
     fn report_by_hand_says_why_it_failed_and_hooks_stay_silent() {
         let none = Vec::new;
-        let run = |args: &[&str], pane: Option<&str>| try_report(&strings(args), pane.map(String::from), none);
+        let run = |args: &[&str], pane: Option<&str>| try_report(&strings(args), pane.map(String::from), 1.0, none);
         assert_eq!(run(&["--state", "waiting"], None), Err(failed("not in a Clotho pane (CLOTHO_PANE is not set)")));
         assert_eq!(run(&["--state", "waiting"], Some("7")), Err(failed("no clothod reachable")));
         assert_eq!(run(&["--state", "waiting"], Some("x")).unwrap_err().code, 1);
@@ -2172,7 +2352,7 @@ mod tests {
         // A socket nobody listens on is no daemon.
         let dir = tempfile::tempdir().unwrap();
         let dead = dir.path().join("clothod.sock");
-        assert_eq!(try_report(&strings(&["--state", "done"]), Some("7".into()), || vec![dead]), Err(failed("no clothod reachable")));
+        assert_eq!(try_report(&strings(&["--state", "done"]), Some("7".into()), 1.0, || vec![dead]), Err(failed("no clothod reachable")));
         // The hooks' forms fail the same way inside, and `report` turns that into exit 0 without
         // a word: only `--state` asks to be told.
         assert!(run(&["waiting"], None).is_err());
@@ -2212,7 +2392,7 @@ mod tests {
     fn report_goes_round_again_while_the_pane_is_unknown() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
-        let report = |args: &[&str], socks: Vec<PathBuf>| try_report(&strings(args), Some("7".into()), || socks);
+        let report = |args: &[&str], socks: Vec<PathBuf>| try_report(&strings(args), Some("7".into()), 1.0, || socks);
         // Unknown twice, then there.
         let (sock, seen) = fake_daemon(dir.path(), "late.sock", |n| if n < 2 { Err("not_found") } else { Ok(()) });
         assert_eq!(report(&["--state", "running"], vec![sock]), Ok(()));
@@ -2489,7 +2669,7 @@ mod tests {
     fn antigravity_report_params_never_hold_choices() {
         let params = |j: &str| {
             let v: Value = serde_json::from_str(j).unwrap();
-            report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || Some(v)).unwrap().unwrap()
+            report_params(&strings(&["--antigravity-hook"]), Some("7".into()), 1.0, || Some(v)).unwrap().unwrap()
         };
         for fixture in [
             include_str!("../tests/fixtures/antigravity/pre_ask_single.json"),
@@ -2523,8 +2703,8 @@ mod tests {
             assert!(p.get("choices").is_none() && p.get("questions").is_none() && p.get("question").is_none(), "{p}");
         }
         // No hook input, or an event that reports nothing: nothing to send.
-        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || None), Ok(None));
-        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), || Some(json!({"hookEventName": "PostInvocation"}))), Ok(None));
+        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), 1.0, || None), Ok(None));
+        assert_eq!(report_params(&strings(&["--antigravity-hook"]), Some("7".into()), 1.0, || Some(json!({"hookEventName": "PostInvocation"}))), Ok(None));
     }
 
     /// A hook's `starting` is marked as the agent's session start (`session_start`), in every
@@ -2532,7 +2712,7 @@ mod tests {
     /// state.
     #[test]
     fn a_hooks_starting_is_marked_as_a_session_start() {
-        let sent = |args: &[&str], stdin: Option<Value>| report_params(&strings(args), Some("7".into()), || stdin).unwrap();
+        let sent = |args: &[&str], stdin: Option<Value>| report_params(&strings(args), Some("7".into()), 1.0, || stdin).unwrap();
         let marked = |args: &[&str], stdin: Option<Value>| {
             let (p, by_hand) = sent(args, stdin).unwrap();
             assert_eq!(p["state"], "starting", "{args:?}: {p}");
@@ -2866,6 +3046,222 @@ mod tests {
         assert_eq!(s["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
         assert_eq!(s["hooks"]["disabled"], json!(["x"]));
         assert_eq!(s["hooks"].as_object().unwrap().len(), 2, "`Stop` held only ours after install, so it goes: {s}");
+    }
+
+    /// The Claude Code versions on the three machines when `Interrupt` came in (2.1.335).
+    const OLD_CLAUDE: Option<(u32, u32, u32)> = Some((2, 1, 317));
+    const NEW_CLAUDE: Option<(u32, u32, u32)> = Some((2, 1, 347));
+
+    #[test]
+    fn claude_versions_parse_from_the_version_line_or_the_binarys_name() {
+        assert_eq!(parse_claude_version("2.1.347 (Claude Code)"), Some((2, 1, 347)));
+        assert_eq!(parse_claude_version("2.1.317"), Some((2, 1, 317)));
+        assert_eq!(parse_claude_version("2.1.317\n"), Some((2, 1, 317)));
+        for bad in ["2.1", "abc", "", "2.1.3.4", "2.1.x", "2..1", "v2.1.3", "2.1.347-beta", "-1.2.3", "99999999999.1.1"] {
+            assert_eq!(parse_claude_version(bad), None, "{bad:?}");
+        }
+        // The variable decides when it is set, and nothing is looked for then: an `X.Y.Z` is
+        // that version, anything else is unknown.
+        let never = || -> Option<(u32, u32, u32)> { panic!("looked for claude with the variable set") };
+        assert_eq!(claude_code_version_with(Some("2.1.340".into()), never), Some((2, 1, 340)));
+        assert_eq!(claude_code_version_with(Some("2.1.317 (Claude Code)".into()), never), Some((2, 1, 317)));
+        assert_eq!(claude_code_version_with(Some("unknown".into()), never), None);
+        assert_eq!(claude_code_version_with(Some("".into()), never), None);
+        assert_eq!(claude_code_version_with(None, || Some((9, 9, 9))), Some((9, 9, 9)));
+        assert_eq!(claude_code_version_with(None, || None), None);
+    }
+
+    /// `Interrupt` only for a Claude Code that knows it: an older one shows a Settings Warning
+    /// dialog on every start for an event it doesn't know. `StopFailure` (2.1.78) always.
+    #[test]
+    fn claude_snippet_holds_interrupt_only_for_a_claude_code_that_knows_it() {
+        let events = |v| claude_snippet_for(v)["hooks"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        for v in [Some((2, 1, 335)), Some((2, 1, 400)), NEW_CLAUDE, Some((3, 0, 0))] {
+            let e = events(v);
+            assert_eq!(e.len(), 11, "{v:?}: {e:?}");
+            assert!(e.contains(&"Interrupt".into()) && e.contains(&"StopFailure".into()), "{v:?}: {e:?}");
+            assert_eq!(claude_interrupt_note(v), None, "{v:?}");
+        }
+        for v in [Some((2, 1, 334)), OLD_CLAUDE, Some((1, 9, 999)), None] {
+            let e = events(v);
+            assert_eq!(e.len(), 10, "{v:?}: {e:?}");
+            assert!(!e.contains(&"Interrupt".into()) && e.contains(&"StopFailure".into()), "{v:?}: {e:?}");
+        }
+        assert_eq!(
+            claude_interrupt_note(OLD_CLAUDE).as_deref(),
+            Some("Interrupt left out: Claude Code 2.1.317 is older than 2.1.335; run this again after updating it")
+        );
+        assert_eq!(claude_interrupt_note(None).as_deref(), Some("Interrupt left out: Claude Code's version was not found"));
+        // The new entries are ours like the rest: the report command, marked, no matcher.
+        let snippet = claude_snippet_for(NEW_CLAUDE);
+        for event in ["StopFailure", "Interrupt"] {
+            let groups = snippet["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{event}");
+            assert!(groups[0].get("matcher").is_none(), "{event}");
+            let hook = &groups[0]["hooks"][0];
+            assert_eq!((&hook["type"], &hook["command"]), (&json!("command"), &json!(report_command("--claude-hook"))), "{event}");
+            assert!(is_ours(hook) && hook["command"].as_str().unwrap().contains("report --claude-hook"), "{event}");
+        }
+    }
+
+    /// Our entries in `snippet` without `drop`'s events: what an older install holds.
+    fn without_events(snippet: &Value, drop: &[&str]) -> Value {
+        let mut s = snippet.clone();
+        for e in drop {
+            s["hooks"].as_object_mut().unwrap().shift_remove(*e);
+        }
+        s
+    }
+
+    #[test]
+    fn claude_status_reads_a_set_for_another_version_as_outdated() {
+        let new = claude_snippet_for(NEW_CLAUDE);
+        let old = claude_snippet_for(OLD_CLAUDE);
+        // What clothod installed before these two events: 9 of them.
+        let nine = without_events(&new, &["StopFailure", "Interrupt"]);
+        assert_eq!(nine["hooks"].as_object().unwrap().len(), 9);
+        assert_eq!(hooks_status(&nine, &new), "outdated");
+        assert_eq!(hooks_status(&nine, &old), "outdated");
+        // `Interrupt` on a Claude Code too old for it: install takes it out.
+        assert_eq!(hooks_status(&new, &old), "outdated");
+        // And the other way: Claude Code updated since.
+        assert_eq!(hooks_status(&old, &new), "outdated");
+        assert_eq!(hooks_status(&new, &new), "installed");
+        assert_eq!(hooks_status(&old, &old), "installed");
+        assert_eq!(hooks_status(&json!({}), &new), "not installed");
+    }
+
+    #[test]
+    fn claude_install_adds_and_drops_interrupt_and_keeps_the_users_own() {
+        let home = tempfile::tempdir().unwrap();
+        let path = claude_settings_in(home.path());
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let (new, old) = (claude_snippet_for(NEW_CLAUDE), claude_snippet_for(OLD_CLAUDE));
+        let mine = |what: &str| json!({"hooks": [{"type": "command", "command": format!("echo {what}")}]});
+        let users = json!({"model": "opus", "hooks": {"Interrupt": [mine("interrupt")], "StopFailure": [mine("failure")]}});
+        let write = |v: &Value| std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(v).unwrap())).unwrap();
+        let read = || read_json(&path).unwrap();
+        let ours = |s: &Value, event: &str| s["hooks"][event].as_array().map_or(0, |g| g.iter().filter(|g| g["hooks"].as_array().unwrap().iter().any(is_ours)).count());
+        let install = |snippet: &Value, note: Option<&str>| install_hooks_detail(&path, snippet, note).unwrap();
+
+        // A fresh install beside the user's own Interrupt and StopFailure hooks.
+        write(&users);
+        let (msg, changed, bak) = install(&new, None);
+        assert!(changed && bak.is_some() && msg == format!("{}: installed", path.display()), "{msg}");
+        let s = read();
+        for (event, what) in [("Interrupt", "interrupt"), ("StopFailure", "failure")] {
+            assert_eq!(s["hooks"][event][0], mine(what), "{event}: the user's stays first");
+            assert_eq!(ours(&s, event), 1, "{event}");
+        }
+        assert_eq!(s["model"], "opus");
+        assert_eq!(hooks_status(&s, &new), "installed");
+        // Again: nothing to do, and the note (when there is one) says what was left out.
+        let (msg, changed, _) = install(&new, None);
+        assert!(!changed && msg.ends_with(": already installed"), "{msg}");
+        let note = claude_interrupt_note(OLD_CLAUDE).unwrap();
+        assert_eq!(backups(dir, "settings.json"), 1);
+
+        // An older clothod's 9 events, upgraded: the two new ones come in.
+        let mut nine = users.clone();
+        for (event, groups) in without_events(&new, &["StopFailure", "Interrupt"])["hooks"].as_object().unwrap() {
+            let list = nine["hooks"].as_object_mut().unwrap().entry(event.clone()).or_insert_with(|| json!([]));
+            list.as_array_mut().unwrap().extend(groups.as_array().unwrap().iter().cloned());
+        }
+        write(&nine);
+        assert_eq!((ours(&read(), "Interrupt"), ours(&read(), "StopFailure")), (0, 0));
+        let (msg, changed, _) = install(&new, None);
+        assert!(changed && msg.ends_with(": installed"), "{msg}");
+        assert_eq!((ours(&read(), "Interrupt"), ours(&read(), "StopFailure")), (1, 1));
+        assert_eq!(claude_ours(&read()), claude_ours(&new));
+
+        // An install for 2.1.347 on a Claude Code that is 2.1.317: ours goes from Interrupt,
+        // the user's stays, StopFailure is kept, and the message says why.
+        let (msg, changed, _) = install(&old, Some(&note));
+        assert_eq!((msg, changed), (format!("{}: installed ({note})", path.display()), true));
+        let s = read();
+        assert_eq!(s["hooks"]["Interrupt"], json!([mine("interrupt")]));
+        assert_eq!(ours(&s, "StopFailure"), 1);
+        assert_eq!(hooks_status(&s, &old), "installed");
+        let (msg, changed, _) = install(&old, Some(&note));
+        assert_eq!((msg, changed), (format!("{}: already installed ({note})", path.display()), false));
+
+        // Uninstall takes every one of ours, the new events' too, and leaves the user's.
+        install(&new, None);
+        assert!(uninstall_hooks(&path).unwrap().ends_with(": uninstalled"));
+        assert_eq!(read(), users);
+    }
+
+    /// `Interrupt` (Claude Code 2.1.335+) and `StopFailure` as `clothod report --claude-hook`
+    /// sends them.
+    #[test]
+    fn claude_interrupt_and_stop_failure_reports() {
+        let sent = |v: Value| report_params(&strings(&["--claude-hook"]), Some("7".into()), 1765000000.25, || Some(v)).unwrap().unwrap().0;
+        assert_eq!(claude_hook_state(&json!({"hook_event_name": "Interrupt", "source": "user"})), Some("done"));
+        assert_eq!(claude_hook_state(&json!({"hook_event_name": "StopFailure", "error": "rate_limit"})), Some("error"));
+        let silent = |p: &Value| ["message", "tail", "full_reply"].iter().all(|k| p.get(*k).is_none());
+
+        // The user's own stop, another session's, or a source this build doesn't know: a quiet
+        // `done`, whatever the reason. A `message` in the payload says nothing either.
+        for source in [Some("user"), Some("session"), None, Some("some_future_source")] {
+            for reason in [Some("stop"), Some("permission_denied"), Some("rewind"), Some("other"), None] {
+                let mut v = json!({"hook_event_name": "Interrupt", "session_id": "s1", "message": "from the payload"});
+                if let Some(s) = source {
+                    v["source"] = json!(s);
+                }
+                if let Some(r) = reason {
+                    v["reason"] = json!(r);
+                }
+                let p = sent(v);
+                let what = format!("{source:?}/{reason:?}: {p}");
+                assert_eq!((&p["state"], &p["kind"], &p["session"]), (&json!("done"), &json!("claude"), &json!("s1")), "{what}");
+                assert_eq!((&p["interrupted"], &p["needs_user"], &p["retire"]), (&json!(true), &json!(false), &json!("all")), "{what}");
+                assert_eq!(p["at"].as_f64(), Some(1765000000.25), "{what}");
+                assert!(silent(&p), "{what}");
+            }
+        }
+        // Stopped by a hook, a plugin, a permission check or a service: the user is told.
+        for (reason, message) in [
+            (Some("stop"), "Claude Code stopped this turn"),
+            (None, "Claude Code stopped this turn"),
+            (Some("permission_denied"), "Claude Code stopped this turn (permission denied)"),
+            (Some("rewind"), "Claude Code stopped this turn (rewind)"),
+            (Some("other"), "Claude Code stopped this turn (other)"),
+            (Some("something_new"), "Claude Code stopped this turn (other)"),
+        ] {
+            let mut v = json!({"hook_event_name": "Interrupt", "source": "system"});
+            if let Some(r) = reason {
+                v["reason"] = json!(r);
+            }
+            let p = sent(v);
+            assert_eq!((&p["state"], &p["interrupted"], &p["needs_user"], &p["retire"]), (&json!("done"), &json!(true), &json!(true), &json!("all")), "{reason:?}: {p}");
+            assert_eq!(p["message"], message, "{reason:?}");
+            assert!(p["at"].is_f64() && p.get("tail").is_none() && p.get("full_reply").is_none(), "{reason:?}: {p}");
+        }
+        // A plain Stop is not an interrupt.
+        let p = sent(json!({"hook_event_name": "Stop", "last_assistant_message": "ok"}));
+        assert!(p.get("interrupted").is_none() && p.get("at").is_none() && p.get("needs_user").is_none(), "{p}");
+
+        // StopFailure: an error, with what Claude last said, else the details, else the type.
+        let failed = |v: Value| {
+            let p = sent(v);
+            assert_eq!((&p["state"], &p["retire"]), (&json!("error"), &json!("all")), "{p}");
+            assert!(p.get("interrupted").is_none() && p.get("at").is_none() && p.get("needs_user").is_none(), "{p}");
+            p["message"].as_str().unwrap().to_string()
+        };
+        let base = json!({"hook_event_name": "StopFailure", "error": "rate_limit", "error_details": "429 Too Many Requests", "last_assistant_message": "API Error: Rate limited"});
+        assert_eq!(failed(base.clone()), "API Error: Rate limited");
+        assert_eq!(failed(json!({"hook_event_name": "StopFailure", "error": "rate_limit", "error_details": "429 Too Many Requests"})), "429 Too Many Requests");
+        assert_eq!(failed(json!({"hook_event_name": "StopFailure", "error": "rate_limit", "last_assistant_message": "  "})), "API error: rate_limit");
+        assert_eq!(failed(json!({"hook_event_name": "StopFailure"})), "API error");
+        let long = format!("{}\n\x1b[31m{}", "a".repeat(500), "b".repeat(500));
+        let mut v = base.clone();
+        v["last_assistant_message"] = json!(long);
+        let m = failed(v);
+        assert!(m.chars().count() <= RESULT_MAX && !m.chars().any(char::is_control), "{m:?}");
+        let mut v = base;
+        v["last_assistant_message"] = json!(format!("{}\n\x1b[31mb", "a".repeat(100)));
+        assert_eq!(failed(v), format!("{} [31mb", "a".repeat(100)), "on one line, printable");
     }
 
     #[test]

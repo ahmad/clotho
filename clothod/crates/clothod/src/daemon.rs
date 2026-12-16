@@ -5525,6 +5525,28 @@ impl Daemon {
                 return Ok((json!({"ignored": "nested"}), None));
             }
         }
+        // Claude Code's `Interrupt` (Esc, or something else stopped the turn): a `done` that
+        // ended the turn early. The user's own stop comes to rest (`rest`): nothing ended that
+        // they need to hear of, so it raises, settles and pushes nothing, as an OSC 7501 `idle`.
+        let interrupted = raw_state == "done" && p.get("interrupted").and_then(Value::as_bool) == Some(true);
+        let rest = interrupted && p.get("needs_user").and_then(Value::as_bool) == Some(false);
+        // A stale Interrupt: Claude Code's docs say the next prompt can be sent while the
+        // Interrupt hook still runs, so its report can come after the next `UserPromptSubmit`.
+        // It is about a turn that already ended, and must neither end the new one nor retire
+        // its requests (so this goes before `retire`). Told by the reporter's own time (`at`)
+        // against the turn's start. Not by Claude's title spinner: the title lags right after
+        // Esc, and that check would drop real interrupts.
+        if interrupted {
+            if let Some(at) = p.get("at").and_then(Value::as_f64) {
+                let newer = pp.agent.as_ref().is_some_and(|a| {
+                    a.source == "hook" && matches!(a.state.as_str(), "running" | "waiting" | "starting") && a.turn_started.is_some_and(|t| t > at)
+                });
+                if newer {
+                    log(format_args!("interrupted: pane {pane} ignored, a newer turn is running"));
+                    return Ok((json!({"ignored": "stale"}), None));
+                }
+            }
+        }
         // Any real hook report resets stall inactivity timer.
         pp.agent_last_activity = Instant::now();
         // The turn moved on: requests it settled (the user answered in the terminal: a
@@ -5715,6 +5737,14 @@ impl Daemon {
                 questions = head.questions.clone();
             }
         }
+        // At rest, nothing of the turn it stopped is left to show or answer (as an OSC 7501
+        // `idle` leaves none).
+        if rest {
+            (tool, tool_input) = (None, None);
+            choices.clear();
+            questions.clear();
+        }
+        let question = question.filter(|_| !rest);
         // What `set_agent` keeps only while the state stays: a second `done` keeps its timer.
         let same = prev.as_ref().filter(|a| a.state == state);
         // The end of the reply that finished the turn (its last AGENT_TAIL_MAX chars).
@@ -5749,6 +5779,8 @@ impl Daemon {
         // A reply's end belongs to its message: a second report with another message and no
         // `tail` has none.
         let tail = tail.filter(|t| !t.is_empty()).or_else(|| same.filter(|a| a.message == message).and_then(|a| a.tail.clone()));
+        // A rest has no text: it is not a turn's end to tell of.
+        let (message, tail) = if rest { (None, None) } else { (message, tail) };
         let (settling, present_at_done) = same.map(|a| (a.settling, a.present_at_done)).unwrap_or_default();
         // A finished turn's label belongs to its text: kept only while the message and its end
         // are the same. With other text it is unknown again, for the rewrite at the rise or the
@@ -5842,12 +5874,18 @@ impl Daemon {
             // A kept wait is still its own `blocked`'s, with text that may be the pane's output.
             osc_blocked: keeps_wait,
             message_from_output: keeps_wait && prev.as_ref().is_some_and(|a| a.message_from_output),
+            // At rest (`idle` for clients): `set_agent` raises, settles, rewrites and pushes
+            // nothing for it, and clears what a wait had raised.
+            silent: rest,
             ..Agent::blank("", "", "hook")
         };
         let before = keeps_wait.then(|| pp.agent.clone());
         // Each report of a session's start gives it the whole time before it rests.
         pp.session_start_at = a.session_start.then(Instant::now);
         self.set_agent(&mut pp, Some(a));
+        if interrupted {
+            log(format_args!("interrupted: pane {pane} {}", if rest { "at rest" } else { "stopped, needs the user" }));
+        }
         // `set_agent` sends `agent` only for a new state: a kept wait has none, and what
         // clients show of it changed (the question to answer, the tool).
         if before.is_some_and(|b| b != pp.agent) {
@@ -5896,7 +5934,8 @@ impl Daemon {
                             act.tools.push(crate::turns::TurnTool {
                                 name: pt.name,
                                 input: pt.input,
-                                ok: state != "error",
+                                // A tool an interrupt stopped never ran to an end.
+                                ok: state != "error" && !interrupted,
                                 ms: Some(pt.started.elapsed().as_millis() as u64),
                             });
                         }
@@ -9563,6 +9602,169 @@ mod tests {
             let a = look();
             assert!(a.state == "waiting" && a.attention && a.osc_blocked, "{}", a.saved());
             assert_eq!(p.lock().unwrap().session_start_at, None);
+        });
+    }
+
+    /// Claude Code's `Interrupt`, as `clothod report --claude-hook` sends it: the user's own stop
+    /// (`needs_user: false`, which rests) or one by something else (`true`, which alerts).
+    fn interrupt(needs_user: bool, at: f64) -> Value {
+        json!({"state": "done", "kind": "claude", "interrupted": true, "needs_user": needs_user, "at": at, "retire": "all"})
+    }
+
+    /// Pane 7, in the daemon, for `report_into`.
+    fn interrupt_pane(d: &Daemon) -> Arc<Mutex<Pane>> {
+        let p = Arc::new(Mutex::new(test_pane()));
+        d.panes.lock().unwrap().insert(7, p.clone());
+        p
+    }
+
+    /// A hook report into pane 7, and the daemon's reply.
+    fn report_into(d: &Daemon, more: Value) -> Value {
+        let mut v = json!({"pane": 7});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        d.agent_report_with_turn(&v, None).unwrap_or_else(|e| panic!("{v}: {e:?}")).0
+    }
+
+    /// The user stops a turn (Esc): the agent comes to rest, as an OSC 7501 `idle` does. From
+    /// work and from a permission wait alike, nothing is raised, settled or pushed, the wait's
+    /// requests are retired, and the tool the turn was in is recorded as not finished. The
+    /// stall check has nothing to say about an agent at rest.
+    #[test]
+    fn a_users_interrupt_comes_to_rest() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = rt.enter();
+        let dir = tempfile::tempdir().unwrap();
+        let d = test_daemon(dir.path());
+        let p = interrupt_pane(&d);
+        let agent = || p.lock().unwrap().agent.clone().unwrap();
+        let pushes = || rt.block_on(d.push.request("push.log", &json!({}))).ok().unwrap()["entries"].as_array().unwrap().len();
+        let rested = |a: &Agent, what: &str| {
+            assert_eq!((a.state.as_str(), a.source, a.kind.as_str(), a.silent, a.attention, a.attention_id, a.settling), ("done", "hook", "claude", true, false, None, false), "{what}: {}", a.saved());
+            assert_eq!((a.tier, a.needs_user, a.needs_user_fixed), (AlertTier::Passive, Some(false), Some(false)), "{what}");
+            assert_eq!((a.tool.as_deref(), a.tool_input.as_deref(), a.message.as_deref(), a.tail.as_deref()), (None, None, None, None), "{what}");
+            assert!(a.choices.is_empty() && a.questions.is_empty() && a.question.is_none() && a.requests.is_empty() && a.rewrite.is_none() && !a.rewrite_pending, "{what}: {}", a.saved());
+            assert!(a.is_idle() && a.json()["idle"] == true, "{what}: {}", a.json());
+        };
+
+        // From work, in a tool.
+        report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "fix the build", "session": "s1"}));
+        report_into(&d, json!({"state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": "pre"}));
+        let before = pushes();
+        assert_eq!(report_into(&d, interrupt(false, unix_now())), json!({}));
+        let a = agent();
+        rested(&a, "from work");
+        assert_eq!((a.prompt.as_deref(), a.session.as_deref()), (Some("fix the build"), Some("s1")));
+        assert_eq!(pushes(), before, "no push decision is made");
+        {
+            let g = p.lock().unwrap();
+            assert!(g.turns.active.is_none());
+            let t = g.turns.last_finalized().cloned().unwrap();
+            assert_eq!((t.state.as_str(), t.tier, t.prompt.as_deref(), t.summary.as_deref()), ("done", AlertTier::Passive, Some("fix the build"), None));
+            assert_eq!(t.tools.iter().map(|t| (t.name.as_str(), t.ok)).collect::<Vec<_>>(), vec![("Bash", false)], "the tool never ran to an end");
+            assert_eq!(a.last_turn_id, Some(t.turn_id));
+        }
+        // Long after, with no report since: at rest, not stalled.
+        d.stall_timeout_ms.store(1, Ordering::Relaxed);
+        {
+            let mut g = p.lock().unwrap();
+            g.agent_last_activity = Instant::now() - Duration::from_secs(5);
+            d.check_stall(&mut g);
+        }
+        assert!(agent() == a, "the stall check moved an agent at rest: {}", agent().saved());
+        d.stall_timeout_ms.store(0, Ordering::Relaxed);
+
+        // From a permission wait that raised attention: the request is retired (its hook exits
+        // with no decision), and the attention goes with the wait.
+        report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "clean up"}));
+        let mut rx = d.agent_permission(1, &json!({"pane": 7, "kind": "claude", "tool": "Bash", "key": "k1", "tool_input": "rm -rf build"})).unwrap();
+        let w = agent();
+        assert!(w.state == "waiting" && w.attention && w.attention_id.is_some() && w.requests.len() == 1, "{}", w.saved());
+        let before = pushes();
+        report_into(&d, interrupt(false, unix_now()));
+        rested(&agent(), "from a wait");
+        assert_eq!(rx.try_recv().ok(), Some(json!({"retired": true})));
+        assert!(p.lock().unwrap().pending.is_empty());
+        assert_eq!(pushes(), before);
+        let t = p.lock().unwrap().turns.last_finalized().cloned().unwrap();
+        assert_eq!((t.state.as_str(), t.tier, t.prompt.as_deref()), ("done", AlertTier::Passive, Some("clean up")));
+
+        // With no agent before it: an idle Claude, and nothing raised.
+        d.set_agent(&mut p.lock().unwrap(), None);
+        report_into(&d, interrupt(false, unix_now()));
+        rested(&agent(), "with no agent before");
+
+        // The next prompt is a turn as from any `done`: nothing of the rest is left on it.
+        report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "again"}));
+        let a = agent();
+        assert!(a.state == "running" && !a.silent && a.needs_user_fixed.is_none() && a.json().get("idle").is_none(), "{}", a.saved());
+    }
+
+    /// The next prompt can be sent while the Interrupt hook still runs, so its report can come
+    /// after that prompt's: one older than the running turn is ignored, and touches neither the
+    /// agent nor the requests of the turn now running. Without a time, or a newer one, it applies.
+    #[test]
+    fn a_stale_interrupt_leaves_the_next_turn_alone() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = interrupt_pane(&d);
+            let agent = || p.lock().unwrap().agent.clone().unwrap();
+            report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "next", "session": "s1"}));
+            let running = agent();
+            let started = running.turn_started.unwrap();
+            for needs_user in [false, true] {
+                assert_eq!(report_into(&d, interrupt(needs_user, started - 1.0)), json!({"ignored": "stale"}));
+                assert!(agent() == running, "needs_user {needs_user}: {}", agent().saved());
+            }
+            assert!(p.lock().unwrap().turns.last_finalized().is_none(), "no turn was ended");
+            // A permission request of the running turn stays, unanswered.
+            let mut rx = d.agent_permission(1, &json!({"pane": 7, "kind": "claude", "tool": "Bash", "key": "k1", "tool_input": "ls"})).unwrap();
+            let waiting = agent();
+            assert_eq!(report_into(&d, interrupt(false, started - 1.0)), json!({"ignored": "stale"}));
+            assert!(agent() == waiting && waiting.requests.len() == 1, "{}", agent().saved());
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            assert_eq!(p.lock().unwrap().pending.len(), 1);
+            // One from this turn (or later) is applied.
+            assert_eq!(report_into(&d, interrupt(false, started + 1.0)), json!({}));
+            assert!(agent().is_idle() && agent().requests.is_empty(), "{}", agent().saved());
+            assert_eq!(rx.try_recv().ok(), Some(json!({"retired": true})));
+            // And one with no time at all.
+            report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "more"}));
+            let mut v = interrupt(false, 0.0);
+            v.as_object_mut().unwrap().remove("at");
+            assert_eq!(report_into(&d, v), json!({}));
+            assert!(agent().is_idle());
+        });
+    }
+
+    /// An interrupt the user did not make (a hook, a plugin, a policy stopped the turn) is a
+    /// turn's end that needs them: it settles to rise as any `done` does, with its text. Its
+    /// tool is recorded as not finished; a plain `done`'s still is.
+    #[test]
+    fn an_interrupt_that_needs_the_user_alerts_and_a_plain_done_is_unchanged() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let p = interrupt_pane(&d);
+            let agent = || p.lock().unwrap().agent.clone().unwrap();
+            let tools = || p.lock().unwrap().turns.last_finalized().unwrap().tools.iter().map(|t| (t.name.clone(), t.ok)).collect::<Vec<_>>();
+            report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "deploy"}));
+            report_into(&d, json!({"state": "running", "kind": "claude", "tool": "Bash", "tool_input": "make deploy", "tool_event": "pre"}));
+            let mut v = interrupt(true, unix_now());
+            v["message"] = json!("A hook stopped the turn.");
+            report_into(&d, v);
+            let a = agent();
+            assert!(a.state == "done" && !a.silent && (a.settling || a.attention) && a.json().get("idle").is_none(), "{}", a.saved());
+            assert_eq!((a.needs_user, a.needs_user_fixed, a.message.as_deref()), (Some(true), Some(true), Some("A hook stopped the turn.")));
+            assert_eq!(tools(), vec![("Bash".to_string(), false)]);
+
+            // A plain `done` (Stop) records its tool as finished.
+            report_into(&d, json!({"state": "running", "kind": "claude", "prompt": "test"}));
+            report_into(&d, json!({"state": "running", "kind": "claude", "tool": "Bash", "tool_input": "cargo test", "tool_event": "pre"}));
+            report_into(&d, json!({"state": "done", "kind": "claude", "message": "Tests pass."}));
+            let a = agent();
+            assert!(a.state == "done" && !a.silent && (a.settling || a.attention), "{}", a.saved());
+            assert_eq!(tools(), vec![("Bash".to_string(), true)]);
         });
     }
 

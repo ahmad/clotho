@@ -199,6 +199,9 @@ The first request on a connection must be `hello`. Any other request gets `hands
   Since 0.1.41: `agent.answer.steps` (a call with several questions, and a multi-select
   question, are answered one question at a time: `question.count` and `question.step`, and
   `agent.answer`'s `index` and `options`).
+  Since 0.1.42, with no new feature: Claude Code's `Interrupt` and `StopFailure` hooks, and
+  `agent.report`'s `interrupted` and `at`; see
+  [What changes for clients in 0.1.42](#what-changes-for-clients-in-0142).
   Clients opt into wire-format extensions by passing an optional `"features": [...]` string array
   in their `hello` request params (currently `"snapshot.zstd"` and `"sync.delta"`); older clients
   that omit `hello.features` always receive uncompressed `SNAPSHOT` frames and full `state`
@@ -978,7 +981,7 @@ frame.
 | `agent.decide` | `pane`, `request` (an id from the agent's `requests`), `decision` (`"allow"` or `"deny"`), `message?` (for deny: told to the agent, at most 300 chars), `answers?` (object `{"<question>": "<answer>"}`, `<= 8` entries, string values only, `<= 300` char keys, `<= 512` char values; passed back to `AskUserQuestion` hooks on `"allow"` as `updatedInput`) | `{}`. Answers that request only, once: `stale` if it was already answered, retired (answered in the terminal, the turn ended, its hook went away) or never existed. See [Permission requests](#permission-requests) |
 | `agent.answer` | `pane`, `question` (the `id` of the agent's `question`), `index?` (which question of the call, from 1: the agent's `question.step.index`; required when `question.count` is more than 1 or the step is multi-select; since 0.1.41), and exactly one of `option` (a number from 1), `options` (a non-empty list of numbers from 1, for a multi-select step; since 0.1.41), `text` (a string) or `skip` (`true`) | `{}`: the keys for that answer went to Antigravity's question picker, as one write. Errors, on any of which nothing is sent: `bad_request` (also an `index` that is 0 or past `question.count`); `not_found`; `stale` (the question is gone or was answered; since 0.1.41 also: `index` is not the question showing, or that question was already answered from a client); `not_showing` (the picker's list page for that question is not provably on the pane's screen, which is also what a request without `index` gets for a call with several questions; since 0.1.41 also: a multi-select step has a box already checked or not all its option lines visible); `unsupported` (not a way this question takes); `busy` (another answer went to the pane less than 500 ms ago; since 0.1.41 also, with or without `index`: input was written to the pane, by anyone, and its screen has not caught up with it yet, for at most 2 s after that input). Since 0.1.40, feature `agent.answer`; `index` and `options` since 0.1.41, feature `agent.answer.steps`. See [Answering an Antigravity question](#answering-an-antigravity-question) |
 | `agent.permission` | `pane`, `pid`, `tool`, `tool_input?`, `req_kind?` (`"question" \| "plan" \| "permission"`), `choices?` (`[string]`, at most 6, 80 chars each), `questions?` (`[{question, header?, multi_select, options: [{label, description?}]}]`, at most 4 questions, 6 options each), `key`, `kind?`, `session?` | Sent by `clothod report --claude-permission` (Claude Code's PermissionRequest hook), not by apps. The reply waits until a client decides: `{"decision": "allow"\|"deny", "message"?, "answers"?}`, or `{"retired": true}` |
-| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options", "steps"?}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`; `steps` (`[{"options", "multi"}]`, one per question) since 0.1.41, feature `agent.answer.steps`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`), `session_start?` (a bool, with `state: "starting"`: this `starting` is the agent's own hook saying a session began, which comes to rest when nothing follows it; see `starting` under [Agents](#agents). `clothod report` sets it; believed only for the kinds `claude`, `copilot`, `antigravity` and `gemini`; since 0.1.41). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents). With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
+| `agent.report` | `pane`, `state` (or `"clear"`), `kind?`, `message?`, `session?`, `pid?`, `prompt?` (starts a turn; `""` for one the user didn't type), `tool?`, `tool_input?` (`tool: ""` clears both), `tool_event?` (`"pre" \| "post" \| "fail"`), `tool_error?`, `choices?` (`[string]`), `questions?` (structured `AskUserQuestion` array; since 0.1.40 also Antigravity's `ask_question`), `question?` (`{"id", "count", "options", "steps"?}`: the Antigravity `ask_question` call that `questions` belong to; taken only for kind `antigravity` with `tool_event: "pre"`, see [Answering an Antigravity question](#answering-an-antigravity-question); since 0.1.40, feature `agent.answer`; `steps` (`[{"options", "multi"}]`, one per question) since 0.1.41, feature `agent.answer.steps`), `tail?` (the end of the agent's last reply, at most 600 chars; since 0.1.31, feature `alerts`), `full_reply?` (full turn reply, sanitized and capped at 16 KiB; feature `agent.turns`), `needs_user?` (a bool: the reporter's own answer to "does the user have to act"; since 0.1.33, feature `agent.kinds`), `session_start?` (a bool, with `state: "starting"`: this `starting` is the agent's own hook saying a session began, which comes to rest when nothing follows it; see `starting` under [Agents](#agents). `clothod report` sets it; believed only for the kinds `claude`, `copilot`, `antigravity` and `gemini`; since 0.1.41), `interrupted?` (a bool, with `state: "done"`: the turn was cut short, and a tool it was in (its `pre` came, no `post` or `fail`) is recorded as not ok in the closed turn's `tools`. With `needs_user: false`, the agent comes to rest as an OSC 7501 `idle` does: `done` with `idle: true`, no attention, no push and no rewrite; see [OSC 7501](#osc-7501). `clothod report --claude-hook` sends it for Claude Code's `Interrupt`; since 0.1.42), `at?` (unix seconds when the reporter ran. An `interrupted` report older than the turn the agent is in now, a turn that started after the reporter ran, is ignored; since 0.1.42). `kind` is any name (since 0.1.33; before, a name other than `claude` or `codex` became `other`): it is lowercased and kept when it is 1 to 32 of `a-z 0-9 . _ -`, and is `other` otherwise | `{}`, or `{"ignored": "nested"}` for a report from an agent the pane's agent runs; see [Agents](#agents); or (since 0.1.42) `{"ignored": "stale"}` for an `interrupted` report whose `at` is older than the turn the agent is in now (Claude Code ran `Interrupt` for the last turn, and it arrived after the next prompt's `UserPromptSubmit`): nothing changes. With `pid`, the daemon checks that the process runs in that pane (same session as the pane's process, or a descendant) and otherwise answers `wrong_pane` |
 | `agent.ack` | `pane` | `{}`: clears the agent's `attention` (the user resolved it; the only way a client clears it). During a settle window (`settling`) it cancels the pending rise instead. Since 0.1.33: a pane-bound agent (every `source: "osc"` agent, and a report from a script) in `waiting`, `done` or `error` is removed by it (the pane's `agent` is `null` after) unless the program that reported it still runs: then it stays, with `attention` false, until that program exits. Every other agent stays after an ack, as before. See [Agents](#agents), Clearing |
 | `agent.history` | `pane`; optional `limit` (1–200, default 200), `since` (unix seconds: entries after it), `session` | `{"pane", "entries": [..], "max": 200}`, oldest first; see [Agent history](#agent-history) |
 | `agent.turns` | `pane`; optional `limit` (1–50, default 50), `since_turn` (`u64`: turns with `turn_id > since_turn`) | `{"pane", "turns": [..], "max": 50, "active": <in-progress Turn or null>}`, oldest first; see [Structured Turn Timeline](#structured-turn-timeline) (feature `agent.turns`) |
@@ -1303,7 +1306,7 @@ otherwise:
 | `kind` | which agent it is: `"claude"`, `"codex"`, `"antigravity"` (since 0.1.38), `"opencode"`, `"gemini"`, `"copilot"`, `"aider"`, `"amp"`, `"cursor"`, `"other"`, **or any name a reporter gave** (`clothod report --kind deploy`, OSC 7501's `app`): lowercase, 1 to 32 of `a-z 0-9 . _ -`, anything else becomes `"other"`. `"other"` is also a program that only sent a notification. **Clients show a kind they don't know by its name** (as text, with a generic icon), never hide it or fail on it. Before the `agent.kinds` feature (since 0.1.33) only `claude`, `codex` and `other` occur |
 | `state` | `"starting"`, `"running"`, `"waiting"` (needs the user: a permission prompt, a question, idle after being asked something), `"done"` (the turn finished), `"error"`. Clients treat unknown values as unknown. **`starting` is short-lived for an agent's own session start** (since 0.1.41): see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing) |
 | `source` | `"hook"` (the agent reports through `clothod report`), `"detected"` (inferred from the pane's processes and output) or `"osc"` (a program in the pane sent a terminal notification or status sequence: OSC 9, 99, 777 or 7501; since 0.1.33, feature `agent.osc`, see [Notifications from any program](#notifications-from-any-program)). Since 0.1.22 a hook-reported agent, with its session, state and turn, is kept across serve restarts and upgrades while its process lives, without new events; before, it reappeared only with its next hook report. Its `requests` are not kept: their hooks were connected to the previous process |
-| `idle` | `true` when the agent is idle: its program runs, has nothing going on and has nothing to tell (an OSC 7501 `idle`, or a `done` read as one; see [OSC 7501](#osc-7501); since 0.1.41 also a hook-reported agent whose session started and was asked nothing, see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)). `state` is `"done"` and `attention` is false then. **Left out when false.** Clients draw such an agent as idle: never as "is done", no Resolve, no badge. Without the key (and on older daemons) a `done` is a finished turn, as before. Since 0.1.39 |
+| `idle` | `true` when the agent is idle: its program runs, has nothing going on and has nothing to tell (an OSC 7501 `idle`, or a `done` read as one; see [OSC 7501](#osc-7501); since 0.1.41 also a hook-reported agent whose session started and was asked nothing, see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing); since 0.1.42 also a Claude Code whose turn was interrupted, by the user or another session, through its `Interrupt` hook: see the Claude Code hook mapping under [Hooks RPC](#hooks-rpc)). `state` is `"done"` and `attention` is false then. **Left out when false.** Clients draw such an agent as idle: never as "is done", no Resolve, no badge. Without the key (and on older daemons) a `done` is a finished turn, as before. Since 0.1.39 |
 | `plain_text` | `true` when `message` and `summary` are the pane's output and are drawn as typed: no Markdown, no links, whatever `source` and `kind` are (every `osc` agent's text, and text a hook-reported or detected agent took from the pane's output: the wait of a hook-reported Antigravity that came from OSC 7501, a detected agent's notification). **Left out when false.** Clients draw the text plain when `plain_text == true || source == "osc"`; the second half is for daemons before 0.1.39, which have no key. Since 0.1.39 |
 | `message` | what the agent says, or `null`. For `waiting`, the prompt it shows ("Claude needs your permission to use Bash"); for `done`, the start of the reply its turn ended with (Claude Code's `last_assistant_message`, Codex's `last-assistant-message`: whitespace collapsed to one line, at most 300 chars); for `error`, the error |
 | `prompt` | the first line of the prompt the user typed for the current turn (at most 120 chars), or `null`: no prompt yet, or a turn the user didn't type (started by another agent's message or a finished background task; the wrapper text is never shown) |
@@ -1314,7 +1317,7 @@ otherwise:
 | `requests` | permission requests the agent is waiting on, strictly **FIFO** (oldest first): `[{"id", "tool", "summary", "req_kind", "choices"?, "questions"?}]` (`"Bash"`, `"npm test"` or `null`). `req_kind` is `"question"` (`AskUserQuestion`), `"plan"` (`ExitPlanMode` / `EnterPlanMode`), or `"permission"` (all other tools). A client can answer one with `agent.decide` (Allow/Deny, or `answers` for `AskUserQuestion`). Answering the head request while another remains queued promotes the next request, stamps a fresh `attention_id`, and re-triggers push/attention. Empty when none. While `requests` is non-empty, redundant `"Claude needs your permission..."` boilerplate from `Notification` hooks is suppressed from `message`, `summary`, and push alerts. See [Permission requests](#permission-requests). Feature flags: `agent.decide`, `agent.questions` |
 | `turn_started` | unix seconds (float) when the current turn started (its prompt, or work resuming after the turn ended), or `null`. For `done` and `error`, `since - turn_started` is how long the turn took |
 | `since` | when `state` last changed, in **unix seconds as a float** |
-| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, by an OSC 7501 `idle` that follows the program's own `blocked` (since 0.1.39: the user answered at the program, so the wait is over; it comes with `agent.resolved`), or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. That `idle` is the program's own report that its wait ended, not the typing, and it ends only that wait: neither it nor typing ever clears a raised `done` or `error`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
+| `attention` | the agent needs the user, or has finished and the user should know. **Raised** only by exact signals: a hook-reported transition into `waiting` or `error`, at once; a hook-reported `done`, after the settle window (about 30 s; see `settling`), and not at all if the agent works again first or if the turn classifies as `passive` (`< min_turn_secs` with 0 git changes delta and `needs_user: false`, `action_only`, `muted`, or `snoozed`); a terminal bell (BEL) from a detected agent; or an OSC notification (9, 99, 777) or an OSC 7501 `blocked` or `error` from a pane whose agent is not hook-reported, at once and rate-limited (an OSC 7501 `done` settles like a hook's; see [Notifications from any program](#notifications-from-any-program)). A hook report that takes over from detection in the same state counts as a transition (detection guessed `waiting` and then the hook reports `waiting`; a `done` taken over this way settles like any other). **Every rise arrives as an `agent` event.** A rise in the same state (a takeover, or the end of the settle window, when `state` has been `done` all along) is an `agent` event whose `from` equals the state. Before 0.1.31 (no `alerts` feature) a hook `done` raised it at once. **Cleared** only when the agent works again (a transition into `running` or `starting` reported by a hook, or shown by Claude Code's title spinner), by `agent.ack` (the user resolved it), by `agent.mute`, by an OSC 7501 `idle` that follows the program's own `blocked` (since 0.1.39: the user answered at the program, so the wait is over; it comes with `agent.resolved`), by Claude Code's `Interrupt` while the agent is `waiting` with `source` other than `system` (since 0.1.42: the user denied the prompt or stopped the turn in the terminal; the same way, with `agent.resolved`), or when the agent goes away. **Presence, viewing, focusing, or typing never clears `attention`** (hard guardrail): opening or focusing a pane drops held remote pushes without clearing `attention`. That `idle` is the program's own report that its wait ended, not the typing, and it ends only that wait: neither it nor typing ever clears a raised `done` or `error`. Detection's guesses from output alone (busy read as `running`, quiet as `waiting`) neither raise nor clear it, since an app's redraw after a resize would read as work. Owned by the daemon: acknowledging on one device clears it everywhere. **Clients should notify and badge on `attention` becoming true, not on state transitions**, unless `quiet` is true. Pushes (`push`) follow the same rises, except quiet ones |
 | `tier` | canonical 3-tier classification (feature `alerts.v2`): `"action"` (permission ask, `AskUserQuestion`, `waiting`/blocking question, `error`, or `done` with `needs_user: true`), `"review"` (`done` with `needs_user: false` passing the significance gate: turn duration `>= min_turn_secs`, or git `changes.token` delta `> 0`, or pane/workspace/machine in `notify_done` or `watch_once` mode), or `"passive"` (trivial `< min_turn_secs` `done` with 0 git delta and `needs_user: false`, `running`/`starting`, `settling`, `muted`, `snoozed`, `silent`, or `action_only` panes on plain `done` — skips Haiku rewrite and skips push/banner). See [3-tier alerts and policy](#3-tier-alerts-and-policy) |
 | `attention_id` | monotonic unsigned integer stamped on each `attention` rise (and when a queued FIFO permission request becomes head after `agent.decide`); `null` when `attention` is false. Referenced by `agent.resolved` events. Persisted across daemon restarts. Feature flag: `alerts.v2` |
 | `needs_user` | whether the user has to do something (`true`) or the agent only finished (`false`); `null` when not known: while the agent works, and possibly while a finished turn is still `settling`. Always `true` for `waiting` and `error`. For `done` it is decided from how the reply ends: a question to the user or a blocked turn is `true`, a plain finished turn `false`. The small model that writes `summary` decides it in the same call; until it answers, and when it can't, a text heuristic does. **Never `null` while `attention` is true on a hook-reported agent.** It may change together with `summary` while `summary_pending` is true (a `pane` event brings both) and is final after. Clients word the notification by it ("Needs you" or "Done") and play no sound for `false`; see [Fewer, clearer alerts](#fewer-clearer-alerts). Absent (older daemons) means not known: word the notification by `state`, with its sound, as before. Feature flag: `alerts` |
@@ -2076,6 +2079,9 @@ Feature flag: `hooks`. Mirrors the `service.*` trust model so Mac and iOS client
 install agent hooks remotely (only after explicit user confirmation):
 
 - `hooks.status`: returns `{"agents": [{"agent": "claude"|"codex"|"antigravity"|"copilot", "status": "installed"|"outdated"|"not_installed"|"conflict"|"invalid", "chained": bool, "installed": bool, "up_to_date": bool, "file": "<path>", "exists": bool, "dir_exists": bool, "error"?: "<msg>"}]}`.
+  For `claude`, `installed` means what `hooks.install` would write now on this machine, which
+  depends on its Claude Code's version (since 0.1.42; see "Which Claude Code events are
+  installed" below).
 - `hooks.install {agent | agents}` / `hooks.uninstall {agent | agents}`: atomically updates the
   named agent config file(s) preserving file mode, writes a mode-preserving
   `<file>.clotho-backup-<unix>.bak` backup first, broadcasts a `hooks` event to `events.subscribe`
@@ -2205,11 +2211,63 @@ clothod report --codex-notify JSON # Codex's notify payload (agent-turn-complete
   id with other processes in it, while the right one has not registered its own yet. When
   `wrong_pane` is all that was said, or no daemon answers, nothing is waited for.
 
-Claude Code hook mapping (the installed hooks: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-`PostToolUse`, `PermissionRequest`, `Notification`, `Stop`, `SessionEnd`): `PermissionRequest` →
-a permission request (above); `SessionStart` → starting (a session start: it rests when nothing follows; see [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)), `UserPromptSubmit`, `PreToolUse` and
-`PostToolUse` → running, `Notification` → waiting (with its message), `Stop` → done,
-`SessionEnd` → clear. Events that say nothing new about whether the agent needs the user are
+Claude Code hook mapping. The installed hooks are 11 events: `SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`,
+`Notification`, `Stop`, `StopFailure` (since 0.1.42), `Interrupt` (since 0.1.42, and only for
+a Claude Code that has it: see "Which Claude Code events are installed" below) and
+`SessionEnd`. Each maps to:
+
+- `PermissionRequest` → a permission request (see [Permission requests](#permission-requests)).
+- `SessionStart` → starting (a session start: it rests when nothing follows; see
+  [A session that starts and is asked nothing](#a-session-that-starts-and-is-asked-nothing)).
+- `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `PostToolUseFailure` → running.
+  `PostToolUseFailure` is the tool's end with its error: the tool is `ok: false` in the turn's
+  `tools` (see [Structured Turn Timeline](#structured-turn-timeline)).
+- `Notification` → waiting (with its message).
+- `Stop` → done.
+- `StopFailure` (since 0.1.42) → error. Claude Code runs it instead of `Stop` when the turn
+  ended on an API error (a rate limit, an overloaded or failed request, a billing or sign-in
+  problem). The `message` is the error's text: `last_assistant_message`, else
+  `error_details`, else `API error: <error>` (the `error` type), else `API error`, made one
+  printable line of at most 300 characters. An `error`
+  raises `attention` at once and is pushed, as any `error`. It retires the agent's open
+  permission requests, as `Stop` does.
+- `Interrupt` (since 0.1.42) → the turn was cut short. Claude Code runs it when the user
+  presses Esc or Ctrl+C mid-turn, when a stop is requested, when a permission prompt is
+  denied, and on a rewind; its `source` says who stopped the turn and its `reason` why.
+  `clothod report` sends it as a `done` with `interrupted: true` (see `agent.report`), and it
+  retires the agent's open permission requests. By `source`:
+  - `user` (the user stopped it, by any `reason`, `permission_denied` and `rewind` included),
+    `session` (another Claude session, a lead or an orchestrator, stopped it on purpose; its
+    own turn's end does the alerting), and a missing or unknown `source` → the agent **comes
+    to rest**: `done` with `idle: true`, `needs_user` false, no `attention`, no push (no push
+    decision at all), no rewrite, and no `message`, `tool`, `tool_input`, `choices` or
+    `questions` left on it, as an OSC 7501 `idle` does. While the agent was
+    `waiting` (a permission prompt the user denied in the terminal), that ends the wait:
+    `attention` clears with `agent.resolved`. The open turn is closed as a `done` of tier
+    `passive`, with a tool it was in recorded as `ok: false`. The daemon logs one line.
+  - `system` (a hook, a plugin, a permission check or a service stopped the turn, not the
+    user) → a `done` that needs the user (`needs_user: true`), with the message
+    `Claude Code stopped this turn`, followed by ` (permission denied)`, ` (rewind)` or
+    ` (other)` for a `reason` other than `stop`. It settles and rises like any `done` that needs the user.
+    A tool it was in is recorded as `ok: false` here too. A denied permission
+    (`reason: permission_denied`) from `system` is this, not a rest: only the user's own
+    denial is something the user already knows about.
+  - `via` is not used.
+  - `Stop` does not run on an interrupt, so without this hook an interrupted turn read
+    `running` until the stall alert (`stall_timeout_secs`, 600 s by default). Claude Code
+    does not run `Interrupt` while it exits (`SessionEnd` clears the agent then), nor when
+    queued messages are sent with Ctrl+Enter (the turn goes on with them).
+  - **A late `Interrupt` is dropped.** The reporter sends `at`, when it ran; one that
+    arrives after the next prompt's `UserPromptSubmit` started a new turn is older than that
+    turn, and the daemon answers `{"ignored": "stale"}` and changes nothing.
+- `SessionEnd` → clear.
+
+The events are documented in Claude Code's hooks reference
+(<https://code.claude.com/docs/en/hooks.md>): `Interrupt` since Claude Code 2.1.335,
+`StopFailure` since 2.1.78.
+
+Events that say nothing new about whether the agent needs the user are
 ignored (the state and `attention` stay as they are), decided by `clothod report` from the hook's
 payload, so the installed hooks don't change:
 - `Notification` with `notification_type` `idle_prompt` (Claude Code's "Claude is waiting for
@@ -2251,6 +2309,39 @@ clothod hooks status                                              # installed or
 | `codex` | `~/.codex/config.toml` (`notify`) |
 | `antigravity` | `~/.gemini/config/hooks.json` (one `clotho` key of clotho's own) |
 | `copilot` | `$COPILOT_HOME/hooks/clotho.json`, by default `~/.copilot/hooks/clotho.json`: a file of clotho's own, since Copilot CLI loads every `*.json` there |
+
+**Which Claude Code events are installed** (since 0.1.42). `Interrupt` is written only when
+the machine's Claude Code is 2.1.335 or newer. An older Claude Code shows a blocking
+"Settings Warning" dialog on every interactive start for an event it does not know (from
+2.1.101 on it then drops only that entry, so the user's other hooks keep working, but the
+dialog is there each time). `StopFailure` exists since 2.1.78 and is always written. So the
+snippet has 11 events on a Claude Code from 2.1.335 on, and 10 otherwise.
+
+- **How the version is found.** clothod looks for the `claude` program at fixed places
+  first, then on the `PATH`: `$HOME/.local/bin/claude`, `$HOME/.claude/local/claude`,
+  `/opt/homebrew/bin/claude`, `/usr/local/bin/claude`, then `claude` on the `PATH`; the first
+  that exists is used. The fixed places come first so that the daemon (started by launchd
+  or systemd, with a bare `PATH`), the CLI over SSH and the app's local clothod all reach
+  the same answer. When it is a symlink whose target's file name is a version (`X.Y.Z`, as
+  Claude Code's native installer lays it out), that is the version and nothing is run.
+  Otherwise clothod runs `<program> --version`, with a 2 s timeout, and reads the version
+  from the start of its output (`2.1.347 (Claude Code)`). When no version is found (no
+  program, a timeout, output it can't read), `Interrupt` is left out.
+  `CLOTHOD_CLAUDE_VERSION` overrides the detection, for tests: its value is the version, and
+  a value that is not `X.Y.Z` counts as not found.
+- **Everything follows the rule:** `hooks print claude`, `hooks install claude`,
+  `hooks status`, and the RPCs `hooks.status` and `hooks.install`. All of them build the same
+  snippet, so status and install always agree.
+- **The install says when `Interrupt` was left out**, in its output and in `hooks.install`'s
+  `message`, in brackets after what was done: `(Interrupt left out: Claude Code 2.1.317 is
+  older than 2.1.335; run this again after updating it)`, or `(Interrupt left out: Claude
+  Code's version was not found)`. `hooks print claude` prints the same note on stderr, so
+  its stdout stays the JSON alone.
+- **`outdated`.** Claude hooks installed by 0.1.41 or earlier read `outdated` (they have
+  neither `StopFailure` nor `Interrupt`) until `hooks install claude` (or `hooks.install`)
+  runs again. So does an install made while the machine's Claude Code was older than
+  2.1.335, once Claude Code is updated past it: running `install` again then adds
+  `Interrupt`.
 
 Antigravity (since 0.1.38) and Copilot CLI (feature `agent.kinds`, since 0.1.33):
 
@@ -2347,6 +2438,8 @@ program, an existing one is kept and called after clotho's. `uninstall` puts it 
 `copilot`, in that order; clients must accept more lines, and a `gemini` line from a daemon
 before 0.1.38). The status is `installed`,
 `outdated` (an older clothod's hooks, which `install` replaces in place) or `not installed`.
+For Claude Code, `installed` means the hooks `install` would write now for the machine's
+Claude Code version (since 0.1.42; see "Which Claude Code events are installed" above).
 For Codex, `installed (chained)` and `outdated (chained)` (since 0.1.17) mean that another
 program took over `notify` and calls clotho's as its `--previous-notify <JSON>`, as Codex
 Computer Use does. Clotho's hook still runs, so count it as installed. `install` then updates
@@ -2398,11 +2491,14 @@ client can answer from anywhere:
    - a `PostToolUse` for the same call (same tool name and input) retires that request only,
      so a subagent's or a parallel call's other tool leaves it alone;
    - `UserPromptSubmit` and `Stop` (the turn moved on or ended) retire all of the agent's
-     requests, and so do `SessionEnd` and the agent going away;
+     requests, and so do `StopFailure` and `Interrupt` (since 0.1.42), `SessionEnd` and the
+     agent going away;
    - the hook's connection closing retires its request: Claude ends the hook at its timeout
      (3600 s in the installed hook), and its dialog stays.
-   A call the user denied in the terminal has no `PostToolUse`; its request stays until the turn
-   moves on. Answering it from the phone then prints a decision Claude no longer reads.
+   A call the user denied in the terminal has no `PostToolUse`. Since 0.1.42, where the
+   `Interrupt` hook is installed, the denial runs it, which retires the request and puts the
+   agent at rest. Without it the request stays until the turn moves on, and answering it from
+   the phone then prints a decision Claude no longer reads.
 
 Codex has no such hook: its agents never have `requests`.
 
@@ -3580,6 +3676,34 @@ Also in 0.1.41, with nothing for a client to opt into:
   working or "is done". Before, a Claude Code started (or `/clear`ed, or resumed) with no
   prompt read `starting`, drawn as working, until it exited.
 
+### What changes for clients in 0.1.42
+
+Clients need nothing. No new feature flag and no `protocol` change: what changes arrives in
+states, events and alerts clients already read. The details are under the Claude Code hook
+mapping in [Hooks RPC](#hooks-rpc).
+
+- **An interrupted Claude Code reads Idle at once.** Esc (or Ctrl+C) mid-turn, a permission
+  prompt denied in the terminal, or a rewind makes the agent `done` with `idle: true`, with
+  no `attention` and no push, which clients that know `idle` (since 0.1.39) already draw as
+  idle. Before, it read `running` until the stall alert (`stall_timeout_secs`, 600 s by
+  default) raised a `stalled` alert for a turn that had long ended. The closed turn is a
+  `done` of tier `passive` (an `agent.turn` event as ever), with a tool it was in as
+  `ok: false`. A turn stopped by a hook, a plugin, a permission check or a service rather
+  than the user (`Interrupt` with `source: system`) is a `done` that needs the user, which
+  settles and rises as any other.
+- **An API error reads `error`** (Claude Code's `StopFailure`), with the error's text as
+  `message`, and alerts like any other `error`: at once, `tier: "action"`, with a push.
+  Before, the turn read `running` until the stall alert, as above.
+- **Hooks installed before 0.1.42 read `outdated`** in `hooks.status` (and `hooks status`)
+  until they are installed again. The apps' existing Update flow (`hooks.install`) refreshes
+  them, so offer it as for any `outdated`. On a machine whose Claude Code is older than
+  2.1.335, the install leaves `Interrupt` out (its `message` says so) and that Claude Code
+  still reads `running` after an Esc, until the stall alert; updating Claude Code makes the
+  hooks read `outdated` again, and installing again adds it. See "Which Claude Code events
+  are installed" under [Hooks RPC](#hooks-rpc).
+- **`agent.report`** takes `interrupted` and `at`, and may answer `{"ignored": "stale"}`.
+  `clothod report` sends them; a client has nothing to send.
+
 ### What changes for clients in Phase 1 (`presence`, `alerts.v2`, `agent.rich`, `hooks`)
 
 All additions are additive under protocol v1 and gated by `hello.features`:
@@ -3626,11 +3750,14 @@ orphan-pruned on recovery):
   ending its wait) while a tool is still pending (its `pre` came, no `post` or `fail`), the
   closed turn's `tools` has that tool with `ok: false` and `ms` up to the rest: the wait was
   cancelled, the tool did not run to an end. Since 0.1.40; 0.1.39 recorded it as `ok: true`.
+  Since 0.1.42 the same holds for a Claude Code turn ended by its `Interrupt` hook (an
+  `agent.report` with `interrupted: true`), whether it rests or needs the user.
 - **Hooks:** Claude `Stop`, Codex `agent-turn-complete`, and Gemini `AfterAgent` send `full_reply`
   alongside `message` and `tail`. Claude `PreToolUse`/`PostToolUse`/`PostToolUseFailure` and Gemini
   `BeforeTool`/`AfterTool` send `tool_event` (`"pre" | "post" | "fail"`).
 - **Repeated tool failures & stall detection:** `PostToolUseFailure` is included in Claude hooks
-  (9 events total) and records `{ok: false}` in the active turn's `tools`. Three or more consecutive
+  (9 events total then; since 0.1.42, 11 with `StopFailure` and `Interrupt`, or 10 without
+  `Interrupt` on a Claude Code older than 2.1.335) and records `{ok: false}` in the active turn's `tools`. Three or more consecutive
   failures (`>= 3`) escalate to `state: "error"`, `tier: "action"`, `attention: true`. If a hooked
   agent stays `running` with no PTY output and no hook/tool event for `>= stall_timeout_secs`,
   `clothod` raises a `tier: "action"` stalled alert (`stalled: true`), cleared automatically when

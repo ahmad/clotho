@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 
 const T: Duration = Duration::from_secs(15);
 
+/// The Claude Code version tests run `hooks` and the daemon with (`CLOTHOD_CLAUDE_VERSION`):
+/// one new enough for every event of Claude's hook set, whatever `claude` the host has.
+const CLAUDE_VERSION: &str = "2.1.400";
+
 struct Env {
     dir: tempfile::TempDir,
     daemon: Option<Child>,
@@ -93,6 +97,8 @@ impl Env {
         // hooks.* RPCs read/write under CLOTHOD_HOOKS_HOME).
         cmd.env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude-config"));
         cmd.env("CLOTHOD_HOOKS_HOME", self.dir.path().join("hooks-home"));
+        // Never the host's own claude: which Claude Code is there decides Claude's hook set.
+        cmd.env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION);
         // No settle window, no hold at the Mac, and no min-turn filter unless a test asks for
         // them: a finished turn raises attention and pushes at once, as pre-Phase-1 tests expect.
         cmd.env("CLOTHOD_TEST_SETTLE_MS", "0").env("CLOTHOD_TEST_AT_MAC_MS", "0").env("CLOTHOD_TEST_MIN_TURN_MS", "0");
@@ -1034,7 +1040,7 @@ async fn hook_command_works_in_panes_from_older_holders() {
     // The hook command calls <install base>/current/clothod; install there first.
     let base = env.dir.path().join("bin");
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("CLOTHOD_INSTALL_DIR", &base).env("HOME", env.dir.path()).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("CLOTHOD_INSTALL_DIR", &base).env("HOME", env.dir.path()).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -1626,6 +1632,16 @@ fn hooks_install_is_idempotent_and_uninstall_restores() {
           }
         ]
       }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo my-interrupt"
+          }
+        ]
+      }
     ]
   }
 }
@@ -1636,21 +1652,29 @@ fn hooks_install_is_idempotent_and_uninstall_restores() {
     std::fs::write(&config, codex_original).unwrap();
 
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     assert!(run(&["hooks", "status"]).contains("claude: not installed"));
-    assert!(run(&["hooks", "install", "claude"]).contains("installed"));
+    let first = run(&["hooks", "install", "claude"]);
+    assert!(first.contains("installed") && !first.contains("already installed"), "{first}");
     assert!(run(&["hooks", "install", "claude"]).contains("already installed"), "idempotent");
     let s: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
     assert_eq!(s["model"], "opus");
+    let ours = |g: &Value| g["hooks"][0]["command"].as_str().unwrap().contains("report --claude-hook");
     let stop = s["hooks"]["Stop"].as_array().unwrap();
     assert!(stop.iter().any(|g| g["hooks"][0]["command"] == "echo mine"), "user hook kept");
-    assert_eq!(stop.iter().filter(|g| g["hooks"][0]["command"].as_str().unwrap().contains("report --claude-hook")).count(), 1);
-    for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "SessionEnd"] {
-        assert_eq!(s["hooks"][ev].as_array().map(Vec::len), Some(1), "{ev}");
+    assert_eq!(stop.iter().filter(|g| ours(g)).count(), 1);
+    for ev in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "SessionEnd", "StopFailure"] {
+        assert_eq!(s["hooks"][ev].as_array().map(Vec::len), Some(1), "{ev}: {s}");
+        assert!(ours(&s["hooks"][ev][0]), "{ev}: {s}");
     }
+    // Interrupt: the user's own group first and kept, ours after it.
+    let interrupt = s["hooks"]["Interrupt"].as_array().unwrap_or_else(|| panic!("{s}"));
+    assert_eq!(interrupt.len(), 2, "{s}");
+    assert_eq!(interrupt[0]["hooks"][0]["command"], "echo my-interrupt", "{s}");
+    assert!(ours(&interrupt[1]), "{s}");
     assert!(std::fs::read_dir(home.join(".claude")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("settings.json.clotho-backup-")));
     assert!(run(&["hooks", "status"]).contains("claude: installed"));
     run(&["hooks", "uninstall", "claude"]);
@@ -1673,6 +1697,130 @@ fn hooks_install_is_idempotent_and_uninstall_restores() {
     assert_eq!(doc["model"].as_str(), Some("o3"));
 }
 
+/// `clothod <args>` with `home` as HOME and Claude Code `version` as the machine's
+/// (`CLOTHOD_CLAUDE_VERSION`); it must succeed. Returns its stdout and stderr.
+fn hooks_as_claude(env: &Env, home: &std::path::Path, version: &str, args: &[&str]) -> (String, String) {
+    let out = Command::new(test_bin()).args(args).env("HOME", home).env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).env("CLOTHOD_CLAUDE_VERSION", version).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(out.status.success(), "{args:?} as Claude Code {version}: {stderr}");
+    (stdout, stderr)
+}
+
+/// The settings file at `path`, parsed.
+fn read_settings(path: &std::path::Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// How many of our hook groups `event` has in Claude's settings `s`.
+fn ours_in(s: &Value, event: &str) -> usize {
+    s["hooks"][event].as_array().map_or(0, |g| g.iter().filter(|g| g["hooks"][0]["command"].as_str().is_some_and(|c| c.contains("report --claude-hook"))).count())
+}
+
+/// Claude's hooks as 0.1.41 installed them (the nine events before `Interrupt` and
+/// `StopFailure`) read as `outdated`, and `hooks install claude` adds the two.
+#[test]
+fn claude_hooks_from_0_1_41_read_outdated_and_install_adds_interrupt_and_stopfailure() {
+    let env = Env::empty();
+    let home = env.dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let settings = home.join(".claude/settings.json");
+    let run = |args: &[&str]| hooks_as_claude(&env, &home, CLAUDE_VERSION, args).0;
+    let printed: Value = serde_json::from_str(&run(&["hooks", "print", "claude"])).unwrap();
+    assert_eq!(printed["hooks"].as_object().unwrap().len(), 11, "{printed}");
+    let mut old = printed.clone();
+    let hooks = old["hooks"].as_object_mut().unwrap();
+    assert!(hooks.shift_remove("Interrupt").is_some() && hooks.shift_remove("StopFailure").is_some(), "{printed}");
+    assert_eq!(hooks.len(), 9);
+    std::fs::write(&settings, format!("{}\n", serde_json::to_string_pretty(&old).unwrap())).unwrap();
+
+    let st = run(&["hooks", "status"]);
+    assert!(st.contains("claude: outdated"), "{st}");
+    let out = run(&["hooks", "install", "claude"]);
+    assert!(out.contains(": installed") && !out.contains("left out"), "{out}");
+    let s = read_settings(&settings);
+    for (event, groups) in printed["hooks"].as_object().unwrap() {
+        assert_eq!(&s["hooks"][event], groups, "{event}: {s}");
+    }
+    assert_eq!((ours_in(&s, "Interrupt"), ours_in(&s, "StopFailure")), (1, 1), "{s}");
+    let st = run(&["hooks", "status"]);
+    assert!(st.contains("claude: installed"), "{st}");
+    assert!(run(&["hooks", "install", "claude"]).contains("already installed"));
+}
+
+/// Claude Code before 2.1.335 has no `Interrupt` event, and an unknown event in its settings
+/// opens a blocking warning at every start: `hooks print`, `install` and `status` leave it out
+/// there (and say so), and add it once the machine's Claude Code knows it. Where the version
+/// can't be found, it is left out too. The `hooks.status` RPC agrees with the CLI.
+#[tokio::test]
+async fn claude_interrupt_is_left_out_for_claude_code_older_than_2_1_335() {
+    let env = Env::empty();
+    let home = env.dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let settings = home.join(".claude/settings.json");
+    let old = "2.1.317";
+    let run = |version: &str, args: &[&str]| hooks_as_claude(&env, &home, version, args);
+    let status = |version: &str| run(version, &["hooks", "status"]).0;
+
+    // Printed for 2.1.317: StopFailure (from 2.1.78) but no Interrupt, with a note.
+    let (out, err) = run(old, &["hooks", "print", "claude"]);
+    let printed: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let events = printed["hooks"].as_object().unwrap();
+    assert_eq!(events.len(), 10, "{printed}");
+    assert!(events.contains_key("StopFailure") && !events.contains_key("Interrupt"), "{printed}");
+    assert!(err.contains("Interrupt left out"), "{err}");
+
+    // Installed for 2.1.317: ten events, and the install says why the eleventh is not there.
+    let (out, _) = run(old, &["hooks", "install", "claude"]);
+    assert!(out.contains("Interrupt left out: Claude Code 2.1.317"), "{out}");
+    let s = read_settings(&settings);
+    assert_eq!(s["hooks"].as_object().unwrap().len(), 10, "{s}");
+    assert!(s["hooks"].get("Interrupt").is_none() && ours_in(&s, "StopFailure") == 1, "{s}");
+    assert!(status(old).contains("claude: installed"), "{}", status(old));
+
+    // The machine's Claude Code updated: outdated, and install adds Interrupt.
+    assert!(status(CLAUDE_VERSION).contains("claude: outdated"), "{}", status(CLAUDE_VERSION));
+    let (out, _) = run(CLAUDE_VERSION, &["hooks", "install", "claude"]);
+    assert!(out.contains(": installed") && !out.contains("left out"), "{out}");
+    let s = read_settings(&settings);
+    assert_eq!((s["hooks"].as_object().unwrap().len(), ours_in(&s, "Interrupt")), (11, 1), "{s}");
+    assert!(status(CLAUDE_VERSION).contains("claude: installed"));
+
+    // Installed again where Claude Code is older: ours goes again.
+    run(old, &["hooks", "install", "claude"]);
+    let s = read_settings(&settings);
+    assert_eq!((s["hooks"].as_object().unwrap().len(), ours_in(&s, "Interrupt")), (10, 0), "{s}");
+    assert!(s["hooks"].get("Interrupt").is_none(), "{s}");
+    assert!(status(old).contains("claude: installed"));
+
+    // No version found: left out, and said so.
+    let (out, err) = run("unknown", &["hooks", "print", "claude"]);
+    let unknown: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert!(unknown["hooks"].get("Interrupt").is_none() && unknown["hooks"].get("StopFailure").is_some(), "{unknown}");
+    assert!(err.contains("version was not found"), "{err}");
+
+    // The RPC: a daemon on a machine with 2.1.317 reads a ten-event install as up to date, one
+    // with a newer Claude Code as outdated. The install is printed with the daemons' own
+    // environment (the hook command names their install base); printing writes nothing.
+    let out = Command::new(test_bin()).args(["hooks", "print", "claude"]).env("CLOTHOD_CLAUDE_VERSION", old).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ten = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(serde_json::from_str::<Value>(&ten).unwrap()["hooks"].as_object().unwrap().len(), 10, "{ten}");
+    let claude_status = |r: &Value| r["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "claude").cloned().unwrap_or_else(|| panic!("{r}"));
+    let mut older = Env::empty();
+    older.start_with(&test_bin(), &[("CLOTHOD_CLAUDE_VERSION", old)]);
+    let file = older.dir.path().join("hooks-home/.claude/settings.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &ten).unwrap();
+    let st = claude_status(&older.client().await.request("hooks.status", json!({})).await.unwrap());
+    assert_eq!((st["status"].clone(), st["up_to_date"].clone()), (json!("installed"), json!(true)), "{st}");
+    let newer = Env::new();
+    let file = newer.dir.path().join("hooks-home/.claude/settings.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &ten).unwrap();
+    let st = claude_status(&newer.client().await.request("hooks.status", json!({})).await.unwrap());
+    assert_eq!((st["status"].clone(), st["up_to_date"].clone()), (json!("outdated"), json!(false)), "{st}");
+}
+
 /// `clothod hooks` for Antigravity, in a home of the test's own: `status` lists exactly the
 /// four agents that have hooks (Gemini CLI is not one any more), `install antigravity` sets one
 /// `clotho` key in `~/.gemini/config/hooks.json` beside the user's own hooks, once, and
@@ -1682,7 +1830,9 @@ fn hooks_status_lists_antigravity_and_its_install_is_idempotent() {
     let env = Env::empty();
     let home = env.dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let command = |args: &[&str]| Command::new(test_bin()).args(args).env("HOME", &home).env_remove("COPILOT_HOME").env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).output().unwrap();
+    let command = |args: &[&str]| {
+        Command::new(test_bin()).args(args).env("HOME", &home).env_remove("COPILOT_HOME").env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap()
+    };
     let run = |args: &[&str]| {
         let out = command(args);
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -2025,7 +2175,7 @@ fn hooks_install_keeps_other_tools_hooks_in_order() {
 "#;
     std::fs::write(&settings, original).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", env.dir.path().join("bin")).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     run(&["hooks", "install", "claude"]);
@@ -4248,7 +4398,7 @@ fn a_codex_notify_chained_inside_another_client_counts_as_installed() {
         doc.get("notify").and_then(|n| n.as_array()).map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect()).unwrap_or_default()
     };
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", &bin_dir).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", &bin_dir).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -4321,7 +4471,7 @@ fn hooks_from_an_older_build_are_outdated_and_reinstall_replaces_them() {
     std::fs::write(&config, doc.to_string()).unwrap();
 
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", &bin_dir).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("HOME", &home).env("CLOTHOD_INSTALL_DIR", &bin_dir).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -4339,7 +4489,7 @@ fn hooks_from_an_older_build_are_outdated_and_reinstall_replaces_them() {
     let all: Vec<&str> = s["hooks"].as_object().unwrap().values().flat_map(|g| g.as_array().unwrap()).flat_map(|g| g["hooks"].as_array().unwrap()).map(|h| h["command"].as_str().unwrap()).collect();
     assert!(all.contains(&"echo mine"), "user hook kept");
     assert!(!all.iter().any(|c| c.contains(r#"c="${CLOTHOD_REPORT"#)), "no old command left: {all:?}");
-    assert_eq!(all.iter().filter(|c| c.contains(marker)).count(), 9, "one of ours per event");
+    assert_eq!(all.iter().filter(|c| c.contains(marker)).count(), 11, "one of ours per event");
     let doc: toml_edit::DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
     let notify: Vec<String> = doc["notify"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert_eq!(notify.len(), 6, "{notify:?}");
@@ -8460,7 +8610,7 @@ async fn antigravity_hooks_and_psp_together() {
     // <install base>/current/clothod, so install there first.
     let base = dir.join("bin");
     let run = |args: &[&str]| {
-        let out = Command::new(test_bin()).args(args).env("CLOTHOD_INSTALL_DIR", &base).env("HOME", dir).output().unwrap();
+        let out = Command::new(test_bin()).args(args).env("CLOTHOD_INSTALL_DIR", &base).env("HOME", dir).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -10993,6 +11143,168 @@ async fn a_session_start_rests_after_a_serve_restart() {
     assert_eq!((a["state"].clone(), a["attention"].clone(), a["session"].clone()), (json!("done"), json!(false), json!("s1")), "{a}");
     relay.none_for(Duration::from_millis(300));
     assert!(push_lines(&env).is_empty(), "{}", env.log());
+}
+
+/// Claude Code's hook payload `v`, with a session's common fields, as a line that runs it
+/// through `clothod report --claude-hook`.
+fn claude_hook(dir: &std::path::Path, name: &str, session: &str, v: Value) -> String {
+    let mut payload = json!({"session_id": session, "transcript_path": "/t.jsonl", "cwd": "/p"});
+    payload.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+    hook_line(dir, name, "--claude-hook", &payload.to_string(), None)
+}
+
+/// Waits until serve.log has `want`.
+async fn wait_log(env: &Env, want: &str) {
+    let deadline = Instant::now() + T;
+    while !env.log().contains(want) {
+        assert!(Instant::now() < deadline, "serve.log has no {want:?}:\n{}", env.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// serve.log's push decisions for pane `p`.
+fn push_lines_for(env: &Env, p: u64) -> Vec<String> {
+    push_lines(env).into_iter().filter(|l| l.contains(&format!(" pane={p} "))).collect()
+}
+
+/// Claude Code's `Interrupt` from the user (Esc or Ctrl-C at its prompt, or a permission
+/// denied): the turn was stopped on purpose, so the agent comes to rest at once (`done`,
+/// `idle`), raises nothing and makes no push decision, and serve.log says so. The tool that
+/// was running is in the turn as not done. A permission wait denied that way is cleared.
+#[tokio::test]
+async fn claude_interrupt_brings_the_agent_to_rest_without_a_push() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let (p, dir) = (t.p, t.env.dir.path().to_path_buf());
+    let start = claude_hook(&dir, "start", "s1", json!({"hook_event_name": "SessionStart", "source": "startup"}));
+    let prompt = claude_hook(&dir, "prompt", "s1", json!({"hook_event_name": "UserPromptSubmit", "prompt": "x"}));
+    let pre = claude_hook(&dir, "pre", "s1", json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "npm test", "description": "Run tests"}}));
+    let stop = claude_hook(&dir, "interrupt", "s1", json!({"hook_event_name": "Interrupt", "source": "user", "reason": "stop", "via": "terminal"}));
+    run_script(&t.env, &t.c, p, "claude", &format!("{start}\n{prompt}\n{pre}\nread a\n{stop}\nsleep 60"));
+    let a = wait_agent(&t.c, p, "the tool", |a| a["state"] == "running" && a["tool"] == "Bash").await;
+    not_idle(&a, "the tool");
+    assert_eq!(a["attention"], false, "{a}");
+    let _ = t.events();
+
+    // Esc: at rest, with nothing raised.
+    t.c.input(p, b"a\r");
+    let a = wait_agent(&t.c, p, "at rest", |a| a["idle"] == true).await;
+    assert_eq!(
+        (a["state"].clone(), a["attention"].clone(), a["settling"].clone(), a["kind"].clone(), a["session"].clone()),
+        (json!("done"), json!(false), json!(false), json!("claude"), json!("s1")),
+        "{a}"
+    );
+    wait_log(&t.env, &format!("interrupted: pane {p} at rest")).await;
+    // Well past the settle window: it stays down, and no push was decided on.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let a = pane_agent(&t.c, p).await;
+    assert_eq!((a["state"].clone(), a["idle"].clone(), a["attention"].clone()), (json!("done"), json!(true), json!(false)), "{a}");
+    let seen = t.events();
+    assert!(rises(&seen, p).is_empty(), "{seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines(&t.env).is_empty(), "{}", t.env.log());
+    // The turn is closed as a rest, and the Bash call it stopped did not finish.
+    let turns = t.c.request("agent.turns", json!({"pane": p})).await.unwrap()["turns"].clone();
+    let turn = turns.as_array().and_then(|t| t.last()).unwrap_or_else(|| panic!("{turns}")).clone();
+    assert_eq!((turn["state"].clone(), turn["tier"].clone(), turn["prompt"].clone()), (json!("done"), json!("passive"), json!("x")), "{turns}");
+    assert!(turn["ended_at"].is_number(), "{turns}");
+    let tools = turn["tools"].as_array().unwrap_or_else(|| panic!("{turns}"));
+    let bash = tools.iter().find(|t| t["name"] == "Bash").unwrap_or_else(|| panic!("{turns}"));
+    assert_eq!(bash["ok"], false, "{turns}");
+
+    // A permission prompt the user denied: the wait goes with the rest.
+    let q = new_pane(&t.c, sh()).await;
+    let prompt = claude_hook(&dir, "prompt2", "s2", json!({"hook_event_name": "UserPromptSubmit", "prompt": "deploy it"}));
+    let pre = claude_hook(&dir, "pre2", "s2", json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "make deploy", "description": "Deploy"}}));
+    let ask = claude_hook(
+        &dir,
+        "ask2",
+        "s2",
+        json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash", "notification_type": "permission_prompt"}),
+    );
+    let denied = claude_hook(&dir, "denied2", "s2", json!({"hook_event_name": "Interrupt", "source": "user", "reason": "permission_denied", "via": "terminal"}));
+    run_script(&t.env, &t.c, q, "claude2", &format!("{prompt}\n{pre}\n{ask}\nread a\n{denied}\nsleep 60"));
+    let a = wait_agent(&t.c, q, "the wait", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    let aid = a["attention_id"].clone();
+    assert!(aid.is_u64(), "{a}");
+    assert_eq!(opened(&t.relay.next().1)["s"], "waiting");
+    t.c.input(q, b"a\r");
+    let a = wait_agent(&t.c, q, "at rest after the denial", |a| a["idle"] == true).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone(), a["settling"].clone()), (json!("done"), json!(false), json!(false)), "{a}");
+    wait_log(&t.env, &format!("interrupted: pane {q} at rest")).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let a = pane_agent(&t.c, q).await;
+    assert_eq!((a["idle"].clone(), a["attention"].clone()), (json!(true), json!(false)), "{a}");
+    let seen = t.events();
+    assert!(resolved(&seen, q).contains(&aid), "no agent.resolved for {aid}: {seen:?}");
+    assert!(rises(&seen, q).iter().all(|e| e["agent"]["state"] == "waiting"), "only the wait rose: {seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    let pushed = push_lines_for(&t.env, q);
+    assert!(!pushed.is_empty() && pushed.iter().all(|l| l.contains("state=waiting")), "only the wait was pushed: {}", t.env.log());
+    assert!(push_lines_for(&t.env, p).is_empty(), "{}", t.env.log());
+}
+
+/// Claude Code's `StopFailure` (the turn ended on an API error): an error that rises and
+/// pushes at once, with Claude's own text, which serve.log never carries.
+#[tokio::test]
+async fn claude_stopfailure_is_an_error_that_alerts() {
+    let t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let (p, dir) = (t.p, t.env.dir.path().to_path_buf());
+    let prompt = claude_hook(&dir, "prompt", "s1", json!({"hook_event_name": "UserPromptSubmit", "prompt": "fix the build"}));
+    let failed = claude_hook(
+        &dir,
+        "failed",
+        "s1",
+        json!({"hook_event_name": "StopFailure", "error": "rate_limit", "error_details": "429 Too Many Requests", "last_assistant_message": "API Error: Rate limit reached"}),
+    );
+    run_script(&t.env, &t.c, p, "claude", &format!("{prompt}\nread a\n{failed}\nsleep 60"));
+    wait_agent(&t.c, p, "the turn", |a| a["state"] == "running").await;
+    t.c.input(p, b"a\r");
+    let a = wait_agent(&t.c, p, "the error", |a| a["state"] == "error").await;
+    assert_eq!(
+        (a["attention"].clone(), a["message"].clone(), a["kind"].clone(), a["source"].clone()),
+        (json!(true), json!("API Error: Rate limit reached"), json!("claude"), json!("hook")),
+        "{a}"
+    );
+    not_idle(&a, "the error");
+    assert_eq!(opened(&t.relay.next().1)["s"], "error");
+    assert_eq!(wait_push_log(&t.env, "sent", 1).await.len(), 1, "{}", t.env.log());
+    assert!(!t.env.log().contains("interrupted:"), "{}", t.env.log());
+    assert_log_has_none_of(&t.env, &["Rate limit reached", "429 Too Many Requests", "fix the build"]);
+}
+
+/// An `Interrupt` the user didn't make: from the system (a hook, a plugin, a permission check
+/// or the service stopped the turn), the user is called (a `done` that needs them, which rises
+/// and pushes); from another Claude session (a lead that stopped it on purpose), it rests.
+#[tokio::test]
+async fn claude_interrupt_from_another_session_or_system() {
+    let mut t = Agy::new(&[("CLOTHOD_TEST_SETTLE_MS", "300")]).await;
+    let (p, dir) = (t.p, t.env.dir.path().to_path_buf());
+    let prompt = claude_hook(&dir, "prompt", "s1", json!({"hook_event_name": "UserPromptSubmit", "prompt": "x"}));
+    let stopped = claude_hook(&dir, "system", "s1", json!({"hook_event_name": "Interrupt", "source": "system", "reason": "stop"}));
+    run_script(&t.env, &t.c, p, "claude", &format!("{prompt}\nread a\n{stopped}\nsleep 60"));
+    wait_agent(&t.c, p, "the turn", |a| a["state"] == "running").await;
+    t.c.input(p, b"a\r");
+    let a = wait_agent(&t.c, p, "the rise", |a| a["state"] == "done" && a["attention"] == true).await;
+    not_idle(&a, "stopped by the system");
+    assert_eq!(a["needs_user"], true, "{a}");
+    assert_eq!(opened(&t.relay.next().1)["s"], "done");
+    wait_push_log(&t.env, "sent", 1).await;
+
+    let q = new_pane(&t.c, sh()).await;
+    let prompt = claude_hook(&dir, "prompt2", "s2", json!({"hook_event_name": "UserPromptSubmit", "prompt": "y"}));
+    let stopped = claude_hook(&dir, "session2", "s2", json!({"hook_event_name": "Interrupt", "source": "session", "reason": "stop"}));
+    run_script(&t.env, &t.c, q, "claude2", &format!("{prompt}\nread a\n{stopped}\nsleep 60"));
+    wait_agent(&t.c, q, "the turn", |a| a["state"] == "running").await;
+    let _ = t.events();
+    t.c.input(q, b"a\r");
+    let a = wait_agent(&t.c, q, "at rest", |a| a["idle"] == true).await;
+    assert_eq!((a["state"].clone(), a["attention"].clone()), (json!("done"), json!(false)), "{a}");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(pane_agent(&t.c, q).await["attention"], false);
+    let seen = t.events();
+    assert!(rises(&seen, q).is_empty(), "{seen:?}");
+    t.relay.none_for(Duration::from_millis(300));
+    assert!(push_lines_for(&t.env, q).is_empty(), "{}", t.env.log());
 }
 
 /// `clothod report` by hand, from a script or a prompt: what calls the user outlives the script
