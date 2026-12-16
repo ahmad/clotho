@@ -1792,11 +1792,30 @@ async fn claude_interrupt_is_left_out_for_claude_code_older_than_2_1_335() {
     assert!(s["hooks"].get("Interrupt").is_none(), "{s}");
     assert!(status(old).contains("claude: installed"));
 
-    // No version found: left out, and said so.
+    // No version found: nothing is decided about Interrupt. Over the ten events it stays out,
+    // and status and install read them as they are.
     let (out, err) = run("unknown", &["hooks", "print", "claude"]);
     let unknown: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     assert!(unknown["hooks"].get("Interrupt").is_none() && unknown["hooks"].get("StopFailure").is_some(), "{unknown}");
-    assert!(err.contains("version was not found"), "{err}");
+    assert!(err.contains("Interrupt left out: Claude Code's version was not found"), "{err}");
+    assert!(status("unknown").contains("claude: installed"), "{}", status("unknown"));
+    let (out, _) = run("unknown", &["hooks", "install", "claude"]);
+    assert!(out.contains("already installed (Interrupt left out: Claude Code's version was not found)"), "{out}");
+    // Over the eleven (installed where the version was found, as from a terminal whose PATH
+    // has node), Interrupt stays in: the daemon that can't find the version neither reads them
+    // as outdated nor takes it out.
+    run(CLAUDE_VERSION, &["hooks", "install", "claude"]);
+    let eleven = read_settings(&settings);
+    assert_eq!(ours_in(&eleven, "Interrupt"), 1, "{eleven}");
+    assert!(status("unknown").contains("claude: installed"), "{}", status("unknown"));
+    let (out, err) = run("unknown", &["hooks", "print", "claude"]);
+    let printed: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(printed["hooks"].as_object().unwrap().len(), 11, "{printed}");
+    assert!(err.contains("Interrupt kept as it was: Claude Code's version was not found"), "{err}");
+    let (out, _) = run("unknown", &["hooks", "install", "claude"]);
+    assert!(out.contains("already installed (Interrupt kept as it was: Claude Code's version was not found)"), "{out}");
+    assert_eq!(read_settings(&settings), eleven);
+    run(old, &["hooks", "install", "claude"]);
 
     // The RPC: a daemon on a machine with 2.1.317 reads a ten-event install as up to date, one
     // with a newer Claude Code as outdated. The install is printed with the daemons' own
@@ -1819,6 +1838,92 @@ async fn claude_interrupt_is_left_out_for_claude_code_older_than_2_1_335() {
     std::fs::write(&file, &ten).unwrap();
     let st = claude_status(&newer.client().await.request("hooks.status", json!({})).await.unwrap());
     assert_eq!((st["status"].clone(), st["up_to_date"].clone()), (json!("outdated"), json!(false)), "{st}");
+    // A daemon that can't find the version reads the ten and the eleven both as installed.
+    let mut unsure = Env::empty();
+    unsure.start_with(&test_bin(), &[("CLOTHOD_CLAUDE_VERSION", "unknown")]);
+    let file = unsure.dir.path().join("hooks-home/.claude/settings.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let out = Command::new(test_bin()).args(["hooks", "print", "claude"]).env("CLOTHOD_CLAUDE_VERSION", CLAUDE_VERSION).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for set in [ten.into_bytes(), out.stdout] {
+        std::fs::write(&file, &set).unwrap();
+        let st = claude_status(&unsure.client().await.request("hooks.status", json!({})).await.unwrap());
+        assert_eq!((st["status"].clone(), st["up_to_date"].clone()), (json!("installed"), json!(true)), "{st}: {}", String::from_utf8_lossy(&set));
+    }
+}
+
+/// How `hooks print claude` finds the machine's Claude Code version when nothing sets it: in a
+/// home of the test's own (its `~/.local/bin/claude` comes before any on the host) with a bare
+/// PATH, as the daemon has. Returns the printed events, stderr, and how long it took.
+fn print_with_found_claude(home: &std::path::Path) -> (Vec<String>, String, Duration) {
+    let start = Instant::now();
+    let out = Command::new(test_bin())
+        .args(["hooks", "print", "claude"])
+        .env_remove("CLOTHOD_CLAUDE_VERSION")
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("CLOTHOD_INSTALL_DIR", home.join("bin"))
+        .output()
+        .unwrap();
+    let took = start.elapsed();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(out.status.success(), "{stderr}");
+    let printed: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    (printed["hooks"].as_object().unwrap().keys().cloned().collect(), stderr, took)
+}
+
+/// An executable script at `path` with `body` after its `#!` line.
+fn script(path: &std::path::Path, shebang: &str, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!{shebang}\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The version comes from the native installer's symlink (`~/.local/bin/claude` →
+/// `../share/claude/versions/X.Y.Z`, relative) without running it, else from
+/// `claude --version` (run with the program's own directory on its PATH, where an npm
+/// install's node is), and a `claude` that doesn't answer in 2 s counts as not found.
+#[test]
+fn claude_code_version_is_found_from_the_symlink_or_by_running_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = |home: &std::path::Path| home.join(".local/bin/claude");
+    let symlinked = |name: &str, version: &str| {
+        let home = dir.path().join(name);
+        // If it ran, it would say another version: the link's name must decide.
+        script(&home.join(".local/share/claude/versions").join(version), "/bin/sh", "echo '1.0.0 (Claude Code)'");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::os::unix::fs::symlink(format!("../share/claude/versions/{version}"), bin(&home)).unwrap();
+        home
+    };
+
+    let (events, err, _) = print_with_found_claude(&symlinked("new", "2.1.340"));
+    assert!(events.len() == 11 && events.contains(&"Interrupt".into()), "{events:?}");
+    assert!(err.is_empty(), "{err}");
+
+    let (events, err, _) = print_with_found_claude(&symlinked("old", "2.1.317"));
+    assert!(events.len() == 10 && !events.contains(&"Interrupt".into()), "{events:?}");
+    assert!(err.contains("Interrupt left out: Claude Code 2.1.317 is older than 2.1.335"), "{err}");
+
+    // Not a version's symlink: it is run.
+    let home = dir.path().join("script");
+    script(&bin(&home), "/bin/sh", "[ \"$1\" = --version ] && echo '2.1.340 (Claude Code)'");
+    let (events, err, _) = print_with_found_claude(&home);
+    assert!(events.len() == 11 && err.is_empty(), "{events:?} {err}");
+
+    // An npm install: `#!/usr/bin/env node`, with node beside it and not on the PATH.
+    let home = dir.path().join("npm");
+    script(&home.join(".local/bin/clotho-test-node"), "/bin/sh", "shift; [ \"$1\" = --version ] && echo '2.1.340 (Claude Code)'");
+    script(&bin(&home), "/usr/bin/env clotho-test-node", "");
+    let (events, err, _) = print_with_found_claude(&home);
+    assert!(events.len() == 11 && err.is_empty(), "{events:?} {err}");
+
+    // One that never answers: given up after 2 s, and left out.
+    let home = dir.path().join("slow");
+    script(&bin(&home), "/bin/sh", "exec sleep 10");
+    let (events, err, took) = print_with_found_claude(&home);
+    assert!(events.len() == 10 && !events.contains(&"Interrupt".into()), "{events:?}");
+    assert!(err.contains("Interrupt left out: Claude Code's version was not found"), "{err}");
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_secs(5), "{took:?}");
 }
 
 /// `clothod hooks` for Antigravity, in a home of the test's own: `status` lists exactly the

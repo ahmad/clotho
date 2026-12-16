@@ -1293,8 +1293,18 @@ fn find_claude_version() -> Option<(u32, u32, u32)> {
     if let Some(v) = std::fs::read_link(&bin).ok().and_then(|t| t.file_name().and_then(|n| n.to_str()).and_then(parse_claude_version)) {
         return Some(v);
     }
+    // An npm install's `claude` is a `#!/usr/bin/env node` script, and the daemon's bare PATH
+    // has no node: the program's own directory (Homebrew's or npm's bin, where node is too) and
+    // Homebrew's go after the PATH for this run.
+    let mut path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for dir in [bin.parent().map(Path::to_path_buf), Some("/opt/homebrew/bin".into()), Some("/usr/local/bin".into())].into_iter().flatten() {
+        if !path.contains(&dir) {
+            path.push(dir);
+        }
+    }
     let mut child = std::process::Command::new(&bin)
         .arg("--version")
+        .env("PATH", std::env::join_paths(path).ok()?)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1325,14 +1335,16 @@ fn find_claude_version() -> Option<(u32, u32, u32)> {
     parse_claude_version(&out)
 }
 
-/// Why `Interrupt` was left out of the hooks for Claude Code `v`, or None when it is in.
-fn claude_interrupt_note(v: Option<(u32, u32, u32)>) -> Option<String> {
+/// Why `Interrupt` was left out of the hooks for Claude Code `v`, or kept without a version
+/// (`had`: ours already had it); None when it is in because `v` knows it.
+fn claude_interrupt_note(v: Option<(u32, u32, u32)>, had: bool) -> Option<String> {
     match v {
         Some(v) if v >= CLAUDE_INTERRUPT_MIN => None,
         Some((a, b, c)) => {
             let (x, y, z) = CLAUDE_INTERRUPT_MIN;
             Some(format!("Interrupt left out: Claude Code {a}.{b}.{c} is older than {x}.{y}.{z}; run this again after updating it"))
         }
+        None if had => Some("Interrupt kept as it was: Claude Code's version was not found".into()),
         None => Some("Interrupt left out: Claude Code's version was not found".into()),
     }
 }
@@ -1342,25 +1354,39 @@ fn claude_interrupt_note(v: Option<(u32, u32, u32)>) -> Option<String> {
 /// the hook and the dialog stays.
 const PERMISSION_TIMEOUT_S: u64 = 3600;
 
-/// What `hooks install claude` adds for this machine's Claude Code: print, install, status and
-/// the `hooks.*` RPC all take it from here, so they agree.
-fn claude_snippet() -> Value {
-    claude_snippet_for(claude_code_version())
+/// What `hooks install claude` leaves in `settings` (Claude Code's, as they are now) for this
+/// machine's Claude Code, and the note on `Interrupt` (see [`claude_install_for`]). Print,
+/// install, status and the `hooks.*` RPC all take it from here.
+fn claude_install(settings: &Value) -> (Value, Option<String>) {
+    claude_install_for(settings, claude_code_version())
 }
 
-/// The hooks for Claude Code `v` (None: unknown), and why `Interrupt` isn't among them, if it
-/// isn't: for install and print, which say so.
-fn claude_install() -> (Value, Option<String>) {
-    let v = claude_code_version();
-    (claude_snippet_for(v), claude_interrupt_note(v))
+/// The hooks for Claude Code `v` over `settings`, and why `Interrupt` isn't among them or was
+/// kept. A known version decides: `Interrupt` is in from CLAUDE_INTERRUPT_MIN on. An unknown
+/// one (None) decides nothing: ours keeps `Interrupt` exactly when it has it now, so whichever
+/// process can't find the version (the daemon's PATH has no node for an npm `claude`) neither
+/// takes it out nor reads the install as outdated.
+fn claude_install_for(settings: &Value, v: Option<(u32, u32, u32)>) -> (Value, Option<String>) {
+    let had = claude_ours(settings).contains_key("Interrupt");
+    let with = match v {
+        Some(v) => v >= CLAUDE_INTERRUPT_MIN,
+        None => had,
+    };
+    (claude_snippet_with(with), claude_interrupt_note(v, had))
 }
 
+#[cfg(test)]
 /// The hooks for Claude Code `v`: every event but `Interrupt` for one older than
-/// CLAUDE_INTERRUPT_MIN, or of unknown version.
+/// CLAUDE_INTERRUPT_MIN, or of unknown version, with nothing installed yet.
 fn claude_snippet_for(v: Option<(u32, u32, u32)>) -> Value {
+    claude_snippet_with(v.is_some_and(|v| v >= CLAUDE_INTERRUPT_MIN))
+}
+
+/// Our hooks, with `Interrupt` or without.
+fn claude_snippet_with(interrupt: bool) -> Value {
     let mut hooks = Map::new();
     for (event, matcher) in CLAUDE_EVENTS {
-        if event == "Interrupt" && claude_interrupt_note(v).is_some() {
+        if event == "Interrupt" && !interrupt {
             continue;
         }
         let mut group = Map::new();
@@ -1516,7 +1542,7 @@ fn claude_installed(settings: &Value) -> bool {
 }
 
 /// Our hook commands in `settings`, by event (and matcher): what install would put there now
-/// is `claude_ours(&claude_snippet())`.
+/// is `claude_ours(&claude_install(settings).0)`.
 fn claude_ours(settings: &Value) -> std::collections::BTreeMap<String, Vec<(Option<String>, String)>> {
     let mut out = std::collections::BTreeMap::new();
     for (event, groups) in settings["hooks"].as_object().into_iter().flatten() {
@@ -1532,7 +1558,7 @@ fn claude_ours(settings: &Value) -> std::collections::BTreeMap<String, Vec<(Opti
 /// "installed", "outdated" (ours, but not what this build would install: an older command)
 /// or "not installed".
 fn claude_status(settings: &Value) -> &'static str {
-    hooks_status(settings, &claude_snippet())
+    hooks_status(settings, &claude_install(settings).0)
 }
 
 /// The same for any settings file of that shape: `snippet` is what install would add now.
@@ -1573,27 +1599,28 @@ fn install_claude() -> Result<String> {
 }
 
 /// Install this machine's Claude hooks at `path`; the message says when `Interrupt` was left
-/// out, and why.
+/// out or kept without a version, and why.
 fn install_claude_at(path: &Path) -> Result<(String, bool, Option<PathBuf>)> {
-    let (snippet, note) = claude_install();
-    install_hooks_detail(path, &snippet, note.as_deref())
+    install_hooks_detail(path, claude_install)
 }
 
 fn uninstall_claude() -> Result<String> {
     uninstall_hooks(&claude_settings()?)
 }
 
-/// Merge `snippet`'s hooks into the settings file at `path` (Claude Code's), keeping
-/// everything else in it, after a backup. `note` goes in brackets after what was done.
-fn install_hooks_detail(path: &Path, snippet: &Value, note: Option<&str>) -> Result<(String, bool, Option<PathBuf>)> {
-    let done = |what: &str| match note {
-        Some(n) => format!("{}: {what} ({n})", path.display()),
-        None => format!("{}: {what}", path.display()),
-    };
+/// Merge the hooks `plan` gives for the settings file at `path` (Claude Code's) into it,
+/// keeping everything else in it, after a backup. `plan` also gives a note, which goes in
+/// brackets after what was done.
+fn install_hooks_detail(path: &Path, plan: impl FnOnce(&Value) -> (Value, Option<String>)) -> Result<(String, bool, Option<PathBuf>)> {
     let mut settings = read_json(path)?;
     if !settings.is_object() {
         bail!("{} is not a JSON object; not touching it", path.display());
     }
+    let (snippet, note) = plan(&settings);
+    let done = |what: &str| match &note {
+        Some(n) => format!("{}: {what} ({n})", path.display()),
+        None => format!("{}: {what}", path.display()),
+    };
     let before = settings.clone();
     // Re-adding replaces our old entries (a changed command after an upgrade), keeps the rest.
     claude_remove(&mut settings);
@@ -2068,7 +2095,9 @@ pub fn hooks(args: &[String], install_self: impl Fn() -> Result<()>) -> Result<(
     match (action, agent) {
         ("print", Some("claude")) => {
             // Stdout is only the JSON (the Mac app shows it as the preview); the note goes to stderr.
-            let (snippet, note) = claude_install();
+            // What install would leave: with an unknown version, that depends on what is there.
+            let settings = claude_settings().and_then(|p| read_json(&p)).unwrap_or_else(|_| json!({}));
+            let (snippet, note) = claude_install(&settings);
             if let Some(n) = note {
                 eprintln!("{n}");
             }
@@ -3036,7 +3065,7 @@ mod tests {
         let before = s.clone();
         assert!(!claude_remove(&mut s));
         assert_eq!(s, before);
-        let snippet = claude_snippet();
+        let snippet = claude_install(&json!({})).0;
         for (event, groups) in snippet["hooks"].as_object().unwrap() {
             let list = s["hooks"].as_object_mut().unwrap().entry(event.clone()).or_insert_with(|| json!([]));
             list.as_array_mut().unwrap().extend(groups.as_array().unwrap().iter().cloned());
@@ -3080,18 +3109,21 @@ mod tests {
             let e = events(v);
             assert_eq!(e.len(), 11, "{v:?}: {e:?}");
             assert!(e.contains(&"Interrupt".into()) && e.contains(&"StopFailure".into()), "{v:?}: {e:?}");
-            assert_eq!(claude_interrupt_note(v), None, "{v:?}");
+            assert_eq!((claude_interrupt_note(v, false), claude_interrupt_note(v, true)), (None, None), "{v:?}");
         }
         for v in [Some((2, 1, 334)), OLD_CLAUDE, Some((1, 9, 999)), None] {
             let e = events(v);
             assert_eq!(e.len(), 10, "{v:?}: {e:?}");
             assert!(!e.contains(&"Interrupt".into()) && e.contains(&"StopFailure".into()), "{v:?}: {e:?}");
         }
-        assert_eq!(
-            claude_interrupt_note(OLD_CLAUDE).as_deref(),
-            Some("Interrupt left out: Claude Code 2.1.317 is older than 2.1.335; run this again after updating it")
-        );
-        assert_eq!(claude_interrupt_note(None).as_deref(), Some("Interrupt left out: Claude Code's version was not found"));
+        for had in [false, true] {
+            assert_eq!(
+                claude_interrupt_note(OLD_CLAUDE, had).as_deref(),
+                Some("Interrupt left out: Claude Code 2.1.317 is older than 2.1.335; run this again after updating it")
+            );
+        }
+        assert_eq!(claude_interrupt_note(None, false).as_deref(), Some("Interrupt left out: Claude Code's version was not found"));
+        assert_eq!(claude_interrupt_note(None, true).as_deref(), Some("Interrupt kept as it was: Claude Code's version was not found"));
         // The new entries are ours like the rest: the report command, marked, no matcher.
         let snippet = claude_snippet_for(NEW_CLAUDE);
         for event in ["StopFailure", "Interrupt"] {
@@ -3131,6 +3163,32 @@ mod tests {
         assert_eq!(hooks_status(&json!({}), &new), "not installed");
     }
 
+    /// A version that can't be found decides nothing about `Interrupt`: status reads our set
+    /// with it or without it as installed, and install keeps it exactly when ours has it, so a
+    /// process that finds the version and one that doesn't never undo each other's install.
+    /// A known version adds or removes it.
+    #[test]
+    fn an_unknown_claude_version_keeps_interrupt_as_it_is() {
+        let (new, old) = (claude_snippet_for(NEW_CLAUDE), claude_snippet_for(OLD_CLAUDE));
+        let status = |s: &Value, v| hooks_status(s, &claude_install_for(s, v).0);
+        assert_eq!((status(&new, None), status(&old, None)), ("installed", "installed"));
+        assert_eq!(claude_install_for(&new, None), (new.clone(), Some("Interrupt kept as it was: Claude Code's version was not found".into())));
+        assert_eq!(claude_install_for(&old, None), (old.clone(), Some("Interrupt left out: Claude Code's version was not found".into())));
+        assert_eq!(claude_install_for(&json!({}), None).0, old, "nothing there: left out");
+        // Known versions still decide, whatever is there.
+        assert_eq!((status(&new, OLD_CLAUDE), status(&old, NEW_CLAUDE)), ("outdated", "outdated"));
+        assert_eq!((claude_install_for(&new, OLD_CLAUDE).0, claude_install_for(&old, NEW_CLAUDE).0), (old.clone(), new.clone()));
+        // Ours with an older command is still outdated, and install refreshes its Interrupt.
+        let stale = serde_json::from_str::<Value>(&new.to_string().replace("report --claude-hook", "report --claude-hook --old")).unwrap();
+        assert_eq!(status(&stale, None), "outdated");
+        assert_eq!(claude_install_for(&stale, None).0, new);
+        // Only our own Interrupt counts: the user's is not ours to keep or add beside.
+        let mut users = without_events(&new, &["Interrupt"]);
+        users["hooks"]["Interrupt"] = json!([{"hooks": [{"type": "command", "command": "echo mine"}]}]);
+        assert_eq!(claude_install_for(&users, None).0, old);
+        assert_eq!(status(&users, None), "installed");
+    }
+
     #[test]
     fn claude_install_adds_and_drops_interrupt_and_keeps_the_users_own() {
         let home = tempfile::tempdir().unwrap();
@@ -3143,7 +3201,7 @@ mod tests {
         let write = |v: &Value| std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(v).unwrap())).unwrap();
         let read = || read_json(&path).unwrap();
         let ours = |s: &Value, event: &str| s["hooks"][event].as_array().map_or(0, |g| g.iter().filter(|g| g["hooks"].as_array().unwrap().iter().any(is_ours)).count());
-        let install = |snippet: &Value, note: Option<&str>| install_hooks_detail(&path, snippet, note).unwrap();
+        let install = |snippet: &Value, note: Option<&str>| install_hooks_detail(&path, |_| (snippet.clone(), note.map(String::from))).unwrap();
 
         // A fresh install beside the user's own Interrupt and StopFailure hooks.
         write(&users);
@@ -3159,7 +3217,7 @@ mod tests {
         // Again: nothing to do, and the note (when there is one) says what was left out.
         let (msg, changed, _) = install(&new, None);
         assert!(!changed && msg.ends_with(": already installed"), "{msg}");
-        let note = claude_interrupt_note(OLD_CLAUDE).unwrap();
+        let note = claude_interrupt_note(OLD_CLAUDE, false).unwrap();
         assert_eq!(backups(dir, "settings.json"), 1);
 
         // An older clothod's 9 events, upgraded: the two new ones come in.

@@ -2315,28 +2315,45 @@ the machine's Claude Code is 2.1.335 or newer. An older Claude Code shows a bloc
 "Settings Warning" dialog on every interactive start for an event it does not know (from
 2.1.101 on it then drops only that entry, so the user's other hooks keep working, but the
 dialog is there each time). `StopFailure` exists since 2.1.78 and is always written. So the
-snippet has 11 events on a Claude Code from 2.1.335 on, and 10 otherwise.
+snippet has 11 events on a Claude Code from 2.1.335 on, 10 on an older one, and, when the
+version can't be found, as many as clothod's hooks in the settings file have now (see
+"An unknown version decides nothing" below; 10 when none are there).
 
 - **How the version is found.** clothod looks for the `claude` program at fixed places
   first, then on the `PATH`: `$HOME/.local/bin/claude`, `$HOME/.claude/local/claude`,
   `/opt/homebrew/bin/claude`, `/usr/local/bin/claude`, then `claude` on the `PATH`; the first
   that exists is used. The fixed places come first so that the daemon (started by launchd
-  or systemd, with a bare `PATH`), the CLI over SSH and the app's local clothod all reach
-  the same answer. When it is a symlink whose target's file name is a version (`X.Y.Z`, as
+  or systemd, with a bare `PATH`), the CLI over SSH and the app's local clothod find the
+  same program. When it is a symlink whose target's file name is a version (`X.Y.Z`, as
   Claude Code's native installer lays it out), that is the version and nothing is run.
   Otherwise clothod runs `<program> --version`, with a 2 s timeout, and reads the version
-  from the start of its output (`2.1.347 (Claude Code)`). When no version is found (no
-  program, a timeout, output it can't read), `Interrupt` is left out.
-  `CLOTHOD_CLAUDE_VERSION` overrides the detection, for tests: its value is the version, and
-  a value that is not `X.Y.Z` counts as not found.
-- **Everything follows the rule:** `hooks print claude`, `hooks install claude`,
-  `hooks status`, and the RPCs `hooks.status` and `hooks.install`. All of them build the same
-  snippet, so status and install always agree.
-- **The install says when `Interrupt` was left out**, in its output and in `hooks.install`'s
-  `message`, in brackets after what was done: `(Interrupt left out: Claude Code 2.1.317 is
-  older than 2.1.335; run this again after updating it)`, or `(Interrupt left out: Claude
-  Code's version was not found)`. `hooks print claude` prints the same note on stderr, so
-  its stdout stays the JSON alone.
+  from the start of its output (`2.1.347 (Claude Code)`). That run's `PATH` is the caller's
+  with the program's own directory, `/opt/homebrew/bin` and `/usr/local/bin` after it, so an
+  npm install's `claude` (a `#!/usr/bin/env node` script) finds the node installed beside
+  it. A version can still be found by one process and not by another (an npm install whose
+  node is only on the user's shell `PATH`, as with nvm: a terminal finds it, the daemon does
+  not). When no version is found (no program, a timeout, output it can't read), see the
+  next point. `CLOTHOD_CLAUDE_VERSION` overrides the detection, for tests: its value is the
+  version, and a value that is not `X.Y.Z` counts as not found.
+- **An unknown version decides nothing.** Only a found version adds `Interrupt` (from
+  2.1.335) or takes clothod's out (before it). When the version is not found, `hooks
+  install claude` keeps clothod's `Interrupt` entry exactly when the settings file has one
+  (refreshing its command like the others) and adds none otherwise, and `hooks status` reads
+  clothod's set as `installed` with `Interrupt` or without it. So a process that finds the
+  version and one that doesn't never undo each other's install or read it as `outdated`.
+- **Everything follows these rules:** `hooks print claude`, `hooks install claude`,
+  `hooks status`, and the RPCs `hooks.status` and `hooks.install`. All of them build the
+  snippet from the version they find and the settings file as it is, so in one process
+  status and install agree: right after an install, status reads `installed`. Two processes
+  that find different versions (both known) can disagree; one that finds none agrees with
+  either.
+- **The install says what it did with `Interrupt`** when it didn't add it for a found
+  version, in its output and in `hooks.install`'s `message`, in brackets after what was done:
+  `(Interrupt left out: Claude Code 2.1.317 is older than 2.1.335; run this again after
+  updating it)`; with no version found, `(Interrupt left out: Claude Code's version was not
+  found)` when there was none of clothod's, or `(Interrupt kept as it was: Claude Code's
+  version was not found)` when there was. `hooks print claude` prints the snippet `install`
+  would write now and the same note on stderr, so its stdout stays the JSON alone.
 - **`outdated`.** Claude hooks installed by 0.1.41 or earlier read `outdated` (they have
   neither `StopFailure` nor `Interrupt`) until `hooks install claude` (or `hooks.install`)
   runs again. So does an install made while the machine's Claude Code was older than
@@ -3699,8 +3716,10 @@ mapping in [Hooks RPC](#hooks-rpc).
   them, so offer it as for any `outdated`. On a machine whose Claude Code is older than
   2.1.335, the install leaves `Interrupt` out (its `message` says so) and that Claude Code
   still reads `running` after an Esc, until the stall alert; updating Claude Code makes the
-  hooks read `outdated` again, and installing again adds it. See "Which Claude Code events
-  are installed" under [Hooks RPC](#hooks-rpc).
+  hooks read `outdated` again, and installing again adds it. Where the daemon can't find
+  Claude Code's version, it neither adds nor removes `Interrupt` and reads clothod's set as
+  `installed` either way (the `message` says `Interrupt kept as it was` or `left out`). See
+  "Which Claude Code events are installed" under [Hooks RPC](#hooks-rpc).
 - **`agent.report`** takes `interrupted` and `at`, and may answer `{"ignored": "stale"}`.
   `clothod report` sends them; a client has nothing to send.
 
