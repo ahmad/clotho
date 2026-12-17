@@ -1,5 +1,6 @@
 import AppKit
 import ClothoKit
+import QuartzCore
 import UserNotifications
 
 // Coding agents (Claude Code, Codex, …) on every machine: the sidebar's inbox, marks on
@@ -906,6 +907,12 @@ final class AgentRow: ChromeItem {
     private var glyphWidth: NSLayoutConstraint!
     private var glyphGaps: [NSLayoutConstraint] = []
     private var titleShareConstraint: NSLayoutConstraint?
+    /// Clipped decorative backing for 2-line urgent cards: solid left accent stripe + sweeping marquee sheen.
+    private let cardEffectsLayer = CALayer()
+    private let accentStripe = CALayer()
+    private let shimmerLayer = CAGradientLayer()
+    private static let shimmerKey = "urgentShimmer"
+    private static let borderPulseKey = "urgentBorderPulse"
 
     override var showsCursor: Bool {
         didSet { updateColors() }
@@ -921,15 +928,18 @@ final class AgentRow: ChromeItem {
         return text
     }
 
-    /// Formats `workspace · tab` with workspace emphasized and tab dimmed, falling back when either is absent.
+    /// Formats `workspace · tab` with workspace emphasized and tab readable, falling back when either is absent.
     private static func formattedPlace(for entry: AgentEntry, twoLineCard: Bool) -> NSAttributedString {
         let size = s(11.5)
-        let primaryFont = NSFont.systemFont(ofSize: size, weight: twoLineCard ? .semibold : .medium)
+        let isUrgent = twoLineCard && (entry.info.mark == .needsYou || entry.info.mark == .error)
+        let primaryFont = NSFont.systemFont(ofSize: size, weight: isUrgent ? .bold : (twoLineCard ? .semibold : .medium))
         let regularFont = NSFont.systemFont(ofSize: size, weight: .regular)
+        let sepColor = isUrgent ? Theme.foreground.withAlphaComponent(0.55) : Theme.faintText
+        let tabColor = isUrgent ? Theme.foreground.withAlphaComponent(0.82) : Theme.dimText
         if let ws = entry.workspace?.name, !ws.isEmpty, let tab = entry.tabTitle, !tab.isEmpty {
             let text = NSMutableAttributedString(string: ws, attributes: [.font: primaryFont, .foregroundColor: Theme.foreground])
-            text.append(NSAttributedString(string: " · ", attributes: [.font: regularFont, .foregroundColor: Theme.faintText]))
-            text.append(NSAttributedString(string: tab, attributes: [.font: regularFont, .foregroundColor: Theme.dimText]))
+            text.append(NSAttributedString(string: " · ", attributes: [.font: regularFont, .foregroundColor: sepColor]))
+            text.append(NSAttributedString(string: tab, attributes: [.font: regularFont, .foregroundColor: tabColor]))
             return text
         }
         let fallback = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
@@ -949,6 +959,21 @@ final class AgentRow: ChromeItem {
         super.init(closable: false)
         colorsOwnTitle = true
         layer?.cornerRadius = s(twoLineCard ? 6 : 5)
+        if twoLineCard {
+            cardEffectsLayer.masksToBounds = true
+            cardEffectsLayer.cornerRadius = s(6)
+            shimmerLayer.startPoint = CGPoint(x: 0, y: 0.25)
+            shimmerLayer.endPoint = CGPoint(x: 1, y: 0.75)
+            shimmerLayer.locations = [0, 0.35, 0.5, 0.65, 1]
+            shimmerLayer.isHidden = true
+            accentStripe.isHidden = true
+            cardEffectsLayer.addSublayer(shimmerLayer)
+            cardEffectsLayer.addSublayer(accentStripe)
+            layer?.insertSublayer(cardEffectsLayer, at: 0)
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(motionChanged),
+                name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        }
         label.font = NSFont.systemFont(ofSize: s(11.5), weight: twoLineCard ? .semibold : .medium)
         label.textColor = Theme.foreground
         label.lineBreakMode = .byTruncatingTail
@@ -1079,23 +1104,109 @@ final class AgentRow: ChromeItem {
         super.applyColors()
         guard isTwoLineCard else { return }
         let dark = effectiveAppearance.isDark
+        let isUrgent = mark.mark == .needsYou || mark.mark == .error
         let fill: NSColor
         let border: NSColor
         switch mark.mark {
         case .needsYou:
-            fill = Theme.caution.withAlphaComponent(isHovering ? (dark ? 0.16 : 0.17) : (dark ? 0.10 : 0.11))
-            border = Theme.caution.withAlphaComponent(dark ? 0.30 : 0.36)
+            let frac: CGFloat = isHovering ? (dark ? 0.24 : 0.22) : (dark ? 0.16 : 0.15)
+            let base = Theme.sidebar.usingColorSpace(.sRGB) ?? Theme.sidebar
+            let tint = Theme.caution.usingColorSpace(.sRGB) ?? Theme.caution
+            fill = base.blended(withFraction: frac, of: tint) ?? Theme.caution.withAlphaComponent(0.18)
+            border = Theme.caution.withAlphaComponent(dark ? 0.78 : 0.82)
         case .error:
-            fill = Theme.danger.withAlphaComponent(isHovering ? (dark ? 0.17 : 0.16) : (dark ? 0.11 : 0.10))
-            border = Theme.danger.withAlphaComponent(dark ? 0.34 : 0.38)
+            let frac: CGFloat = isHovering ? (dark ? 0.25 : 0.22) : (dark ? 0.17 : 0.15)
+            let base = Theme.sidebar.usingColorSpace(.sRGB) ?? Theme.sidebar
+            let tint = Theme.danger.usingColorSpace(.sRGB) ?? Theme.danger
+            fill = base.blended(withFraction: frac, of: tint) ?? Theme.danger.withAlphaComponent(0.18)
+            border = Theme.danger.withAlphaComponent(dark ? 0.80 : 0.82)
         case .done, .working:
             fill = isHovering ? Theme.hover : Theme.hover.withAlphaComponent(dark ? 0.45 : 0.55)
             border = Theme.divider.withAlphaComponent(dark ? 0.45 : 0.55)
         }
+        ageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: isUrgent ? .semibold : .regular)
+        ageLabel.textColor = isUrgent ? mark.mark.color : Theme.faintText
+        summary.textColor = isUrgent ? Theme.foreground.withAlphaComponent(0.94) : Theme.secondaryText
+        kindGlyph.contentTintColor = isUrgent ? mark.mark.color : Theme.dimText
+
         layer?.backgroundColor = fill.cgColor
         if !showsCursor {
-            layer?.borderWidth = 1
+            layer?.borderWidth = isUrgent ? 1.25 : 1
             layer?.borderColor = border.cgColor
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        accentStripe.isHidden = !isUrgent
+        if isUrgent {
+            accentStripe.backgroundColor = mark.mark.color.cgColor
+            let base = mark.mark.color
+            let clear = base.withAlphaComponent(0).cgColor
+            let mid = base.withAlphaComponent(dark ? 0.24 : 0.20).cgColor
+            let peak = (dark ? NSColor.white : base).withAlphaComponent(dark ? 0.18 : 0.34).cgColor
+            shimmerLayer.colors = [clear, mid, peak, mid, clear]
+        }
+        CATransaction.commit()
+        updateUrgentEffects()
+    }
+
+    @objc private func motionChanged() { updateUrgentEffects() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateUrgentEffects()
+    }
+
+    override func layout() {
+        super.layout()
+        guard isTwoLineCard else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardEffectsLayer.frame = bounds
+        cardEffectsLayer.cornerRadius = s(6)
+        accentStripe.frame = CGRect(x: 0, y: 0, width: s(3), height: bounds.height)
+        let shimmerW = max(s(72), bounds.width * 0.55)
+        shimmerLayer.bounds = CGRect(x: 0, y: 0, width: shimmerW, height: bounds.height)
+        shimmerLayer.position = CGPoint(x: -shimmerW, y: bounds.midY)
+        CATransaction.commit()
+        updateUrgentEffects()
+    }
+
+    private func updateUrgentEffects() {
+        guard isTwoLineCard, let layer else { return }
+        let isUrgent = mark.mark == .needsYou || mark.mark == .error
+        let animate = isUrgent && window != nil && bounds.width > 0 && !AgentMarkView.reducesMotion()
+        shimmerLayer.removeAnimation(forKey: Self.shimmerKey)
+        layer.removeAnimation(forKey: Self.borderPulseKey)
+        shimmerLayer.isHidden = !animate
+        guard animate else { return }
+
+        // Marquee shimmer sweep across the card with a brief calm beat between passes.
+        let shimmerW = shimmerLayer.bounds.width
+        let sweep = CABasicAnimation(keyPath: "position.x")
+        sweep.fromValue = -shimmerW * 0.6
+        sweep.toValue = bounds.width + shimmerW * 0.6
+        sweep.duration = 1.15
+        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        let group = CAAnimationGroup()
+        group.animations = [sweep]
+        group.duration = 2.4
+        group.repeatCount = .infinity
+        group.isRemovedOnCompletion = false
+        shimmerLayer.add(group, forKey: Self.shimmerKey)
+
+        // Breathing luminous border pulse (skipped while keyboard focus ring is shown).
+        if !showsCursor {
+            withAppearance {
+                let borderPulse = CABasicAnimation(keyPath: "borderColor")
+                borderPulse.fromValue = mark.mark.color.withAlphaComponent(0.50).cgColor
+                borderPulse.toValue = mark.mark.color.withAlphaComponent(1.0).cgColor
+                borderPulse.duration = 1.2
+                borderPulse.autoreverses = true
+                borderPulse.repeatCount = .infinity
+                borderPulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                borderPulse.isRemovedOnCompletion = false
+                layer.add(borderPulse, forKey: Self.borderPulseKey)
+            }
         }
     }
 

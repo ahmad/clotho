@@ -311,7 +311,34 @@ final class AgentMarkTests: XCTestCase {
             let dot = AgentMarkView(mark)
             window.contentView!.addSubview(dot)
             XCTAssertFalse(dot.isSpinning)
+            XCTAssertFalse(dot.isPulsing, "Reduce Motion: no pulse")
             XCTAssertEqual(dot.accessibilityLabel(), mark.label)
         }
+    }
+
+    func testMarkViewPulsesOnlyForUrgentMarksInAWindow() {
+        let reduces = AgentMarkView.reducesMotion
+        defer { AgentMarkView.reducesMotion = reduces }
+        AgentMarkView.reducesMotion = { false }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let view = AgentMarkView(.needsYou)
+        XCTAssertFalse(view.isPulsing, "still outside a window")
+        window.contentView!.addSubview(view)
+        XCTAssertTrue(view.isPulsing)
+        XCTAssertFalse(view.isSpinning)
+        view.mark = .error
+        XCTAssertTrue(view.isPulsing)
+        view.mark = .done
+        XCTAssertFalse(view.isPulsing)
+        view.mark = .working
+        XCTAssertFalse(view.isPulsing)
+        XCTAssertTrue(view.isSpinning)
+        view.mark = .needsYou
+        XCTAssertTrue(view.isPulsing)
+        view.removeFromSuperview()
+        XCTAssertFalse(view.isPulsing)
     }
 }

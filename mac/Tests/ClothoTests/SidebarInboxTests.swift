@@ -294,7 +294,11 @@ final class SidebarInboxTests: XCTestCase {
         for row in agentRows {
             XCTAssertEqual(row.label.stringValue.components(separatedBy: " · ").count, 2, "workspace · tab, no machine")
             XCTAssertEqual(row.label.textColor, Theme.foreground)
-            XCTAssertEqual(row.summary.textColor, row.isTwoLineCard ? Theme.secondaryText : Theme.dimText)
+            let isUrgentCard = row.isTwoLineCard && (row.mark.mark == .needsYou || row.mark.mark == .error)
+            let expectedSummaryColor = isUrgentCard
+                ? Theme.foreground.withAlphaComponent(0.94)
+                : (row.isTwoLineCard ? Theme.secondaryText : Theme.dimText)
+            XCTAssertEqual(row.summary.textColor, expectedSummaryColor)
             XCTAssertEqual(row.summary.maximumNumberOfLines, 1)
             XCTAssertTrue(row.subviews.compactMap { $0 as? NSButton }.isEmpty, "no buttons in the row itself")
             XCTAssertEqual(row.subviews.compactMap { $0 as? NSImageView }, [row.kindGlyph], "the mark and kind glyph")

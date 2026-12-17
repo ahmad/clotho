@@ -1,5 +1,6 @@
 import AppKit
 import ClothoKit
+import QuartzCore
 
 // The native chrome around the panes: a sidebar of workspaces and a tab
 // bar for the focused workspace. Both redraw from the model on every change.
@@ -2261,14 +2262,16 @@ final class MachineHeader: NSView, HoverRefreshing {
 
     /// Leading inset of the machine's laptop/server icon (aligns under the window's traffic lights).
     static var iconInset: CGFloat { s(1) }
-    /// Box size of the machine icon.
+    /// Box width of the machine icon (wide enough so `laptopcomputer` isn't shrunk vertically vs `server.rack`).
+    static var iconWidth: CGFloat { s(16) }
+    /// Box height of the machine icon.
     static var iconSize: CGFloat { s(13) }
     /// Horizontal centre of the 1 pt vertical tree guide line under the machine icon.
-    static var treeGuideX: CGFloat { iconInset + iconSize / 2 }
+    static var treeGuideX: CGFloat { iconInset + iconWidth / 2 }
     /// Leading inset of indented workspace rows inside the machine's tree.
     static var treeRowInset: CGFloat { s(11) }
     /// Where a machine's name starts (after its icon); indented workspace rows align their names here too.
-    static var nameInset: CGFloat { s(19) }
+    static var nameInset: CGFloat { s(21) }
 
     private let dot = NSView()
     private let statusColor: NSColor?
@@ -2291,8 +2294,10 @@ final class MachineHeader: NSView, HoverRefreshing {
         layer?.cornerRadius = s(5)
 
         let symbolName = isLocal ? "laptopcomputer" : "server.rack"
+        // `laptopcomputer` has a wider ~1.45:1 aspect ratio than `server.rack`, so a larger point size
+        // gives both icons matching optical height and visual weight.
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isLocal ? "This Mac" : "Remote machine")?
-            .withSymbolConfiguration(.init(pointSize: s(10.5), weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: s(isLocal ? 12.5 : 10.5), weight: .medium))
         iconView.contentTintColor = Theme.dimText
         iconView.imageScaling = .scaleProportionallyDown
         iconView.setAccessibilityElement(false)
@@ -2341,7 +2346,7 @@ final class MachineHeader: NSView, HoverRefreshing {
         var constraints: [NSLayoutConstraint] = [
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.iconInset),
             iconView.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: Self.iconSize),
+            iconView.widthAnchor.constraint(equalToConstant: Self.iconWidth),
             iconView.heightAnchor.constraint(equalToConstant: Self.iconSize),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.nameInset),
             label.topAnchor.constraint(equalTo: topAnchor, constant: s(3)),
@@ -2534,8 +2539,24 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        if filter == .needsYou {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(motionChanged),
+                name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+        }
         applyScale()
         applyColors()
+    }
+
+    @objc private func motionChanged() { updateUrgentPulse() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateUrgentPulse()
+    }
+
+    override var isHidden: Bool {
+        didSet { if isHidden != oldValue { updateUrgentPulse() } }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -2570,19 +2591,61 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
     }
 
     func applyColors() {
-        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: isActive ? .semibold : .medium)
-        label.textColor = isActive ? Theme.foreground : (isHovering ? Theme.secondaryText : Theme.dimText)
+        let isUrgent = filter == .needsYou
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: (isActive || isUrgent) ? .semibold : .medium)
+        if isUrgent {
+            label.textColor = isActive ? Theme.foreground : Theme.caution
+        } else {
+            label.textColor = isActive ? Theme.foreground : (isHovering ? Theme.secondaryText : Theme.dimText)
+        }
         withAppearance {
+            let dark = effectiveAppearance.isDark
             if filter == .needsYou { dot.layer?.backgroundColor = Theme.caution.cgColor }
             else if filter == .done { dot.layer?.backgroundColor = Theme.success.cgColor }
-            if isActive {
-                let bg = effectiveAppearance.isDark ? Theme.hover : Theme.raised
-                layer?.backgroundColor = bg.cgColor
-            } else if isHovering {
-                layer?.backgroundColor = Theme.hover.withAlphaComponent(0.45).cgColor
+            if isUrgent {
+                let bgAlpha: CGFloat = isActive ? (dark ? 0.28 : 0.24) : (isHovering ? (dark ? 0.22 : 0.18) : (dark ? 0.16 : 0.14))
+                layer?.backgroundColor = Theme.caution.withAlphaComponent(bgAlpha).cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = Theme.caution.withAlphaComponent(isActive ? 0.85 : 0.55).cgColor
             } else {
-                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+                if isActive {
+                    let bg = dark ? Theme.hover : Theme.raised
+                    layer?.backgroundColor = bg.cgColor
+                } else if isHovering {
+                    layer?.backgroundColor = Theme.hover.withAlphaComponent(0.45).cgColor
+                } else {
+                    layer?.backgroundColor = NSColor.clear.cgColor
+                }
             }
+        }
+        updateUrgentPulse()
+    }
+
+    private static let pulseKey = "needsYouPulse"
+
+    private func updateUrgentPulse() {
+        guard filter == .needsYou, let layer else { return }
+        let shouldPulse = !isHidden && window != nil && !AgentMarkView.reducesMotion()
+        let pulsing = layer.animation(forKey: Self.pulseKey) != nil
+        guard shouldPulse != pulsing else { return }
+        guard shouldPulse else {
+            layer.removeAnimation(forKey: Self.pulseKey)
+            return
+        }
+        withAppearance {
+            let low = Theme.caution.withAlphaComponent(isActive ? 0.65 : 0.35).cgColor
+            let high = Theme.caution.withAlphaComponent(1.0).cgColor
+            let anim = CABasicAnimation(keyPath: "borderColor")
+            anim.fromValue = low
+            anim.toValue = high
+            anim.duration = 1.1
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            anim.isRemovedOnCompletion = false
+            layer.add(anim, forKey: Self.pulseKey)
         }
     }
 
@@ -3007,7 +3070,7 @@ class SidebarRow: ChromeItem {
     /// Quiet monospaced digit when a workspace has > 1 tab (hidden at 1 tab; tooltip and accessibility always read full text).
     let tabCount = NSTextField(labelWithString: "")
     /// Leading inset of a workspace row's title inside its tree-indented frame (`treeRowInset + treeLabelInset == MachineHeader.nameInset`).
-    static var treeLabelInset: CGFloat { s(8) }
+    static var treeLabelInset: CGFloat { s(10) }
     /// Where the hover button's centre sits, from the row's trailing edge.
     static var buttonInset: CGFloat { s(14) }
     /// Kept for compatibility; tab counts now always render as a quiet digit (when > 1).

@@ -213,7 +213,10 @@ final class AgentMarkView: NSView {
     }
 
     private let shape = CAShapeLayer()
+    /// Expanding beacon ring behind the dot for urgent marks (`.needsYou` / `.error`).
+    private let pulseRing = CAShapeLayer()
     private static let spinKey = "spin"
+    private static let pulseKey = "pulse"
     private let customSide: CGFloat?
 
     init(_ mark: AgentMark, side: CGFloat? = nil) {
@@ -222,6 +225,9 @@ final class AgentMarkView: NSView {
         let sVal = side ?? Self.side
         super.init(frame: NSRect(x: 0, y: 0, width: sVal, height: sVal))
         wantsLayer = true
+        layer?.masksToBounds = false
+        pulseRing.opacity = 0
+        layer?.addSublayer(pulseRing)
         layer?.addSublayer(shape)
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
@@ -244,6 +250,8 @@ final class AgentMarkView: NSView {
 
     /// Whether the ring is turning now.
     var isSpinning: Bool { shape.animation(forKey: Self.spinKey) != nil }
+    /// Whether the urgent beacon ring is pulsing now.
+    var isPulsing: Bool { pulseRing.animation(forKey: Self.pulseKey) != nil }
 
     override func layout() {
         super.layout()
@@ -253,6 +261,7 @@ final class AgentMarkView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateSpin()
+        updatePulse()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -260,7 +269,10 @@ final class AgentMarkView: NSView {
         apply()
     }
 
-    @objc private func motionChanged() { updateSpin() }
+    @objc private func motionChanged() {
+        updateSpin()
+        updatePulse()
+    }
 
     private func apply() {
         setAccessibilityLabel(mark.label)
@@ -269,6 +281,8 @@ final class AgentMarkView: NSView {
         CATransaction.setDisableActions(true)
         shape.bounds = CGRect(x: 0, y: 0, width: side, height: side)
         shape.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        pulseRing.bounds = shape.bounds
+        pulseRing.position = shape.position
         let color = resolved(mark.color)
         if mark == .working {
             let width = min(s(1.5), max(1, side * 0.2))
@@ -286,8 +300,13 @@ final class AgentMarkView: NSView {
             shape.strokeColor = nil
             shape.fillColor = color
         }
+        pulseRing.path = CGPath(ellipseIn: pulseRing.bounds, transform: nil)
+        pulseRing.fillColor = nil
+        pulseRing.strokeColor = color
+        pulseRing.lineWidth = max(1.2, side * 0.18)
         CATransaction.commit()
         updateSpin()
+        updatePulse()
     }
 
     private func resolved(_ color: NSColor) -> CGColor {
@@ -309,6 +328,30 @@ final class AgentMarkView: NSView {
         spin.repeatCount = .infinity
         spin.isRemovedOnCompletion = false
         shape.add(spin, forKey: Self.spinKey)
+    }
+
+    private func updatePulse() {
+        let pulses = (mark == .needsYou || mark == .error) && window != nil && !Self.reducesMotion()
+        guard pulses != isPulsing else { return }
+        guard pulses else {
+            pulseRing.removeAnimation(forKey: Self.pulseKey)
+            pulseRing.opacity = 0
+            return
+        }
+        let duration: CFTimeInterval = 1.5
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 1.0
+        scale.toValue = 2.15
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.85
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = duration
+        group.repeatCount = .infinity
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.isRemovedOnCompletion = false
+        pulseRing.add(group, forKey: Self.pulseKey)
     }
 }
 
@@ -391,10 +434,26 @@ final class AgentChip: NSView {
         setContentCompressionResistancePriority(.required, for: .vertical)
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(motionChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         apply()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private static let pulseKey = "urgentChipPulse"
+
+    @objc private func motionChanged() { updateUrgentPulse() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateUrgentPulse()
+    }
+
+    override var isHidden: Bool {
+        didSet { if isHidden != oldValue { updateUrgentPulse() } }
+    }
 
     /// A circle for the check, a pill with leading indicator + digits for counts.
     override var intrinsicContentSize: NSSize {
@@ -436,6 +495,46 @@ final class AgentChip: NSView {
     }
 
     private func applyTint() {
-        withAppearance { layer?.backgroundColor = value.mark.tint.cgColor }
+        let urgent = value.mark == .needsYou || value.mark == .error
+        withAppearance {
+            layer?.backgroundColor = value.mark.tint.cgColor
+            if urgent {
+                layer?.borderWidth = 1
+                layer?.borderColor = value.mark.color.withAlphaComponent(0.75).cgColor
+                layer?.shadowColor = value.mark.color.cgColor
+                layer?.shadowRadius = 4
+                layer?.shadowOffset = .zero
+                layer?.shadowOpacity = 0.45
+            } else {
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+                layer?.shadowOpacity = 0
+            }
+        }
+        updateUrgentPulse()
+    }
+
+    private func updateUrgentPulse() {
+        guard let layer else { return }
+        let urgent = value.mark == .needsYou || value.mark == .error
+        let shouldPulse = urgent && !isHidden && window != nil && !AgentMarkView.reducesMotion()
+        layer.removeAnimation(forKey: Self.pulseKey)
+        guard shouldPulse else { return }
+        withAppearance {
+            let border = CABasicAnimation(keyPath: "borderColor")
+            border.fromValue = value.mark.color.withAlphaComponent(0.45).cgColor
+            border.toValue = value.mark.color.withAlphaComponent(1.0).cgColor
+            let glow = CABasicAnimation(keyPath: "shadowOpacity")
+            glow.fromValue = 0.18
+            glow.toValue = 0.72
+            let group = CAAnimationGroup()
+            group.animations = [border, glow]
+            group.duration = 1.15
+            group.autoreverses = true
+            group.repeatCount = .infinity
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            group.isRemovedOnCompletion = false
+            layer.add(group, forKey: Self.pulseKey)
+        }
     }
 }
