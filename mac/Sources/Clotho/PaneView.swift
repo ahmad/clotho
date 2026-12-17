@@ -237,6 +237,8 @@ final class PaneTerminalView: TerminalView {
 
     /// Set from an Option-press to its release, while mouse reporting is turned off for it.
     private var optionSelecting = false
+    /// Link candidate pressed with a plain single click; fires on mouseUp if the pointer didn't drag or select text.
+    private var pendingClickLink: (target: TerminalLinkTarget, location: NSPoint)?
 
     /// An app that takes mouse events (Claude Code, Codex, vim with mouse=a) gets clicks and drags, so
     /// a drag selects nothing. Holding a modifier still selects text here, as in other Mac terminals:
@@ -244,18 +246,29 @@ final class PaneTerminalView: TerminalView {
     override func mouseDown(with event: NSEvent) {
         // A new press means the menu's tracking already took the last menu click's release.
         swallowLeftClick = false
+        pendingClickLink = nil
         if isMenuClick(event) {
             swallowLeftClick = true
             return showPaneMenu(for: event)
         }
-        let mods = event.modifierFlags.intersection([.command, .option, .control])
-        if mods == .command, isCovered?() != true {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if isCovered?() != true {
             let point = convert(event.locationInWindow, from: nil)
-            if let link = semanticLink(at: point) {
+            if mods == .command, let link = semanticLink(at: point) {
                 swallowLeftClick = true
                 clearHoveredLink()
                 onOpenLink?(link.match.target)
                 return
+            }
+            if mods.isEmpty, event.clickCount == 1, let link = semanticLink(at: point) {
+                if link.isExplicitHyperlink && allowMouseReporting {
+                    // Explicit OSC 8 hyperlinks are never TUI controls: open immediately without forwarding to mouse reporting.
+                    swallowLeftClick = true
+                    clearHoveredLink()
+                    onOpenLink?(link.match.target)
+                    return
+                }
+                pendingClickLink = (link.match.target, event.locationInWindow)
             }
         }
         if event.modifierFlags.contains(.option), allowMouseReporting {
@@ -267,10 +280,10 @@ final class PaneTerminalView: TerminalView {
         super.mouseDown(with: event)
     }
 
-    /// Highlights the semantic link under `windowPoint` when ⌘ is held without ⌥/⌃.
+    /// Highlights the semantic link under `windowPoint` on plain hover or ⌘-hover (never during ⌥/⌃/⇧ selection drags).
     func updateHoveredLink(for windowPoint: NSPoint, modifiers: NSEvent.ModifierFlags) {
-        let mods = modifiers.intersection([.command, .option, .control])
-        guard mods == .command, isCovered?() != true else {
+        let mods = modifiers.intersection([.command, .option, .control, .shift])
+        guard (mods.isEmpty || mods == .command), isCovered?() != true else {
             clearHoveredLink()
             return
         }
@@ -309,6 +322,11 @@ final class PaneTerminalView: TerminalView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let pending = pendingClickLink {
+            let dx = event.locationInWindow.x - pending.location.x
+            let dy = event.locationInWindow.y - pending.location.y
+            if hypot(dx, dy) >= 4 { pendingClickLink = nil }
+        }
         if swallowLeftClick { return }
         super.mouseDragged(with: event)
         updateEdgeAutoScroll(for: event)
@@ -316,6 +334,8 @@ final class PaneTerminalView: TerminalView {
 
     override func mouseUp(with event: NSEvent) {
         stopEdgeAutoScroll()
+        let pending = pendingClickLink
+        pendingClickLink = nil
         if swallowLeftClick {
             swallowLeftClick = false
             return
@@ -325,8 +345,19 @@ final class PaneTerminalView: TerminalView {
             optionSelecting = false
             allowMouseReporting = !selectModeOverride
         }
+        let currentSelection = getSelection()
+        if let pending, isCovered?() != true {
+            let dx = event.locationInWindow.x - pending.location.x
+            let dy = event.locationInWindow.y - pending.location.y
+            let selectedNewText = !(currentSelection ?? "").isEmpty && currentSelection != selectionBeforeMouseDown
+            if hypot(dx, dy) < 4, !selectedNewText {
+                clearHoveredLink()
+                onOpenLink?(pending.target)
+                return
+            }
+        }
         if TerminalPreferences.copyOnSelect {
-            if let selected = getSelection(), !selected.isEmpty, selected != selectionBeforeMouseDown {
+            if let selected = currentSelection, !selected.isEmpty, selected != selectionBeforeMouseDown {
                 _ = performCopy(stripBoxGutters: false, toast: "Copied")
             }
         }

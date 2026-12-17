@@ -527,49 +527,82 @@ extension AppDelegate {
         }
     }
 
-    /// Resolves and opens a `⌘`-clicked semantic terminal link safely.
+    /// Resolves and opens a clicked semantic terminal link: website URLs open in the default browser,
+    /// and files on ANY machine (local or remote) open inline in `FilePreviewView` (HTML, Markdown, code,
+    /// images, PDFs).
     func openSemanticTerminalLink(_ target: TerminalLinkTarget, machine: MachineKey, pane paneID: PaneID) {
         switch target {
         case .webURL(let url):
             guard let scheme = url.scheme?.lowercased(),
                   TerminalLinkDetector.allowedWebSchemes.contains(scheme) else { return }
             NSWorkspace.shared.open(url)
-        case .file(let rawPath, let line, let column):
-            guard let store = connections[machine]?.store else { return }
+        case .file(let rawPath, let line, _):
+            guard let conn = connections[machine] else { return }
+            let store = conn.store
             let pane = store.state.pane(paneID)
             let home = store.hello?.machine?.home ?? (machine == Self.localKey ? NSHomeDirectory() : nil)
+            let cwd = pane?.cwd
             let repoRoot = pane?.git?.root
-            if machine == Self.localKey {
-                let resolved = TerminalLinkDetector.resolveExistingLocalPath(
-                    rawPath,
-                    cwd: pane?.cwd,
-                    home: home,
-                    repoRoot: repoRoot
-                ) ?? TerminalLinkDetector.resolvePath(rawPath, cwd: pane?.cwd, home: home, repoRoot: repoRoot)
-                guard let resolved, FileManager.default.fileExists(atPath: resolved) else { return }
-                TerminalLinkDetector.openLocalFile(path: resolved, line: line, column: column)
-            } else {
-                guard let resolved = TerminalLinkDetector.resolvePath(rawPath, cwd: pane?.cwd, home: home, repoRoot: repoRoot) else { return }
-                // If the file is in this pane's loaded git changes, open its diff directly; otherwise
-                // open safely through `RemoteEdits` (with `OpenSafety` checking).
-                if case let .loaded(changes) = changesModel.list,
-                   changesModel.target?.machine == machine,
-                   changesModel.target?.pane == paneID {
-                    let rel = resolved.hasPrefix(changes.root + "/") ? String(resolved.dropFirst(changes.root.count + 1)) : rawPath
-                    if let file = changes.uncommitted.files.first(where: { $0.path == rel || $0.path == rawPath }) {
-                        changesModel.select(file, group: .uncommitted)
-                        openChangesDiff()
-                        return
+
+            // Build candidate absolute paths in priority order (cwd -> repoRoot -> git diff a/b stripped).
+            var candidates: [String] = []
+            func addCandidate(_ path: String?) {
+                guard let path, !path.isEmpty, !candidates.contains(path) else { return }
+                candidates.append(path)
+            }
+            addCandidate(TerminalLinkDetector.resolvePath(rawPath, cwd: cwd, home: home, repoRoot: repoRoot))
+            if !rawPath.hasPrefix("/"), !rawPath.hasPrefix("~") {
+                if let repoRoot {
+                    addCandidate(TerminalLinkDetector.resolvePath(rawPath, cwd: repoRoot, home: home, repoRoot: nil))
+                }
+                if rawPath.hasPrefix("a/") || rawPath.hasPrefix("b/") {
+                    let stripped = String(rawPath.dropFirst(2))
+                    addCandidate(TerminalLinkDetector.resolvePath(stripped, cwd: cwd, home: home, repoRoot: repoRoot))
+                    if let repoRoot {
+                        addCandidate(TerminalLinkDetector.resolvePath(stripped, cwd: repoRoot, home: home, repoRoot: nil))
                     }
-                    if let file = changes.branchChanges?.files.first(where: { $0.path == rel || $0.path == rawPath }) {
-                        changesModel.select(file, group: .branch)
-                        openChangesDiff()
+                }
+            }
+            guard !candidates.isEmpty else { return }
+
+            guard let backend = try? fileBackend(for: conn.machine) else {
+                showNotice("Couldn't preview “\(URL(fileURLWithPath: rawPath).lastPathComponent)”",
+                           detail: "File access is not available for \(conn.machine.label).",
+                           action: nil, then: nil)
+                return
+            }
+
+            if conn.machine.isLocal {
+                let fm = FileManager.default
+                guard let existing = candidates.first(where: { fm.fileExists(atPath: $0) }) else {
+                    showNotice("File not found", detail: candidates[0], action: nil, then: nil)
+                    return
+                }
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: existing, isDirectory: &isDir), isDir.boolValue {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: existing)])
+                    return
+                }
+                openFilePreview(machineKey: machine, machine: conn.machine, path: existing, line: line,
+                                repoRoot: repoRoot, backend: backend)
+                return
+            }
+
+            // Remote machine: resolve first existing candidate via `FileBackend.stat`, then open inline.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for candidate in candidates {
+                    if let entry = try? await backend.stat(candidate) {
+                        if entry.isDirectory {
+                            showNotice("Folder on \(conn.machine.label)", detail: candidate, action: nil, then: nil)
+                            return
+                        }
+                        openFilePreview(machineKey: machine, machine: conn.machine, path: candidate, line: line,
+                                        repoRoot: repoRoot, backend: backend)
                         return
                     }
                 }
-                if let machineObj = connections[machine]?.machine {
-                    openFile(Location(machine: machineObj, path: resolved), size: nil, revealIfItRuns: true)
-                }
+                showNotice("File not found on \(conn.machine.label)", detail: candidates[0], action: nil, then: nil)
             }
         }
     }

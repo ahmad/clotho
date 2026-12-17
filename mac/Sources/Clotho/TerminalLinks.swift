@@ -39,11 +39,84 @@ enum TerminalLinkDetector {
     static let bareFileExtensions: Set<String> = [
         "swift", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rb", "c", "cc", "cpp", "cxx",
         "h", "hh", "hpp", "m", "mm", "java", "kt", "kts", "cs", "php", "sh", "bash", "zsh", "fish",
-        "json", "yaml", "yml", "toml", "xml", "plist", "html", "htm", "css", "scss", "less", "sql",
-        "md", "markdown", "txt", "log", "csv", "env", "ini", "cfg", "conf", "lock", "diff", "patch",
-        "zig", "lua", "ex", "exs", "erl", "hs", "ml", "mli", "nix", "tf", "tfvars", "proto", "graphql",
+        "json", "jsonl", "ndjson", "yaml", "yml", "toml", "xml", "plist", "html", "htm", "css", "scss", "less", "sql",
+        "md", "markdown", "mdx", "rst", "adoc", "txt", "log", "csv", "tsv", "env", "ini", "cfg", "conf", "lock", "diff", "patch",
+        "zig", "lua", "ex", "exs", "erl", "hs", "ml", "mli", "nix", "tf", "tfvars", "proto", "graphql", "prisma",
         "vue", "svelte", "astro", "gradle", "cmake", "mk", "entitlements", "xcconfig", "pbxproj",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", "heic", "pdf",
     ]
+
+    /// Classifies an explicit OSC 8 hyperlink payload (from Claude Code, Codex, Antigravity, etc.).
+    /// Allows `http`/`https` (browser) and `file://` or POSIX file paths (read-only inline preview);
+    /// strictly rejects dangerous schemes (`javascript:`, `ssh:`, `data:`, `applescript:`, `smb:`, etc.).
+    static func classifyHyperlinkPayload(_ rawPayload: String) -> TerminalLinkTarget? {
+        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2048, !containsControlOrBidi(trimmed) else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(), allowedWebSchemes.contains(scheme),
+                  let host = url.host, !host.isEmpty else { return nil }
+            return .webURL(url)
+        }
+        if lower.hasPrefix("file://") {
+            return parseFileURLPayload(trimmed)
+        }
+        // Reject any other explicit URI scheme (`javascript:`, `ssh:`, `data:`, `applescript:`, etc.).
+        if let colon = trimmed.firstIndex(of: ":"), colon > trimmed.startIndex {
+            let prefix = trimmed[..<colon]
+            if prefix.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }),
+               prefix.count >= 2,
+               !prefix.contains("/") {
+                // Allow `foo.swift:42` where the part before `:` has a file extension or dot-path,
+                // while rejecting URI schemes like `javascript:`, `mailto:`, `ssh:`, `data:`, `smb:`.
+                let afterColon = trimmed[trimmed.index(after: colon)...]
+                let looksLikeLineNumber = afterColon.split(separator: ":").first.flatMap { Int($0) } != nil
+                if !looksLikeLineNumber {
+                    return nil
+                }
+            }
+        }
+        if let parsed = parseFileReference(trimmed) {
+            return .file(path: parsed.path, line: parsed.line, column: parsed.column)
+        }
+        return nil
+    }
+
+    /// Parses a `file://[host]/path[#Lline[-Lend]][:line[:col]]` OSC 8 payload into a read-only `.file` target.
+    private static func parseFileURLPayload(_ raw: String) -> TerminalLinkTarget? {
+        var working = raw
+        var line: Int?
+        var column: Int?
+        // Extract GitHub/editor-style `#L42` or `#L42-L60` or `#42` fragment first.
+        if let hashIdx = working.lastIndex(of: "#") {
+            let frag = String(working[working.index(after: hashIdx)...])
+            working = String(working[..<hashIdx])
+            let stripped = frag.hasPrefix("L") || frag.hasPrefix("l") ? String(frag.dropFirst()) : frag
+            let firstNum = stripped.split(separator: "-", maxSplits: 1).first.map(String.init) ?? stripped
+            if let l = Int(firstNum), l > 0 { line = l }
+        }
+        guard let components = URLComponents(string: working),
+              components.scheme?.lowercased() == "file" else { return nil }
+        var decodedPath = components.path
+        guard !decodedPath.isEmpty, !containsControlOrBidi(decodedPath) else { return nil }
+        // Support `:line` or `:line:col` appended inside the path segment (`file:///a/b.swift:42:10`).
+        if line == nil {
+            let parts = decodedPath.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.count >= 3,
+               let c = Int(parts[parts.count - 1]), c > 0,
+               let l = Int(parts[parts.count - 2]), l > 0 {
+                decodedPath = parts.dropLast(2).joined(separator: ":")
+                line = l
+                column = c
+            } else if parts.count >= 2, let l = Int(parts[parts.count - 1]), l > 0 {
+                decodedPath = parts.dropLast().joined(separator: ":")
+                line = l
+            }
+        }
+        guard decodedPath.hasPrefix("/"), !containsControlOrBidi(decodedPath) else { return nil }
+        return .file(path: decodedPath, line: line, column: column)
+    }
 
     /// Rejects C0 controls, DEL, C1 controls (0x80...0x9F), and Trojan Source bidi overrides/isolates
     /// so visually spoofed URLs or file extensions can never become clickable terminal links.
@@ -148,6 +221,15 @@ enum TerminalLinkDetector {
         let rawSlice = String(chars[lo..<hi])
         // Reject C0/DEL/C1 controls and Trojan Source bidi overrides across BOTH web URLs and file paths.
         guard !containsControlOrBidi(rawSlice) else { return nil }
+
+        // Literal Markdown links `[label](target)` printed without OSC 8 (e.g. `[notes.md](src/notes.md)` or `[PR](https://...)`).
+        if let sep = rawSlice.range(of: "]("), rawSlice.contains(")") {
+            let targetStartOffset = rawSlice.distance(from: rawSlice.startIndex, to: sep.upperBound)
+            let targetLo = lo + targetStartOffset
+            if let innerMatch = classifyToken(chars: chars, start: targetLo, end: hi) {
+                return TerminalLinkMatch(target: innerMatch.target, charRange: start..<hi, matchedText: innerMatch.matchedText)
+            }
+        }
         // Check for any explicit URI scheme (`scheme:...`).
         if let schemeRange = rawSlice.range(of: "://") {
             let scheme = rawSlice[..<schemeRange.lowerBound].lowercased()
@@ -413,10 +495,54 @@ extension PaneTerminalView {
         return (row, col, cell)
     }
 
-    /// Detects any semantic link at `pointInView`, returning its visible row, column span, and target.
-    func semanticLink(at pointInView: NSPoint) -> (row: Int, colRange: Range<Int>, match: TerminalLinkMatch, cellSize: CGSize)? {
-        guard let coords = cellCoordinates(at: pointInView),
-              let rowData = visibleRowText(row: coords.row),
+    /// Inspects `(row, col)` for an explicit OSC 8 hyperlink payload and returns its contiguous column span.
+    func osc8Link(row: Int, col: Int) -> (colRange: Range<Int>, match: TerminalLinkMatch)? {
+        guard let terminal = swiftTermTerminal else { return nil }
+        return terminal.terminalLock.withLock {
+            guard row >= 0, row < terminal.rows, col >= 0, col < terminal.cols else { return nil }
+            guard let cell = terminal.getCharData(col: col, row: row),
+                  let rawPayload = cell.getPayload() as? String else { return nil }
+            // SwiftTerm stores OSC 8 cell payloads as `"<params>;<uri>"` (e.g. `";https://..."` or `"id=1;file:///..."`).
+            let uri: String
+            if let semi = rawPayload.firstIndex(of: ";") {
+                uri = String(rawPayload[rawPayload.index(after: semi)...])
+            } else {
+                uri = rawPayload
+            }
+            guard let target = TerminalLinkDetector.classifyHyperlinkPayload(uri) else { return nil }
+            var startCol = col
+            while startCol > 0 {
+                guard let prev = terminal.getCharData(col: startCol - 1, row: row),
+                      (prev.getPayload() as? String) == rawPayload else { break }
+                startCol -= 1
+            }
+            var endCol = col + 1
+            while endCol < terminal.cols {
+                guard let next = terminal.getCharData(col: endCol, row: row),
+                      (next.getPayload() as? String) == rawPayload else { break }
+                endCol += 1
+            }
+            var labelChars: [Character] = []
+            for c in startCol..<endCol {
+                if let ch = terminal.getCharData(col: c, row: row) {
+                    let g = terminal.getCharacter(for: ch)
+                    if g != "\u{0}" { labelChars.append(g) }
+                }
+            }
+            let label = String(labelChars).trimmingCharacters(in: .whitespaces)
+            let match = TerminalLinkMatch(target: target, charRange: startCol..<endCol, matchedText: label.isEmpty ? uri : label)
+            return (startCol..<endCol, match)
+        }
+    }
+
+    /// Detects any semantic link at `pointInView`, checking explicit OSC 8 hyperlinks first, then
+    /// plain-text web URLs and file paths.
+    func semanticLink(at pointInView: NSPoint) -> (row: Int, colRange: Range<Int>, match: TerminalLinkMatch, cellSize: CGSize, isExplicitHyperlink: Bool)? {
+        guard let coords = cellCoordinates(at: pointInView) else { return nil }
+        if let osc8 = osc8Link(row: coords.row, col: coords.col) {
+            return (coords.row, osc8.colRange, osc8.match, coords.cellSize, true)
+        }
+        guard let rowData = visibleRowText(row: coords.row),
               coords.col < rowData.colToOffset.count else { return nil }
         let offset = rowData.colToOffset[coords.col]
         guard let match = TerminalLinkDetector.detect(in: rowData.text, at: offset),
@@ -424,6 +550,6 @@ extension PaneTerminalView {
               match.charRange.upperBound - 1 < rowData.offsetToCol.count else { return nil }
         let startCol = rowData.offsetToCol[match.charRange.lowerBound]
         let endCol = rowData.offsetToCol[match.charRange.upperBound - 1] + 1
-        return (coords.row, startCol..<endCol, match, coords.cellSize)
+        return (coords.row, startCol..<endCol, match, coords.cellSize, false)
     }
 }

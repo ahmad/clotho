@@ -11,7 +11,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
     private var window: NSWindow!
     private var sidebar: SidebarView!
     /// The user's own: put back after each test.
-    private static let keys = [SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey, SidebarView.workingExpandedKey, "CollapsedMachines"]
+    private static let keys = [SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey, SidebarView.agentsFilterKey, SidebarView.workingExpandedKey, "CollapsedMachines"]
     private var saved: [String: Any] = [:]
 
     override func setUp() {
@@ -469,11 +469,30 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(sidebar.agentRows.count, 2)
         XCTAssertTrue(sidebar.agentRows.allSatisfy { $0.mark.mark == .working })
 
-        // When the filtered bucket empties, the filter resets back to All so the panel never goes blank.
+        // When Done/Working empties, the filter resets back to All so the panel never goes blank.
         update([waiting(3), done(2)])
         XCTAssertEqual(sidebar.agentFilter, .all)
         XCTAssertEqual(sidebar.agentRows.count, 2)
         XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
+
+        // Needs you stays sticky even when nothing needs you, showing "Nothing needs you" until something does.
+        sidebar.setAgentFilter(.needsYou)
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentRows.count, 1)
+        update([done(2), working(4)])
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentFilter, .needsYou, "Needs you stays selected even at 0")
+        XCTAssertEqual(sidebar.agentRows.count, 0)
+        XCTAssertFalse(header.filterTrack.isHidden)
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, false)
+        XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "0")
+        XCTAssertFalse(sidebar.agentsEmptyLine.isHidden)
+        // Once something needs you again, it appears immediately under the pinned Needs you tab.
+        update([waiting(7), working(4)])
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentFilter, .needsYou)
+        XCTAssertEqual(sidebar.agentRows.count, 1)
+        XCTAssertTrue(sidebar.agentsEmptyLine.isHidden)
     }
 
     func testArrowIntoACollapsedPanelExpandsIt() throws {

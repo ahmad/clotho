@@ -12,7 +12,7 @@ final class SidebarInboxTests: XCTestCase {
     private var window: NSWindow!
     private var sidebar: SidebarView!
     /// The user's own: put back after each test.
-    private static let keys = [SidebarView.workingExpandedKey, "CollapsedMachines", SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey]
+    private static let keys = [SidebarView.workingExpandedKey, "CollapsedMachines", SidebarView.agentsHeightKey, SidebarView.agentsCollapsedKey, SidebarView.agentsFilterKey]
     private var saved: [String: Any] = [:]
 
     override func setUp() {
@@ -131,12 +131,14 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
 
         update([entry(1, .done, needsUser: false)])
-        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, false, "Needs you tab stays toggleable even at 0")
+        XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "0")
         XCTAssertEqual(header.filterSegments[.done]?.isHidden, false)
         XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
 
         update([entry(1, .running, attention: nil)])
-        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, false, "Needs you tab stays toggleable even at 0")
+        XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "0")
         XCTAssertEqual(header.filterSegments[.done]?.isHidden, true)
         XCTAssertEqual(header.filterSegments[.working]?.isHidden, false)
         XCTAssertEqual(agentRows.count, 1)

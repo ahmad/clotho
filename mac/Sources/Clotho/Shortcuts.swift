@@ -419,6 +419,10 @@ extension AppDelegate {
             closeOverview()
             return
         }
+        if isFilePreviewShown, shortcutsOverlay == nil, fileBrowser == nil {
+            closeFilePreview()
+            return
+        }
         if isChangesDiffShown, shortcutsOverlay == nil, fileBrowser == nil {
             closeChangesDiff()
             return

@@ -514,19 +514,16 @@ extension AppDelegate {
     var isChangesDiffShown: Bool { changesDiff?.isHidden == false }
 
     /// Whether something covers the panes: the Overview (all of the window under the title row's window
-    /// buttons) or the centre diff (the pane area).
-    var isPaneAreaCovered: Bool { isChangesDiffShown || isOverviewShown }
+    /// buttons), the inline file preview, or the centre diff (the pane area).
+    var isPaneAreaCovered: Bool { isChangesDiffShown || isFilePreviewShown || isOverviewShown }
 
-    /// Gives the keyboard back to what shows in the pane area: the Overview while it's up, else the centre
-    /// diff while it's up, else the focused pane's terminal. Whatever had the keyboard over the panes (the
-    /// command bar, the shortcuts card, Files, a list, a name being edited) ends with this: given to the
-    /// terminal under the diff, the typing went to a shell nobody sees, and the Esc meant to close the
-    /// diff went to its program.
+    /// Gives the keyboard back to what shows in the pane area: the Overview while it's up, else the
+    /// inline file preview or centre diff while up, else the focused pane's terminal.
     func returnKeyboardToPanes() { returnKeyboard(to: activeTerminal) }
 
     /// The same, for one pane's terminal (its find bar closing).
     func returnKeyboard(to terminal: PaneTerminalView?) {
-        _ = window.makeFirstResponder(isOverviewShown ? overview : isChangesDiffShown ? changesDiff : terminal)
+        _ = window.makeFirstResponder(isOverviewShown ? overview : isFilePreviewShown ? filePreview : isChangesDiffShown ? changesDiff : terminal)
     }
 
     // The rule for what a cover is over. Two views cover: the centre diff, over the pane area, and the
@@ -555,9 +552,10 @@ extension AppDelegate {
     //   SwiftTerm reports the pointer moving over its bounds, whatever is on top.
     // - Accessibility: the pane area has no elements while covered (`isCoveredForAccessibility`).
 
-    /// Closes the Overview and the centre diff: what follows acts on a pane, which must be the one in view.
+    /// Closes the Overview, inline file preview, and the centre diff: what follows acts on a pane, which must be the one in view.
     func uncoverPanes() {
         closeOverview()
+        closeFilePreview()
         closeChangesDiff()
     }
 
@@ -573,6 +571,7 @@ extension AppDelegate {
         tabBar.isCoveredForAccessibility = underOverview
         fileSidebar?.isCoveredForAccessibility = underOverview
         changesDiff?.isCoveredForAccessibility = underOverview
+        filePreview?.isCoveredForAccessibility = underOverview
         emptyState?.isCoveredForAccessibility = underOverview
         noticeBar?.isCoveredForAccessibility = underOverview
         sidebarToggle?.isCoveredForAccessibility = underOverview
@@ -597,9 +596,10 @@ extension AppDelegate {
         if isOverviewShown {
             // By name: the command bar, the shortcuts card and the file browser are above the Overview
             // and keep the keyboard.
-            let covered: [NSView?] = [sidebar, tabBar, splitView, fileSidebar, emptyState, changesDiff, noticeBar, sidebarToggle, fileSidebarToggle]
+            let covered: [NSView?] = [sidebar, tabBar, splitView, fileSidebar, emptyState, changesDiff, filePreview, noticeBar, sidebarToggle, fileSidebarToggle]
             return covered.contains { $0.map { view === $0 || view.isDescendant(of: $0) } ?? false } ? overview : nil
         }
+        if isFilePreviewShown, view.isDescendant(of: splitView) { return filePreview }
         guard isChangesDiffShown, view.isDescendant(of: splitView) else { return nil }
         return changesDiff
     }

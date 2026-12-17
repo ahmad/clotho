@@ -536,6 +536,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var changesDiff: ChangesDiffView!
     /// Where the focus and the list were when the centre diff opened: it closes when either moves.
     var changesDiffOpened: (machine: MachineKey, focus: Focus, target: PaneID?)?
+    /// Inline file preview (HTML, Markdown, code, images, PDFs) over the pane area (FilePreviewView.swift).
+    var filePreview: FilePreviewView!
+    /// Where the focus was when the inline file preview opened: it closes when focus moves.
+    var filePreviewOpened: (machine: MachineKey, focus: Focus)?
     /// The Overview: every agent's card, over the window under the window buttons (OverviewView.swift,
     /// Overview.swift). Hidden until View ▸ Overview.
     var overview: OverviewView!
@@ -866,6 +870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         emptyState.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(emptyState)
         let diff = makeChangesDiff()
+        let preview = makeFilePreview()
 
         let corner = WindowButtons(
             target: self,
@@ -905,6 +910,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             diff.bottomAnchor.constraint(equalTo: splitView.bottomAnchor),
             diff.leadingAnchor.constraint(equalTo: splitView.leadingAnchor),
             diff.trailingAnchor.constraint(equalTo: splitView.trailingAnchor),
+            preview.topAnchor.constraint(equalTo: splitView.topAnchor),
+            preview.bottomAnchor.constraint(equalTo: splitView.bottomAnchor),
+            preview.leadingAnchor.constraint(equalTo: splitView.leadingAnchor),
+            preview.trailingAnchor.constraint(equalTo: splitView.trailingAnchor),
             emptyLabel.centerXAnchor.constraint(equalTo: splitView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: splitView.centerYAnchor),
             corner.leadingAnchor.constraint(equalTo: container.leadingAnchor),

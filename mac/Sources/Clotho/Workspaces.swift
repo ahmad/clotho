@@ -64,6 +64,7 @@ extension AppDelegate {
         settingsWindow?.refreshIfNeeded()
         followFocusedPaneInFileSidebar()
         closeChangesDiffIfMoved()
+        closeFilePreviewIfMoved()
         pruneWorkspaceHighlights()
         // An open command bar picks up the change once, after this pass.
         quickOpen?.setNeedsReload()

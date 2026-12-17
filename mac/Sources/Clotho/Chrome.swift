@@ -1072,15 +1072,21 @@ final class SidebarView: NSView {
     /// Kept for compatibility with tests/defaults; the segmented filter bar now shows Working agents directly under All or Working.
     static let workingExpandedKey = "InboxWorkingExpanded"
 
-    /// Active filter tab in the Agents panel's segmented bar.
+    /// Active filter tab in the Agents panel's segmented bar (`.needsYou` persists across relaunches so the user can park on it).
     enum AgentFilter: String, CaseIterable {
         case all, needsYou, done, working
     }
-    private(set) var agentFilter: AgentFilter = .all
+    static let agentsFilterKey = "AgentsDockFilter"
+    private(set) var agentFilter: AgentFilter = {
+        guard let raw = UserDefaults.standard.string(forKey: SidebarView.agentsFilterKey),
+              let saved = AgentFilter(rawValue: raw) else { return .all }
+        return saved
+    }()
 
     func setAgentFilter(_ filter: AgentFilter) {
         guard filter != agentFilter else { return }
         agentFilter = filter
+        UserDefaults.standard.set(filter.rawValue, forKey: Self.agentsFilterKey)
         latest?()
     }
 
@@ -1491,11 +1497,12 @@ final class SidebarView: NSView {
         footer.setUrgentCount(tier1Count)
         // And the Agents panel's header counts, which show while it is collapsed too.
         let inbox = AgentInbox.sections(agents)
-        // Reset filter to All if the selected bucket became empty, so the user never stares at a blank panel.
-        if (agentFilter == .needsYou && inbox.needsYou.isEmpty)
-            || (agentFilter == .done && inbox.done.isEmpty)
+        // Keep `.needsYou` sticky even when empty so the user can park on it and only see items
+        // when something needs them. Reset `.done` / `.working` back to `.all` when they empty out.
+        if (agentFilter == .done && inbox.done.isEmpty)
             || (agentFilter == .working && inbox.working.isEmpty) {
             agentFilter = .all
+            UserDefaults.standard.set(agentFilter.rawValue, forKey: Self.agentsFilterKey)
         }
         agentsHeader.configure(needsYou: inbox.needsYou.count, done: inbox.done.count, working: inbox.working.count,
                                collapsed: isAgentsCollapsed, selectedFilter: agentFilter)
@@ -1604,7 +1611,6 @@ final class SidebarView: NSView {
         // nested subheaders. Needs you and Done-with-message render as readable 2-line cards; Working
         // and message-less Done render as compact 1-line rows.
         order.append(.agentsHeader)
-        let hasAnyAgents = !inbox.needsYou.isEmpty || !inbox.done.isEmpty || !inbox.working.isEmpty
         if agentFilter == .all || agentFilter == .needsYou {
             for entry in inbox.needsYou {
                 let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
@@ -1646,7 +1652,7 @@ final class SidebarView: NSView {
 
         reconcile(column, topEntries)
         reconcile(agentsColumn, panelEntries)
-        isAgentsEmpty = !hasAnyAgents
+        isAgentsEmpty = panelEntries.isEmpty
         applyAgentsLayout()
         updateTreeGuides()
         if let cursor, !order.contains(cursor) { self.cursor = selectedItem ?? order.first }
@@ -2495,6 +2501,7 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
     let filter: SidebarView.AgentFilter
     var onSelect: (() -> Void)?
     var isActive = false { didSet { if isActive != oldValue { applyColors() } } }
+    private(set) var hasUrgentItems = false
     private(set) var isHovering = false { didSet { if isHovering != oldValue { applyColors() } } }
 
     let label = NSTextField(labelWithString: "")
@@ -2561,11 +2568,12 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(text: String, tooltip: String, active: Bool) {
+    func configure(text: String, tooltip: String, active: Bool, urgent: Bool = false) {
         if label.stringValue != text { label.stringValue = text }
         toolTip = tooltip
         setAccessibilityLabel(tooltip)
         isActive = active
+        hasUrgentItems = urgent
         applyColors()
     }
 
@@ -2591,7 +2599,7 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
     }
 
     func applyColors() {
-        let isUrgent = filter == .needsYou
+        let isUrgent = filter == .needsYou && hasUrgentItems
         label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: (isActive || isUrgent) ? .semibold : .medium)
         if isUrgent {
             label.textColor = isActive ? Theme.foreground : Theme.caution
@@ -2600,8 +2608,11 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
         }
         withAppearance {
             let dark = effectiveAppearance.isDark
-            if filter == .needsYou { dot.layer?.backgroundColor = Theme.caution.cgColor }
-            else if filter == .done { dot.layer?.backgroundColor = Theme.success.cgColor }
+            if filter == .needsYou {
+                dot.layer?.backgroundColor = (hasUrgentItems ? Theme.caution : Theme.caution.withAlphaComponent(isActive ? 0.85 : 0.45)).cgColor
+            } else if filter == .done {
+                dot.layer?.backgroundColor = Theme.success.cgColor
+            }
             if isUrgent {
                 let bgAlpha: CGFloat = isActive ? (dark ? 0.28 : 0.24) : (isHovering ? (dark ? 0.22 : 0.18) : (dark ? 0.16 : 0.14))
                 layer?.backgroundColor = Theme.caution.withAlphaComponent(bgAlpha).cgColor
@@ -2627,7 +2638,7 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
 
     private func updateUrgentPulse() {
         guard filter == .needsYou, let layer else { return }
-        let shouldPulse = !isHidden && window != nil && !AgentMarkView.reducesMotion()
+        let shouldPulse = hasUrgentItems && !isHidden && window != nil && !AgentMarkView.reducesMotion()
         let pulsing = layer.animation(forKey: Self.pulseKey) != nil
         guard shouldPulse != pulsing else { return }
         guard shouldPulse else {
@@ -2809,15 +2820,15 @@ final class AgentsPanelHeader: NSView {
         count.stringValue = "\(total)"
         count.isHidden = total == 0
 
-        let showTabs = !collapsed && total > 0
+        let showTabs = !collapsed && (total > 0 || selectedFilter == .needsYou)
         filterTrack.isHidden = !showTabs
         title.isHidden = showTabs
         trailing.isHidden = showTabs
 
         filterSegments[.all]?.configure(text: "All \(total)", tooltip: "All agents (\(total))", active: selectedFilter == .all)
-        filterSegments[.all]?.isHidden = total == 0
-        filterSegments[.needsYou]?.configure(text: "\(needsYou)", tooltip: "Needs you (\(needsYou))", active: selectedFilter == .needsYou)
-        filterSegments[.needsYou]?.isHidden = needsYou == 0
+        filterSegments[.all]?.isHidden = false
+        filterSegments[.needsYou]?.configure(text: "\(needsYou)", tooltip: "Needs you (\(needsYou))", active: selectedFilter == .needsYou, urgent: needsYou > 0)
+        filterSegments[.needsYou]?.isHidden = false
         filterSegments[.done]?.configure(text: "\(done)", tooltip: "Done (\(done))", active: selectedFilter == .done)
         filterSegments[.done]?.isHidden = done == 0
         filterSegments[.working]?.configure(text: "\(working)", tooltip: "Working (\(working))", active: selectedFilter == .working)
