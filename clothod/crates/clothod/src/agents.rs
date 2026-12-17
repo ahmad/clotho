@@ -359,6 +359,9 @@ fn try_permission() -> Result<()> {
     std::io::stdin().take(1 << 20).read_to_string(&mut input)?;
     let v: Value = serde_json::from_str(&input)?;
     let Some(tool) = v["tool_name"].as_str() else { return Ok(()) };
+    if should_skip_permission(&v, tool) {
+        return Ok(());
+    }
     let req_kind = req_kind_for_tool(tool);
     let original_questions = (tool == "AskUserQuestion")
         .then(|| v.get("tool_input").and_then(|ti| ti.get("questions")).filter(|q| q.is_array()).cloned())
@@ -434,11 +437,39 @@ fn permission_hook_output(tool: &str, original_questions: Option<&Value>, r: &Va
     Some(json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 }
 
+/// Whether a Claude Code `PermissionRequest` hook should exit immediately with no output rather
+/// than blocking for an in-app decision.
+///
+/// - In-process subagents carry a non-empty `agent_id` (same `claude` PID as the parent, so
+///   `nested_agent()`'s OS process check cannot see them). Background subagents have no terminal
+///   approval dialog (`noApprovalSurface`), and deferring avoids blocking them for up to an hour
+///   behind a phantom AskBar (real foreground subagent prompts still alert via `Notification`).
+/// - Under `bypassPermissions` or `dontAsk`, Claude is not prompting the user to approve regular
+///   tool calls (`req_kind == "permission"`); interactive tools like `AskUserQuestion` and
+///   `ExitPlanMode` still show their prompt and are kept.
+fn should_skip_permission(v: &Value, tool: &str) -> bool {
+    if v.get("agent_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) {
+        return true;
+    }
+    let mode = v.get("permission_mode").and_then(Value::as_str);
+    if matches!(mode, Some("bypassPermissions" | "dontAsk")) && req_kind_for_tool(tool) == "permission" {
+        return true;
+    }
+    false
+}
+
 /// Identifies one tool call: its name and input. PermissionRequest and PostToolUse carry the
 /// same two, so the call the user answered in the terminal retires its request.
+/// For `AskUserQuestion`, Claude Code adds `answers` onto `tool_input` in `PostToolUse` once the
+/// user answers in the terminal; hashing only `questions` keeps both hooks on the same key.
 fn tool_key(name: &str, input: &Value) -> String {
     use sha2::Digest;
-    let h = sha2::Sha256::digest(format!("{name}\n{input}").as_bytes());
+    let canonical = if name == "AskUserQuestion" {
+        input.get("questions").unwrap_or(input)
+    } else {
+        input
+    };
+    let h = sha2::Sha256::digest(format!("{name}\n{canonical}").as_bytes());
     h.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -3648,5 +3679,43 @@ mod tests {
             json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", "message": "Later"}}})
         );
         assert!(permission_hook_output("AskUserQuestion", Some(orig_qs), &json!({"retired": true})).is_none());
+    }
+
+    #[test]
+    fn permission_skip_rules_and_ask_user_question_tool_key() {
+        // Subagents (in-process Agent tool with agent_id) are skipped so background subagents
+        // never block behind a phantom approval bar with no terminal dialog.
+        assert!(should_skip_permission(&json!({"agent_id": "a1682207", "permission_mode": "default", "tool_name": "Bash"}), "Bash"));
+        assert!(should_skip_permission(&json!({"agent_id": "a1682207", "permission_mode": "bypassPermissions", "tool_name": "Bash"}), "Bash"));
+        assert!(should_skip_permission(&json!({"agent_id": "a1682207", "permission_mode": "default", "tool_name": "AskUserQuestion"}), "AskUserQuestion"));
+
+        // bypassPermissions and dontAsk skip regular tool approvals, but keep interactive
+        // AskUserQuestion / ExitPlanMode / EnterPlanMode prompts from the main agent.
+        assert!(should_skip_permission(&json!({"permission_mode": "bypassPermissions", "tool_name": "Bash"}), "Bash"));
+        assert!(should_skip_permission(&json!({"permission_mode": "bypassPermissions", "tool_name": "Edit"}), "Edit"));
+        assert!(should_skip_permission(&json!({"permission_mode": "dontAsk", "tool_name": "Bash"}), "Bash"));
+        assert!(!should_skip_permission(&json!({"permission_mode": "bypassPermissions", "tool_name": "AskUserQuestion"}), "AskUserQuestion"));
+        assert!(!should_skip_permission(&json!({"permission_mode": "bypassPermissions", "tool_name": "ExitPlanMode"}), "ExitPlanMode"));
+        assert!(!should_skip_permission(&json!({"permission_mode": "bypassPermissions", "tool_name": "EnterPlanMode"}), "EnterPlanMode"));
+
+        // Normal modes (default, acceptEdits, plan, or absent) without agent_id are kept.
+        for mode in [Some("default"), Some("acceptEdits"), Some("plan"), None] {
+            let mut v = json!({"tool_name": "Bash"});
+            if let Some(m) = mode {
+                v["permission_mode"] = json!(m);
+            }
+            assert!(!should_skip_permission(&v, "Bash"), "mode={mode:?}");
+        }
+        assert!(!should_skip_permission(&json!({"agent_id": "", "permission_mode": "default", "tool_name": "Bash"}), "Bash"));
+
+        // AskUserQuestion PostToolUse appends `answers` onto `tool_input`; tool_key must match
+        // PermissionRequest's key so answering in the terminal retires Clotho's request.
+        let qs = json!([{"question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}]);
+        let before = json!({"questions": qs});
+        let after = json!({"questions": qs, "answers": {"Ship it?": "Yes"}});
+        let other = json!({"questions": [{"question": "Different?", "options": []}]});
+        assert_eq!(tool_key("AskUserQuestion", &before), tool_key("AskUserQuestion", &after));
+        assert_ne!(tool_key("AskUserQuestion", &before), tool_key("AskUserQuestion", &other));
+        assert_ne!(tool_key("Bash", &json!({"command": "ls"})), tool_key("Bash", &json!({"command": "pwd"})));
     }
 }

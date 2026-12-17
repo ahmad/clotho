@@ -1516,6 +1516,78 @@ async fn requests_answered_in_the_terminal_go_stale() {
     assert!(e.to_string().contains("stale"), "{e}");
 }
 
+/// Subagent PermissionRequest hooks (`agent_id` set) and non-interactive tool PermissionRequests
+/// under `bypassPermissions` exit immediately with no output and raise no phantom approval request;
+/// interactive `AskUserQuestion` under `bypassPermissions` still raises a request and retires as
+/// soon as `PostToolUse` arrives with `answers` attached.
+#[tokio::test]
+async fn subagent_and_bypass_permission_requests_are_ignored_and_questions_retire() {
+    let env = Env::new();
+    let c = env.client().await;
+    let dir = env.dir.path().join("perm_bypass");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display();
+
+    let subagent_bash = json!({
+        "session_id": "s1", "agent_id": "a1682207", "agent_type": "claude",
+        "permission_mode": "bypassPermissions", "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash", "tool_input": {"command": "cd /tmp/v7p && python3 - <<'EOF'\nprint(1)\nEOF"}
+    }).to_string();
+    let bypass_bash = json!({
+        "session_id": "s1", "permission_mode": "bypassPermissions",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash", "tool_input": {"command": "ls -la /tmp"}
+    }).to_string();
+    let qs = json!([{"question": "Which width rule?", "header": "Width", "multiSelect": false, "options": [{"label": "Two types"}, {"label": "One width"}]}]);
+    let bypass_question = json!({
+        "session_id": "s1", "permission_mode": "bypassPermissions",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "AskUserQuestion", "tool_input": {"questions": qs}
+    }).to_string();
+    let post_question = json!({
+        "session_id": "s1", "permission_mode": "bypassPermissions",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "AskUserQuestion", "tool_input": {"questions": qs, "answers": {"Which width rule?": "Two types"}}
+    }).to_string();
+
+    let h_sub = hook_line(&dir, "sub", "--claude-permission", &subagent_bash, Some("sub.out"));
+    let h_byp = hook_line(&dir, "byp", "--claude-permission", &bypass_bash, Some("byp.out"));
+    let h_ask = hook_line(&dir, "ask", "--claude-permission", &bypass_question, Some("ask.out"));
+    let h_post = hook_line(&dir, "post", "--claude-hook", &post_question, None);
+
+    let script = dir.join("run.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "{h_sub}; echo ok > '{d}/sub.end'; {h_byp}; echo ok > '{d}/byp.end'; ({h_ask}; echo ok > '{d}/ask.end') & read a; {h_post}; wait; sleep 60\n"
+        ),
+    )
+    .unwrap();
+
+    let p = new_pane(&c, sh()).await;
+    c.input(p, format!("sh '{}'\r", script.display()).as_bytes());
+
+    // Both skipped hooks exit immediately with empty stdout.
+    assert_eq!(wait_file(&dir.join("sub.end")).await, "ok\n");
+    assert_eq!(wait_file(&dir.join("byp.end")).await, "ok\n");
+    assert!(std::fs::read_to_string(dir.join("sub.out")).unwrap().is_empty());
+    assert!(std::fs::read_to_string(dir.join("byp.out")).unwrap().is_empty());
+
+    // Only the main-agent AskUserQuestion reaches Clotho as a pending request.
+    let ag = wait_agent(&c, p, "bypass question request", |a| {
+        a["requests"].as_array().is_some_and(|r| r.len() == 1 && r[0]["tool"] == "AskUserQuestion")
+    })
+    .await;
+    let qid = ag["requests"][0]["id"].as_str().unwrap().to_string();
+
+    // Answering in the terminal sends PostToolUse with `answers` added to `tool_input`: retires it.
+    c.input(p, b"\r");
+    assert_eq!(wait_file(&dir.join("ask.end")).await, "ok\n");
+    assert!(std::fs::read_to_string(dir.join("ask.out")).unwrap().is_empty());
+    let e = c.request("agent.decide", json!({"pane": p, "request": qid, "decision": "deny"})).await.unwrap_err();
+    assert!(e.to_string().contains("stale"), "question request should retire on PostToolUse with answers: {e}");
+}
+
 /// An agent the pane's agent runs (an SDK app under test, `claude -p` from a tool) has hooks
 /// too: its reports reach this pane but must not move the pane's agent or push.
 #[tokio::test]
