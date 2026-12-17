@@ -454,7 +454,7 @@ extension AppDelegate {
             }
         })
         if !animate, !show { fileSidebar.isHidden = true }
-        updatePrimaryViewWindowBarInsets()
+        updatePrimaryViewWindowBarInsets(fileSidebarShown: show)
     }
 
     /// Tells the inspector where the focused pane is (every sync; cheap when nothing moved): Files its

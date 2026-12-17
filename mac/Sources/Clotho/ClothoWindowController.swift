@@ -25,6 +25,8 @@ final class ViewWindowBar: NSView {
         isCoveredForAccessibility || super.isAccessibilityHidden()
     }
 
+    let titleStack = NSStackView()
+    let trailingStack = NSStackView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private var dockButton: QuietButton!
@@ -54,17 +56,19 @@ final class ViewWindowBar: NSView {
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let titleStack = NSStackView(views: [titleLabel, subtitleLabel])
         titleStack.orientation = .horizontal
         titleStack.alignment = .centerY
         titleStack.spacing = s(6)
         titleStack.translatesAutoresizingMaskIntoConstraints = false
+        titleStack.addArrangedSubview(titleLabel)
+        titleStack.addArrangedSubview(subtitleLabel)
 
-        let trailingStack = NSStackView(views: [dockButton, newWindowButton])
         trailingStack.orientation = .horizontal
         trailingStack.alignment = .centerY
         trailingStack.spacing = s(4)
         trailingStack.translatesAutoresizingMaskIntoConstraints = false
+        trailingStack.addArrangedSubview(dockButton)
+        trailingStack.addArrangedSubview(newWindowButton)
 
         bottomRule.boxType = .custom
         bottomRule.borderWidth = 0
@@ -81,7 +85,9 @@ final class ViewWindowBar: NSView {
         addSubview(bottomRule)
 
         leadingConstraint = titleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(12))
+        leadingConstraint.priority = .defaultHigh
         trailingConstraint = trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -s(10))
+        trailingConstraint.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             leadingConstraint,
@@ -164,8 +170,7 @@ final class ClothoWindowController: NSWindowController, NSWindowDelegate {
     private var groupViews: [ViewGroupID: ViewGroupView] = [:]
     private var windowedFrame: NSRect?
     private var isClosing = false
-
-    var isSidebarHidden: Bool { sidebarLeading.constant < 0 }
+    private(set) var isSidebarHidden: Bool = true
 
     init(app: AppDelegate, windowID: ClothoWindowID, initialFrame: NSRect? = nil, showSidebar: Bool = false) {
         self.app = app
@@ -215,6 +220,7 @@ final class ClothoWindowController: NSWindowController, NSWindowDelegate {
         container.layer?.masksToBounds = true
 
         sidebar.translatesAutoresizingMaskIntoConstraints = false
+        isSidebarHidden = !showSidebar
         let initialWidth = app?.savedSidebarWidth ?? SidebarView.width
         sidebarWidth = sidebar.widthAnchor.constraint(equalToConstant: initialWidth)
         sidebarLeading = sidebar.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: showSidebar ? 0 : -initialWidth)
@@ -289,14 +295,16 @@ final class ClothoWindowController: NSWindowController, NSWindowDelegate {
             corner.topAnchor.constraint(equalTo: container.topAnchor),
             corner.widthAnchor.constraint(equalToConstant: WindowButtons.width),
             corner.heightAnchor.constraint(equalTo: windowBar.heightAnchor),
+            windowBar.titleStack.leadingAnchor.constraint(greaterThanOrEqualTo: sidebarToggle.trailingAnchor, constant: s(10)),
         ] + AppDelegate.sidebarToggleConstraints(sidebarToggle, corner: corner, sidebar: sidebar))
 
-        updateWindowBarInsets()
+        updateWindowBarInsets(hidden: isSidebarHidden)
         win.contentView = container
     }
 
     func toggleSidebar(animated: Bool = true) {
         let hide = !isSidebarHidden
+        isSidebarHidden = hide
         if !hide { sidebar.isHidden = false }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let runAnim = animated && !reduceMotion
@@ -313,12 +321,13 @@ final class ClothoWindowController: NSWindowController, NSWindowDelegate {
             }
         })
         if !runAnim, hide { sidebar.isHidden = true }
-        updateWindowBarInsets()
+        updateWindowBarInsets(hidden: hide)
         app?.viewStore.updateWindow(windowID, sidebarVisible: !hide)
     }
 
-    private func updateWindowBarInsets() {
-        let leading = isSidebarHidden ? AppDelegate.hiddenTabBarInset : s(12)
+    private func updateWindowBarInsets(hidden: Bool? = nil) {
+        let isHidden = hidden ?? isSidebarHidden
+        let leading = isHidden ? AppDelegate.hiddenTabBarInset : s(12)
         windowBar.setInsets(leading: leading, trailing: s(10))
     }
 

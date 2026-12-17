@@ -6,6 +6,10 @@ import XCTest
 
 @MainActor
 final class UnifiedViewsIntegrationTests: XCTestCase {
+    override func setUp() {
+        _ = NSApplication.shared
+    }
+
     func testViewCanvasRendersTerminalAndFilePreviewSideBySideWithMaximize() {
         let store = ViewStore(storageURL: nil)
         let created = store.createRootView(with: .terminal(machine: AppDelegate.localKey, pane: 1), title: "Work")
@@ -159,5 +163,33 @@ final class UnifiedViewsIntegrationTests: XCTestCase {
 
         localSession.store.stop()
         linuxSession.store.stop()
+    }
+
+    func testWindowBarTitleNeverOverlapsTrafficLightsOrSidebarToggle() throws {
+        UserDefaults.standard.set(true, forKey: "LaunchInBackground")
+        defer { UserDefaults.standard.removeObject(forKey: "LaunchInBackground") }
+
+        let app = AppDelegate()
+        app.connections[AppDelegate.localKey] = MachineConnection(machine: .local, backend: FakeBackend())
+        let created = app.viewStore.createRootView(with: .terminal(machine: AppDelegate.localKey, pane: 1), title: "External data enrichment tools")
+        let peer = try XCTUnwrap(app.popOutRootIntoPeerWindow(created.root, at: NSRect(x: 100, y: 100, width: 900, height: 600)))
+        defer { peer.closeThisWindow() }
+
+        func assertNoOverlap(_ context: String) throws {
+            peer.container.layoutSubtreeIfNeeded()
+            let corner = try XCTUnwrap(peer.container.subviews.first { $0 is WindowButtons })
+            let toggle = try XCTUnwrap(peer.container.subviews.first { ($0 as? QuietButton)?.accessibilityLabel() == "Show/Hide Sidebar" })
+            let cornerRect = peer.container.convert(corner.bounds, from: corner)
+            let toggleRect = peer.container.convert(toggle.bounds, from: toggle)
+            let titleRect = peer.container.convert(peer.windowBar.titleStack.bounds, from: peer.windowBar.titleStack)
+            XCTAssertGreaterThanOrEqual(titleRect.minX, cornerRect.maxX, "\(context): title must clear traffic lights")
+            XCTAssertGreaterThanOrEqual(titleRect.minX, toggleRect.maxX + 6, "\(context): title must clear sidebar toggle")
+        }
+
+        try assertNoOverlap("initial popped-out (sidebar hidden)")
+        peer.toggleSidebar(animated: false)
+        try assertNoOverlap("after showing sidebar")
+        peer.toggleSidebar(animated: false)
+        try assertNoOverlap("after hiding sidebar again")
     }
 }

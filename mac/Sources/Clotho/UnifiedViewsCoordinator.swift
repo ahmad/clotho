@@ -17,7 +17,7 @@ extension AppDelegate {
 
     /// The `ClothoWindowID` for whichever Clotho window is currently key (falling back to the primary window).
     var activeClothoWindowID: ClothoWindowID {
-        if let keyWin = NSApp.keyWindow,
+        if let keyWin = NSApp?.keyWindow,
            let peer = peerWindows.values.first(where: { $0.window === keyWin }) {
             return peer.windowID
         }
@@ -25,7 +25,7 @@ extension AppDelegate {
     }
 
     var activePeerController: ClothoWindowController? {
-        guard let keyWin = NSApp.keyWindow else { return nil }
+        guard let keyWin = NSApp?.keyWindow else { return nil }
         return peerWindows.values.first { $0.window === keyWin }
     }
 
@@ -66,7 +66,7 @@ extension AppDelegate {
         }
         container.addSubview(viewCanvas, positioned: .above, relativeTo: splitView)
 
-        NSLayoutConstraint.activate([
+        var barConstraints: [NSLayoutConstraint] = [
             viewWindowBar.topAnchor.constraint(equalTo: tabBar.topAnchor),
             viewWindowBar.bottomAnchor.constraint(equalTo: tabBar.bottomAnchor),
             viewWindowBar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
@@ -76,16 +76,27 @@ extension AppDelegate {
             viewCanvas.bottomAnchor.constraint(equalTo: splitView.bottomAnchor),
             viewCanvas.leadingAnchor.constraint(equalTo: splitView.leadingAnchor),
             viewCanvas.trailingAnchor.constraint(equalTo: splitView.trailingAnchor),
-        ])
+        ]
+        // Keep the top-bar title & action buttons mathematically clear of the window traffic lights,
+        // sidebar toggle, and right inspector toggle at all times (including mid-animation!).
+        if let sidebarToggle {
+            barConstraints.append(viewWindowBar.titleStack.leadingAnchor.constraint(greaterThanOrEqualTo: sidebarToggle.trailingAnchor, constant: s(10)))
+        }
+        if let fileSidebarToggle {
+            barConstraints.append(viewWindowBar.trailingStack.trailingAnchor.constraint(lessThanOrEqualTo: fileSidebarToggle.leadingAnchor, constant: -s(8)))
+        }
+        NSLayoutConstraint.activate(barConstraints)
 
         wireUnifiedSidebar(sidebar, forWindow: primaryWindowID)
         updatePrimaryViewWindowBarInsets()
     }
 
-    func updatePrimaryViewWindowBarInsets() {
+    func updatePrimaryViewWindowBarInsets(sidebarHidden: Bool? = nil, fileSidebarShown: Bool? = nil) {
         guard let viewWindowBar else { return }
-        let leading = isSidebarHidden ? Self.hiddenTabBarInset : s(12)
-        let trailing = isFileSidebarShown ? s(10) : (Self.sidebarToggleSize + s(16))
+        let isHidden = sidebarHidden ?? isSidebarHidden
+        let rightShown = fileSidebarShown ?? isFileSidebarShown
+        let leading = isHidden ? Self.hiddenTabBarInset : s(12)
+        let trailing = rightShown ? s(10) : (Self.sidebarToggleSize + s(16))
         viewWindowBar.setInsets(leading: leading, trailing: trailing)
     }
 

@@ -2025,7 +2025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         })
         if !animate, hide { sidebar.isHidden = true }
-        updatePrimaryViewWindowBarInsets()
+        updatePrimaryViewWindowBarInsets(sidebarHidden: hide)
     }
 
     // Wide enough to read long agent titles in the sidebar's inbox (rows stay one line each).
