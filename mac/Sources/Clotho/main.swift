@@ -2023,10 +2023,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tabBarLeading.constant = isSidebarHidden ? Self.hiddenTabBarInset : 0
     }
 
-    // View › Zoom In / Zoom Out / Actual Size: the whole app, chrome and terminal together.
-    @objc func zoomIn(_ sender: Any?) { setUIScale(UIScale.next(UIScale.factor, steps: 1)) }
-    @objc func zoomOut(_ sender: Any?) { setUIScale(UIScale.next(UIScale.factor, steps: -1)) }
-    @objc func resetZoom(_ sender: Any?) { setUIScale(1) }
+    // View › Zoom In / Zoom Out / Actual Size: zooms the inline preview when focused, otherwise the whole app.
+    @objc func zoomIn(_ sender: Any?) {
+        if isFilePreviewShown && filePreview.hasKeyboard { filePreview.zoomIn(); return }
+        setUIScale(UIScale.next(UIScale.factor, steps: 1))
+    }
+    @objc func zoomOut(_ sender: Any?) {
+        if isFilePreviewShown && filePreview.hasKeyboard { filePreview.zoomOut(); return }
+        setUIScale(UIScale.next(UIScale.factor, steps: -1))
+    }
+    @objc func resetZoom(_ sender: Any?) {
+        if isFilePreviewShown && filePreview.hasKeyboard { filePreview.resetZoom(); return }
+        setUIScale(1)
+    }
 
     // ⌥⌘= / ⌥⌘- / ⌥⌘0: only the terminal text, as a base size the app zoom then scales.
     @objc func terminalZoomIn(_ sender: Any?) { setFontSize(fontSize + 1) }

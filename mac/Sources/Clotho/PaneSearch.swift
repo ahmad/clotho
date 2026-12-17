@@ -450,16 +450,21 @@ extension AppDelegate {
         return paneHosts[PaneKey(machine: focusedMachine, pane: pane)]
     }
 
-    // Find is for the pane in view: the centre diff closes first (`focusedPaneHostForAction`).
-    @objc func findInPane(_ sender: Any?) { focusedPaneHostForAction()?.showFind() }
+    // Find is for the pane or inline file preview in view.
+    @objc func findInPane(_ sender: Any?) {
+        if isFilePreviewShown { filePreview.showFind(); return }
+        focusedPaneHostForAction()?.showFind()
+    }
 
     @objc func findNextInPane(_ sender: Any?) {
+        if isFilePreviewShown { filePreview.findNext(); return }
         guard let host = focusedPaneHostForAction() else { return }
         guard let search = host.search else { return host.showFind() }
         search.step(older: true)
     }
 
     @objc func findPreviousInPane(_ sender: Any?) {
+        if isFilePreviewShown { filePreview.findPrevious(); return }
         guard let host = focusedPaneHostForAction() else { return }
         guard let search = host.search else { return host.showFind() }
         search.step(older: false)

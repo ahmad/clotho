@@ -361,6 +361,10 @@ extension AppDelegate {
     }
 
     @objc func renameTab(_ sender: Any?) {
+        if isFilePreviewShown && filePreview.hasKeyboard {
+            filePreview.reload()
+            return
+        }
         uncoverWindow()
         guard let tab = store.focusedTab else { return }
         renameTab(withID: tab.id)

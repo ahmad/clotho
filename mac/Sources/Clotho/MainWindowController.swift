@@ -584,7 +584,7 @@ extension AppDelegate {
                     return
                 }
                 openFilePreview(machineKey: machine, machine: conn.machine, path: existing, line: line,
-                                repoRoot: repoRoot, backend: backend)
+                                repoRoot: repoRoot, backend: backend, machineHome: home)
                 return
             }
 
@@ -598,7 +598,7 @@ extension AppDelegate {
                             return
                         }
                         openFilePreview(machineKey: machine, machine: conn.machine, path: candidate, line: line,
-                                        repoRoot: repoRoot, backend: backend)
+                                        repoRoot: repoRoot, backend: backend, machineHome: home)
                         return
                     }
                 }

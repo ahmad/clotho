@@ -723,6 +723,13 @@ extension AppDelegate {
             }
         })
         if single, isFile {
+            menu.addItem(ClosureMenuItem(title: "Preview in Clotho") { [weak self] in
+                guard let self, let backend = try? fileBackend(for: first.machine) else { return }
+                let key = first.machine.key
+                let home = connections[key]?.store.hello?.machine?.home ?? (first.machine.isLocal ? NSHomeDirectory() : nil)
+                openFilePreview(machineKey: key, machine: first.machine, path: first.path, line: nil,
+                                repoRoot: store.focusedPane?.git?.root, backend: backend, machineHome: home)
+            })
             menu.addItem(ClosureMenuItem(title: "Open With…") { [weak self] in self?.chooseAppToOpen(first, size: entry?.size) })
         }
         menu.addItem(.separator())
