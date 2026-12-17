@@ -1,9 +1,11 @@
-# Status and handoff (2026-12-17, after clothod 0.1.44, relay 03349ad4, Mac 1.0.42, iOS 202612160905)
+# Status and handoff (2026-12-17, after clothod 0.1.44, relay 03349ad4, Mac 1.0.43, iOS 202612160905)
 
 CLAUDE.md has the rules, including Shipping (ship verified work without asking) and the Mac's disk
 rule. This file has where things stand. The main session keeps it current.
 
 ## Where things stand
+
+- **Mac 1.0.43**, build 202612172310 (f8082b2, clothod 0.1.44 bundled), is public: restores grouping sidebar Views by machine as the default (`SidebarViewsGrouping.byMachine`, with collapsible `MachineHeader` sections, laptop/server icons, live status dots, vertical tree guides, per-machine `+`, offline `Connect` rows, and an automatic `Multi-Machine` group for cross-machine Views), plus a 1-click toggle button in the `VIEWS` header to flip between *Grouped by Machine* and *Flat View list* (persisted in `SidebarViewsGrouping` and synced across all peer windows). Verified 54/54 targeted Mac tests (`UnifiedViewsIntegrationTests` 5/5, `ViewStoreTests` 4/4, `SidebarAgentsPanelTests`, `SidebarInboxTests`, `WorkspaceHighlightTests`). Published to clotho.app (notarization eaeb48f3-aa51-475c-8307-f7fb99bd0d79).
 
 - **Mac 1.0.42**, build 202612172204 (11812c1, clothod 0.1.44 bundled), is public: fixes the unified View top-bar title overlapping the window traffic lights and sidebar toggle when the sidebar is hidden (animated `⌘/` toggle or popped-out windows). Pins `ViewWindowBar.titleStack` with required clearance constraints (`>= sidebarToggle.trailing + s(10)` and `trailingStack <= fileSidebarToggle.leading - s(8)`) and tracks `sidebarHidden` explicitly so animated toggles never read stale animator values. Verified 10/10 targeted tests (`UnifiedViewsIntegrationTests` 4/4 including `testWindowBarTitleNeverOverlapsTrafficLightsOrSidebarToggle`, `ViewStoreTests` 4/4, `WindowChromeTests` 2/2). Published to clotho.app (notarization 2a3e830a-ff9f-4274-969e-181da89896df).
 
