@@ -1,9 +1,14 @@
-# Status and handoff (2026-12-17, after clothod 0.1.43, relay 03349ad4, Mac 1.0.37, iOS 202612160905)
+# Status and handoff (2026-12-17, after clothod 0.1.43, relay 03349ad4, Mac 1.0.38, iOS 202612160905)
 
 CLAUDE.md has the rules, including Shipping (ship verified work without asking) and the Mac's disk
 rule. This file has where things stand. The main session keeps it current.
 
 ## Where things stand
+
+- **Mac 1.0.38**, build 202612171730 (cde8c00, clothod 0.1.43 bundled), is public:
+  1. **Sticky `Needs you` sidebar filter:** `Needs you` stays visible in the Agents filter bar and sticky across updates and restarts (`AgentsDockFilter`) even when 0 agents need you, so you can leave the sidebar on `Needs you` and only see items as they need attention.
+  2. **Clickable files & web URLs across all assistants and machines:** Plain single-click (plus `⌘`-click) and OSC 8 hyperlinks in terminals (including `file://` URIs, literal Markdown `[label](target)` links, and bare filenames with image/PDF/doc extensions). `http`/`https` URLs open in the default browser; local and remote files resolve via `FileBackend.stat` and open inline in the new `FilePreviewView` overlay (live `WKWebView` with `clotho-file://` scheme handler loading relative local/remote assets for HTML, XSS-safe Markdown rendering, SVG, native images and PDFs, line-numbered syntax-highlighted code with `:line` jump, `Preview | Source` toggle, `⌘F` find bar, `⌘R` reload, Open in App, Copy Path, `Esc`/`⌘W` to close).
+  Verified 70/70 targeted tests (`FilePreviewTests|Phase3MacTests|SidebarInboxTests|SidebarAgentsPanelTests|AgentMarkTests`) + full 656-test suite on the build Mac (lone timing flake in `AgentAnswerReplyPathTests` passed 7/7 on isolated rerun; `FilePreviewTests` 5/5 after scrub fix). Published to clotho.app (notarization bc85b3e5-bc51-4228-a097-38f244db0c46).
 
 - **Mac 1.0.37**, build 202612171708 (7846300, clothod 0.1.43 bundled), is public: balanced sidebar machine icon optical sizing (`laptopcomputer` 12.5 pt vs `server.rack` 10.5 pt in a 16×13 pt slot), higher-contrast `Needs you` / `Error` 2-line cards (cleaner blended surface, 3 pt left accent bar, brighter tab/age/line-2 contrast), and Reduce-Motion-respecting attention animations (marquee sheen + breathing border on urgent cards, pulsing beacon ring on urgent `AgentMarkView` dots, glowing pulse on urgent `AgentChip` pills, highlighted pulsing `Needs you` filter pill). Verified 46/46 targeted sidebar/mark/scale/reply-path tests + full 651-test suite on the build Mac. Published to clotho.app (feed, redirect, and zip checked live, notarization a3a9637a-dd8b-4998-8450-e6039528086a).
 
