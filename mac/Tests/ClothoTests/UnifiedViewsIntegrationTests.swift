@@ -192,4 +192,51 @@ final class UnifiedViewsIntegrationTests: XCTestCase {
         peer.toggleSidebar(animated: false)
         try assertNoOverlap("after hiding sidebar again")
     }
+
+    func testSidebarGroupingByMachineMultiMachineAndFlatToggle() throws {
+        let savedGrouping = UserDefaults.standard.string(forKey: SidebarViewsGrouping.defaultsKey)
+        defer {
+            if let savedGrouping {
+                UserDefaults.standard.set(savedGrouping, forKey: SidebarViewsGrouping.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: SidebarViewsGrouping.defaultsKey)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: SidebarViewsGrouping.defaultsKey)
+        XCTAssertEqual(SidebarViewsGrouping.current, .byMachine, "grouping by machine is the default")
+
+        let app = AppDelegate()
+        let localSession = MachineConnection(machine: .local, backend: FakeBackend())
+        let linuxMachine = Machine(id: "linux-grp", label: "Personal Linux", target: "user@linux", isEnabled: true)
+        let linuxSession = MachineConnection(machine: linuxMachine, backend: FakeBackend())
+        app.connections[AppDelegate.localKey] = localSession
+        app.connections[linuxMachine.key] = linuxSession
+
+        let localRoot = app.viewStore.createRootView(with: .terminal(machine: AppDelegate.localKey, pane: 1), title: "Local Shell")
+        let linuxRoot = app.viewStore.createRootView(with: .terminal(machine: linuxMachine.key, pane: 2), title: "Clotho")
+        let mixedRoot = app.viewStore.createRootView(with: .terminal(machine: AppDelegate.localKey, pane: 3), title: "Hybrid")
+        _ = app.viewStore.addView(.terminal(machine: linuxMachine.key, pane: 4), into: mixedRoot.group)
+
+        let flatItems = app.unifiedSidebarItems(selectedRootID: localRoot.root)
+        let groups = app.unifiedSidebarMachineGroups(items: flatItems)
+        XCTAssertEqual(groups.first?.title, "Multi-Machine")
+        XCTAssertEqual(groups.first?.items.map(\.id), [mixedRoot.root])
+        XCTAssertEqual(groups.first(where: { $0.key == AppDelegate.localKey })?.items.map(\.id), [localRoot.root])
+        XCTAssertEqual(groups.first(where: { $0.key == linuxMachine.key })?.items.map(\.id), [linuxRoot.root])
+
+        let sidebar = SidebarView(frame: NSRect(x: 0, y: 0, width: 240, height: 640))
+        func machineHeaderCount(in view: NSView) -> Int {
+            view.subviews.reduce(0) { $0 + ($1 is MachineHeader ? 1 : 0) + machineHeaderCount(in: $1) }
+        }
+
+        sidebar.updateUnifiedViews(agents: [], items: flatItems, machineGroups: groups,
+                                   machineChoices: app.machinePickerChoices(), grouping: .byMachine)
+        XCTAssertGreaterThanOrEqual(machineHeaderCount(in: sidebar), 3, "renders Multi-Machine + local + linux headers")
+        XCTAssertEqual(sidebar.unifiedViewRows.count, 3)
+
+        sidebar.updateUnifiedViews(agents: [], items: flatItems, machineGroups: groups,
+                                   machineChoices: app.machinePickerChoices(), grouping: .flat)
+        XCTAssertEqual(machineHeaderCount(in: sidebar), 0, "flat mode hides machine headers")
+        XCTAssertEqual(sidebar.unifiedViewRows.count, 3)
+    }
 }

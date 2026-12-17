@@ -363,7 +363,7 @@ extension AppDelegate {
         session.store.backend.reconnectNow()
     }
 
-    private func connectionStatus(_ state: ConnectionState, isLocal: Bool) -> (NSColor?, String?) {
+    func connectionStatus(_ state: ConnectionState, isLocal: Bool) -> (NSColor?, String?) {
         switch state {
         case .connected: return (isLocal ? nil : Theme.success, nil)
         case .idle: return (Theme.dimText, "Starting…")

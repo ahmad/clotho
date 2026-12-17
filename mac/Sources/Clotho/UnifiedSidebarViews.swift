@@ -1,6 +1,26 @@
 import AppKit
 import ClothoKit
 
+/// How the unified `VIEWS` section in the sidebar organizes top-level Views:
+/// - `.byMachine` (default): grouped under familiar collapsible machine headers (`MacBook`, remote
+///   servers, plus a `Multi-Machine` group whenever a View combines multiple machines).
+/// - `.flat`: one unified flat list with subtle per-View machine icons for manual cross-machine ordering.
+enum SidebarViewsGrouping: String, CaseIterable, Sendable {
+    case byMachine = "by_machine"
+    case flat = "flat"
+
+    static let defaultsKey = "SidebarViewsGrouping"
+
+    static var current: SidebarViewsGrouping {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+                  let mode = SidebarViewsGrouping(rawValue: raw) else { return .byMachine }
+            return mode
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
+    }
+}
+
 /// Display model for one top-level Sidebar View (`RootView`) in the unified Views list.
 struct UnifiedSidebarViewItem: Equatable {
     let id: RootViewID
@@ -16,6 +36,18 @@ struct UnifiedSidebarViewItem: Equatable {
     let isPoppedOutElsewhere: Bool
 }
 
+/// One machine section in the sidebar when `SidebarViewsGrouping.current == .byMachine`.
+struct UnifiedSidebarMachineGroup {
+    let key: MachineKey
+    let title: String
+    let status: (color: NSColor?, text: String?)
+    let isLocal: Bool
+    let isConnected: Bool
+    let retryPaused: String?
+    let isMultiMachineSection: Bool
+    let items: [UnifiedSidebarViewItem]
+}
+
 /// Machine option shown in the `+` New View picker in the unified Views section header.
 struct MachinePickerChoice: Equatable {
     let key: MachineKey
@@ -24,16 +56,19 @@ struct MachinePickerChoice: Equatable {
     let isConnected: Bool
 }
 
-/// Header row for the unified `VIEWS` section at the top of the sidebar, with a `+` button
-/// (click creates a View on the default machine; chevron / right-click lets you pick any machine).
+/// Header row for the unified `VIEWS` section at the top of the sidebar, with:
+/// - a grouping toggle (`By Machine` vs `Flat List`), and
+/// - a `+` button (click creates a View on the default machine; chevron lets you pick any machine).
 final class UnifiedViewsSectionHeader: NSView {
     static var height: CGFloat { s(24) }
 
     var onCreateDefault: (() -> Void)?
     var onCreateOnMachine: ((MachineKey) -> Void)?
     var onConnectMachine: ((MachineKey) -> Void)?
+    var onToggleGrouping: (() -> Void)?
 
     private let titleLabel = NSTextField(labelWithString: "VIEWS")
+    private(set) var groupingButton: QuietButton!
     private var addButton: QuietButton!
     private var pickerButton: QuietButton!
     private var choices: [MachinePickerChoice] = []
@@ -43,6 +78,11 @@ final class UnifiedViewsSectionHeader: NSView {
         titleLabel.font = .systemFont(ofSize: s(10.5), weight: .semibold)
         titleLabel.textColor = Theme.dimText
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        groupingButton = QuietButton(symbol: "list.bullet.indent", label: "Group Views by Machine", pointSize: s(10.5)) { [weak self] in
+            self?.onToggleGrouping?()
+        }
+        groupingButton.translatesAutoresizingMaskIntoConstraints = false
 
         addButton = QuietButton(symbol: "plus", label: "New View", pointSize: s(11)) { [weak self] in
             self?.onCreateDefault?()
@@ -57,11 +97,12 @@ final class UnifiedViewsSectionHeader: NSView {
         pickerButton.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(titleLabel)
+        addSubview(groupingButton)
         addSubview(addButton)
         addSubview(pickerButton)
 
         NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(6)),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(4)),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             pickerButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -s(2)),
             pickerButton.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -71,14 +112,28 @@ final class UnifiedViewsSectionHeader: NSView {
             addButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             addButton.widthAnchor.constraint(equalToConstant: s(18)),
             addButton.heightAnchor.constraint(equalToConstant: s(18)),
+            groupingButton.trailingAnchor.constraint(equalTo: addButton.leadingAnchor, constant: -s(3)),
+            groupingButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            groupingButton.widthAnchor.constraint(equalToConstant: s(20)),
+            groupingButton.heightAnchor.constraint(equalToConstant: s(18)),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(choices: [MachinePickerChoice]) {
+    func configure(choices: [MachinePickerChoice], grouping: SidebarViewsGrouping) {
         self.choices = choices
         pickerButton.isHidden = choices.count <= 1
+        let symbol = grouping == .byMachine ? "list.bullet.indent" : "list.bullet"
+        groupingButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Toggle View Grouping")?
+            .withSymbolConfiguration(.init(pointSize: s(10.5), weight: .medium))
+        if grouping == .byMachine {
+            groupingButton.toolTip = "Grouped by machine — click to switch to flat View list"
+            groupingButton.setAccessibilityLabel("Grouped by machine")
+        } else {
+            groupingButton.toolTip = "Flat View list — click to group Views by machine"
+            groupingButton.setAccessibilityLabel("Flat View list")
+        }
     }
 
     private func showMachineMenu() {
@@ -108,23 +163,25 @@ final class UnifiedViewsSectionHeader: NSView {
 
 /// One top-level Sidebar View (`RootView`) row in the unified Views sidebar.
 ///
-/// Supports balanced machine icon, inline double-click rename, hover `+` to add a nested View tab,
-/// aggregated agent badge, quiet View count digit, and full `ViewDrag` drag-out (reorder in sidebar,
-/// merge into another View, drop into a split cell, or pop out onto the desktop!).
+/// Supports optional leading machine icon (shown in flat/multi-machine lists, hidden under a machine header
+/// so titles align cleanly on the tree rail), inline double-click rename, hover `+` to add a nested View tab,
+/// aggregated agent badge, quiet View count digit, and full `ViewDrag` drag-out.
 final class UnifiedViewSidebarRow: SidebarRow {
     let rootID: RootViewID
     var onNewViewTab: (() -> Void)?
 
     private let machineIconView = NSImageView()
     private let windowDot = NSView()
+    private var labelLeadingConstraint: NSLayoutConstraint?
     private var dragStartPoint: NSPoint?
     private var didStartViewDrag = false
     private var currentSymbol = "laptopcomputer"
 
     init(rootID: RootViewID) {
         self.rootID = rootID
-        super.init(indent: s(26), fontSize: 12, closable: true)
+        super.init(indent: SidebarRow.treeLabelInset, fontSize: 12, closable: true)
         restingTextColor = Theme.foreground
+        labelLeadingConstraint = constraints.first { $0.firstItem === label && $0.firstAttribute == .leading }
 
         machineIconView.imageScaling = .scaleProportionallyDown
         machineIconView.translatesAutoresizingMaskIntoConstraints = false
@@ -158,13 +215,17 @@ final class UnifiedViewSidebarRow: SidebarRow {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(_ item: UnifiedSidebarViewItem) {
+    func configure(_ item: UnifiedSidebarViewItem, showsMachineIcon: Bool = true) {
         if label.stringValue != item.title { label.stringValue = item.title }
         currentSymbol = item.machineSymbol
-        let pointSize: CGFloat = item.machineSymbol == "laptopcomputer" ? s(11.5) : s(10.5)
-        machineIconView.image = NSImage(systemSymbolName: item.machineSymbol, accessibilityDescription: item.machineTooltip)?
-            .withSymbolConfiguration(.init(pointSize: pointSize, weight: .medium))
-        machineIconView.contentTintColor = item.isSelected ? Theme.foreground.withAlphaComponent(0.85) : Theme.dimText
+        machineIconView.isHidden = !showsMachineIcon
+        labelLeadingConstraint?.constant = showsMachineIcon ? s(26) : SidebarRow.treeLabelInset
+        if showsMachineIcon {
+            let pointSize: CGFloat = item.machineSymbol == "laptopcomputer" ? s(11.5) : s(10.5)
+            machineIconView.image = NSImage(systemSymbolName: item.machineSymbol, accessibilityDescription: item.machineTooltip)?
+                .withSymbolConfiguration(.init(pointSize: pointSize, weight: .medium))
+            machineIconView.contentTintColor = item.isSelected ? Theme.foreground.withAlphaComponent(0.85) : Theme.dimText
+        }
         highlight = item.highlight?.color
         isSelected = item.isSelected
         windowDot.isHidden = !item.isPoppedOutElsewhere

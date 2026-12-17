@@ -120,6 +120,9 @@ extension AppDelegate {
         targetSidebar.onRootViewMenu = { [weak self] rootID in
             self?.rootViewContextMenu(rootID, windowID: windowID) ?? NSMenu()
         }
+        targetSidebar.onToggleViewsGrouping = { [weak self] in
+            self?.toggleSidebarViewsGrouping()
+        }
         targetSidebar.onViewDropPromoteOrReorder = { [weak self] payload, index in
             self?.handleSidebarPromoteOrReorder(payload, index: index, windowID: windowID)
         }
@@ -135,6 +138,8 @@ extension AppDelegate {
                 self?.agentMenu(machine: machine, pane: pane, canReply: canReply) ?? NSMenu()
             }
             targetSidebar.agentsMenu = { [weak self] in self?.agentsNotificationMenu() ?? NSMenu() }
+            targetSidebar.machineMenu = { [weak self] key in self?.menu(forMachine: key) ?? NSMenu() }
+            targetSidebar.onReconnect = { [weak self] in self?.reconnect($0) }
             targetSidebar.onConnect = { [weak self] key in
                 guard let self, let machine = self.remoteMachines.first(where: { $0.key == key }) else { return }
                 self.connect(machine, show: true)
@@ -202,10 +207,13 @@ extension AppDelegate {
 
             if hasRoots {
                 let primaryRootID = viewStore.windows[primaryWindowID]?.activeRoot
+                let flatItems = unifiedSidebarItems(selectedRootID: primaryRootID)
                 sidebar.updateUnifiedViews(
                     agents: agents,
-                    items: unifiedSidebarItems(selectedRootID: primaryRootID),
-                    machineChoices: machinePickerChoices()
+                    items: flatItems,
+                    machineGroups: unifiedSidebarMachineGroups(items: flatItems),
+                    machineChoices: machinePickerChoices(),
+                    grouping: SidebarViewsGrouping.current
                 )
                 sidebar.setProgress(agentProgress(agents))
 
@@ -243,6 +251,109 @@ extension AppDelegate {
     /// Lightweight re-sync triggered when `viewStore` mutates directly (drag, tab switch, rename, split).
     func syncUnifiedViewsOnly() {
         syncUnifiedViews(agents: agentEntries())
+    }
+
+    func toggleSidebarViewsGrouping() {
+        SidebarViewsGrouping.current = (SidebarViewsGrouping.current == .byMachine) ? .flat : .byMachine
+        syncUnifiedViewsOnly()
+    }
+
+    /// Groups unified Sidebar Views by machine (plus a `Multi-Machine` group whenever a View combines
+    /// multiple machines), preserving each machine's live connection dot and offline `Connect` action.
+    func unifiedSidebarMachineGroups(items: [UnifiedSidebarViewItem]) -> [UnifiedSidebarMachineGroup] {
+        var multiMachineItems: [UnifiedSidebarViewItem] = []
+        var itemsByMachine: [MachineKey: [UnifiedSidebarViewItem]] = [:]
+
+        for item in items {
+            let machines = viewStore.machines(in: item.id)
+            if machines.count > 1 {
+                multiMachineItems.append(item)
+            } else {
+                let key = machines.first ?? viewStore.roots[item.id]?.sourceWorkspace?.machine ?? Self.localKey
+                itemsByMachine[key, default: []].append(item)
+            }
+        }
+
+        var groups: [UnifiedSidebarMachineGroup] = []
+        if !multiMachineItems.isEmpty {
+            groups.append(UnifiedSidebarMachineGroup(
+                key: "__multi_machine__",
+                title: "Multi-Machine",
+                status: (Theme.accent, "Views spanning multiple machines"),
+                isLocal: false,
+                isConnected: true,
+                retryPaused: nil,
+                isMultiMachineSection: true,
+                items: multiMachineItems
+            ))
+        }
+
+        var includedKeys = Set<MachineKey>()
+        if let local = connections[Self.localKey] {
+            includedKeys.insert(Self.localKey)
+            groups.append(UnifiedSidebarMachineGroup(
+                key: Self.localKey,
+                title: local.title,
+                status: connectionStatus(local.store.connection, isLocal: true),
+                isLocal: true,
+                isConnected: true,
+                retryPaused: nil,
+                isMultiMachineSection: false,
+                items: itemsByMachine[Self.localKey] ?? []
+            ))
+        }
+
+        for machine in remoteMachines {
+            includedKeys.insert(machine.key)
+            if let session = connections[machine.key] {
+                let paused = session.store.retryPaused
+                let status = paused ? Self.pausedStatus(machine.label) : connectionStatus(session.store.connection, isLocal: false)
+                groups.append(UnifiedSidebarMachineGroup(
+                    key: machine.key,
+                    title: machine.label,
+                    status: status,
+                    isLocal: false,
+                    isConnected: true,
+                    retryPaused: paused ? Self.pausedReason(session.store.connection) : nil,
+                    isMultiMachineSection: false,
+                    items: itemsByMachine[machine.key] ?? []
+                ))
+            } else {
+                let check = machine.id.flatMap { machineStatus[$0] } ?? .unknown
+                let status: (NSColor?, String?)
+                switch check {
+                case .unreachable: status = (check.color, check.summary)
+                case .reachable: status = (Theme.dimText, nil)
+                case .unknown, .checking: status = (nil, nil)
+                }
+                groups.append(UnifiedSidebarMachineGroup(
+                    key: machine.key,
+                    title: machine.label,
+                    status: status,
+                    isLocal: false,
+                    isConnected: false,
+                    retryPaused: nil,
+                    isMultiMachineSection: false,
+                    items: itemsByMachine[machine.key] ?? []
+                ))
+            }
+        }
+
+        // Include any extra connected machine not in saved `remoteMachines` (e.g. test/ephemeral sessions).
+        for (key, session) in connections where !includedKeys.contains(key) {
+            groups.append(UnifiedSidebarMachineGroup(
+                key: key,
+                title: session.title,
+                status: connectionStatus(session.store.connection, isLocal: false),
+                isLocal: false,
+                isConnected: true,
+                retryPaused: nil,
+                isMultiMachineSection: false,
+                items: itemsByMachine[key] ?? []
+            ))
+        }
+
+        return groups
     }
 
     func displayTitle(forRoot rootID: RootViewID) -> String {

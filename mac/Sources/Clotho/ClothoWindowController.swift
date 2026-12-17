@@ -352,10 +352,13 @@ final class ClothoWindowController: NSWindowController, NSWindowDelegate {
         window?.title = "\(prefix) — \(title)"
 
         if !isSidebarHidden {
+            let flatItems = app.unifiedSidebarItems(selectedRootID: rootID)
             sidebar.updateUnifiedViews(
                 agents: agents,
-                items: app.unifiedSidebarItems(selectedRootID: rootID),
-                machineChoices: app.machinePickerChoices()
+                items: flatItems,
+                machineGroups: app.unifiedSidebarMachineGroups(items: flatItems),
+                machineChoices: app.machinePickerChoices(),
+                grouping: SidebarViewsGrouping.current
             )
             sidebar.setProgress(app.agentProgress(agents))
         }

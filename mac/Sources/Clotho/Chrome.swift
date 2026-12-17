@@ -1062,11 +1062,12 @@ final class SidebarView: NSView {
     var onNewViewInRoot: ((RootViewID) -> Void)?
     var onCreateRootView: ((MachineKey?) -> Void)?
     var onRootViewMenu: ((RootViewID) -> NSMenu)?
+    var onToggleViewsGrouping: (() -> Void)?
     var onViewDropPromoteOrReorder: ((ViewDragPayload, Int) -> Void)?
     var onViewDropMergeIntoRoot: ((ViewDragPayload, RootViewID) -> Void)?
     private(set) var unifiedViewRows: [(id: RootViewID, row: UnifiedViewSidebarRow)] = []
     private var unifiedViewRowPool: [RootViewID: UnifiedViewSidebarRow] = [:]
-    private let unifiedViewsHeader = UnifiedViewsSectionHeader(frame: .zero)
+    private(set) var unifiedViewsHeader = UnifiedViewsSectionHeader(frame: .zero)
     private var lastUnifiedSignature = ""
 
     // Two parts, top to bottom: every machine (this Mac, then each saved SSH machine) with its workspaces in
@@ -1693,10 +1694,17 @@ final class SidebarView: NSView {
         startArrivedRename()
     }
 
-    /// Renders the unified Views sidebar: a single clean top list of `RootView`s (with subtle machine
-    /// icons, inline rename, drag-out, and drag-to-promote/merge) above the fixed-height Agents panel.
-    func updateUnifiedViews(agents: [AgentEntry], items: [UnifiedSidebarViewItem], machineChoices: [MachinePickerChoice]) {
-        latest = { [weak self] in self?.updateUnifiedViews(agents: agents, items: items, machineChoices: machineChoices) }
+    /// Renders the unified Views sidebar above the fixed-height Agents panel, either grouped cleanly by
+    /// machine (default, with collapsible machine headers & vertical tree guides) or as a single flat list.
+    func updateUnifiedViews(agents: [AgentEntry],
+                            items: [UnifiedSidebarViewItem],
+                            machineGroups: [UnifiedSidebarMachineGroup] = [],
+                            machineChoices: [MachinePickerChoice],
+                            grouping: SidebarViewsGrouping = SidebarViewsGrouping.current) {
+        latest = { [weak self] in
+            self?.updateUnifiedViews(agents: agents, items: items, machineGroups: machineGroups,
+                                     machineChoices: machineChoices, grouping: SidebarViewsGrouping.current)
+        }
         if isEditing || ChromeDrag.isActive || ViewDrag.isActive {
             pending = latest
             return
@@ -1726,23 +1734,30 @@ final class SidebarView: NSView {
         unifiedViewsHeader.onCreateDefault = { [weak self] in self?.onCreateRootView?(nil) }
         unifiedViewsHeader.onCreateOnMachine = { [weak self] key in self?.onCreateRootView?(key) }
         unifiedViewsHeader.onConnectMachine = { [weak self] key in self?.onConnect?(key) }
-        unifiedViewsHeader.configure(choices: machineChoices)
+        unifiedViewsHeader.onToggleGrouping = { [weak self] in self?.onToggleViewsGrouping?() }
+        unifiedViewsHeader.configure(choices: machineChoices, grouping: grouping)
 
         rows = [:]
         order = []
         itemRows = [:]
         selectedItem = nil
-        treeGroups = []
 
         var topEntries: [SidebarEntry] = []
         var panelEntries: [SidebarEntry] = []
+        var nextTreeGroups: [(first: NSView, last: NSView)] = []
         var nextUnifiedRows: [(id: RootViewID, row: UnifiedViewSidebarRow)] = []
         var usedRootIDs = Set<RootViewID>()
         var usedAgentItems = Set<Item>()
 
-        topEntries.append((unifiedViewsHeader, UnifiedViewsSectionHeader.height, s(2), false))
+        func appendTop(_ view: NSView, height: CGFloat? = nil, spacingBefore: CGFloat? = nil,
+                       spacingAfter: CGFloat? = nil, indented: Bool = false) {
+            if let spacingBefore, !topEntries.isEmpty {
+                topEntries[topEntries.count - 1].spacingAfter = spacingBefore
+            }
+            topEntries.append((view, height, spacingAfter, indented))
+        }
 
-        for item in items {
+        func makeRow(for item: UnifiedSidebarViewItem, showsMachineIcon: Bool) -> UnifiedViewSidebarRow {
             let row: UnifiedViewSidebarRow
             if let cached = unifiedViewRowPool[item.id] {
                 row = cached
@@ -1751,23 +1766,112 @@ final class SidebarView: NSView {
                 unifiedViewRowPool[item.id] = row
                 rowCreationCount += 1
             }
-            row.configure(item)
+            row.configure(item, showsMachineIcon: showsMachineIcon)
             row.onClick = { [weak self] in self?.onSelectRootView?(item.id) }
             row.onDoubleClick = { [weak self] in self?.beginRenameRootView(item.id) }
             row.onNewViewTab = { [weak self] in self?.onNewViewInRoot?(item.id) }
             row.contextMenu = { [weak self] in self?.onRootViewMenu?(item.id) }
             usedRootIDs.insert(item.id)
             nextUnifiedRows.append((item.id, row))
-            topEntries.append((row, Self.rowHeight, nil, false))
+            return row
         }
 
-        if items.isEmpty {
-            let emptyRow = actionButton("New View", symbol: "plus", tooltip: "Create your first View (⌘N)", inset: s(8)) { [weak self] in
-                self?.onCreateRootView?(nil)
+        appendTop(unifiedViewsHeader, height: UnifiedViewsSectionHeader.height, spacingAfter: s(2))
+
+        if grouping == .byMachine && !machineGroups.isEmpty {
+            var urgentByMachine: [MachineKey: Int] = [:]
+            for entry in inbox.needsYou { urgentByMachine[entry.machine, default: 0] += 1 }
+
+            for (index, group) in machineGroups.enumerated() {
+                let key = group.key
+                let isCollapsed = collapsed.contains(key)
+                let urgentFromItems = group.items
+                    .compactMap(\.mark)
+                    .filter { $0.mark == .needsYou || $0.mark == .error }
+                    .reduce(0) { $0 + $1.count }
+                let tooltip: String? = group.isMultiMachineSection
+                    ? nil
+                    : (group.isConnected
+                        ? (group.isLocal ? "New View on this Mac (⌘N)" : "New View on \(group.title)")
+                        : "Connect to \(group.title) and create a View there")
+                let header = MachineHeader(
+                    title: group.title,
+                    status: group.status,
+                    newWorkspaceTooltip: tooltip,
+                    collapsed: isCollapsed,
+                    count: group.isConnected ? group.items.count : 0,
+                    urgentCount: max(group.isMultiMachineSection ? 0 : (urgentByMachine[key] ?? 0), urgentFromItems),
+                    isLocal: group.isLocal,
+                    customSymbol: group.isMultiMachineSection ? "square.stack.3d.up" : nil
+                )
+                header.onNewWorkspace = group.isMultiMachineSection ? nil : { [weak self] in
+                    if group.isConnected {
+                        self?.onCreateRootView?(key)
+                    } else {
+                        self?.onConnect?(key)
+                    }
+                }
+                header.onToggle = { [weak self, weak header] in
+                    if let chevron = header?.chevron {
+                        chevron.setExpanded(isCollapsed, animated: true) { self?.toggleCollapsed(key) }
+                    } else {
+                        self?.toggleCollapsed(key)
+                    }
+                }
+                if !group.isMultiMachineSection {
+                    header.contextMenu = { [weak self] in self?.machineMenu?(key) }
+                }
+                appendTop(header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(2))
+                if isCollapsed { continue }
+
+                let groupStart = topEntries.count
+                if !group.isConnected {
+                    appendTop(actionButton("Connect", symbol: "arrow.right",
+                                           tooltip: "Connect to \(group.title) and show its Views",
+                                           inset: SidebarRow.treeLabelInset - 2) { [weak self] in
+                        self?.onConnect?(key)
+                    }, indented: true)
+                    if let first = topEntries.dropFirst(groupStart).first?.view, let last = topEntries.last?.view {
+                        nextTreeGroups.append((first, last))
+                    }
+                    continue
+                }
+                if let reason = group.retryPaused {
+                    appendTop(actionButton("Reconnect", symbol: "arrow.clockwise",
+                                           tooltip: "Try \(group.title) again. \(reason)",
+                                           inset: SidebarRow.treeLabelInset - 2) { [weak self] in
+                        self?.onReconnect?(key)
+                    }, indented: true)
+                }
+                for item in group.items {
+                    let row = makeRow(for: item, showsMachineIcon: group.isMultiMachineSection)
+                    appendTop(row, height: Self.rowHeight, indented: true)
+                }
+                if group.items.isEmpty && group.retryPaused == nil && !group.isMultiMachineSection {
+                    appendTop(actionButton("New View", symbol: "plus",
+                                           tooltip: "New View on \(group.title)",
+                                           inset: SidebarRow.treeLabelInset - 2) { [weak self] in
+                        self?.onCreateRootView?(key)
+                    }, height: Self.quietRowHeight, indented: true)
+                }
+                if topEntries.count > groupStart {
+                    nextTreeGroups.append((topEntries[groupStart].view, topEntries[topEntries.count - 1].view))
+                }
             }
-            topEntries.append((emptyRow, Self.rowHeight, nil, false))
+        } else {
+            for item in items {
+                let row = makeRow(for: item, showsMachineIcon: true)
+                appendTop(row, height: Self.rowHeight, indented: false)
+            }
+            if items.isEmpty {
+                let emptyRow = actionButton("New View", symbol: "plus", tooltip: "Create your first View (⌘N)", inset: s(8)) { [weak self] in
+                    self?.onCreateRootView?(nil)
+                }
+                appendTop(emptyRow, height: Self.rowHeight)
+            }
         }
 
+        treeGroups = nextTreeGroups
         unifiedViewRows = nextUnifiedRows
 
         order.append(.agentsHeader)
@@ -2455,18 +2559,20 @@ final class MachineHeader: NSView, HoverRefreshing {
     /// `collapsed` nil: no disclosure chevron. `count` shows after the title while
     /// collapsed, so a closed group still says how many workspaces it holds.
     init(title: String, status: (color: NSColor?, text: String?), newWorkspaceTooltip: String?,
-         collapsed: Bool? = nil, count: Int = 0, urgentCount: Int = 0, isLocal: Bool = false) {
+         collapsed: Bool? = nil, count: Int = 0, urgentCount: Int = 0, isLocal: Bool = false,
+         customSymbol: String? = nil) {
         self.statusColor = status.color
         self.isCollapsedState = collapsed == true
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = s(5)
 
-        let symbolName = isLocal ? "laptopcomputer" : "server.rack"
+        let symbolName = customSymbol ?? (isLocal ? "laptopcomputer" : "server.rack")
         // `laptopcomputer` has a wider ~1.45:1 aspect ratio than `server.rack`, so a larger point size
         // gives both icons matching optical height and visual weight.
+        let iconPt: CGFloat = customSymbol != nil ? s(11) : s(isLocal ? 12.5 : 10.5)
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isLocal ? "This Mac" : "Remote machine")?
-            .withSymbolConfiguration(.init(pointSize: s(isLocal ? 12.5 : 10.5), weight: .medium))
+            .withSymbolConfiguration(.init(pointSize: iconPt, weight: .medium))
         iconView.contentTintColor = Theme.dimText
         iconView.imageScaling = .scaleProportionallyDown
         iconView.setAccessibilityElement(false)

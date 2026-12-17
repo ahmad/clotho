@@ -138,7 +138,13 @@ extension AppDelegate {
                 return
             }
             // No roots yet (e.g. still connecting to daemon): render standard empty/connecting state.
-            sidebar.updateUnifiedViews(agents: agents, items: [], machineChoices: machinePickerChoices())
+            sidebar.updateUnifiedViews(
+                agents: agents,
+                items: [],
+                machineGroups: unifiedSidebarMachineGroups(items: []),
+                machineChoices: machinePickerChoices(),
+                grouping: SidebarViewsGrouping.current
+            )
             sidebar.setProgress(agentProgress(agents))
         }
         maximized = maximized.filter { key, pane in connections[key.machine]?.store.state.tab(key.tab)?.layout.contains(pane) == true }
