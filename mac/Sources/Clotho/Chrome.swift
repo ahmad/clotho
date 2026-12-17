@@ -404,7 +404,7 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
             // A 3 pt bar on the leading edge, inside the rounded highlight.
             marker.layer?.cornerRadius = s(1.5)
             NSLayoutConstraint.activate([
-                marker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(3)),
+                marker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(2.5)),
                 marker.widthAnchor.constraint(equalToConstant: s(3)),
                 marker.topAnchor.constraint(equalTo: topAnchor, constant: s(4)),
                 marker.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-4)),
@@ -1154,11 +1154,12 @@ final class SidebarView: NSView {
         ])
         setVibrancy(Theme.sidebarVibrancy)
 
-        let scroll = Self.scrollingColumn(column, alignment: .trailing, spacing: Self.rowSpacing) { [weak self] in
+        var columnScaled: [(NSLayoutConstraint, CGFloat)] = []
+        let scroll = Self.scrollingColumn(column, alignment: .trailing, spacing: Self.rowSpacing, scaled: &columnScaled) { [weak self] in
             self?.updateTreeGuides()
         }
         workspacesDocument = scroll.documentView as? FlippedView
-        let panelScroll = Self.scrollingColumn(agentsColumn, alignment: .leading, spacing: Self.agentRowSpacing)
+        let panelScroll = Self.scrollingColumn(agentsColumn, alignment: .leading, spacing: Self.agentRowSpacing, scaled: &columnScaled)
         let divider = AgentsDivider()
         divider.onDrag = { [weak self] y in self?.setAgentsHeight(pointerY: y) }
         divider.onEnd = { [weak self] in self?.saveAgentsHeight() }
@@ -1221,7 +1222,7 @@ final class SidebarView: NSView {
         panelMinimum = priority(panel.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsPanelMinimum), 455)
         topMinimum = priority(scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsTopMinimum), 460)
         shrunkHeight = priority(panel.heightAnchor.constraint(equalToConstant: AgentsPanelHeader.height), 480)
-        panelScaled = [
+        panelScaled = columnScaled + [
             (empty.leadingAnchor.constraint(equalTo: panel.leadingAnchor), AgentsPanelHeader.titleInset),
             (empty.trailingAnchor.constraint(lessThanOrEqualTo: panel.trailingAnchor), -AgentsPanelHeader.trailingInset),
             (empty.centerYAnchor.constraint(equalTo: header.bottomAnchor), 12),
@@ -1302,9 +1303,9 @@ final class SidebarView: NSView {
     func applyScale() {
         footer.applyScale()
         column.spacing = Self.rowSpacing
-        column.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
+        column.edgeInsets = NSEdgeInsets(top: s(4), left: 0, bottom: s(8), right: 0)
         agentsColumn.spacing = Self.agentRowSpacing
-        agentsColumn.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
+        agentsColumn.edgeInsets = NSEdgeInsets(top: s(4), left: 0, bottom: s(8), right: 0)
         agentsHeader.applyScale()
         applyPanelScale()
         applyAgentsLayout()
@@ -1406,13 +1407,19 @@ final class SidebarView: NSView {
         appliedAgentsState = (collapsed, empty)
     }
 
-    /// A vertical stack in a scroll view that hides its scroller when idle.
+    /// Horizontal insets of both scrolling stacks (10 pt trailing leaves clean room for the thin overlay scrollbar).
+    static var columnLeading: CGFloat { s(8) }
+    static var columnTrailing: CGFloat { s(10) }
+
+    /// A vertical stack in a scroll view with a whisper-thin overlay scroller that hides when idle.
     private static func scrollingColumn(_ column: NSStackView, alignment: NSLayoutConstraint.Attribute = .leading,
-                                        spacing: CGFloat = rowSpacing, onLayout: (() -> Void)? = nil) -> NSScrollView {
+                                        spacing: CGFloat = rowSpacing,
+                                        scaled: inout [(NSLayoutConstraint, CGFloat)],
+                                        onLayout: (() -> Void)? = nil) -> NSScrollView {
         column.orientation = .vertical
         column.alignment = alignment
         column.spacing = spacing
-        column.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
+        column.edgeInsets = NSEdgeInsets(top: s(4), left: 0, bottom: s(8), right: 0)
         let document = FlippedView()
         document.wantsLayer = true
         document.onLayout = onLayout
@@ -1422,16 +1429,21 @@ final class SidebarView: NSView {
         let scroll = NSScrollView()
         scroll.documentView = document
         scroll.drawsBackground = false
+        scroll.verticalScroller = SidebarScroller()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
+        let lead = column.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: columnLeading)
+        let trail = column.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -columnTrailing)
+        scaled.append((lead, 8))
+        scaled.append((trail, -10))
         NSLayoutConstraint.activate([
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             column.topAnchor.constraint(equalTo: document.topAnchor),
-            column.leadingAnchor.constraint(equalTo: document.leadingAnchor),
-            column.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            lead,
+            trail,
             column.bottomAnchor.constraint(equalTo: document.bottomAnchor),
         ])
         return scroll
@@ -2155,7 +2167,7 @@ final class SidebarView: NSView {
         let stack = stack ?? column
         stack.addArrangedSubview(view)
         // Everything spans its column (or the tree's content area when indented), so it follows the sidebar's width.
-        let inset = s(16) + (indented ? MachineHeader.treeRowInset : 0)
+        let inset = indented ? MachineHeader.treeRowInset : 0
         view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset).isActive = true
         if let height {
             let id = ObjectIdentifier(view)
@@ -2185,7 +2197,7 @@ final class SidebarView: NSView {
         withAppearance {
             guideColor = Theme.divider.withAlphaComponent(effectiveAppearance.isDark ? 0.55 : 0.65).cgColor
         }
-        let x = (s(8) + MachineHeader.treeGuideX).rounded()
+        let x = (Self.columnLeading + MachineHeader.treeGuideX).rounded()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, group) in treeGroups.enumerated() {
@@ -2247,16 +2259,16 @@ final class MachineHeader: NSView, HoverRefreshing {
     /// Urgent chip shown on collapsed machine headers when agents on this machine need attention.
     private(set) var urgentChip: AgentChip?
 
-    /// Leading inset of the machine's laptop/server icon.
-    static var iconInset: CGFloat { s(5) }
+    /// Leading inset of the machine's laptop/server icon (aligns under the window's traffic lights).
+    static var iconInset: CGFloat { s(1) }
     /// Box size of the machine icon.
     static var iconSize: CGFloat { s(13) }
     /// Horizontal centre of the 1 pt vertical tree guide line under the machine icon.
     static var treeGuideX: CGFloat { iconInset + iconSize / 2 }
     /// Leading inset of indented workspace rows inside the machine's tree.
-    static var treeRowInset: CGFloat { s(15) }
+    static var treeRowInset: CGFloat { s(11) }
     /// Where a machine's name starts (after its icon); indented workspace rows align their names here too.
-    static var nameInset: CGFloat { s(24) }
+    static var nameInset: CGFloat { s(19) }
 
     private let dot = NSView()
     private let statusColor: NSColor?
@@ -2610,7 +2622,7 @@ final class AgentFilterSegment: NSView, HoverRefreshing {
 final class AgentsPanelHeader: NSView {
     static var height: CGFloat { s(28) }
     /// Where the collapsed/empty title starts and the count ends, at 100%.
-    static let titleInset: CGFloat = 30
+    static let titleInset: CGFloat = 27
     static let trailingInset: CGFloat = 12
 
     var onToggle: (() -> Void)?
@@ -2703,8 +2715,8 @@ final class AgentsPanelHeader: NSView {
             (title.leadingAnchor.constraint(equalTo: leadingAnchor), Self.titleInset),
             (trailing.trailingAnchor.constraint(equalTo: trailingAnchor), -Self.trailingInset),
             (title.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor), -6),
-            (filterTrack.leadingAnchor.constraint(equalTo: leadingAnchor), 28),
-            (filterTrack.trailingAnchor.constraint(equalTo: trailingAnchor), -8),
+            (filterTrack.leadingAnchor.constraint(equalTo: leadingAnchor), 26),
+            (filterTrack.trailingAnchor.constraint(equalTo: trailingAnchor), -10),
             (filterTrack.heightAnchor.constraint(equalToConstant: 0), 22),
         ]
         NSLayoutConstraint.activate(scaled.map(\.0) + [
@@ -2796,7 +2808,7 @@ final class AgentsPanelHeader: NSView {
         chevron.translatesAutoresizingMaskIntoConstraints = false
         addSubview(chevron)
         chevronConstraints = [
-            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(10)),
+            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(8.5)),
             chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
             chevron.widthAnchor.constraint(equalToConstant: DisclosureChevron.size),
             chevron.heightAnchor.constraint(equalToConstant: DisclosureChevron.size),
@@ -2949,6 +2961,32 @@ final class ClosureButton: NSButton {
     @objc private func run() { handler?() }
 }
 
+/// A whisper-thin, low-contrast overlay scrollbar for the sidebar lists so scrolling never obscures
+/// workspace tab counts or `+` buttons.
+final class SidebarScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawKnob()
+    }
+
+    override func drawKnob() {
+        let knob = rect(for: .knob)
+        guard !knob.isEmpty else { return }
+        let width: CGFloat = 3.5
+        let inset = NSRect(
+            x: knob.maxX - width - 2,
+            y: knob.minY + 2,
+            width: width,
+            height: max(12, knob.height - 4)
+        )
+        let path = NSBezierPath(roundedRect: inset, xRadius: width / 2, yRadius: width / 2)
+        let alpha: CGFloat = effectiveAppearance.isDark ? 0.28 : 0.24
+        Theme.dimText.withAlphaComponent(alpha).setFill()
+        path.fill()
+    }
+}
+
 private final class FlippedView: NSView {
     var onLayout: (() -> Void)?
     override var isFlipped: Bool { true }
@@ -2969,7 +3007,7 @@ class SidebarRow: ChromeItem {
     /// Quiet monospaced digit when a workspace has > 1 tab (hidden at 1 tab; tooltip and accessibility always read full text).
     let tabCount = NSTextField(labelWithString: "")
     /// Leading inset of a workspace row's title inside its tree-indented frame (`treeRowInset + treeLabelInset == MachineHeader.nameInset`).
-    static var treeLabelInset: CGFloat { s(9) }
+    static var treeLabelInset: CGFloat { s(8) }
     /// Where the hover button's centre sits, from the row's trailing edge.
     static var buttonInset: CGFloat { s(14) }
     /// Kept for compatibility; tab counts now always render as a quiet digit (when > 1).

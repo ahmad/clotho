@@ -476,13 +476,14 @@ final class SidebarInboxTests: XCTestCase {
             }
             walk(row)
         }
+        let colWidth = 150 - SidebarView.columnLeading - SidebarView.columnTrailing
         for row in agentRows {
-            check(row, row.label.stringValue, expectedWidth: 150 - 16)
+            check(row, row.label.stringValue, expectedWidth: colWidth)
             XCTAssertGreaterThan(row.label.frame.width, 20)
             if !row.summary.isHidden { XCTAssertGreaterThan(row.summary.frame.width, 20, row.label.stringValue) }
         }
         for row in all(SidebarRow.self) {
-            check(row, row.label.stringValue, expectedWidth: 150 - 16 - MachineHeader.treeRowInset)
+            check(row, row.label.stringValue, expectedWidth: colWidth - MachineHeader.treeRowInset)
             XCTAssertLessThanOrEqual(row.label.frame.maxX, row.badge.frame.minX)
             XCTAssertLessThanOrEqual(row.badge.frame.maxX, row.tabCount.frame.minX)
         }
