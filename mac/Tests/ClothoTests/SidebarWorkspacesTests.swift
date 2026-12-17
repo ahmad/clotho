@@ -52,8 +52,11 @@ final class SidebarWorkspacesTests: XCTestCase {
         XCTAssertEqual(rows[0].badge.value, AgentMarkCount(mark: .needsYou, count: 1))
         XCTAssertTrue(rows[1].badge.isHidden, "Docs has nothing running")
         XCTAssertEqual(rows[0].toolTip, "2 tabs")
-        XCTAssertEqual(rows.map(\.tabCount.stringValue), ["2 tabs", "1 tab"])
+        XCTAssertEqual(rows.map(\.tabCount.stringValue), ["2", ""])
+        XCTAssertFalse(rows[0].tabCount.isHidden)
+        XCTAssertTrue(rows[1].tabCount.isHidden, "single-tab workspace hides quiet count")
         XCTAssertEqual(rows.map { $0.accessibilityLabel() }, ["Platform, 1 needs you, 2 tabs", "Docs, 1 tab"])
+        XCTAssertNotNil(all(MachineHeader.self).first?.iconView.image, "machine header shows laptop/server icon")
         XCTAssertTrue(all(SectionHeader.self).isEmpty, "no agents: no inbox and no Workspaces title")
         XCTAssertTrue(all(NSView.self).allSatisfy { !String(describing: type(of: $0)).contains("Toggle") }, "no [+]/[−] toggles")
     }

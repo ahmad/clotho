@@ -224,7 +224,7 @@ final class SelectionLookTests: XCTestCase {
             }
             XCTAssertEqual(row.tabCount.textColor, Theme.secondaryText, "the tab count steps up on the selected fill")
             row.isSelected = false
-            XCTAssertEqual(row.tabCount.textColor, Theme.dimText)
+            XCTAssertEqual(row.tabCount.textColor, Theme.faintText)
         }
     }
 

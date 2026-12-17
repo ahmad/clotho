@@ -312,11 +312,11 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
 
     /// Dynamic colours (the theme's, the system's) resolve for this view's appearance, also when `isSelected`
     /// or `highlight` changes outside drawing.
-    private func updateColors() {
+    func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance { applyColors() }
     }
 
-    private func applyColors() {
+    func applyColors() {
         closeButton.isHidden = !(hovering || (isSelected && closeShowsWhenSelected)) || !hasTrailingAction || editor != nil
         closeVisibilityChanged()
         let active = Self.keyWindowOverride ?? window?.isKeyWindow ?? true
@@ -406,8 +406,8 @@ class ChromeItem: NSView, HoverRefreshing, NSDraggingSource {
             NSLayoutConstraint.activate([
                 marker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(3)),
                 marker.widthAnchor.constraint(equalToConstant: s(3)),
-                marker.topAnchor.constraint(equalTo: topAnchor, constant: s(6)),
-                marker.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-6)),
+                marker.topAnchor.constraint(equalTo: topAnchor, constant: s(4)),
+                marker.bottomAnchor.constraint(equalTo: bottomAnchor, constant: s(-4)),
             ])
         case .tab:
             // A 3 pt underline along the bottom edge.
@@ -1068,8 +1068,25 @@ final class SidebarView: NSView {
     private(set) var vibrancyEnabled = false
     /// The top part's scrolling list of machines and Workspaces (tests).
     private(set) var workspacesScroll: NSScrollView!
-    /// Whether the inbox's Working section is open; closed unless opened.
+    /// Kept for compatibility with tests/defaults; the segmented filter bar now shows Working agents directly under All or Working.
     static let workingExpandedKey = "InboxWorkingExpanded"
+
+    /// Active filter tab in the Agents panel's segmented bar.
+    enum AgentFilter: String, CaseIterable {
+        case all, needsYou, done, working
+    }
+    private(set) var agentFilter: AgentFilter = .all
+
+    func setAgentFilter(_ filter: AgentFilter) {
+        guard filter != agentFilter else { return }
+        agentFilter = filter
+        latest?()
+    }
+
+    /// Vertical tree guide layers drawn beside each expanded machine's workspaces.
+    private var treeGroups: [(first: NSView, last: NSView)] = []
+    private var treeGuideLayers: [CALayer] = []
+    private weak var workspacesDocument: FlippedView?
 
     // MARK: The Agents panel
 
@@ -1096,10 +1113,9 @@ final class SidebarView: NSView {
     /// The least the top part keeps while the panel is dragged or the window shrinks: a machine's header and
     /// about three rows.
     static var agentsTopMinimum: CGFloat { s(120) }
-    /// The least the open panel takes: its header, the column's top inset, the NEEDS YOU title and one card
-    /// whole under it.
+    /// The least the open panel takes: its header, the column's top inset and one card whole under it.
     static var agentsPanelMinimum: CGFloat {
-        AgentsPanelHeader.height + s(6) + SectionHeader.height + rowSpacing + AgentRow.cardHeight + s(4)
+        AgentsPanelHeader.height + s(4) + AgentRow.cardHeight + s(6)
     }
     /// The divider's height (its line is 1 pt in the middle; the rest is room to grab it).
     static var agentsDividerHeight: CGFloat { s(9) }
@@ -1138,8 +1154,11 @@ final class SidebarView: NSView {
         ])
         setVibrancy(Theme.sidebarVibrancy)
 
-        let scroll = Self.scrollingColumn(column)
-        let panelScroll = Self.scrollingColumn(agentsColumn)
+        let scroll = Self.scrollingColumn(column, alignment: .trailing, spacing: Self.rowSpacing) { [weak self] in
+            self?.updateTreeGuides()
+        }
+        workspacesDocument = scroll.documentView as? FlippedView
+        let panelScroll = Self.scrollingColumn(agentsColumn, alignment: .leading, spacing: Self.agentRowSpacing)
         let divider = AgentsDivider()
         divider.onDrag = { [weak self] y in self?.setAgentsHeight(pointerY: y) }
         divider.onEnd = { [weak self] in self?.saveAgentsHeight() }
@@ -1155,6 +1174,9 @@ final class SidebarView: NSView {
         header.onToggle = { [weak self] in
             guard let self else { return }
             setAgentsCollapsed(!isAgentsCollapsed)
+        }
+        header.onSelectFilter = { [weak self] filter in
+            self?.setAgentFilter(filter)
         }
         header.contextMenu = { [weak self] in self?.agentsMenu?() }
         let empty = PassthroughLabel(labelWithString: "Nothing needs you")
@@ -1232,7 +1254,7 @@ final class SidebarView: NSView {
             footer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         applyPanelScale()
-        header.configure(needsYou: 0, done: 0, working: 0, collapsed: isAgentsCollapsed)
+        header.configure(needsYou: 0, done: 0, working: 0, collapsed: isAgentsCollapsed, selectedFilter: agentFilter)
         applyAgentsLayout()
 
         for overlay in [dropTarget, dropLine] as [NSView] { addSubview(overlay) }
@@ -1272,19 +1294,21 @@ final class SidebarView: NSView {
         withAppearance {
             layer?.backgroundColor = vibrancyEnabled ? NSColor.clear.cgColor : Theme.sidebar.cgColor
         }
+        updateTreeGuides()
     }
 
     /// Re-applies the app zoom to the columns and the Agents panel, which are built once; the rows are rebuilt
     /// by update.
     func applyScale() {
         footer.applyScale()
-        for stack in [column, agentsColumn] {
-            stack.spacing = Self.rowSpacing
-            stack.edgeInsets = NSEdgeInsets(top: s(6), left: s(8), bottom: s(12), right: s(8))
-        }
+        column.spacing = Self.rowSpacing
+        column.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
+        agentsColumn.spacing = Self.agentRowSpacing
+        agentsColumn.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
         agentsHeader.applyScale()
         applyPanelScale()
         applyAgentsLayout()
+        updateTreeGuides()
     }
 
     /// The panel's sizes at the zoom of the moment (the user's chosen height is a height, and stays).
@@ -1344,7 +1368,8 @@ final class SidebarView: NSView {
         agentsHeader.chevron.setExpanded(!collapsed, animated: animated)
         UserDefaults.standard.set(collapsed, forKey: Self.agentsCollapsedKey)
         let counts = agentsHeader.counts
-        agentsHeader.configure(needsYou: counts.needsYou, done: counts.done, working: counts.working, collapsed: collapsed)
+        agentsHeader.configure(needsYou: counts.needsYou, done: counts.done, working: counts.working,
+                               collapsed: collapsed, selectedFilter: agentFilter)
         applyAgentsLayout()
         // The keyboard's cursor never stays on a row that is now hidden: it moves up to the header (however
         // the panel was collapsed: a click, the keyboard or VoiceOver), so Return toggles rather than opening
@@ -1382,12 +1407,15 @@ final class SidebarView: NSView {
     }
 
     /// A vertical stack in a scroll view that hides its scroller when idle.
-    private static func scrollingColumn(_ column: NSStackView) -> NSScrollView {
+    private static func scrollingColumn(_ column: NSStackView, alignment: NSLayoutConstraint.Attribute = .leading,
+                                        spacing: CGFloat = rowSpacing, onLayout: (() -> Void)? = nil) -> NSScrollView {
         column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = rowSpacing
-        column.edgeInsets = NSEdgeInsets(top: s(6), left: s(8), bottom: s(12), right: s(8))
+        column.alignment = alignment
+        column.spacing = spacing
+        column.edgeInsets = NSEdgeInsets(top: s(4), left: s(8), bottom: s(8), right: s(8))
         let document = FlippedView()
+        document.wantsLayer = true
+        document.onLayout = onLayout
         document.addSubview(column)
         column.translatesAutoresizingMaskIntoConstraints = false
         document.translatesAutoresizingMaskIntoConstraints = false
@@ -1411,13 +1439,14 @@ final class SidebarView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    // Vertical rhythm: rows sit close together, a machine's header a little apart from its rows,
-    // and machines clearly apart from each other.
-    static var rowHeight: CGFloat { s(28) }
-    static var rowSpacing: CGFloat { s(2) }
-    static var groupSpacing: CGFloat { s(18) }
+    // Compact vertical rhythm: tight tree rows with vertical guide lines let machines group cleanly
+    // without tall dead gaps.
+    static var rowHeight: CGFloat { s(23) }
+    static var rowSpacing: CGFloat { s(1) }
+    static var agentRowSpacing: CGFloat { s(3) }
+    static var groupSpacing: CGFloat { s(8) }
     /// Between the Agents panel's sections.
-    static var sectionSpacing: CGFloat { s(12) }
+    static var sectionSpacing: CGFloat { s(6) }
 
     var onOpenAgent: ((MachineKey, PaneID) -> Void)?
     /// Hover Reply/Inspect button on a 2-line Needs You card.
@@ -1449,8 +1478,14 @@ final class SidebarView: NSView {
         footer.setUrgentCount(tier1Count)
         // And the Agents panel's header counts, which show while it is collapsed too.
         let inbox = AgentInbox.sections(agents)
+        // Reset filter to All if the selected bucket became empty, so the user never stares at a blank panel.
+        if (agentFilter == .needsYou && inbox.needsYou.isEmpty)
+            || (agentFilter == .done && inbox.done.isEmpty)
+            || (agentFilter == .working && inbox.working.isEmpty) {
+            agentFilter = .all
+        }
         agentsHeader.configure(needsYou: inbox.needsYou.count, done: inbox.done.count, working: inbox.working.count,
-                               collapsed: isAgentsCollapsed)
+                               collapsed: isAgentsCollapsed, selectedFilter: agentFilter)
 
         // A click changes only the selection: move it on the rows there are rather than building them
         // all again (a rebuild costs tens of milliseconds, and it delayed the click's highlight).
@@ -1478,23 +1513,24 @@ final class SidebarView: NSView {
         // Two lists, built top to bottom, so `order` is the Workspaces' rows and then the panel's.
         var topEntries: [SidebarEntry] = []
         var panelEntries: [SidebarEntry] = []
+        var nextTreeGroups: [(first: NSView, last: NSView)] = []
         var usedAgentItems = Set<Item>()
         var usedWorkspaceKeys = Set<String>()
 
         /// `spacingBefore` goes between the view and the one before it in the same list (none for the first).
         func appendItem(_ list: inout [SidebarEntry], _ view: NSView, height: CGFloat? = nil, spacingBefore: CGFloat? = nil,
-                        spacingAfter: CGFloat? = nil) {
+                        spacingAfter: CGFloat? = nil, indented: Bool = false) {
             if let spacingBefore, !list.isEmpty {
                 list[list.count - 1].spacingAfter = spacingBefore
             }
-            list.append((view, height, spacingAfter))
+            list.append((view, height, spacingAfter, indented))
         }
 
         // Urgent agent counts per machine for collapsed `MachineHeader` badges.
         var urgentByMachine: [MachineKey: Int] = [:]
         for entry in inbox.needsYou { urgentByMachine[entry.machine, default: 0] += 1 }
 
-        // The top part: every machine with its Workspaces.
+        // The top part: every machine with its Workspaces in a compact tree.
         for (index, group) in groups.enumerated() {
             let key = group.key
             let isCollapsed = collapsed.contains(key)
@@ -1504,81 +1540,78 @@ final class SidebarView: NSView {
             let header = MachineHeader(title: group.title, status: group.status,
                                        newWorkspaceTooltip: Self.createWorkspaceTooltip(group),
                                        collapsed: isCollapsed, count: group.isConnected ? group.workspaces.count : 0,
-                                       urgentCount: max(urgentByMachine[key] ?? 0, urgentFromMarks))
+                                       urgentCount: max(urgentByMachine[key] ?? 0, urgentFromMarks),
+                                       isLocal: group.isLocal)
             header.onNewWorkspace = { [weak self] in self?.onCreateWorkspace?(key) }
             header.onToggle = { [weak self, weak header] in
-                header?.chevron?.setExpanded(isCollapsed, animated: true) { self?.toggleCollapsed(key) }
+                if let chevron = header?.chevron {
+                    chevron.setExpanded(isCollapsed, animated: true) { self?.toggleCollapsed(key) }
+                } else {
+                    self?.toggleCollapsed(key)
+                }
             }
             header.contextMenu = { [weak self] in self?.machineMenu?(key) }
-            appendItem(&topEntries, header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(4))
+            appendItem(&topEntries, header, height: nil, spacingBefore: index > 0 ? Self.groupSpacing : nil, spacingAfter: s(2))
             if isCollapsed {
                 if UserDefaults.standard.bool(forKey: "LogSidebar") { log("sidebar: \(group.title) collapsed (\(group.workspaces.count))") }
                 continue
             }
+            let groupStart = topEntries.count
             guard group.isConnected else {
                 appendItem(&topEntries, actionButton("Connect", symbol: "arrow.right", tooltip: "Connect to \(group.title) and show its workspaces",
-                                                     inset: MachineHeader.nameInset - 2) { [weak self] in
+                                                     inset: SidebarRow.treeLabelInset - 2) { [weak self] in
                     self?.onConnect?(key)
-                })
+                }, indented: true)
+                if let first = topEntries.dropFirst(groupStart).first?.view, let last = topEntries.last?.view {
+                    nextTreeGroups.append((first, last))
+                }
                 continue
             }
             if let reason = group.retryPaused {
                 appendItem(&topEntries, actionButton("Reconnect", symbol: "arrow.clockwise", tooltip: "Try \(group.title) again. \(reason)",
-                                                     inset: MachineHeader.nameInset - 2) { [weak self] in
+                                                     inset: SidebarRow.treeLabelInset - 2) { [weak self] in
                     self?.onReconnect?(key)
-                })
+                }, indented: true)
             }
             for workspace in group.workspaces {
                 let row = reusedWorkspaceRow(workspace, of: group)
                 usedWorkspaceKeys.insert(Self.rowKey(key, workspace.id))
-                appendItem(&topEntries, row, height: Self.rowHeight)
+                appendItem(&topEntries, row, height: Self.rowHeight, indented: true)
             }
             if group.workspaces.isEmpty, group.retryPaused == nil {
-                appendItem(&topEntries, makeCreateWorkspaceRow(for: group), height: Self.quietRowHeight)
+                appendItem(&topEntries, makeCreateWorkspaceRow(for: group), height: Self.quietRowHeight, indented: true)
+            }
+            if topEntries.count > groupStart {
+                nextTreeGroups.append((topEntries[groupStart].view, topEntries[topEntries.count - 1].view))
             }
         }
+        treeGroups = nextTreeGroups
 
-        // The Agents panel: its header, then Needs you (calm 2-line triage cards), Done (1-line), Working
-        // (compact 1-line).
+        // The Agents panel: segmented filter tabs in the header, then urgency-sorted rows with no
+        // nested subheaders. Needs you and Done-with-message render as readable 2-line cards; Working
+        // and message-less Done render as compact 1-line rows.
         order.append(.agentsHeader)
-        if !inbox.needsYou.isEmpty {
-            let header = SectionHeader(title: AgentStatusGroup.needsYou.title, count: inbox.needsYou.count)
-            header.contextMenu = { [weak self] in self?.agentsMenu?() }
-            appendItem(&panelEntries, header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+        let hasAnyAgents = !inbox.needsYou.isEmpty || !inbox.done.isEmpty || !inbox.working.isEmpty
+        if agentFilter == .all || agentFilter == .needsYou {
             for entry in inbox.needsYou {
                 let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
                 usedAgentItems.insert(.agent(entry.machine, entry.pane))
                 appendItem(&panelEntries, row, height: AgentRow.cardHeight)
             }
         }
-        if !inbox.done.isEmpty {
-            let header = SectionHeader(title: AgentStatusGroup.done.title, count: inbox.done.count)
-            header.contextMenu = { [weak self] in self?.agentsMenu?() }
-            appendItem(&panelEntries, header, height: SectionHeader.height, spacingBefore: Self.sectionSpacing)
+        if agentFilter == .all || agentFilter == .done {
             for entry in inbox.done {
-                let row = reusedAgentRow(entry, twoLineCard: false, actions: true)
+                let hasMessage = !(entry.info.inboxText ?? "").isEmpty
+                let row = reusedAgentRow(entry, twoLineCard: hasMessage, actions: true)
                 usedAgentItems.insert(.agent(entry.machine, entry.pane))
-                appendItem(&panelEntries, row, height: AgentRow.height)
+                appendItem(&panelEntries, row, height: hasMessage ? AgentRow.cardHeight : AgentRow.height)
             }
         }
-        if !inbox.working.isEmpty {
-            let expanded = UserDefaults.standard.bool(forKey: Self.workingExpandedKey)
-            let section = DisclosureRow(title: AgentStatusGroup.working.title, count: inbox.working.count, expanded: expanded)
-            section.toolTip = "Agents that are running"
-            section.contextMenu = { [weak self] in self?.agentsMenu?() }
-            section.onClick = { [weak self, weak section] in
-                section?.chevron.setExpanded(!expanded, animated: true) {
-                    UserDefaults.standard.set(!expanded, forKey: Self.workingExpandedKey)
-                    self?.latest?()
-                }
-            }
-            appendItem(&panelEntries, section, height: AgentRow.height, spacingBefore: Self.sectionSpacing)
-            if expanded {
-                for entry in inbox.working {
-                    let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
-                    usedAgentItems.insert(.agent(entry.machine, entry.pane))
-                    appendItem(&panelEntries, row, height: AgentRow.height)
-                }
+        if agentFilter == .all || agentFilter == .working {
+            for entry in inbox.working {
+                let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                appendItem(&panelEntries, row, height: AgentRow.height)
             }
         }
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
@@ -1600,8 +1633,9 @@ final class SidebarView: NSView {
 
         reconcile(column, topEntries)
         reconcile(agentsColumn, panelEntries)
-        isAgentsEmpty = panelEntries.isEmpty
+        isAgentsEmpty = !hasAnyAgents
         applyAgentsLayout()
+        updateTreeGuides()
         if let cursor, !order.contains(cursor) { self.cursor = selectedItem ?? order.first }
         updateCursor()
         if UserDefaults.standard.bool(forKey: "LogSidebar") {
@@ -1618,9 +1652,10 @@ final class SidebarView: NSView {
 
     private func reusedAgentRow(_ entry: AgentEntry, twoLineCard: Bool, actions: Bool) -> AgentRow {
         let item = Item.agent(entry.machine, entry.pane)
-        let onReply: (() -> Void)? = (twoLineCard && entry.canReply && entry.info.acceptsReplies)
+        let isUrgent = entry.info.mark == .needsYou || entry.info.mark == .error
+        let onReply: (() -> Void)? = (isUrgent && twoLineCard && entry.canReply && entry.info.acceptsReplies)
             ? { [weak self] in self?.onReplyAgent?(entry.machine, entry.pane) }
-            : (twoLineCard ? { [weak self] in self?.onOpenAgent?(entry.machine, entry.pane) } : nil)
+            : ((isUrgent && twoLineCard) ? { [weak self] in self?.onOpenAgent?(entry.machine, entry.pane) } : nil)
         let onResolve: (() -> Void)? = actions ? { [weak self] in self?.onResolveAgent?(entry.machine, entry.pane) } : nil
         let onMute: (() -> Void)? = actions && entry.canMute ? { [weak self] in self?.onMuteAgent?(entry.machine, entry.pane) } : nil
 
@@ -1761,6 +1796,7 @@ final class SidebarView: NSView {
 
     override func layout() {
         super.layout()
+        updateTreeGuides()
         refreshHover()
     }
 
@@ -1805,7 +1841,7 @@ final class SidebarView: NSView {
 
     private func layoutSignature(agents: [AgentEntry], groups: [SidebarGroup]) -> String {
         var parts: [String] = ["\(UIScale.factor) \(effectiveAppearance.name.rawValue)", collapsed.sorted().joined(separator: ","),
-                               "\(UserDefaults.standard.bool(forKey: Self.workingExpandedKey))"]
+                               agentFilter.rawValue]
         for agent in agents {
             parts.append("a \(agent.machine) \(agent.machineName) \(agent.pane) \(agent.paneTitle ?? "") \(agent.tabTitle ?? "") "
                          + "\(agent.workspace?.name ?? "") \(agent.canReply) \(agent.canMute) \(agent.info)")
@@ -2011,7 +2047,7 @@ final class SidebarView: NSView {
         let row = ChromeItem(closable: false)
         row.label.stringValue = "New Workspace"
         row.label.font = NSFont.systemFont(ofSize: s(12))
-        row.constraints.filter { $0.firstItem === row.label && $0.firstAttribute == .leading }.forEach { $0.constant = MachineHeader.nameInset }
+        row.constraints.filter { $0.firstItem === row.label && $0.firstAttribute == .leading }.forEach { $0.constant = SidebarRow.treeLabelInset }
         row.toolTip = Self.createWorkspaceTooltip(group)
         row.onClick = { [weak self] in self?.onCreateWorkspace?(key) }
         row.setAccessibilityLabel("New Workspace")
@@ -2085,8 +2121,9 @@ final class SidebarView: NSView {
         }
     }
 
-    /// A view for one of the columns, its height (nil: its own) and the spacing after it.
-    private typealias SidebarEntry = (view: NSView, height: CGFloat?, spacingAfter: CGFloat?)
+    /// A view for one of the columns, its height (nil: its own), spacing after it, and whether it sits
+    /// inside a machine's tree guide.
+    private typealias SidebarEntry = (view: NSView, height: CGFloat?, spacingAfter: CGFloat?, indented: Bool)
 
     /// Puts `entries` in `stack` in place: the same views in the same order only get their heights checked,
     /// so reused rows aren't taken out and put back.
@@ -2097,7 +2134,7 @@ final class SidebarView: NSView {
                 existing.removeFromSuperview()
             }
             for entry in entries {
-                add(entry.view, height: entry.height, to: stack)
+                add(entry.view, height: entry.height, indented: entry.indented, to: stack)
             }
         } else {
             for entry in entries {
@@ -2114,11 +2151,12 @@ final class SidebarView: NSView {
     }
 
     /// Adds `view` to `stack` (nil: the top part's column).
-    private func add(_ view: NSView, height: CGFloat? = nil, to stack: NSStackView? = nil) {
+    private func add(_ view: NSView, height: CGFloat? = nil, indented: Bool = false, to stack: NSStackView? = nil) {
         let stack = stack ?? column
         stack.addArrangedSubview(view)
-        // Everything spans its column, so it follows the sidebar's width.
-        view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: s(-16)).isActive = true
+        // Everything spans its column (or the tree's content area when indented), so it follows the sidebar's width.
+        let inset = s(16) + (indented ? MachineHeader.treeRowInset : 0)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -inset).isActive = true
         if let height {
             let id = ObjectIdentifier(view)
             if let existing = rowHeightConstraints[id] {
@@ -2130,6 +2168,36 @@ final class SidebarView: NSView {
                 rowHeightConstraints[id] = c
             }
         }
+    }
+
+    /// Positions the 1 pt vertical tree guide line beside each expanded machine's workspaces.
+    private func updateTreeGuides() {
+        guard let document = workspacesDocument, let hostLayer = document.layer else { return }
+        while treeGuideLayers.count > treeGroups.count {
+            treeGuideLayers.removeLast().removeFromSuperlayer()
+        }
+        while treeGuideLayers.count < treeGroups.count {
+            let line = CALayer()
+            hostLayer.addSublayer(line)
+            treeGuideLayers.append(line)
+        }
+        var guideColor = NSColor.clear.cgColor
+        withAppearance {
+            guideColor = Theme.divider.withAlphaComponent(effectiveAppearance.isDark ? 0.55 : 0.65).cgColor
+        }
+        let x = (s(8) + MachineHeader.treeGuideX).rounded()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, group) in treeGroups.enumerated() {
+            let first = document.convert(group.first.bounds, from: group.first)
+            let last = document.convert(group.last.bounds, from: group.last)
+            let topY = min(first.minY, last.minY) + s(1)
+            let bottomY = max(first.maxY, last.maxY) - s(1)
+            let line = treeGuideLayers[index]
+            line.backgroundColor = guideColor
+            line.frame = CGRect(x: x, y: topY, width: 1, height: max(0, bottomY - topY))
+        }
+        CATransaction.commit()
     }
 
     /// A dim, single-line action, with its icon where row titles start.
@@ -2163,97 +2231,166 @@ final class SidebarView: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
-/// A machine's name in small capitals, with a status dot, a + for a new workspace on it, and an optional
-/// status line under it. Right-click it for the machine's menu.
-final class MachineHeader: NSView {
+/// A machine's compact tree header: laptop/server icon, Title Case name, subtle status dot,
+/// optional collapsed chevron/urgent chip, and a quiet + for a new workspace. Right-click for the machine's menu.
+final class MachineHeader: NSView, HoverRefreshing {
     var contextMenu: (() -> NSMenu?)?
     var onNewWorkspace: (() -> Void)?
     /// Clicking the header (not its +) collapses or expands the group, when set.
     var onToggle: (() -> Void)?
+    /// The machine's leading icon (`laptopcomputer` for local, `server.rack` for remote).
+    private(set) var iconView = NSImageView()
     /// The group's disclosure chevron (machines that can collapse).
     private(set) var chevron: DisclosureChevron?
     /// The quiet + that makes a workspace on this machine (shown when there's a tooltip for it).
     private(set) var newWorkspaceButton: QuietButton?
-    /// Where a machine's name starts: after its chevron (10 pt in, 14 pt wide) and 6 pt of space. Its
-    /// workspace rows and buttons line up with it.
-    static var nameInset: CGFloat { s(30) }
-
     /// Urgent chip shown on collapsed machine headers when agents on this machine need attention.
     private(set) var urgentChip: AgentChip?
+
+    /// Leading inset of the machine's laptop/server icon.
+    static var iconInset: CGFloat { s(5) }
+    /// Box size of the machine icon.
+    static var iconSize: CGFloat { s(13) }
+    /// Horizontal centre of the 1 pt vertical tree guide line under the machine icon.
+    static var treeGuideX: CGFloat { iconInset + iconSize / 2 }
+    /// Leading inset of indented workspace rows inside the machine's tree.
+    static var treeRowInset: CGFloat { s(15) }
+    /// Where a machine's name starts (after its icon); indented workspace rows align their names here too.
+    static var nameInset: CGFloat { s(24) }
+
+    private let dot = NSView()
+    private let statusColor: NSColor?
+    private let isCollapsedState: Bool
+    private(set) var isHovering = false {
+        didSet {
+            guard isHovering != oldValue else { return }
+            applyHoverAppearance()
+        }
+    }
 
     /// `collapsed` nil: no disclosure chevron. `count` shows after the title while
     /// collapsed, so a closed group still says how many workspaces it holds.
     init(title: String, status: (color: NSColor?, text: String?), newWorkspaceTooltip: String?,
-         collapsed: Bool? = nil, count: Int = 0, urgentCount: Int = 0) {
+         collapsed: Bool? = nil, count: Int = 0, urgentCount: Int = 0, isLocal: Bool = false) {
+        self.statusColor = status.color
+        self.isCollapsedState = collapsed == true
         super.init(frame: .zero)
-        let shownTitle = title.uppercased() + (collapsed == true && count > 0 ? "  \(count)" : "")
+        wantsLayer = true
+        layer?.cornerRadius = s(5)
+
+        let symbolName = isLocal ? "laptopcomputer" : "server.rack"
+        iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: isLocal ? "This Mac" : "Remote machine")?
+            .withSymbolConfiguration(.init(pointSize: s(10.5), weight: .medium))
+        iconView.contentTintColor = Theme.dimText
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.setAccessibilityElement(false)
+
+        let shownTitle = title + (collapsed == true && count > 0 ? "  \(count)" : "")
         let label = NSTextField(labelWithString: shownTitle)
-        label.font = NSFont.systemFont(ofSize: s(11), weight: .semibold)
-        label.textColor = Theme.accent
+        label.font = NSFont.systemFont(ofSize: s(11.5), weight: .semibold)
+        label.textColor = Theme.secondaryText
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let dot = NSView()
+
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = s(3)
-        dot.layer?.backgroundColor = status.color?.cgColor
+        dot.layer?.cornerRadius = s(2.5)
         dot.isHidden = status.color == nil
+
         let detail = NSTextField(wrappingLabelWithString: status.text ?? "")
-        detail.font = NSFont.systemFont(ofSize: s(11))
+        detail.font = NSFont.systemFont(ofSize: s(10.5))
         detail.textColor = Theme.dimText
         detail.maximumNumberOfLines = 3
         detail.isHidden = status.text == nil
         detail.toolTip = status.text
-        let add = QuietButton(symbol: "plus", label: "New Workspace", pointSize: s(11)) { [weak self] in self?.onNewWorkspace?() }
+
+        let add = QuietButton(symbol: "plus", label: "New Workspace", pointSize: s(10.5)) { [weak self] in self?.onNewWorkspace?() }
         newWorkspaceButton = add
         add.toolTip = newWorkspaceTooltip
         add.isHidden = newWorkspaceTooltip == nil
+
         let chevron = DisclosureChevron(expanded: collapsed == false)
         chevron.isHidden = collapsed == nil
         chevron.setAccessibilityLabel(collapsed == true ? "Show workspaces" : "Hide workspaces")
         if collapsed != nil { self.chevron = chevron }
+
         let chip: AgentChip? = (collapsed == true && urgentCount > 0)
             ? AgentChip(AgentMarkCount(mark: .needsYou, count: urgentCount))
             : nil
         self.urgentChip = chip
-        var subviewsList: [NSView] = [chevron, label, dot, detail, add]
+
+        var subviewsList: [NSView] = [iconView, label, dot, detail, chevron, add]
         if let chip { subviewsList.append(chip) }
         for view in subviewsList {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
+
+        let chevronSize = s(12)
         var constraints: [NSLayoutConstraint] = [
-            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(10)),
-            chevron.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-            chevron.widthAnchor.constraint(equalToConstant: DisclosureChevron.size),
-            chevron.heightAnchor.constraint(equalToConstant: DisclosureChevron.size),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: collapsed == nil ? 10 : Self.nameInset),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: s(6)),
-            dot.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: s(6)),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.iconInset),
+            iconView.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: Self.iconSize),
+            iconView.heightAnchor.constraint(equalToConstant: Self.iconSize),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.nameInset),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: s(3)),
+            dot.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: s(5)),
             dot.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: s(6)),
-            dot.heightAnchor.constraint(equalToConstant: s(6)),
-            add.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-6)),
+            dot.widthAnchor.constraint(equalToConstant: s(5)),
+            dot.heightAnchor.constraint(equalToConstant: s(5)),
+            add.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-4)),
             add.centerYAnchor.constraint(equalTo: label.centerYAnchor),
             add.widthAnchor.constraint(equalToConstant: s(18)),
             add.heightAnchor.constraint(equalToConstant: s(18)),
+            chevron.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: chevronSize),
+            chevron.heightAnchor.constraint(equalToConstant: chevronSize),
             detail.leadingAnchor.constraint(equalTo: label.leadingAnchor),
-            detail.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-10)),
-            detail.topAnchor.constraint(equalTo: label.bottomAnchor, constant: s(3)),
+            detail.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+            detail.topAnchor.constraint(equalTo: label.bottomAnchor, constant: s(2)),
             (status.text == nil ? label.bottomAnchor : detail.bottomAnchor).constraint(equalTo: bottomAnchor, constant: s(-2)),
         ]
         if let chip {
             constraints.append(contentsOf: [
-                chip.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: s(-4)),
+                chip.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: s(-3)),
                 chip.centerYAnchor.constraint(equalTo: label.centerYAnchor),
-                dot.trailingAnchor.constraint(lessThanOrEqualTo: chip.leadingAnchor, constant: s(-6)),
+                chevron.trailingAnchor.constraint(equalTo: chip.leadingAnchor, constant: s(-3)),
+                dot.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: s(-4)),
             ])
         } else {
-            constraints.append(dot.trailingAnchor.constraint(lessThanOrEqualTo: add.leadingAnchor, constant: s(-6)))
+            constraints.append(contentsOf: [
+                chevron.trailingAnchor.constraint(equalTo: add.leadingAnchor, constant: s(-2)),
+                dot.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: s(-4)),
+            ])
         }
         NSLayoutConstraint.activate(constraints)
+        applyHoverAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func applyHoverAppearance() {
+        chevron?.alphaValue = isCollapsedState ? 0.85 : (isHovering ? 0.65 : 0)
+        withAppearance {
+            dot.layer?.backgroundColor = statusColor?.cgColor
+            layer?.backgroundColor = isHovering ? Theme.hover.withAlphaComponent(0.55).cgColor : NSColor.clear.cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyHoverAppearance()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        refreshHover()
+    }
+
+    func refreshHover() { isHovering = Pointer.isOver(self) }
+    override func mouseEntered(with event: NSEvent) { refreshHover() }
+    override func mouseExited(with event: NSEvent) { isHovering = false }
 
     override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() }
 
@@ -2336,17 +2473,148 @@ final class AgentsPanelView: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
-/// The Agents panel's title: its chevron, "AGENTS", and on the trailing edge the amber Needs-you chip (while
-/// any agent needs the user, collapsed or not) and how many agents the panel lists. A click collapses or opens
-/// the panel; right-click has the notification switches. One element for VoiceOver: a disclosure triangle.
+/// One clickable segment inside `AgentsPanelHeader`'s filter bar (`All 4`, `● 1`, `● 1`, `◌ 2`).
+final class AgentFilterSegment: NSView, HoverRefreshing {
+    let filter: SidebarView.AgentFilter
+    var onSelect: (() -> Void)?
+    var isActive = false { didSet { if isActive != oldValue { applyColors() } } }
+    private(set) var isHovering = false { didSet { if isHovering != oldValue { applyColors() } } }
+
+    let label = NSTextField(labelWithString: "")
+    private let dot = NSView()
+    private let spinner: AgentMarkView?
+    private let stack = NSStackView()
+    private var dotConstraints: [NSLayoutConstraint] = []
+    private var spinnerConstraints: [NSLayoutConstraint] = []
+
+    init(filter: SidebarView.AgentFilter) {
+        self.filter = filter
+        self.spinner = filter == .working ? AgentMarkView(.working, side: s(7)) : nil
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = s(4.5)
+
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        dot.wantsLayer = true
+        dot.isHidden = !(filter == .needsYou || filter == .done)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = s(3)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        if let spinner {
+            spinner.setAccessibilityElement(false)
+            stack.addArrangedSubview(spinner)
+        } else if filter == .needsYou || filter == .done {
+            stack.addArrangedSubview(dot)
+        }
+        stack.addArrangedSubview(label)
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: s(3)),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: s(-3)),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        applyScale()
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(text: String, tooltip: String, active: Bool) {
+        if label.stringValue != text { label.stringValue = text }
+        toolTip = tooltip
+        setAccessibilityLabel(tooltip)
+        isActive = active
+        applyColors()
+    }
+
+    func applyScale() {
+        layer?.cornerRadius = s(4.5)
+        stack.spacing = s(3)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: isActive ? .semibold : .medium)
+        NSLayoutConstraint.deactivate(dotConstraints + spinnerConstraints)
+        let dotSide = s(5.5)
+        dot.layer?.cornerRadius = dotSide / 2
+        dotConstraints = [
+            dot.widthAnchor.constraint(equalToConstant: dotSide),
+            dot.heightAnchor.constraint(equalToConstant: dotSide),
+        ]
+        if let spinner {
+            let spinSide = s(7)
+            spinnerConstraints = [
+                spinner.widthAnchor.constraint(equalToConstant: spinSide),
+                spinner.heightAnchor.constraint(equalToConstant: spinSide),
+            ]
+        }
+        NSLayoutConstraint.activate(dotConstraints + spinnerConstraints)
+    }
+
+    func applyColors() {
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: isActive ? .semibold : .medium)
+        label.textColor = isActive ? Theme.foreground : (isHovering ? Theme.secondaryText : Theme.dimText)
+        withAppearance {
+            if filter == .needsYou { dot.layer?.backgroundColor = Theme.caution.cgColor }
+            else if filter == .done { dot.layer?.backgroundColor = Theme.success.cgColor }
+            if isActive {
+                let bg = effectiveAppearance.isDark ? Theme.hover : Theme.raised
+                layer?.backgroundColor = bg.cgColor
+            } else if isHovering {
+                layer?.backgroundColor = Theme.hover.withAlphaComponent(0.45).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        refreshHover()
+    }
+
+    func refreshHover() { isHovering = Pointer.isOver(self) }
+    override func mouseEntered(with event: NSEvent) { refreshHover() }
+    override func mouseExited(with event: NSEvent) { isHovering = false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onSelect?()
+    }
+
+    override func isAccessibilitySelected() -> Bool { isActive }
+    override func accessibilityPerformPress() -> Bool {
+        onSelect?()
+        return true
+    }
+}
+
+/// The Agents panel's header: when open with agents, shows the collapse chevron alongside a sleek segmented
+/// filter bar (`All` / `Needs you` / `Done` / `Working`); when collapsed or empty, shows "AGENTS" with the
+/// amber Needs-you chip and total count. Right-click has the notification switches.
 final class AgentsPanelHeader: NSView {
-    static var height: CGFloat { s(26) }
-    /// Where the title starts and the count ends, at 100%: in line with the machines' names (their rows are
-    /// inset 8 pt in the column) and the section counts.
-    static let titleInset: CGFloat = 38
-    static let trailingInset: CGFloat = 18
+    static var height: CGFloat { s(28) }
+    /// Where the collapsed/empty title starts and the count ends, at 100%.
+    static let titleInset: CGFloat = 30
+    static let trailingInset: CGFloat = 12
 
     var onToggle: (() -> Void)?
+    var onSelectFilter: ((SidebarView.AgentFilter) -> Void)?
     var contextMenu: (() -> NSMenu?)?
     private(set) var chevron = DisclosureChevron(expanded: true)
     let title = NSTextField(labelWithString: "AGENTS")
@@ -2356,6 +2624,11 @@ final class AgentsPanelHeader: NSView {
     private(set) var needsYouChip = AgentChip(AgentMarkCount(mark: .needsYou, count: 1))
     private(set) var counts = (needsYou: 0, done: 0, working: 0)
     private(set) var isCollapsed = false
+    private(set) var selectedFilter: SidebarView.AgentFilter = .all
+    /// Segmented filter tabs shown when the panel is open and has agents.
+    private(set) var filterTrack = NSView()
+    private(set) var filterSegments: [SidebarView.AgentFilter: AgentFilterSegment] = [:]
+    private let filterStack = NSStackView()
     /// A line along the top, where the divider's is when it drags (the panel collapsed or empty).
     var showsTopLine = false { didSet { topLine.isHidden = !showsTopLine } }
     /// The keyboard's cursor ring (the sidebar has the keyboard and the cursor is on the header), drawn as a
@@ -2391,14 +2664,38 @@ final class AgentsPanelHeader: NSView {
         trailing.alignment = .centerY
         trailing.addArrangedSubview(needsYouChip)
         trailing.addArrangedSubview(count)
+
+        filterTrack.wantsLayer = true
+        filterTrack.layer?.cornerRadius = s(6.5)
+        filterTrack.layer?.borderWidth = 1
+        filterTrack.isHidden = true
+        filterStack.orientation = .horizontal
+        filterStack.alignment = .centerY
+        filterStack.distribution = .fillEqually
+        filterStack.translatesAutoresizingMaskIntoConstraints = false
+        filterTrack.addSubview(filterStack)
+        for filter in SidebarView.AgentFilter.allCases {
+            let seg = AgentFilterSegment(filter: filter)
+            seg.onSelect = { [weak self] in self?.onSelectFilter?(filter) }
+            filterSegments[filter] = seg
+            filterStack.addArrangedSubview(seg)
+            let h = seg.heightAnchor.constraint(equalTo: filterStack.heightAnchor, constant: -4)
+            h.priority = NSLayoutConstraint.Priority(999)
+            h.isActive = true
+        }
+        NSLayoutConstraint.activate([
+            filterStack.topAnchor.constraint(equalTo: filterTrack.topAnchor),
+            filterStack.bottomAnchor.constraint(equalTo: filterTrack.bottomAnchor),
+            filterStack.leadingAnchor.constraint(equalTo: filterTrack.leadingAnchor),
+            filterStack.trailingAnchor.constraint(equalTo: filterTrack.trailingAnchor),
+        ])
+
         topLine.wantsLayer = true
         topLine.isHidden = true
-        withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
-        // Laid out by hand (`layout()`), under the title.
         cursorRing.wantsLayer = true
         cursorRing.isHidden = true
         addSubview(cursorRing)
-        for view in [topLine, title, trailing] {
+        for view in [topLine, title, trailing, filterTrack] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -2406,30 +2703,51 @@ final class AgentsPanelHeader: NSView {
             (title.leadingAnchor.constraint(equalTo: leadingAnchor), Self.titleInset),
             (trailing.trailingAnchor.constraint(equalTo: trailingAnchor), -Self.trailingInset),
             (title.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor), -6),
+            (filterTrack.leadingAnchor.constraint(equalTo: leadingAnchor), 28),
+            (filterTrack.trailingAnchor.constraint(equalTo: trailingAnchor), -8),
+            (filterTrack.heightAnchor.constraint(equalToConstant: 0), 22),
         ]
         NSLayoutConstraint.activate(scaled.map(\.0) + [
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
             trailing.centerYAnchor.constraint(equalTo: centerYAnchor),
+            filterTrack.centerYAnchor.constraint(equalTo: centerYAnchor),
             topLine.topAnchor.constraint(equalTo: topAnchor),
             topLine.leadingAnchor.constraint(equalTo: leadingAnchor),
             topLine.trailingAnchor.constraint(equalTo: trailingAnchor),
             topLine.heightAnchor.constraint(equalToConstant: 1),
         ])
+        applyTrackAppearance()
         applyScale()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The counts of the panel's sections, and whether it is collapsed.
-    func configure(needsYou: Int, done: Int, working: Int, collapsed: Bool) {
+    /// The counts of the panel's sections, whether it is collapsed, and the active filter tab.
+    func configure(needsYou: Int, done: Int, working: Int, collapsed: Bool, selectedFilter: SidebarView.AgentFilter = .all) {
         counts = (needsYou, done, working)
         isCollapsed = collapsed
+        self.selectedFilter = selectedFilter
         if chevron.isExpanded == collapsed { chevron.setExpanded(!collapsed, animated: false) }
         if needsYou > 0 { needsYouChip.value = AgentMarkCount(mark: .needsYou, count: needsYou) }
         needsYouChip.isHidden = needsYou == 0
         let total = needsYou + done + working
         count.stringValue = "\(total)"
         count.isHidden = total == 0
+
+        let showTabs = !collapsed && total > 0
+        filterTrack.isHidden = !showTabs
+        title.isHidden = showTabs
+        trailing.isHidden = showTabs
+
+        filterSegments[.all]?.configure(text: "All \(total)", tooltip: "All agents (\(total))", active: selectedFilter == .all)
+        filterSegments[.all]?.isHidden = total == 0
+        filterSegments[.needsYou]?.configure(text: "\(needsYou)", tooltip: "Needs you (\(needsYou))", active: selectedFilter == .needsYou)
+        filterSegments[.needsYou]?.isHidden = needsYou == 0
+        filterSegments[.done]?.configure(text: "\(done)", tooltip: "Done (\(done))", active: selectedFilter == .done)
+        filterSegments[.done]?.isHidden = done == 0
+        filterSegments[.working]?.configure(text: "\(working)", tooltip: "Working (\(working))", active: selectedFilter == .working)
+        filterSegments[.working]?.isHidden = working == 0
+
         toolTip = collapsed ? "Show the Agents panel" : "Hide the Agents panel"
     }
 
@@ -2442,18 +2760,35 @@ final class AgentsPanelHeader: NSView {
         return parts.joined(separator: ", ")
     }
 
-    /// Re-applies the app zoom: fonts, insets, and the chevron and chip (whose glyphs are made at a size).
+    private func applyTrackAppearance() {
+        withAppearance {
+            topLine.layer?.backgroundColor = Theme.divider.cgColor
+            let trackBg = effectiveAppearance.isDark
+                ? Theme.background.withAlphaComponent(0.75)
+                : Theme.pill.withAlphaComponent(0.55)
+            filterTrack.layer?.backgroundColor = trackBg.cgColor
+            filterTrack.layer?.borderColor = Theme.divider.withAlphaComponent(0.45).cgColor
+        }
+    }
+
+    /// Re-applies the app zoom: fonts, insets, and the chevron, chip and filter tabs.
     func applyScale() {
         for (constraint, points) in scaled { constraint.constant = s(points) }
         title.font = NSFont.systemFont(ofSize: s(10.5), weight: .semibold)
         count.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .semibold)
         trailing.spacing = s(6)
+        filterTrack.layer?.cornerRadius = s(6.5)
+        filterStack.spacing = s(2)
+        filterStack.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        filterSegments.values.forEach { $0.applyScale() }
+
         let chip = AgentChip(needsYouChip.value)
         chip.isHidden = needsYouChip.isHidden
         trailing.removeArrangedSubview(needsYouChip)
         needsYouChip.removeFromSuperview()
         trailing.insertArrangedSubview(chip, at: 0)
         needsYouChip = chip
+
         let expanded = chevron.isExpanded
         NSLayoutConstraint.deactivate(chevronConstraints)
         chevron.removeFromSuperview()
@@ -2461,7 +2796,7 @@ final class AgentsPanelHeader: NSView {
         chevron.translatesAutoresizingMaskIntoConstraints = false
         addSubview(chevron)
         chevronConstraints = [
-            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(18)),
+            chevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: s(10)),
             chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
             chevron.widthAnchor.constraint(equalToConstant: DisclosureChevron.size),
             chevron.heightAnchor.constraint(equalToConstant: DisclosureChevron.size),
@@ -2482,12 +2817,12 @@ final class AgentsPanelHeader: NSView {
 
     override func layout() {
         super.layout()
-        cursorRing.frame = bounds.insetBy(dx: s(8), dy: s(1))
+        cursorRing.frame = bounds.insetBy(dx: s(6), dy: s(1))
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        withAppearance { topLine.layer?.backgroundColor = Theme.divider.cgColor }
+        applyTrackAppearance()
         applyCursorRing()
     }
 
@@ -2615,21 +2950,29 @@ final class ClosureButton: NSButton {
 }
 
 private final class FlippedView: NSView {
+    var onLayout: (() -> Void)?
     override var isFlipped: Bool { true }
+    override func layout() {
+        super.layout()
+        subviews.forEach { $0.layoutSubtreeIfNeeded() }
+        onLayout?()
+    }
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
 /// A row of the sidebar's workspace list: the name in line with the machine's, and on the trailing edge the
-/// workspace's agents chip (its most urgent agent state, and how many of its agents are in it) and then
-/// its tab count, whose place the hover button takes. The name truncates before them.
+/// workspace's agents chip (its most urgent agent state, and how many of its agents are in it) and a quiet
+/// tab count digit when > 1, whose place the hover button takes. The name truncates before them.
 class SidebarRow: ChromeItem {
     /// The agents chip; hidden while no agent in the workspace has a mark.
     let badge = AgentChip(AgentMarkCount(mark: .working, count: 1))
-    /// "3 tabs", or "3" in a narrow row (which still reads "3 tabs" to accessibility and in its tooltip).
+    /// Quiet monospaced digit when a workspace has > 1 tab (hidden at 1 tab; tooltip and accessibility always read full text).
     let tabCount = NSTextField(labelWithString: "")
+    /// Leading inset of a workspace row's title inside its tree-indented frame (`treeRowInset + treeLabelInset == MachineHeader.nameInset`).
+    static var treeLabelInset: CGFloat { s(9) }
     /// Where the hover button's centre sits, from the row's trailing edge.
     static var buttonInset: CGFloat { s(14) }
-    /// A row narrower than this shows its tab count as digits only.
+    /// Kept for compatibility; tab counts now always render as a quiet digit (when > 1).
     static var compactBelow: CGFloat { s(180) }
 
     private(set) var mark: AgentMarkCount?
@@ -2646,12 +2989,13 @@ class SidebarRow: ChromeItem {
 
     init(indent: CGFloat, fontSize: CGFloat, closable: Bool = true) {
         super.init(closable: closable)
+        layer?.cornerRadius = s(5)
         label.font = NSFont.systemFont(ofSize: s(fontSize))
         selectionStyle = .row
         closeShowsWhenSelected = false
         badge.isHidden = true
-        tabCount.font = NSFont.monospacedDigitSystemFont(ofSize: s(11), weight: .regular)
-        tabCount.textColor = Theme.dimText
+        tabCount.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .regular)
+        tabCount.textColor = Theme.faintText
         tabCount.alignment = .right
         tabCount.setContentHuggingPriority(.required, for: .horizontal)
         tabCount.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -2661,20 +3005,20 @@ class SidebarRow: ChromeItem {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         constraints.filter { $0.firstItem === label && $0.firstAttribute == .leading }.forEach { $0.constant = indent }
-        // The name stops before the chip, or before the tab count when there's no chip.
+        // The name stops before the chip, or before the tab count slot when there's no chip.
         constraints.filter { $0.firstItem === label && $0.firstAttribute == .trailing }.forEach { $0.isActive = false }
         if closeButton.superview != nil {
             constraints.filter { $0.firstItem === closeButton && $0.firstAttribute == .trailing }.forEach { $0.isActive = false }
             closeButton.centerXAnchor.constraint(equalTo: trailingAnchor, constant: -Self.buttonInset).isActive = true
         }
         nameToChip = label.trailingAnchor.constraint(lessThanOrEqualTo: badge.leadingAnchor, constant: s(-6))
-        nameToCount = label.trailingAnchor.constraint(lessThanOrEqualTo: tabCount.leadingAnchor, constant: s(-8))
+        nameToCount = label.trailingAnchor.constraint(lessThanOrEqualTo: tabCount.leadingAnchor, constant: s(-6))
         NSLayoutConstraint.activate([
-            tabCount.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+            tabCount.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-7)),
             tabCount.centerYAnchor.constraint(equalTo: centerYAnchor),
-            // At least the hover button's room, so the button never reaches the chip.
+            // Reserve the hover button's room so hovering never shifts the chip or name.
             tabCount.widthAnchor.constraint(greaterThanOrEqualToConstant: s(14)),
-            badge.trailingAnchor.constraint(equalTo: tabCount.leadingAnchor, constant: s(-6)),
+            badge.trailingAnchor.constraint(equalTo: tabCount.leadingAnchor, constant: s(-5)),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
             nameToCount,
         ])
@@ -2698,17 +3042,22 @@ class SidebarRow: ChromeItem {
         closeVisibilityChanged()
     }
 
-    /// Selected, the tab count steps up to secondaryText: dimText reads at only about 2.5:1 on the selection's fill.
+    /// Selected, the tab count steps up to secondaryText for comfortable contrast on the selection fill.
     override var isSelected: Bool {
-        didSet { tabCount.textColor = isSelected ? Theme.secondaryText : Theme.dimText }
+        didSet { tabCount.textColor = isSelected ? Theme.secondaryText : Theme.faintText }
     }
 
-    /// Whether the row is too narrow for "3 tabs" and shows "3".
+    /// Whether the row is narrow.
     var isCompact: Bool { bounds.width < Self.compactBelow }
 
     private func applyTabCount() {
-        let text = isCompact ? "\(tabs)" : Self.tabsText(tabs)
+        let text = tabs > 1 ? "\(tabs)" : ""
         if tabCount.stringValue != text { tabCount.stringValue = text }
+        updateTabCountVisibility()
+    }
+
+    private func updateTabCountVisibility() {
+        tabCount.isHidden = !closeButton.isHidden || tabs <= 1
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -2718,19 +3067,19 @@ class SidebarRow: ChromeItem {
 
     /// The tab count gives its place to the hover button while that shows; the chip stays.
     override func closeVisibilityChanged() {
-        tabCount.isHidden = !closeButton.isHidden
+        updateTabCountVisibility()
     }
 }
 
-/// A workspace: its name, its agents chip and its tab count. Under the pointer it offers a new tab (+) in the
-/// tab count's place; closing it is in its right-click menu (and ⇧⌘W), not on the row.
+/// A workspace: its name, its agents chip and its quiet tab count (>1 only). Under the pointer it offers a
+/// new tab (+) in the tab count's place; closing it is in its right-click menu (and ⇧⌘W), not on the row.
 final class WorkspaceRow: SidebarRow {
     var onNewTab: (() -> Void)?
     /// The + that makes a tab in this workspace: the trailing button, shown on hover.
     var newTabButton: NSButton { closeButton }
 
     init() {
-        super.init(indent: MachineHeader.nameInset, fontSize: 13, closable: true)
+        super.init(indent: SidebarRow.treeLabelInset, fontSize: 12, closable: true)
         restingTextColor = Theme.foreground
         closeButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Tab")?
             .withSymbolConfiguration(.init(pointSize: s(10), weight: .semibold))

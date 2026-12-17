@@ -214,10 +214,13 @@ final class AgentMarkView: NSView {
 
     private let shape = CAShapeLayer()
     private static let spinKey = "spin"
+    private let customSide: CGFloat?
 
-    init(_ mark: AgentMark) {
+    init(_ mark: AgentMark, side: CGFloat? = nil) {
         self.mark = mark
-        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        self.customSide = side
+        let sVal = side ?? Self.side
+        super.init(frame: NSRect(x: 0, y: 0, width: sVal, height: sVal))
         wantsLayer = true
         layer?.addSublayer(shape)
         translatesAutoresizingMaskIntoConstraints = false
@@ -234,7 +237,10 @@ final class AgentMarkView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: Self.side, height: Self.side) }
+    override var intrinsicContentSize: NSSize {
+        let side = customSide ?? Self.side
+        return NSSize(width: side, height: side)
+    }
 
     /// Whether the ring is turning now.
     var isSpinning: Bool { shape.animation(forKey: Self.spinKey) != nil }
@@ -265,7 +271,7 @@ final class AgentMarkView: NSView {
         shape.position = CGPoint(x: bounds.midX, y: bounds.midY)
         let color = resolved(mark.color)
         if mark == .working {
-            let width = s(1.5)
+            let width = min(s(1.5), max(1, side * 0.2))
             let path = CGMutablePath()
             path.addArc(center: CGPoint(x: side / 2, y: side / 2), radius: max(0, (side - width) / 2),
                         startAngle: 0, endAngle: .pi * 1.5, clockwise: false)
@@ -306,8 +312,8 @@ final class AgentMarkView: NSView {
     }
 }
 
-/// A place's agents in one chip, for workspace rows and the pane header: how many carry its most urgent
-/// mark, on that mark's tint. Finished agents show a check instead of a number.
+/// A place's agents in one semantic chip, for workspace rows, collapsed machine headers and the pane header:
+/// a spinning ring + count for working agents, `!` + count for Needs you / Error, and a check circle for Done.
 final class AgentChip: NSView {
     enum Content: Equatable {
         case count(Int)
@@ -324,7 +330,8 @@ final class AgentChip: NSView {
         value.count > 1 ? "\(value.mark.label): \(value.count) agents" : value.mark.label
     }
 
-    static var height: CGFloat { s(16) }
+    static var height: CGFloat { s(15) }
+    private static var glyphSide: CGFloat { s(7) }
 
     var value: AgentMarkCount {
         didSet { if value != oldValue { apply() } }
@@ -332,19 +339,41 @@ final class AgentChip: NSView {
 
     let label = NSTextField(labelWithString: "")
     let check = NSImageView()
+    private let spinner = AgentMarkView(.working, side: AgentChip.glyphSide)
+    private let bang = NSImageView()
+    private let countStack = NSStackView()
 
     init(_ value: AgentMarkCount) {
         self.value = value
         super.init(frame: .zero)
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
-        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .semibold)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: s(9.5), weight: .semibold)
         label.textColor = Theme.foreground
         label.alignment = .center
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         check.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: s(8.5), weight: .bold))
+            .withSymbolConfiguration(.init(pointSize: s(8), weight: .bold))
         check.contentTintColor = Theme.foreground
-        for view in [label, check] {
+
+        bang.image = NSImage(systemSymbolName: "exclamationmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: s(7.5), weight: .bold))
+        bang.contentTintColor = Theme.foreground
+        bang.setContentHuggingPriority(.required, for: .horizontal)
+        bang.setContentCompressionResistancePriority(.required, for: .horizontal)
+        bang.setAccessibilityElement(false)
+        spinner.setAccessibilityElement(false)
+
+        countStack.orientation = .horizontal
+        countStack.alignment = .centerY
+        countStack.spacing = s(3)
+        countStack.addArrangedSubview(spinner)
+        countStack.addArrangedSubview(bang)
+        countStack.addArrangedSubview(label)
+
+        for view in [countStack, check] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
             NSLayoutConstraint.activate([
@@ -352,6 +381,10 @@ final class AgentChip: NSView {
                 view.centerYAnchor.constraint(equalTo: centerYAnchor),
             ])
         }
+        NSLayoutConstraint.activate([
+            spinner.widthAnchor.constraint(equalToConstant: Self.glyphSide),
+            spinner.heightAnchor.constraint(equalToConstant: Self.glyphSide),
+        ])
         setContentHuggingPriority(.required, for: .horizontal)
         setContentHuggingPriority(.required, for: .vertical)
         setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -363,9 +396,13 @@ final class AgentChip: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// A circle for one digit or the check, a pill for more.
+    /// A circle for the check, a pill with leading indicator + digits for counts.
     override var intrinsicContentSize: NSSize {
-        let inner = label.isHidden ? 0 : label.intrinsicContentSize.width
+        if check.isHidden == false {
+            return NSSize(width: Self.height, height: Self.height)
+        }
+        let iconW: CGFloat = !spinner.isHidden ? Self.glyphSide : (!bang.isHidden ? bang.intrinsicContentSize.width : 0)
+        let inner = label.intrinsicContentSize.width + (iconW > 0 ? iconW + s(3) : 0)
         return NSSize(width: max(Self.height, (inner + s(10)).rounded(.up)), height: Self.height)
     }
 
@@ -378,9 +415,18 @@ final class AgentChip: NSView {
         switch Self.content(value) {
         case .count(let count):
             label.stringValue = "\(count)"
-            (label.isHidden, check.isHidden) = (false, true)
+            label.isHidden = false
+            check.isHidden = true
+            countStack.isHidden = false
+            spinner.isHidden = value.mark != .working
+            bang.isHidden = !(value.mark == .needsYou || value.mark == .error)
+            bang.contentTintColor = value.mark.color
         case .check:
-            (label.isHidden, check.isHidden) = (true, false)
+            label.isHidden = true
+            check.isHidden = false
+            countStack.isHidden = true
+            spinner.isHidden = true
+            bang.isHidden = true
         }
         layer?.cornerRadius = Self.height / 2
         applyTint()

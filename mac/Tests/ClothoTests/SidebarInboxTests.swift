@@ -121,27 +121,36 @@ final class SidebarInboxTests: XCTestCase {
     }
 
     func testEachSectionOnlyWhenItHasRows() throws {
+        let header = sidebar.agentsHeader!
         update([entry(1, .waiting, needsUser: true)])
-        XCTAssertEqual(headers, ["NEEDS YOU 1"])
-        XCTAssertTrue(all(DisclosureRow.self).isEmpty)
+        XCTAssertTrue(headers.isEmpty, "segmented filter bar replaces stacked section headers")
+        XCTAssertFalse(header.filterTrack.isHidden)
+        XCTAssertEqual(header.filterSegments[.all]?.label.stringValue, "All 1")
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, false)
+        XCTAssertEqual(header.filterSegments[.done]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
 
         update([entry(1, .done, needsUser: false)])
-        XCTAssertEqual(headers, ["DONE 1"])
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.done]?.isHidden, false)
+        XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
 
         update([entry(1, .running, attention: nil)])
-        XCTAssertEqual(headers, [], "Working is a disclosure row, not a title")
-        XCTAssertEqual(all(DisclosureRow.self).map(\.label.stringValue), ["Working"])
+        XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.done]?.isHidden, true)
+        XCTAssertEqual(header.filterSegments[.working]?.isHidden, false)
+        XCTAssertEqual(agentRows.count, 1)
 
         update(mixed)
-        XCTAssertEqual(headers, ["NEEDS YOU 3", "DONE 1"], "no Workspaces title: the panel parts them")
+        XCTAssertEqual(header.filterSegments[.all]?.label.stringValue, "All 6")
+        XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "3")
+        XCTAssertEqual(header.filterSegments[.done]?.label.stringValue, "1")
+        XCTAssertEqual(header.filterSegments[.working]?.label.stringValue, "2")
         // The inbox is below the last machine's rows, in the Agents panel's own scroll view.
         let lastWorkspace = try XCTUnwrap(all(SidebarRow.self).last)
         let y = { (view: NSView) in view.convert(NSPoint.zero, to: nil).y }
         XCTAssertTrue(agentRows.allSatisfy { y($0) < y(lastWorkspace) })
-        XCTAssertTrue(all(SectionHeader.self).allSatisfy { y($0) < y(lastWorkspace) })
         XCTAssertTrue(agentRows.allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
-        XCTAssertTrue(all(SectionHeader.self).allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
-        XCTAssertTrue(all(DisclosureRow.self).allSatisfy { $0.isDescendant(of: sidebar.agentsScroll) })
     }
 
     func testNeedsYouHoldsWaitsErrorsAndTurnsThatAskOldestFirst() {
@@ -155,29 +164,23 @@ final class SidebarInboxTests: XCTestCase {
     func testDoneHoldsPlainFinishedTurnsWithAttention() {
         update([entry(1, .done, needsUser: false, message: "All 212 tests pass."), entry(2, .done, attention: false, needsUser: false),
                 entry(3, .done)])
-        XCTAssertEqual(headers, ["DONE 2"], "a resolved one is gone; an older daemon's done counts")
+        XCTAssertEqual(sidebar.agentsHeader.filterSegments[.done]?.label.stringValue, "2", "a resolved one is gone; an older daemon's done counts")
         XCTAssertEqual(Set(agentRows.map(\.mark.mark)), [.done])
     }
 
-    func testWorkingIsClosedWithItsCountAndOpensOnClick() throws {
+    func testWorkingShowsUnderAllAndFiltersCleanly() throws {
         update(mixed)
-        let section = try XCTUnwrap(all(DisclosureRow.self).first)
-        XCTAssertEqual(section.label.stringValue, "Working")
-        XCTAssertEqual(section.accessibilityLabel(), "Working, 2 agents")
-        XCTAssertFalse(section.chevron.isExpanded, "closed unless opened")
-        XCTAssertEqual(agentRows.count, 4, "its rows aren't listed")
-        XCTAssertFalse(sidebar.order.contains(.agent("local", 1)))
-
-        try click(section)
-        let deadline = Date().addingTimeInterval(3)
-        while agentRows.count != 6, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
-        sidebar.layoutSubtreeIfNeeded()
-        XCTAssertTrue(UserDefaults.standard.bool(forKey: SidebarView.workingExpandedKey), "remembered")
-        XCTAssertEqual(agentRows.count, 6)
+        XCTAssertEqual(agentRows.count, 6, "All shows Needs you, Done and Working together")
         XCTAssertEqual(agentItems.suffix(2), [.agent("local", 6), .agent("local", 1)], "the most recent first")
         XCTAssertEqual(agentRows.suffix(2).map(\.mark.mark), [.working, .working])
         XCTAssertTrue(agentRows.suffix(2).allSatisfy { $0.actions == nil }, "nothing to resolve on a working agent")
-        XCTAssertTrue(try XCTUnwrap(all(DisclosureRow.self).first).chevron.isExpanded)
+
+        let workingTab = try XCTUnwrap(sidebar.agentsHeader.filterSegments[.working])
+        XCTAssertTrue(workingTab.accessibilityPerformPress())
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentFilter, .working)
+        XCTAssertEqual(agentRows.count, 2)
+        XCTAssertEqual(agentItems, [.agent("local", 6), .agent("local", 1)])
     }
 
     func testSettlingAndMutedAgentsAreInNoSection() {
@@ -215,7 +218,7 @@ final class SidebarInboxTests: XCTestCase {
 
         // Beside a waiting one, only that one shows.
         update([idle, entry(3, .waiting, needsUser: true)])
-        XCTAssertEqual(headers, ["NEEDS YOU 1"])
+        XCTAssertEqual(sidebar.agentsHeader.filterSegments[.needsYou]?.label.stringValue, "1")
         XCTAssertEqual(agentItems, [.agent("local", 3)])
     }
 
@@ -277,50 +280,45 @@ final class SidebarInboxTests: XCTestCase {
         let menu = NSMenu()
         menu.addItem(withTitle: "Notify When Done", action: nil, keyEquivalent: "")
         sidebar.agentsMenu = { menu }
-        UserDefaults.standard.set(true, forKey: SidebarView.workingExpandedKey)
         update(mixed)
         let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
                                                      windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-        let titles = all(SectionHeader.self)
-        XCTAssertEqual(titles.count, 2)
-        XCTAssertTrue(titles[0].menu(for: event) === menu)
-        XCTAssertTrue(titles[1].menu(for: event) === menu)
-        XCTAssertTrue(try XCTUnwrap(all(DisclosureRow.self).first).menu(for: event) === menu)
-        XCTAssertTrue(sidebar.agentsHeader.menu(for: event) === menu, "the Agents panel's header too")
+        XCTAssertTrue(sidebar.agentsHeader.menu(for: event) === menu, "the Agents panel's header carries the notification switches")
     }
 
     // MARK: Rows
 
     func testRowsAreOneLineWithNoButtonsOutsideTheHoverOverlay() throws {
-        UserDefaults.standard.set(true, forKey: SidebarView.workingExpandedKey)
         update(mixed)
         XCTAssertEqual(agentRows.count, 6)
         for row in agentRows {
-            XCTAssertEqual(row.label.stringValue.components(separatedBy: " › ").count, 2, "workspace › tab, no machine")
+            XCTAssertEqual(row.label.stringValue.components(separatedBy: " · ").count, 2, "workspace · tab, no machine")
             XCTAssertEqual(row.label.textColor, Theme.foreground)
-            XCTAssertEqual(row.summary.textColor, Theme.dimText)
+            XCTAssertEqual(row.summary.textColor, row.isTwoLineCard ? Theme.secondaryText : Theme.dimText)
             XCTAssertEqual(row.summary.maximumNumberOfLines, 1)
             XCTAssertTrue(row.subviews.compactMap { $0 as? NSButton }.isEmpty, "no buttons in the row itself")
             XCTAssertEqual(row.subviews.compactMap { $0 as? NSImageView }, [row.kindGlyph], "the mark and kind glyph")
             XCTAssertNotNil(row.kindGlyph.image)
             if row.isTwoLineCard {
-                // Phase 2: Needs you renders as a 2-line triage card (line 1: place + age; line 2: glyph + headline).
+                // Needs you and Done-with-message render as calm 2-line cards (line 1: place + age; line 2: glyph + headline).
                 XCTAssertEqual(row.frame.height, AgentRow.cardHeight, accuracy: 0.5)
                 XCTAssertLessThan(row.summary.frame.midY, row.label.frame.midY, "headline sits below place on line 2")
             } else {
-                // Done / Working stay compact 1-line rows.
-                XCTAssertEqual(row.frame.height, 26, accuracy: 0.5)
+                // Working (and message-less Done) stay compact 1-line rows.
+                XCTAssertEqual(row.frame.height, AgentRow.height, accuracy: 0.5)
                 XCTAssertEqual(row.label.frame.midY, row.summary.frame.midY, accuracy: 1.5, "one line")
             }
         }
-        // On a 1-line row (Done), mark sits left of label, label starts at nameInset, summary takes the rest.
-        let oneLine = agentRows[3]
+        // Done with a message renders as a readable 2-line card.
+        XCTAssertTrue(agentRows[3].isTwoLineCard)
+        // On a 1-line row (Working with message), mark sits left of label, label starts at nameInset, summary takes the rest.
+        let oneLine = agentRows[5]
         XCTAssertFalse(oneLine.isTwoLineCard)
         XCTAssertLessThan(oneLine.mark.frame.maxX, oneLine.label.frame.minX)
         XCTAssertEqual(oneLine.label.alignmentRect(forFrame: oneLine.label.frame).minX, MachineHeader.nameInset, accuracy: 1)
         XCTAssertLessThan(oneLine.label.frame.maxX, oneLine.summary.frame.minX + 1)
         XCTAssertLessThanOrEqual(oneLine.summary.frame.maxX, oneLine.bounds.maxX)
-        XCTAssertGreaterThan(oneLine.summary.frame.width, 40, "it takes the rest")
+        XCTAssertGreaterThan(oneLine.summary.frame.width, 30, "it takes the rest")
     }
 
     func testALongTitleLeavesRoomForTheText() {
@@ -348,7 +346,7 @@ final class SidebarInboxTests: XCTestCase {
         XCTAssertEqual(agentRows[3].accessibilityLabel(), "Done: Claude Code, web › tests on devbox. All 212 tests pass.")
         XCTAssertEqual(agentRows[4].accessibilityLabel(), "Working: Claude Code, infra › plan on devbox", "nothing said: no text")
         XCTAssertTrue(agentRows.allSatisfy { $0.isAccessibilityElement() })
-        XCTAssertEqual(all(SectionHeader.self).map { $0.accessibilityLabel() }, ["Needs you, 3 agents", "Done, 1 agent"])
+        XCTAssertEqual(sidebar.agentsHeader.accessibilityLabel(), "Agents, 3 need you, 1 done, 2 working")
         XCTAssertEqual(agentRows[0].mark.accessibilityLabel(), "Needs you")
     }
 
@@ -462,11 +460,10 @@ final class SidebarInboxTests: XCTestCase {
 
     func testAtTheNarrowestSidebarEveryLabelIsInsideItsRow() {
         make(width: 150)
-        UserDefaults.standard.set(true, forKey: SidebarView.workingExpandedKey)
         update(mixed, group: group(marks: [1: AgentMarkCount(mark: .needsYou, count: 12), 2: AgentMarkCount(mark: .done, count: 1)]))
         XCTAssertEqual(agentRows.count, 6)
-        func check(_ row: NSView, _ name: String) {
-            XCTAssertEqual(row.frame.width, 150 - 16, accuracy: 0.5, name)
+        func check(_ row: NSView, _ name: String, expectedWidth: CGFloat) {
+            XCTAssertEqual(row.frame.width, expectedWidth, accuracy: 0.5, name)
             func walk(_ view: NSView) {
                 for sub in view.subviews where !sub.isHidden {
                     if sub is NSTextField || sub is AgentMarkView || sub is AgentChip {
@@ -480,17 +477,16 @@ final class SidebarInboxTests: XCTestCase {
             walk(row)
         }
         for row in agentRows {
-            check(row, row.label.stringValue)
+            check(row, row.label.stringValue, expectedWidth: 150 - 16)
             XCTAssertGreaterThan(row.label.frame.width, 20)
             if !row.summary.isHidden { XCTAssertGreaterThan(row.summary.frame.width, 20, row.label.stringValue) }
         }
         for row in all(SidebarRow.self) {
-            check(row, row.label.stringValue)
+            check(row, row.label.stringValue, expectedWidth: 150 - 16 - MachineHeader.treeRowInset)
             XCTAssertLessThanOrEqual(row.label.frame.maxX, row.badge.frame.minX)
             XCTAssertLessThanOrEqual(row.badge.frame.maxX, row.tabCount.frame.minX)
         }
-        all(SectionHeader.self).forEach { check($0, $0.title.stringValue) }
-        all(DisclosureRow.self).forEach { check($0, "Working") }
+        XCTAssertTrue(sidebar.agentsHeader.bounds.contains(sidebar.agentsHeader.filterTrack.frame))
     }
 
     // MARK: Review images

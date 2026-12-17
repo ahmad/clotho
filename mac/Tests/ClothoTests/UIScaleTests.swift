@@ -38,12 +38,12 @@ final class UIScaleTests: XCTestCase {
         defer { UIScale.factor = saved }
         UIScale.factor = 1
         XCTAssertEqual(TabBarView.height, 40)
-        XCTAssertEqual(SidebarView.rowHeight, 28)
+        XCTAssertEqual(SidebarView.rowHeight, 23)
         XCTAssertEqual(s(13), 13)
         UIScale.factor = 1.4
         XCTAssertEqual(TabBarView.height, 56, accuracy: 0.001)
-        XCTAssertEqual(SidebarView.rowHeight, 39.2, accuracy: 0.001)
-        XCTAssertEqual(MachineHeader.nameInset, 42, accuracy: 0.001)
+        XCTAssertEqual(SidebarView.rowHeight, 32.2, accuracy: 0.001)
+        XCTAssertEqual(MachineHeader.nameInset, 33.6, accuracy: 0.001)
         UIScale.factor = 0.8
         XCTAssertEqual(DisclosureChevron.size, 11.2, accuracy: 0.001)
     }

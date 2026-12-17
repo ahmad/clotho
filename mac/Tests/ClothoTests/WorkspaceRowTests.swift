@@ -49,16 +49,20 @@ final class WorkspaceRowTests: XCTestCase {
 
     func testTheTabCountSitsOnTheTrailingEdgeAfterTheChip() {
         let row = laidOut("A")
-        XCTAssertEqual(row.tabCount.stringValue, "3 tabs")
-        XCTAssertEqual(row.tabCount.textColor, Theme.dimText)
-        XCTAssertEqual(rect(row.tabCount).maxX, 240 - s(8), accuracy: 0.5)
+        XCTAssertEqual(row.tabCount.stringValue, "3")
+        XCTAssertFalse(row.tabCount.isHidden)
+        XCTAssertEqual(row.tabCount.textColor, Theme.faintText)
+        XCTAssertEqual(rect(row.tabCount).maxX, 240 - s(7), accuracy: 0.5)
         XCTAssertEqual(row.tabCount.frame.midY, row.bounds.midY, accuracy: 1)
-        XCTAssertEqual(row.badge.frame.maxX, rect(row.tabCount).minX - s(6), accuracy: 0.5, "[chip] [N tabs]")
+        XCTAssertEqual(row.badge.frame.maxX, rect(row.tabCount).minX - s(5), accuracy: 0.5, "[chip] [N]")
         XCTAssertEqual(row.badge.frame.midY, row.bounds.midY, accuracy: 0.5)
-        XCTAssertEqual(laidOut("A", tabs: 1).tabCount.stringValue, "1 tab")
+        let single = laidOut("A", tabs: 1)
+        XCTAssertEqual(single.tabCount.stringValue, "")
+        XCTAssertTrue(single.tabCount.isHidden, "single-tab workspaces hide the count")
+        XCTAssertEqual(single.tabCount.toolTip, "1 tab")
     }
 
-    func testDigitsOnlyWhenNarrow() {
+    func testQuietDigitsAtAllWidths() {
         let narrow = laidOut("clotho", width: 134)
         XCTAssertTrue(narrow.isCompact)
         XCTAssertEqual(narrow.tabCount.stringValue, "3")
@@ -68,12 +72,12 @@ final class WorkspaceRowTests: XCTestCase {
         XCTAssertLessThanOrEqual(narrow.badge.frame.maxX, narrow.tabCount.frame.minX)
         XCTAssertLessThanOrEqual(narrow.label.frame.maxX, narrow.badge.frame.minX)
         XCTAssertEqual(laidOut("clotho", width: 179).tabCount.stringValue, "3")
-        XCTAssertEqual(laidOut("clotho", width: 180).tabCount.stringValue, "3 tabs")
+        XCTAssertEqual(laidOut("clotho", width: 220).tabCount.stringValue, "3")
         // It follows the row's width.
         narrow.frame.size.width = 220
         narrow.layoutSubtreeIfNeeded()
-        XCTAssertEqual(narrow.tabCount.stringValue, "3 tabs")
-        XCTAssertEqual(rect(narrow.tabCount).maxX, 220 - s(8), accuracy: 0.5)
+        XCTAssertEqual(narrow.tabCount.stringValue, "3")
+        XCTAssertEqual(rect(narrow.tabCount).maxX, 220 - s(7), accuracy: 0.5)
     }
 
     func testAccessibilityLabel() {
@@ -92,7 +96,9 @@ final class WorkspaceRowTests: XCTestCase {
     func testNamesLineUpWithTheMachine() {
         let row = laidOut("Platform")
         // Constraints place the alignment rect, which NSTextField keeps a little inside its frame.
-        XCTAssertEqual(row.label.alignmentRect(forFrame: row.label.frame).minX, MachineHeader.nameInset, accuracy: 1,
+        // Indented by `MachineHeader.treeRowInset` in the sidebar, the label lines up with `MachineHeader.nameInset`.
+        XCTAssertEqual(row.label.alignmentRect(forFrame: row.label.frame).minX, SidebarRow.treeLabelInset, accuracy: 1)
+        XCTAssertEqual(MachineHeader.treeRowInset + SidebarRow.treeLabelInset, MachineHeader.nameInset, accuracy: 0.5,
                        "in line with the machine's name")
     }
 
@@ -103,7 +109,7 @@ final class WorkspaceRowTests: XCTestCase {
         XCTAssertGreaterThan(row.label.frame.width, 40, "and still shows")
         // With no chip the name runs up to the tab count.
         let plain = laidOut(long, mark: nil, width: 200)
-        XCTAssertLessThanOrEqual(rect(plain.label).maxX, rect(plain.tabCount).minX - s(8) + 0.5)
+        XCTAssertLessThanOrEqual(rect(plain.label).maxX, rect(plain.tabCount).minX - s(6) + 0.5)
         XCTAssertGreaterThan(plain.label.frame.maxX, row.label.frame.maxX)
         // Narrow, with a two-digit chip.
         let narrow = laidOut(long, mark: AgentMarkCount(mark: .needsYou, count: 12), tabs: 14, width: 134)

@@ -285,7 +285,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertTrue(UserDefaults.standard.bool(forKey: SidebarView.agentsCollapsedKey), "remembered")
         XCTAssertEqual(header.accessibilityValue() as? String, "collapsed")
         XCTAssertEqual(top.frame.minY, divider.frame.maxY, accuracy: 0.5, "the Workspaces take the room")
-        XCTAssertEqual(sidebar.agentRows.count, 3, "the rows are still built")
+        XCTAssertEqual(sidebar.agentRows.count, 5, "the rows are still built")
 
         try click(header)
         sidebar.layoutSubtreeIfNeeded()
@@ -435,8 +435,9 @@ final class SidebarAgentsPanelTests: XCTestCase {
     func testArrowOrderIsWorkspacesThenAgents() {
         update(mixed)
         XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agentsHeader,
-                                       .agent("local", 5), .agent("local", 3), .agent("local", 2)],
-                       "on-screen order: the Workspaces, the panel's header, then its Needs you and Done (Working is closed)")
+                                       .agent("local", 5), .agent("local", 3), .agent("local", 2),
+                                       .agent("local", 1), .agent("local", 6)],
+                       "on-screen order: the Workspaces, the panel's header, then Needs you, Done and Working")
         update([])
         XCTAssertEqual(sidebar.order, [.workspace("local", 1), .workspace("local", 2), .agentsHeader], "the header is always there")
         let y = { (view: NSView) in view.convert(NSPoint.zero, to: nil).y }
@@ -444,6 +445,35 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertTrue(zip(rows, rows.dropFirst()).allSatisfy { y($0) > y($1) }, "top to bottom")
         let lastWorkspace = all(WorkspaceRow.self).map { y($0) }.min()!
         XCTAssertTrue(rows.allSatisfy { y($0) < lastWorkspace })
+    }
+
+    func testSegmentedFilterTabsFilterAndAutoReset() {
+        update(mixed)
+        let header = sidebar.agentsHeader!
+        XCTAssertFalse(header.filterTrack.isHidden)
+        XCTAssertEqual(sidebar.agentFilter, .all)
+        XCTAssertEqual(sidebar.agentRows.count, 5)
+        XCTAssertEqual(header.filterSegments[.all]?.label.stringValue, "All 5")
+        XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "2")
+        XCTAssertEqual(header.filterSegments[.done]?.label.stringValue, "1")
+        XCTAssertEqual(header.filterSegments[.working]?.label.stringValue, "2")
+
+        sidebar.setAgentFilter(.done)
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentRows.count, 1)
+        XCTAssertEqual(sidebar.agentRows[0].mark.mark, .done)
+        XCTAssertEqual(header.filterSegments[.done]?.isActive, true)
+
+        sidebar.setAgentFilter(.working)
+        sidebar.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sidebar.agentRows.count, 2)
+        XCTAssertTrue(sidebar.agentRows.allSatisfy { $0.mark.mark == .working })
+
+        // When the filtered bucket empties, the filter resets back to All so the panel never goes blank.
+        update([waiting(3), done(2)])
+        XCTAssertEqual(sidebar.agentFilter, .all)
+        XCTAssertEqual(sidebar.agentRows.count, 2)
+        XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
     }
 
     func testArrowIntoACollapsedPanelExpandsIt() throws {
@@ -590,9 +620,9 @@ final class SidebarAgentsPanelTests: XCTestCase {
         update(mixed)
         XCTAssertTrue(sidebar.agentsHeader.effectiveAppearance.isDark)
         XCTAssertEqual(SidebarView.agentsTopMinimum, 150)
-        XCTAssertEqual(SidebarView.agentsPanelMinimum, (26 + 6 + 22 + 2 + 44 + 4) * 1.25)
-        XCTAssertEqual(AgentsPanelHeader.height, 26 * 1.25)
-        XCTAssertEqual(sidebar.agentsHeader.frame.height, 26 * 1.25, accuracy: 0.5)
+        XCTAssertEqual(SidebarView.agentsPanelMinimum, (28 + 4 + 42 + 6) * 1.25)
+        XCTAssertEqual(AgentsPanelHeader.height, 28 * 1.25)
+        XCTAssertEqual(sidebar.agentsHeader.frame.height, 28 * 1.25, accuracy: 0.5)
         XCTAssertEqual(divider.frame.height, 9 * 1.25, accuracy: 0.5)
         XCTAssertEqual(sidebar.agentsHeader.title.font?.pointSize ?? 0, 10.5 * 1.25, accuracy: 0.01)
         XCTAssertEqual(panel.frame.height, third(700), accuracy: 0.5, "the default third at this zoom")
@@ -604,7 +634,7 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(top.frame.height, SidebarView.agentsTopMinimum, accuracy: 1)
         sidebar.setAgentsCollapsed(true, animated: false)
         sidebar.layoutSubtreeIfNeeded()
-        XCTAssertEqual(panel.frame.height, 26 * 1.25, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.height, 28 * 1.25, accuracy: 0.5)
     }
 
     // MARK: Auto Layout and review images

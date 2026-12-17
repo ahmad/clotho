@@ -869,21 +869,20 @@ final class AgentNotificationDelegate: NSObject, UNUserNotificationCenterDelegat
     }
 }
 
-/// An agent in the sidebar's inbox, on one line: its mark, where it is ("workspace › tab") and what it asks
-/// or last said, which takes the rest of the row and truncates. The machine, the kind of agent, its state
-/// and the full text are in the tooltip and the accessibility label. Nothing else is in the row: Mute and
-/// Resolve float over its trailing end under the pointer.
+/// An agent in the sidebar's Agents panel: Needs you / Error / Done-with-message render as calm 2-line
+/// cards (Line 1: status mark, workspace · tab, compact age; Line 2: agent glyph + full-width message),
+/// while Working and message-less Done render as compact 1-line rows. Hover reveals quick actions.
 final class AgentRow: ChromeItem {
-    static var height: CGFloat { s(26) }
-    /// Calm 2-line triage card height used for `Needs you` entries in the sidebar.
-    static var cardHeight: CGFloat { s(44) }
+    static var height: CGFloat { s(24) }
+    /// Calm 2-line card height used for `Needs you`, `Error`, and `Done` (with message) entries.
+    static var cardHeight: CGFloat { s(42) }
     /// How much of the row the title may take, from the row's leading edge, so the text after it always shows.
     static let titleShare: CGFloat = 0.6
     static let fade: TimeInterval = 0.12
 
     let isTwoLineCard: Bool
     let mark: AgentMarkView
-    /// Compact elapsed age on line 1 of a 2-line triage card ("2m").
+    /// Compact elapsed age on line 1 of a 2-line card ("2m").
     let ageLabel = NSTextField(labelWithString: "")
     /// What the agent asks or last said (hidden when it said nothing).
     let summary = NSTextField(labelWithString: "")
@@ -908,6 +907,10 @@ final class AgentRow: ChromeItem {
     private var glyphGaps: [NSLayoutConstraint] = []
     private var titleShareConstraint: NSLayoutConstraint?
 
+    override var showsCursor: Bool {
+        didSet { updateColors() }
+    }
+
     /// "Needs you: Claude Code, clotho › alerts on devbox. Allow Bash: cargo test".
     static func description(_ entry: AgentEntry) -> String {
         let info = entry.info
@@ -918,9 +921,24 @@ final class AgentRow: ChromeItem {
         return text
     }
 
-    /// With `twoLineCard: true` (`Needs you` rows in the sidebar), renders a calm 2-line triage card:
-    /// Line 1: mark + `workspace › tab` + compact age; Line 2: agent glyph + exact tool/ask headline.
-    /// With `twoLineCard: false` (Working / Done / compact unit tests), keeps the 1-line layout.
+    /// Formats `workspace · tab` with workspace emphasized and tab dimmed, falling back when either is absent.
+    private static func formattedPlace(for entry: AgentEntry, twoLineCard: Bool) -> NSAttributedString {
+        let size = s(11.5)
+        let primaryFont = NSFont.systemFont(ofSize: size, weight: twoLineCard ? .semibold : .medium)
+        let regularFont = NSFont.systemFont(ofSize: size, weight: .regular)
+        if let ws = entry.workspace?.name, !ws.isEmpty, let tab = entry.tabTitle, !tab.isEmpty {
+            let text = NSMutableAttributedString(string: ws, attributes: [.font: primaryFont, .foregroundColor: Theme.foreground])
+            text.append(NSAttributedString(string: " · ", attributes: [.font: regularFont, .foregroundColor: Theme.faintText]))
+            text.append(NSAttributedString(string: tab, attributes: [.font: regularFont, .foregroundColor: Theme.dimText]))
+            return text
+        }
+        let fallback = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
+        return NSAttributedString(string: fallback, attributes: [.font: primaryFont, .foregroundColor: Theme.foreground])
+    }
+
+    /// With `twoLineCard: true` (`Needs you`, `Error`, and `Done` with message), renders a calm 2-line card:
+    /// Line 1: mark + `workspace · tab` + compact age; Line 2: agent glyph + exact tool/ask/reply headline.
+    /// With `twoLineCard: false` (Working / message-less Done / compact unit tests), keeps the 1-line layout.
     init(_ entry: AgentEntry, twoLineCard: Bool = false, onReply: (() -> Void)? = nil,
          onResolve: (() -> Void)? = nil, onMute: (() -> Void)? = nil) {
         self.isTwoLineCard = twoLineCard
@@ -930,22 +948,23 @@ final class AgentRow: ChromeItem {
         mark = AgentMarkView(entry.info.mark ?? .working)
         super.init(closable: false)
         colorsOwnTitle = true
-        label.font = NSFont.systemFont(ofSize: s(12), weight: twoLineCard ? .medium : .regular)
+        layer?.cornerRadius = s(twoLineCard ? 6 : 5)
+        label.font = NSFont.systemFont(ofSize: s(11.5), weight: twoLineCard ? .semibold : .medium)
         label.textColor = Theme.foreground
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(490), for: .horizontal)
 
-        ageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: s(10.5), weight: .regular)
+        ageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: s(10), weight: .regular)
         ageLabel.textColor = Theme.faintText
         ageLabel.alignment = .right
         ageLabel.setContentHuggingPriority(.required, for: .horizontal)
         ageLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         ageLabel.isHidden = !twoLineCard
 
-        summary.font = NSFont.systemFont(ofSize: s(twoLineCard ? 11.5 : 12))
-        summary.textColor = Theme.dimText
+        summary.font = NSFont.systemFont(ofSize: s(twoLineCard ? 11 : 11.5))
+        summary.textColor = twoLineCard ? Theme.secondaryText : Theme.dimText
         summary.lineBreakMode = .byTruncatingTail
         summary.maximumNumberOfLines = 1
         summary.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -962,29 +981,30 @@ final class AgentRow: ChromeItem {
             addSubview(view)
         }
         let inset = MachineHeader.nameInset
+        let markCenterX = MachineHeader.treeGuideX
         let barTrailing = progressBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8))
         barTrailing.priority = NSLayoutConstraint.Priority(999)
 
         if twoLineCard {
             // Replace ChromeItem's centerY constraint on `label` with top-line placement.
             constraints.filter { $0.firstItem === label }.forEach { $0.isActive = false }
-            glyphWidth = kindGlyph.widthAnchor.constraint(equalToConstant: s(12))
+            glyphWidth = kindGlyph.widthAnchor.constraint(equalToConstant: s(11))
             NSLayoutConstraint.activate([
-                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: s(10) + DisclosureChevron.size / 2),
+                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: markCenterX),
                 mark.centerYAnchor.constraint(equalTo: label.centerYAnchor),
                 label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-                label.topAnchor.constraint(equalTo: topAnchor, constant: s(6)),
-                ageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+                label.topAnchor.constraint(equalTo: topAnchor, constant: s(5)),
+                ageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-7)),
                 ageLabel.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
-                label.trailingAnchor.constraint(lessThanOrEqualTo: ageLabel.leadingAnchor, constant: s(-6)),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: ageLabel.leadingAnchor, constant: s(-5)),
 
                 kindGlyph.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
                 kindGlyph.centerYAnchor.constraint(equalTo: summary.centerYAnchor),
                 glyphWidth,
-                kindGlyph.heightAnchor.constraint(equalToConstant: s(12)),
+                kindGlyph.heightAnchor.constraint(equalToConstant: s(11)),
                 summary.leadingAnchor.constraint(equalTo: kindGlyph.trailingAnchor, constant: s(4)),
                 summary.topAnchor.constraint(equalTo: label.bottomAnchor, constant: s(2)),
-                summary.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-8)),
+                summary.trailingAnchor.constraint(equalTo: trailingAnchor, constant: s(-7)),
 
                 progressBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
                 barTrailing,
@@ -999,7 +1019,7 @@ final class AgentRow: ChromeItem {
             NSLayoutConstraint.activate(glyphGaps)
             titleShareConstraint = label.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: Self.titleShare, constant: -inset)
             NSLayoutConstraint.activate([
-                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: s(10) + DisclosureChevron.size / 2),
+                mark.centerXAnchor.constraint(equalTo: leadingAnchor, constant: markCenterX),
                 mark.centerYAnchor.constraint(equalTo: centerYAnchor),
                 summary.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: s(6)),
                 summary.firstBaselineAnchor.constraint(equalTo: label.firstBaselineAnchor),
@@ -1017,7 +1037,7 @@ final class AgentRow: ChromeItem {
         let makeButton = { (symbol: String, name: String, tip: String, action: @escaping () -> Void) -> ClosureButton in
             let button = ClosureButton(title: "", action: action)
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?
-                .withSymbolConfiguration(.init(pointSize: s(12.5), weight: .regular))
+                .withSymbolConfiguration(.init(pointSize: s(12), weight: .regular))
             button.isBordered = false
             button.contentTintColor = Theme.dimText
             button.toolTip = tip
@@ -1055,6 +1075,30 @@ final class AgentRow: ChromeItem {
         configure(entry, onReply: onReply, onResolve: onResolve, onMute: onMute)
     }
 
+    override func applyColors() {
+        super.applyColors()
+        guard isTwoLineCard else { return }
+        let dark = effectiveAppearance.isDark
+        let fill: NSColor
+        let border: NSColor
+        switch mark.mark {
+        case .needsYou:
+            fill = Theme.caution.withAlphaComponent(isHovering ? (dark ? 0.16 : 0.17) : (dark ? 0.10 : 0.11))
+            border = Theme.caution.withAlphaComponent(dark ? 0.30 : 0.36)
+        case .error:
+            fill = Theme.danger.withAlphaComponent(isHovering ? (dark ? 0.17 : 0.16) : (dark ? 0.11 : 0.10))
+            border = Theme.danger.withAlphaComponent(dark ? 0.34 : 0.38)
+        case .done, .working:
+            fill = isHovering ? Theme.hover : Theme.hover.withAlphaComponent(dark ? 0.45 : 0.55)
+            border = Theme.divider.withAlphaComponent(dark ? 0.45 : 0.55)
+        }
+        layer?.backgroundColor = fill.cgColor
+        if !showsCursor {
+            layer?.borderWidth = 1
+            layer?.borderColor = border.cgColor
+        }
+    }
+
     /// Updates this row in place (used by `SidebarView`'s keyed diffing so unchanged rows aren't torn down).
     func configure(_ entry: AgentEntry, onReply: (() -> Void)? = nil,
                    onResolve: (() -> Void)? = nil, onMute: (() -> Void)? = nil) {
@@ -1062,8 +1106,8 @@ final class AgentRow: ChromeItem {
         onResolveAction = onResolve
         onMuteAction = onMute
         mark.mark = entry.info.mark ?? .working
-        let titleText = entry.place.isEmpty ? (entry.paneTitle ?? entry.info.kindName) : entry.place
-        if label.stringValue != titleText { label.stringValue = titleText }
+        let formatted = Self.formattedPlace(for: entry, twoLineCard: isTwoLineCard)
+        if label.attributedStringValue != formatted { label.attributedStringValue = formatted }
         let said = entry.info.inboxText ?? ""
         if isTwoLineCard {
             let line2 = said.isEmpty ? entry.info.kindName : said
@@ -1084,6 +1128,7 @@ final class AgentRow: ChromeItem {
         replyButton?.isHidden = onReply == nil
         mute?.isHidden = onMute == nil
         resolve?.isHidden = onResolve == nil
+        updateColors()
     }
 
     required init?(coder: NSCoder) { fatalError() }
