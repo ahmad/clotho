@@ -171,6 +171,8 @@ extension AppDelegate {
             Shortcut(menu: "Window", title: "Minimize", key: "m", action: #selector(minimizeWindow(_:))),
             Shortcut(menu: "Window", title: "Zoom", key: "", action: #selector(zoomWindow(_:)), listed: false),
             Shortcut(menu: "Window", title: "Toggle Full Screen", key: "f", modifiers: [.command, .control], action: #selector(toggleFullScreen(_:))),
+            Shortcut(menu: "Window", title: "Pop Out View", key: "p", modifiers: [.command, .option, .shift], action: #selector(popOutActiveView(_:))),
+            Shortcut(menu: "Window", title: "Pop Out Group", key: "p", modifiers: [.command, .control, .shift], action: #selector(popOutActiveGroup(_:))),
             Shortcut(menu: "Window", title: "New Overview Window", key: "", action: #selector(openOverviewWindow(_:)), listed: false),
             Shortcut(menu: "Window", title: "Quick Open…", key: "p", action: #selector(showQuickOpen(_:))),
             Shortcut(menu: "Window", title: "Command Palette…", key: "p", modifiers: [.command, .shift], action: #selector(showCommandPalette(_:))),
@@ -267,6 +269,10 @@ extension AppDelegate {
     /// making a workspace comes here. A hidden sidebar is shown for the rename.
     @objc func newWorkspace(_ sender: Any?) {
         uncoverWindow()
+        if useUnifiedViews, viewCanvas != nil {
+            createUnifiedRootView(on: nil, inWindow: activeClothoWindowID)
+            return
+        }
         let name = "Workspace \(store.state.workspaces.count + 1)"
         let options = spawnOptions()
         let machine = focusedMachine
@@ -287,6 +293,11 @@ extension AppDelegate {
     // that, as ⌘W does: nothing is closed that isn't in view.
     @objc func closeActiveWorkspace(_ sender: Any?) {
         if isOverviewShown { return closeOverview() }
+        if useUnifiedViews, viewCanvas != nil,
+           let rootID = viewStore.windows[activeClothoWindowID]?.activeRoot {
+            closeUnifiedRoot(rootID)
+            return
+        }
         guard let workspace = store.focusedWorkspace else { return }
         closeWorkspace(workspace.id)
     }
@@ -320,6 +331,16 @@ extension AppDelegate {
 
     func stepWorkspace(by step: Int) {
         uncoverWindow()
+        if useUnifiedViews, viewCanvas != nil {
+            let roots = viewStore.sidebarOrder
+            guard !roots.isEmpty else { return }
+            let winID = activeClothoWindowID
+            let current = viewStore.windows[winID]?.activeRoot
+            let index = current.flatMap { roots.firstIndex(of: $0) } ?? 0
+            let nextRoot = roots[(index + step + roots.count) % roots.count]
+            selectRootView(nextRoot, in: winID)
+            return
+        }
         let all = sidebarGroups().flatMap { group in group.workspaces.map { (machine: group.key, workspace: $0.id) } }
         guard !all.isEmpty else { return }
         let index = all.firstIndex { $0.machine == focusedMachine && $0.workspace == store.focusedWorkspace?.id } ?? 0
@@ -330,6 +351,16 @@ extension AppDelegate {
     // A new tab opens in the focused pane's folder.
     @objc func newTab(_ sender: Any?) {
         uncoverWindow()
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            if let rootID = viewStore.windows[winID]?.activeRoot,
+               let groupID = viewStore.roots[rootID]?.focusedGroup {
+                createTerminalView(inGroup: groupID, splitDirection: nil, machine: nil)
+                return
+            }
+            createUnifiedRootView(on: nil, inWindow: winID)
+            return
+        }
         guard let workspace = store.focusedWorkspace else { return newWorkspace(sender) }
         let options = spawnOptions(cwd: store.focusedPane?.cwd)
         run { _ = try await $0.createTab(in: workspace.id, spawn: options) }
@@ -381,6 +412,17 @@ extension AppDelegate {
 
     func stepTab(by step: Int) {
         uncoverWindow()
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            guard let rootID = viewStore.windows[winID]?.activeRoot,
+                  let groupID = viewStore.roots[rootID]?.focusedGroup,
+                  let group = viewStore.groups[groupID],
+                  !group.views.isEmpty else { return }
+            let idx = group.views.firstIndex(of: group.activeView) ?? 0
+            let nextID = group.views[(idx + step + group.views.count) % group.views.count]
+            selectUnifiedView(nextID, in: groupID, rootID: rootID, windowID: winID)
+            return
+        }
         guard let tabs = store.focusedWorkspace?.tabs, !tabs.isEmpty else { return }
         let index = tabs.firstIndex { $0.id == store.focusedTab?.id } ?? 0
         let target = tabs[(index + step + tabs.count) % tabs.count].id
@@ -390,6 +432,15 @@ extension AppDelegate {
     @objc func goToTab(_ sender: Any?) {
         uncoverWindow()
         let n = (sender as? NSMenuItem)?.tag ?? 1
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            guard let rootID = viewStore.windows[winID]?.activeRoot,
+                  let groupID = viewStore.roots[rootID]?.focusedGroup,
+                  let group = viewStore.groups[groupID],
+                  n >= 1, n <= group.views.count else { return }
+            selectUnifiedView(group.views[n - 1], in: groupID, rootID: rootID, windowID: winID)
+            return
+        }
         guard let tabs = store.focusedWorkspace?.tabs, n <= tabs.count else { return }
         let target = tabs[n - 1].id
         focusNow(.tab(target), on: focusedMachine, trace: "tab \(n)")
@@ -401,8 +452,18 @@ extension AppDelegate {
     // The Pane menu's commands are for the panes in view: each closes the centre diff first (the rule
     // is in ChangesDiffView.swift). ⌘W there closes only the diff.
     @objc func splitPane(_ sender: Any?) {
+        uncoverPanes()
+        let direction = Self.directions[(sender as? NSMenuItem)?.tag ?? 1]
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            if let rootID = viewStore.windows[winID]?.activeRoot,
+               let groupID = viewStore.roots[rootID]?.focusedGroup {
+                createTerminalView(inGroup: groupID, splitDirection: direction, machine: nil)
+                return
+            }
+        }
         guard let pane = store.focusedPane else { return }
-        split(pane, Self.directions[(sender as? NSMenuItem)?.tag ?? 1])
+        split(pane, direction)
     }
 
     /// Splits a pane of the focused tab; the new pane opens in its folder.
@@ -443,6 +504,15 @@ extension AppDelegate {
             fileBrowser.dismiss()
             return
         }
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            if let rootID = viewStore.windows[winID]?.activeRoot,
+               let groupID = viewStore.roots[rootID]?.focusedGroup,
+               let activeVID = viewStore.groups[groupID]?.activeView {
+                closeUnifiedView(activeVID, in: winID)
+                return
+            }
+        }
         guard let pane = focusedPaneID else { return }
         close(pane: pane)
     }
@@ -473,6 +543,16 @@ extension AppDelegate {
     }
 
     @objc func maximizePane(_ sender: Any?) {
+        uncoverPanes()
+        if useUnifiedViews, viewCanvas != nil {
+            let winID = activeClothoWindowID
+            if let rootID = viewStore.windows[winID]?.activeRoot,
+               let groupID = viewStore.roots[rootID]?.focusedGroup {
+                viewStore.toggleMaximize(group: groupID, in: rootID)
+                syncUnifiedViewsOnly()
+                return
+            }
+        }
         guard let pane = focusedPaneForAction() else { return }
         toggleMaximize(pane)
     }

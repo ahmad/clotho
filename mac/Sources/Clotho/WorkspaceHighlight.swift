@@ -5,7 +5,7 @@ import ClothoKit
 // do. The row (and its ⌘P row) gets a faint tint of it. Kept on this Mac only, by machine and workspace
 // id, across relaunches; a workspace that closes loses its highlight.
 
-enum WorkspaceHighlight: String, CaseIterable {
+enum WorkspaceHighlight: String, CaseIterable, Codable, Sendable {
     case red, orange, yellow, green, blue, purple, gray
 
     var title: String { rawValue.capitalized }

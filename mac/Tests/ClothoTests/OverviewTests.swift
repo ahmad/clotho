@@ -850,7 +850,9 @@ final class OverviewTests: XCTestCase {
         app.showInspector(.files, takeKeyboard: false)
         app.showNotice("clothod was updated", detail: nil, action: "Restart", then: {})
         app.window.contentView?.layoutSubtreeIfNeeded()
-        var covered: [(String, NSView)] = [("the pane area", app.splitView), ("the sidebar", app.sidebar), ("the tab bar", app.tabBar), ("the inspector", app.fileSidebar)]
+        let paneArea: NSView = app.useUnifiedViews ? app.viewCanvas : app.splitView
+        let topBar: NSView = app.useUnifiedViews ? app.viewWindowBar : app.tabBar
+        var covered: [(String, NSView)] = [("the pane area", paneArea), ("the sidebar", app.sidebar), ("the tab bar", topBar), ("the inspector", app.fileSidebar)]
         covered += [("the empty state", app.emptyState), ("the notice", try XCTUnwrap(app.noticeBar)),
                     ("the sidebar's toggle", try XCTUnwrap(app.sidebarToggle)), ("the inspector's toggle", try XCTUnwrap(app.fileSidebarToggle))]
         func under() -> [NSView] {

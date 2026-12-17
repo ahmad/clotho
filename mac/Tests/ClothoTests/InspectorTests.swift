@@ -398,6 +398,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.showQuickOpen(_:)), #selector(AppDelegate.showCommandPalette(_:)), #selector(AppDelegate.showFileBrowser(_:)),
         #selector(AppDelegate.showOnboarding(_:)), #selector(AppDelegate.showShortcuts(_:)),
         #selector(AppDelegate.newWindow(_:)), #selector(AppDelegate.openOverviewWindow(_:)),
+        #selector(AppDelegate.popOutActiveView(_:)), #selector(AppDelegate.popOutActiveGroup(_:)),
         #selector(AppDelegate.toggleOverview(_:)),
     ]
 
@@ -414,6 +415,7 @@ final class InspectorTests: XCTestCase {
         #selector(AppDelegate.showInspectorChanges(_:)), #selector(AppDelegate.showInspectorFiles(_:)),
         #selector(AppDelegate.showInspectorActivity(_:)), #selector(AppDelegate.toggleTurnReviewDrawer(_:)),
         #selector(AppDelegate.toggleZenMode(_:)),
+        #selector(AppDelegate.popOutActiveView(_:)), #selector(AppDelegate.popOutActiveGroup(_:)),
     ]
     /// The same kind, not run here: Upload Files puts up an open panel, New Tab in a Worktree the
     /// command bar, and Jump to Next Needs You jumps only when a Needs You agent exists.
@@ -649,22 +651,27 @@ final class InspectorTests: XCTestCase {
         let (app, host) = try await launchWithTheDiffUp()
         defer { ChangesFixture.quit(app) }
         app.window.contentView?.layoutSubtreeIfNeeded()
-        func inThePanes() -> [NSView] { accessibilityViews(from: app.window!).filter { $0 !== app.splitView && $0.isDescendant(of: app.splitView) } }
+        let paneArea: NSView = app.useUnifiedViews ? app.viewCanvas : app.splitView
+        func inThePanes() -> [NSView] { accessibilityViews(from: app.window!).filter { $0 !== paneArea && $0.isDescendant(of: paneArea) } }
         XCTAssertTrue(app.splitView.isCoveredForAccessibility)
-        XCTAssertEqual(app.splitView.accessibilityChildren()?.count, 0)
-        XCTAssertTrue(app.splitView.isAccessibilityHidden())
+        XCTAssertTrue(app.viewCanvas.isCoveredForAccessibility)
+        XCTAssertEqual(paneArea.accessibilityChildren()?.count, 0)
+        XCTAssertTrue(paneArea.isAccessibilityHidden())
         XCTAssertEqual(inThePanes().map { "\(type(of: $0))" }, [], "nothing of a covered pane")
         XCTAssertTrue(accessibilityViews(from: app.window!).contains { $0.isDescendant(of: app.changesDiff) }, "the diff is there")
 
         app.closeChangesDiff()
         XCTAssertFalse(app.splitView.isCoveredForAccessibility)
-        XCTAssertFalse(app.splitView.isAccessibilityHidden())
+        XCTAssertFalse(app.viewCanvas.isCoveredForAccessibility)
+        XCTAssertFalse(paneArea.isAccessibilityHidden())
         XCTAssertTrue(inThePanes().contains { $0.isDescendant(of: host) }, "the pane is back")
         app.openChangesDiff()
         XCTAssertTrue(app.splitView.isCoveredForAccessibility)
+        XCTAssertTrue(app.viewCanvas.isCoveredForAccessibility)
         // The focus moving closes the diff by itself: the panes are back then too.
         app.changesDiff.cancelOperation(nil)
         XCTAssertFalse(app.splitView.isCoveredForAccessibility)
+        XCTAssertFalse(app.viewCanvas.isCoveredForAccessibility)
     }
 
     /// A program that asked for every pointer motion (mode 1003) hears nothing of the pointer moving over

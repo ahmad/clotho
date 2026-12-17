@@ -501,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// its contents are never squeezed to nothing (at width 0 its wrapping labels sent AutoLayout round
     /// in circles until AppKit threw, SidebarLayoutTests).
     var sidebarLeading: NSLayoutConstraint!
-    var isSidebarHidden: Bool { sidebarLeading.constant < 0 }
+    var isSidebarHidden: Bool { (sidebarLeading?.constant ?? 0) < 0 }
     var tabBar: TabBarView!
     var tabBarLeading: NSLayoutConstraint!
     var sidebarToggle: QuietButton?
@@ -588,6 +588,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastQuestionPendingNotice: (key: PaneKey, text: String)?
     /// Additional secondary Clotho windows (workspaces or Overview on other displays).
     var secondaryWindows: [MainWindowController] = []
+    /// Unified View system (`ViewModel`, `ViewStore`, `ViewCanvasView`, peer `ClothoWindowController`s).
+    var useUnifiedViews = true
+    lazy var viewStore: ViewStore = AppDelegate.makeViewStore()
+    var primaryWindowID: ClothoWindowID = UUID()
+    var viewWindowBar: ViewWindowBar!
+    var viewCanvas: ViewCanvasView!
+    var primaryGroupViews: [ViewGroupID: ViewGroupView] = [:]
+    var peerWindows: [ClothoWindowID: ClothoWindowController] = [:]
+    var viewFilePreviews: [ViewID: FilePreviewView] = [:]
+    var viewDiffViews: [ViewID: ChangesDiffView] = [:]
     var turnReviewDrawer: TurnReviewDrawerView?
     var turnReviewState: (paneKey: PaneKey, pinnedTurnID: UInt64?, card: BriefingTurnCard?)?
     var onboarding: OnboardingController?
@@ -934,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             overview.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         updateTabBarInset()
+        setupUnifiedViewsInPrimaryWindow()
 
         window.contentView = container
         installTransferToast()
@@ -1827,8 +1838,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         log("quitting")
+        viewStore.saveNow()
         saveLaunchCacheNow()
         warmPaneRetention.evictAll()
+        for peer in Array(peerWindows.values) { peer.closeThisWindow() }
+        peerWindows.removeAll()
         for secondary in secondaryWindows { secondary.closeThisWindow() }
         secondaryWindows.removeAll()
         menuBarController?.stop()
@@ -1949,6 +1963,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func closeWindow(_ sender: Any?) {
+        if let keyWin = NSApp.keyWindow, let peer = peerWindows.values.first(where: { $0.window === keyWin }) {
+            peer.closeThisWindow()
+            return
+        }
         if let keyWin = NSApp.keyWindow, let secondary = secondaryWindows.first(where: { $0.window === keyWin }) {
             secondary.closeThisWindow()
             return
@@ -1981,6 +1999,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// toggleSidebar(_:): macOS 26's NSWindow implements that (for split view sidebars) and comes before
     /// the app in the responder chain, so the menu item went to the window, greyed out (MenuTargetTests).
     @objc func showOrHideSidebar(_ sender: Any?) {
+        if let peer = activePeerController {
+            peer.toggleSidebar(animated: sender != nil)
+            return
+        }
         uncoverWindow()
         let hide = !isSidebarHidden
         log("sidebar: \(hide ? "hide" : "show") (\(Self.describeTrigger(sender)))")
@@ -2003,6 +2025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         })
         if !animate, hide { sidebar.isHidden = true }
+        updatePrimaryViewWindowBarInsets()
     }
 
     // Wide enough to read long agent titles in the sidebar's inbox (rows stay one line each).
@@ -2134,6 +2157,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sync()
             transferToast.refresh()
             overview?.refreshColors()
+            viewWindowBar?.applyColors()
+            viewCanvas?.applyColors()
+            peerWindows.values.forEach { $0.applyColors() }
             secondaryWindows.forEach { $0.applyColors() }
         }
         settingsWindow?.reload()
@@ -2154,6 +2180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isSidebarHidden { sidebarLeading.constant = -sidebarWidth.constant }
         if let noticeBar { splitTop.constant = noticeBar.fittingSize.height }
         overview?.applyScale()
+        viewWindowBar?.applyScale()
+        updatePrimaryViewWindowBarInsets()
+        peerWindows.values.forEach { $0.applyScale() }
         secondaryWindows.forEach { $0.applyScale() }
         sync()
         transferToast.refresh()

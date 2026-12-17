@@ -454,6 +454,7 @@ extension AppDelegate {
             }
         })
         if !animate, !show { fileSidebar.isHidden = true }
+        updatePrimaryViewWindowBarInsets()
     }
 
     /// Tells the inspector where the focused pane is (every sync; cheap when nothing moved): Files its
@@ -726,6 +727,11 @@ extension AppDelegate {
             menu.addItem(ClosureMenuItem(title: "Preview in Clotho") { [weak self] in
                 guard let self, let backend = try? fileBackend(for: first.machine) else { return }
                 let key = first.machine.key
+                if useUnifiedViews, viewCanvas != nil,
+                   let activePane = store.focusedPane?.id {
+                    openFileAsUnifiedView(machineKey: key, path: first.path, line: nil, besidePane: PaneKey(machine: focusedMachine, pane: activePane))
+                    return
+                }
                 let home = connections[key]?.store.hello?.machine?.home ?? (first.machine.isLocal ? NSHomeDirectory() : nil)
                 openFilePreview(machineKey: key, machine: first.machine, path: first.path, line: nil,
                                 repoRoot: store.focusedPane?.git?.root, backend: backend, machineHome: home)

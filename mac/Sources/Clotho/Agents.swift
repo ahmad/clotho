@@ -181,6 +181,13 @@ extension AppDelegate {
         UserAction.acted()
         if Self.openingAgentBringsAppForward {
             if NSApp.isHidden || !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        }
+        if focusUnifiedPane(machine: machine, pane: pane) {
+            focusNow(.pane(pane), on: machine, trace: "agent \(pane)")
+            paneFocusReporter?.userActed()
+            return
+        }
+        if Self.openingAgentBringsAppForward {
             window.makeKeyAndOrderFront(nil)
         }
         focusNow(.pane(pane), on: machine, trace: "agent \(pane)")

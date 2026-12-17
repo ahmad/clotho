@@ -1056,6 +1056,19 @@ final class SidebarView: NSView {
     private(set) var footer: SidebarFooter!
     var machineMenu: ((MachineKey) -> NSMenu)?
 
+    // MARK: Unified Views Mode
+    var onSelectRootView: ((RootViewID) -> Void)?
+    var onRenameRootView: ((RootViewID, String) -> Void)?
+    var onNewViewInRoot: ((RootViewID) -> Void)?
+    var onCreateRootView: ((MachineKey?) -> Void)?
+    var onRootViewMenu: ((RootViewID) -> NSMenu)?
+    var onViewDropPromoteOrReorder: ((ViewDragPayload, Int) -> Void)?
+    var onViewDropMergeIntoRoot: ((ViewDragPayload, RootViewID) -> Void)?
+    private(set) var unifiedViewRows: [(id: RootViewID, row: UnifiedViewSidebarRow)] = []
+    private var unifiedViewRowPool: [RootViewID: UnifiedViewSidebarRow] = [:]
+    private let unifiedViewsHeader = UnifiedViewsSectionHeader(frame: .zero)
+    private var lastUnifiedSignature = ""
+
     // Two parts, top to bottom: every machine (this Mac, then each saved SSH machine) with its workspaces in
     // `column`, which scrolls on its own; then, under a divider that drags, the Agents panel: its header over
     // `agentsColumn` (the agents that need the user, the finished ones, the working ones), which scrolls on its
@@ -1265,8 +1278,15 @@ final class SidebarView: NSView {
         applyAgentsLayout()
 
         for overlay in [dropTarget, dropLine] as [NSView] { addSubview(overlay) }
-        registerForDraggedTypes([ChromeDrag.type])
+        registerForDraggedTypes([ChromeDrag.type, ViewDrag.type])
         NotificationCenter.default.addObserver(forName: ChromeDrag.ended, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.dropLine.hide()
+                self?.dropTarget.hide()
+                self?.runPending()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: ViewDrag.ended, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.dropLine.hide()
                 self?.dropTarget.hide()
@@ -1673,6 +1693,144 @@ final class SidebarView: NSView {
         startArrivedRename()
     }
 
+    /// Renders the unified Views sidebar: a single clean top list of `RootView`s (with subtle machine
+    /// icons, inline rename, drag-out, and drag-to-promote/merge) above the fixed-height Agents panel.
+    func updateUnifiedViews(agents: [AgentEntry], items: [UnifiedSidebarViewItem], machineChoices: [MachinePickerChoice]) {
+        latest = { [weak self] in self?.updateUnifiedViews(agents: agents, items: items, machineChoices: machineChoices) }
+        if isEditing || ChromeDrag.isActive || ViewDrag.isActive {
+            pending = latest
+            return
+        }
+
+        let tier1Count = AlertCoordinator.badgeCount(of: agents.map(\.info))
+        footer.setUrgentCount(tier1Count)
+
+        let inbox = AgentInbox.sections(agents)
+        if (agentFilter == .done && inbox.done.isEmpty)
+            || (agentFilter == .working && inbox.working.isEmpty) {
+            agentFilter = .all
+            UserDefaults.standard.set(agentFilter.rawValue, forKey: Self.agentsFilterKey)
+        }
+        agentsHeader.configure(needsYou: inbox.needsYou.count, done: inbox.done.count, working: inbox.working.count,
+                               collapsed: isAgentsCollapsed, selectedFilter: agentFilter)
+
+        let styleKey = "\(UIScale.factor)|\(effectiveAppearance.name.rawValue)|\(Theme.activeTheme?.id.rawValue ?? "auto")"
+        if styleKey != lastPoolStyleKey {
+            lastPoolStyleKey = styleKey
+            agentRowPool.removeAll()
+            workspaceRowPool.removeAll()
+            unifiedViewRowPool.removeAll()
+            rowHeightConstraints.removeAll()
+        }
+
+        unifiedViewsHeader.onCreateDefault = { [weak self] in self?.onCreateRootView?(nil) }
+        unifiedViewsHeader.onCreateOnMachine = { [weak self] key in self?.onCreateRootView?(key) }
+        unifiedViewsHeader.onConnectMachine = { [weak self] key in self?.onConnect?(key) }
+        unifiedViewsHeader.configure(choices: machineChoices)
+
+        rows = [:]
+        order = []
+        itemRows = [:]
+        selectedItem = nil
+        treeGroups = []
+
+        var topEntries: [SidebarEntry] = []
+        var panelEntries: [SidebarEntry] = []
+        var nextUnifiedRows: [(id: RootViewID, row: UnifiedViewSidebarRow)] = []
+        var usedRootIDs = Set<RootViewID>()
+        var usedAgentItems = Set<Item>()
+
+        topEntries.append((unifiedViewsHeader, UnifiedViewsSectionHeader.height, s(2), false))
+
+        for item in items {
+            let row: UnifiedViewSidebarRow
+            if let cached = unifiedViewRowPool[item.id] {
+                row = cached
+            } else {
+                row = UnifiedViewSidebarRow(rootID: item.id)
+                unifiedViewRowPool[item.id] = row
+                rowCreationCount += 1
+            }
+            row.configure(item)
+            row.onClick = { [weak self] in self?.onSelectRootView?(item.id) }
+            row.onDoubleClick = { [weak self] in self?.beginRenameRootView(item.id) }
+            row.onNewViewTab = { [weak self] in self?.onNewViewInRoot?(item.id) }
+            row.contextMenu = { [weak self] in self?.onRootViewMenu?(item.id) }
+            usedRootIDs.insert(item.id)
+            nextUnifiedRows.append((item.id, row))
+            topEntries.append((row, Self.rowHeight, nil, false))
+        }
+
+        if items.isEmpty {
+            let emptyRow = actionButton("New View", symbol: "plus", tooltip: "Create your first View (⌘N)", inset: s(8)) { [weak self] in
+                self?.onCreateRootView?(nil)
+            }
+            topEntries.append((emptyRow, Self.rowHeight, nil, false))
+        }
+
+        unifiedViewRows = nextUnifiedRows
+
+        order.append(.agentsHeader)
+        if agentFilter == .all || agentFilter == .needsYou {
+            for entry in inbox.needsYou {
+                let row = reusedAgentRow(entry, twoLineCard: true, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                panelEntries.append((row, AgentRow.cardHeight, nil, false))
+            }
+        }
+        if agentFilter == .all || agentFilter == .done {
+            for entry in inbox.done {
+                let hasMessage = !(entry.info.inboxText ?? "").isEmpty
+                let row = reusedAgentRow(entry, twoLineCard: hasMessage, actions: true)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                panelEntries.append((row, hasMessage ? AgentRow.cardHeight : AgentRow.height, nil, false))
+            }
+        }
+        if agentFilter == .all || agentFilter == .working {
+            for entry in inbox.working {
+                let row = reusedAgentRow(entry, twoLineCard: false, actions: false)
+                usedAgentItems.insert(.agent(entry.machine, entry.pane))
+                panelEntries.append((row, AgentRow.height, nil, false))
+            }
+        }
+
+        for key in agentRowPool.keys where !usedAgentItems.contains(key) {
+            if let removed = agentRowPool.removeValue(forKey: key) {
+                rowHeightConstraints.removeValue(forKey: ObjectIdentifier(removed))
+            }
+        }
+        for key in unifiedViewRowPool.keys where !usedRootIDs.contains(key) {
+            if let removed = unifiedViewRowPool.removeValue(forKey: key) {
+                rowHeightConstraints.removeValue(forKey: ObjectIdentifier(removed))
+            }
+        }
+
+        reconcile(column, topEntries)
+        reconcile(agentsColumn, panelEntries)
+        isAgentsEmpty = panelEntries.isEmpty
+        agentsEmptyState.configure(working: inbox.working.count, done: inbox.done.count)
+        applyAgentsLayout()
+        updateTreeGuides()
+        applyProgress()
+        refreshHoverSoon()
+    }
+
+    /// Starts inline rename for a top-level Unified View row.
+    func beginRenameRootView(_ rootID: RootViewID) {
+        guard let row = unifiedViewRowPool[rootID] else { return }
+        let currentName = row.label.stringValue
+        row.scrollToVisible(row.bounds)
+        row.onEditingEnded = { [weak self] in
+            self?.onEditingEnded?()
+            self?.runPending()
+        }
+        row.beginEditing(currentName) { [weak self] text in
+            guard let self, !text.isEmpty, text != currentName else { return }
+            row.label.stringValue = text
+            self.onRenameRootView?(rootID, text)
+        }
+    }
+
     private func reusedAgentRow(_ entry: AgentEntry, twoLineCard: Bool, actions: Bool) -> AgentRow {
         let item = Item.agent(entry.machine, entry.pane)
         let isUrgent = entry.info.mark == .needsYou || entry.info.mark == .error
@@ -1902,7 +2060,7 @@ final class SidebarView: NSView {
 
     /// A name is being edited in place (the sidebar holds its updates until it ends).
     var isEditing: Bool {
-        rows.values.contains { $0.row.isEditing }
+        rows.values.contains { $0.row.isEditing } || unifiedViewRowPool.values.contains { $0.isEditing }
     }
 
     /// A workspace's row: its name, then its agents chip and its tab count on the trailing edge.

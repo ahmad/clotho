@@ -466,8 +466,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 // MARK: - AppDelegate Multi-Window & Native Full Screen
 
 extension AppDelegate {
-    /// `⇧⌘N`: Opens a new Clotho window on the currently focused machine & workspace (or Overview if empty).
+    /// `⇧⌘N`: Opens a new Clotho peer window (or legacy workspace window if unified views are off).
     @objc func newWindow(_ sender: Any?) {
+        if useUnifiedViews, viewCanvas != nil {
+            _ = openNewPeerWindow()
+            return
+        }
         if let ws = store.focusedWorkspace {
             _ = openWorkspaceInNewWindow(machine: focusedMachine, workspace: ws.id)
         } else {
@@ -583,8 +587,12 @@ extension AppDelegate {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: existing)])
                     return
                 }
-                openFilePreview(machineKey: machine, machine: conn.machine, path: existing, line: line,
-                                repoRoot: repoRoot, backend: backend, machineHome: home)
+                if useUnifiedViews, viewCanvas != nil {
+                    openFileAsUnifiedView(machineKey: machine, path: existing, line: line, besidePane: PaneKey(machine: machine, pane: paneID))
+                } else {
+                    openFilePreview(machineKey: machine, machine: conn.machine, path: existing, line: line,
+                                    repoRoot: repoRoot, backend: backend, machineHome: home)
+                }
                 return
             }
 
@@ -597,8 +605,12 @@ extension AppDelegate {
                             showNotice("Folder on \(conn.machine.label)", detail: candidate, action: nil, then: nil)
                             return
                         }
-                        openFilePreview(machineKey: machine, machine: conn.machine, path: candidate, line: line,
-                                        repoRoot: repoRoot, backend: backend, machineHome: home)
+                        if useUnifiedViews, viewCanvas != nil {
+                            openFileAsUnifiedView(machineKey: machine, path: candidate, line: line, besidePane: PaneKey(machine: machine, pane: paneID))
+                        } else {
+                            openFilePreview(machineKey: machine, machine: conn.machine, path: candidate, line: line,
+                                            repoRoot: repoRoot, backend: backend, machineHome: home)
+                        }
                         return
                     }
                 }

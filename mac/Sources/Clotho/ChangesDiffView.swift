@@ -566,9 +566,11 @@ extension AppDelegate {
     /// What is covered leaves the accessibility tree, and comes back uncovered. Both covers set it here.
     func updateCoveredAccessibility() {
         splitView.isCoveredForAccessibility = isPaneAreaCovered
+        viewCanvas?.isCoveredForAccessibility = isPaneAreaCovered
         let underOverview = isOverviewShown
         sidebar.isCoveredForAccessibility = underOverview
         tabBar.isCoveredForAccessibility = underOverview
+        viewWindowBar?.isCoveredForAccessibility = underOverview
         fileSidebar?.isCoveredForAccessibility = underOverview
         changesDiff?.isCoveredForAccessibility = underOverview
         filePreview?.isCoveredForAccessibility = underOverview
@@ -596,11 +598,12 @@ extension AppDelegate {
         if isOverviewShown {
             // By name: the command bar, the shortcuts card and the file browser are above the Overview
             // and keep the keyboard.
-            let covered: [NSView?] = [sidebar, tabBar, splitView, fileSidebar, emptyState, changesDiff, filePreview, noticeBar, sidebarToggle, fileSidebarToggle]
+            let covered: [NSView?] = [sidebar, tabBar, splitView, viewWindowBar, viewCanvas, fileSidebar, emptyState, changesDiff, filePreview, noticeBar, sidebarToggle, fileSidebarToggle]
             return covered.contains { $0.map { view === $0 || view.isDescendant(of: $0) } ?? false } ? overview : nil
         }
-        if isFilePreviewShown, view.isDescendant(of: splitView) { return filePreview }
-        guard isChangesDiffShown, view.isDescendant(of: splitView) else { return nil }
+        let inPaneArea = view.isDescendant(of: splitView) || (viewCanvas.map { view.isDescendant(of: $0) } ?? false)
+        if isFilePreviewShown, inPaneArea { return filePreview }
+        guard isChangesDiffShown, inPaneArea else { return nil }
         return changesDiff
     }
 

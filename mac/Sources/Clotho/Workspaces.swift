@@ -54,6 +54,10 @@ extension AppDelegate {
     // MARK: Model → views
 
     func sync() {
+        guard sidebar != nil else {
+            syncUnifiedViews(agents: agentEntries())
+            return
+        }
         let state = store.state
         if UserDefaults.standard.bool(forKey: "LogModel") {
             log("\(focusedMachine) state rev \(state.rev) focus \(state.focus) layouts \(state.workspaces.flatMap(\.tabs).map(\.layout))")
@@ -69,8 +73,10 @@ extension AppDelegate {
         // An open command bar picks up the change once, after this pass.
         quickOpen?.setNeedsReload()
         let agents = agentEntries()
-        ClickTrace.measure("sidebar update") {
-            sidebar.update(agents: agents, groups: sidebarGroups())
+        if !useUnifiedViews || viewCanvas == nil {
+            ClickTrace.measure("sidebar update") {
+                sidebar.update(agents: agents, groups: sidebarGroups())
+            }
         }
         updateDockBadge(agents)
         menuBarController?.update(entries: agents)
@@ -100,6 +106,40 @@ extension AppDelegate {
         for (key, host) in paneHosts where !live.contains(key) {
             host.detach()
             paneHosts[key] = nil
+        }
+
+        if useUnifiedViews, viewCanvas != nil {
+            syncUnifiedViews(agents: agents)
+            if !viewStore.roots.isEmpty {
+                // Keep automatic keyboard focus behavior identical to legacy mode: give the active terminal
+                // the keyboard unless an overlay/sheet/sidebar/inspector/cover holds it, honoring quiet focus.
+                let listKeepsKeyboard = inspectorKeepsKeyboard()
+                if let primaryRootID = viewStore.windows[primaryWindowID]?.activeRoot,
+                   let activeView = viewStore.activeView(in: primaryRootID),
+                   case .terminal(let m, let paneID) = activeView.content,
+                   let host = paneHosts[PaneKey(machine: m, pane: paneID)],
+                   shortcutsOverlay == nil, fileBrowser == nil, quickOpen == nil,
+                   window.attachedSheet == nil, window.firstResponder !== host.terminal,
+                   !sidebar.hasKeyboard, !sidebar.isEditing, !tabBar.isEditing,
+                   !Self.isTypingInAField(window), !listKeepsKeyboard, !isPaneAreaCovered {
+                    if UserAction.isRecentOrCameForward(within: Self.userFocusWindow) {
+                        window.makeFirstResponder(host.terminal)
+                    } else {
+                        let terminal = host.terminal
+                        let take = { terminal.takeKeyboardQuietly(in: self.window) }
+                        if let reporter = paneFocusReporter {
+                            reporter.quietly(take) { [weak terminal] in terminal?.payFocusIn() }
+                        } else {
+                            take()
+                        }
+                    }
+                }
+                syncUserPresenceIfNeeded()
+                return
+            }
+            // No roots yet (e.g. still connecting to daemon): render standard empty/connecting state.
+            sidebar.updateUnifiedViews(agents: agents, items: [], machineChoices: machinePickerChoices())
+            sidebar.setProgress(agentProgress(agents))
         }
         maximized = maximized.filter { key, pane in connections[key.machine]?.store.state.tab(key.tab)?.layout.contains(pane) == true }
 
@@ -258,8 +298,13 @@ extension AppDelegate {
             log("focus: pane \(terminal.paneID) took the keyboard: \(frames.joined(separator: " < "))")
         }
         if window.firstResponder is PaneTerminalView { paneFocusReporter?.note("pane took the keyboard") }
-        guard let terminal = window.firstResponder as? PaneTerminalView, let session = connections[terminal.machine],
-              session.store.state.focus.pane != terminal.paneID, session.store.state.pane(terminal.paneID) != nil else { return }
+        guard let terminal = window.firstResponder as? PaneTerminalView, let session = connections[terminal.machine] else { return }
+        if useUnifiedViews, let loc = viewStore.view(forTerminal: PaneKey(machine: terminal.machine, pane: terminal.paneID)) {
+            if viewStore.roots[loc.root]?.focusedGroup != loc.group {
+                viewStore.focusGroup(loc.group)
+            }
+        }
+        guard session.store.state.focus.pane != terminal.paneID, session.store.state.pane(terminal.paneID) != nil else { return }
         focusNow(.pane(terminal.paneID), on: terminal.machine, trace: "pane \(terminal.paneID)")
     }
 

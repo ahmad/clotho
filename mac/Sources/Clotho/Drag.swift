@@ -226,6 +226,55 @@ extension SidebarView {
         }
     }
 
+    enum UnifiedDrop: Equatable {
+        /// Promote a dragged View/Group or reorder a RootView at `index` in the sidebar list.
+        case insertAt(index: Int, lineY: CGFloat, minX: CGFloat, maxX: CGFloat)
+        /// Merge a dragged View, ViewGroup, or RootView directly into `targetRoot` as a tab.
+        case mergeInto(targetRoot: RootViewID, frame: NSRect)
+    }
+
+    /// Computes whether a `ViewDragPayload` dragged to `point` (window coordinates) over the unified
+    /// Views list inserts between rows (promote/reorder) or merges directly into a target row.
+    func unifiedViewDrop(_ payload: ViewDragPayload?, at point: NSPoint) -> UnifiedDrop? {
+        guard let payload else { return nil }
+        let at = convert(point, from: nil)
+        let clip = workspacesScroll.contentView
+        let visible = clip.convert(clip.bounds, to: self)
+        guard visible.contains(at) else { return nil }
+
+        let rows = unifiedViewRows.map { (id: $0.id, frame: $0.row.convert($0.row.bounds, to: self)) }
+        if rows.isEmpty {
+            return .insertAt(index: 0, lineY: visible.maxY - s(30), minX: visible.minX + s(10), maxX: visible.maxX - s(10))
+        }
+
+        // Check if pointer is inside the middle 55% of a row -> merge into that RootView.
+        for row in rows where row.frame.contains(at) {
+            if case .root(let draggedRoot) = payload, draggedRoot == row.id {
+                continue
+            }
+            let relY = (at.y - row.frame.minY) / max(1, row.frame.height)
+            if relY >= 0.22 && relY <= 0.78 {
+                return .mergeInto(targetRoot: row.id, frame: row.frame.intersection(visible))
+            }
+        }
+
+        // Otherwise insert between rows (promote View/Group to sidebar or reorder RootView).
+        let down: (CGFloat) -> CGFloat = { [isFlipped] in isFlipped ? $0 : -$0 }
+        let middles = rows.map { down($0.frame.midY) }
+        let index = ChromeDrag.insertionIndex(at: down(at.y), middles: middles)
+        let lineY: CGFloat
+        if index < rows.count {
+            let next = rows[index].frame
+            lineY = (isFlipped ? next.minY : next.maxY) + (isFlipped ? -1 : 1) * Self.rowSpacing / 2
+        } else {
+            let last = rows[rows.count - 1].frame
+            lineY = (isFlipped ? last.maxY : last.minY) + (isFlipped ? 1 : -1) * Self.rowSpacing / 2
+        }
+        let clamped = min(max(lineY, visible.minY + 1), visible.maxY - 1)
+        let span = rows[0].frame
+        return .insertAt(index: index, lineY: clamped, minX: span.minX + s(4), maxX: span.maxX - s(4))
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { sidebarDragUpdated(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { sidebarDragUpdated(sender) }
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -234,6 +283,22 @@ extension SidebarView {
     }
 
     private func sidebarDragUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if let viewPayload = ViewDrag.payload(sender) {
+            switch unifiedViewDrop(viewPayload, at: sender.draggingLocation) {
+            case .insertAt(_, let y, let minX, let maxX):
+                dropTarget.hide()
+                dropLine.show(NSRect(x: minX, y: y - 1, width: maxX - minX, height: 2))
+                return .move
+            case .mergeInto(_, let frame):
+                dropLine.hide()
+                dropTarget.show(frame, workspace: 0)
+                return .move
+            case nil:
+                dropLine.hide()
+                dropTarget.hide()
+                return []
+            }
+        }
         switch drop(ChromeDrag.payload(sender), at: sender.draggingLocation) {
         case .reorder(_, _, _, let y, let minX, let maxX):
             dropTarget.hide()
@@ -251,6 +316,23 @@ extension SidebarView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let viewPayload = ViewDrag.payload(sender) {
+            let result = unifiedViewDrop(viewPayload, at: sender.draggingLocation)
+            dropLine.hide()
+            dropTarget.hide()
+            switch result {
+            case .insertAt(let index, _, _, _):
+                ViewDrag.markAccepted()
+                onViewDropPromoteOrReorder?(viewPayload, index)
+                return true
+            case .mergeInto(let targetRoot, _):
+                ViewDrag.markAccepted()
+                onViewDropMergeIntoRoot?(viewPayload, targetRoot)
+                return true
+            case nil:
+                return false
+            }
+        }
         let drop = drop(ChromeDrag.payload(sender), at: sender.draggingLocation)
         dropLine.hide()
         dropTarget.hide()

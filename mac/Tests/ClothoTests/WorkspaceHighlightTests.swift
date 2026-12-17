@@ -152,7 +152,7 @@ final class WorkspaceHighlightTests: XCTestCase {
         WorkspaceHighlights.set(.orange, AppDelegate.localKey, first)
         WorkspaceHighlights.set(.blue, AppDelegate.localKey, second)
         app.sync()
-        let rows = app.sidebar.subviewsOfType(WorkspaceRow.self)
+        let rows = app.sidebar.subviewsOfType(SidebarRow.self)
         XCTAssertEqual(Set(rows.compactMap(\.highlight)), [WorkspaceHighlight.orange.color, WorkspaceHighlight.blue.color], "both rows tinted")
 
         try await app.store.backend.closeWorkspace(second)
