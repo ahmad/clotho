@@ -379,37 +379,43 @@ final class SidebarAgentsPanelTests: XCTestCase {
 
     // MARK: Empty state and scrolling
 
-    func testEmptyStateIsOneQuietLine() {
+    func testEmptyStateStaysFixedInPlaceWithContextualMascot() {
         update([])
         XCTAssertTrue(all(SectionHeader.self).isEmpty)
+        XCTAssertFalse(sidebar.agentsEmptyState.isHidden)
         XCTAssertFalse(sidebar.agentsEmptyLine.isHidden)
         XCTAssertEqual(sidebar.agentsEmptyLine.stringValue, "Nothing needs you")
-        XCTAssertEqual(sidebar.agentsEmptyLine.textColor, Theme.dimText)
-        XCTAssertEqual(panel.frame.height, AgentsPanelHeader.height + SidebarView.agentsEmptyLineHeight, accuracy: 0.5)
-        XCTAssertFalse(divider.isEnabled, "nothing to drag")
+        XCTAssertEqual(sidebar.agentsEmptyState.mood, .snoozing)
+        XCTAssertEqual(sidebar.agentsEmptyState.subtitleLabel.stringValue, "All quiet on the loom · agents are snoozing")
+        XCTAssertEqual(panel.frame.height, third(700), accuracy: 0.5, "stays at default height instead of collapsing when empty")
+        XCTAssertTrue(divider.isEnabled, "divider stays draggable even when empty")
         XCTAssertTrue(sidebar.agentsHeader.count.isHidden)
         XCTAssertTrue(sidebar.agentsHeader.needsYouChip.isHidden)
         XCTAssertEqual(sidebar.agentsHeader.accessibilityLabel(), "Agents")
-        let emptyFrame = sidebar.agentsEmptyLine.convert(sidebar.agentsEmptyLine.bounds, to: panel)
+        let emptyFrame = sidebar.agentsEmptyState.convert(sidebar.agentsEmptyState.bounds, to: panel)
         XCTAssertTrue(panel.bounds.contains(emptyFrame), "inside the panel")
 
-        // Agents come, with a chosen height; they go (or Monitor Agents is turned off: no agents either), and
-        // the panel looks the same, keeping the height for when they're back.
+        // Agents come, with a chosen height; they go, and the panel stays fixed at 300 without jumping.
         update(mixed)
         sidebar.setAgentsHeight(pointerY: sidebar.footer.frame.maxY + 300 + SidebarView.agentsDividerHeight / 2)
-        update([])
-        XCTAssertEqual(panel.frame.height, AgentsPanelHeader.height + SidebarView.agentsEmptyLineHeight, accuracy: 0.5)
-        XCTAssertFalse(sidebar.agentsEmptyLine.isHidden)
-        XCTAssertFalse(divider.isEnabled)
-        update(mixed)
+        sidebar.layoutSubtreeIfNeeded()
         XCTAssertEqual(panel.frame.height, 300, accuracy: 0.5)
+        update([])
+        XCTAssertEqual(panel.frame.height, 300, accuracy: 0.5, "never collapses down when emptying")
+        XCTAssertFalse(sidebar.agentsEmptyState.isHidden)
+        XCTAssertTrue(divider.isEnabled)
+        update(mixed)
+        XCTAssertEqual(panel.frame.height, 300, accuracy: 0.5, "never jumps when rows return")
+        XCTAssertTrue(sidebar.agentsEmptyState.isHidden)
         XCTAssertTrue(sidebar.agentsEmptyLine.isHidden)
 
-        // Collapsed and empty: the header alone.
+        // Explicit collapse still collapses to the header alone and hides the empty state.
         sidebar.setAgentsCollapsed(true, animated: false)
         update([])
         XCTAssertEqual(panel.frame.height, AgentsPanelHeader.height, accuracy: 0.5)
+        XCTAssertTrue(sidebar.agentsEmptyState.isHidden)
         XCTAssertTrue(sidebar.agentsEmptyLine.isHidden)
+        XCTAssertFalse(divider.isEnabled)
     }
 
     func testManyAgentsScrollInsideThePanel() throws {
@@ -475,7 +481,9 @@ final class SidebarAgentsPanelTests: XCTestCase {
         XCTAssertEqual(sidebar.agentRows.count, 2)
         XCTAssertEqual(header.filterSegments[.working]?.isHidden, true)
 
-        // Needs you stays sticky even when nothing needs you, showing "Nothing needs you" until something does.
+        // Needs you stays sticky even when nothing needs you, keeping panel height fixed and showing
+        // the humming empty state until something needs you.
+        let panelHeightBeforeEmpty = panel.frame.height
         sidebar.setAgentFilter(.needsYou)
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertEqual(sidebar.agentRows.count, 1)
@@ -483,15 +491,19 @@ final class SidebarAgentsPanelTests: XCTestCase {
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertEqual(sidebar.agentFilter, .needsYou, "Needs you stays selected even at 0")
         XCTAssertEqual(sidebar.agentRows.count, 0)
+        XCTAssertEqual(panel.frame.height, panelHeightBeforeEmpty, accuracy: 0.5, "panel height stays fixed on empty Needs you")
         XCTAssertFalse(header.filterTrack.isHidden)
         XCTAssertEqual(header.filterSegments[.needsYou]?.isHidden, false)
         XCTAssertEqual(header.filterSegments[.needsYou]?.label.stringValue, "0")
         XCTAssertFalse(sidebar.agentsEmptyLine.isHidden)
+        XCTAssertEqual(sidebar.agentsEmptyState.mood, .humming(working: 1, done: 1))
+        XCTAssertEqual(sidebar.agentsEmptyState.subtitleLabel.stringValue, "1 working quietly · 1 done")
         // Once something needs you again, it appears immediately under the pinned Needs you tab.
         update([waiting(7), working(4)])
         sidebar.layoutSubtreeIfNeeded()
         XCTAssertEqual(sidebar.agentFilter, .needsYou)
         XCTAssertEqual(sidebar.agentRows.count, 1)
+        XCTAssertEqual(panel.frame.height, panelHeightBeforeEmpty, accuracy: 0.5, "panel height stays fixed when row arrives")
         XCTAssertTrue(sidebar.agentsEmptyLine.isHidden)
     }
 

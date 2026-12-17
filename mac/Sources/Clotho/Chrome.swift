@@ -1106,7 +1106,9 @@ final class SidebarView: NSView {
     private(set) var agentsScroll: NSScrollView!
     private(set) var agentsDivider: AgentsDivider!
     private(set) var agentsHeader: AgentsPanelHeader!
-    /// "Nothing needs you": the panel's one quiet line while it has no rows.
+    /// Empty state shown inside the fixed-height Agents panel when no rows match the active view.
+    private(set) var agentsEmptyState: AgentsEmptyStateView!
+    /// "Nothing needs you": the empty state's headline label (kept for tests & accessibility).
     private(set) var agentsEmptyLine: PassthroughLabel!
     /// Collapsed: only the header shows. The rows are still built (the keyboard and the tests use them).
     private(set) var isAgentsCollapsed = UserDefaults.standard.bool(forKey: SidebarView.agentsCollapsedKey)
@@ -1187,11 +1189,7 @@ final class SidebarView: NSView {
             self?.setAgentFilter(filter)
         }
         header.contextMenu = { [weak self] in self?.agentsMenu?() }
-        let empty = PassthroughLabel(labelWithString: "Nothing needs you")
-        empty.textColor = Theme.dimText
-        empty.lineBreakMode = .byTruncatingTail
-        empty.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        empty.toolTip = "Agents that need you, finish or are working show here"
+        let emptyState = AgentsEmptyStateView(frame: .zero)
         footer = SidebarFooter(frame: .zero)
         footer.onMachines = { [weak self] in self?.onManageMachines?() }
         // Top to bottom, so VoiceOver reads them in the order they show.
@@ -1199,7 +1197,7 @@ final class SidebarView: NSView {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        for view in [header, empty, panelScroll] {
+        for view in [header, emptyState, panelScroll] {
             view.translatesAutoresizingMaskIntoConstraints = false
             panel.addSubview(view)
         }
@@ -1215,7 +1213,8 @@ final class SidebarView: NSView {
         agentsDivider = divider
         agentsPanel = panel
         agentsHeader = header
-        agentsEmptyLine = empty
+        agentsEmptyState = emptyState
+        agentsEmptyLine = emptyState.titleLabel
 
         // Below required, so a window too short for all of it logs nothing: the header, the divider and the two
         // lists' floors at 999; the panel's sizes below the window's 500 (see `expandedHeight`).
@@ -1229,11 +1228,7 @@ final class SidebarView: NSView {
         panelMinimum = priority(panel.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsPanelMinimum), 455)
         topMinimum = priority(scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.agentsTopMinimum), 460)
         shrunkHeight = priority(panel.heightAnchor.constraint(equalToConstant: AgentsPanelHeader.height), 480)
-        panelScaled = columnScaled + [
-            (empty.leadingAnchor.constraint(equalTo: panel.leadingAnchor), AgentsPanelHeader.titleInset),
-            (empty.trailingAnchor.constraint(lessThanOrEqualTo: panel.trailingAnchor), -AgentsPanelHeader.trailingInset),
-            (empty.centerYAnchor.constraint(equalTo: header.bottomAnchor), 12),
-        ]
+        panelScaled = columnScaled
         NSLayoutConstraint.activate(panelScaled.map(\.0) + [
             scroll.topAnchor.constraint(equalTo: topAnchor, constant: Self.topInset),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -1248,6 +1243,10 @@ final class SidebarView: NSView {
             header.topAnchor.constraint(equalTo: panel.topAnchor),
             header.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
             header.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            emptyState.topAnchor.constraint(equalTo: header.bottomAnchor),
+            emptyState.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
+            emptyState.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
+            emptyState.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
             panelScroll.topAnchor.constraint(equalTo: header.bottomAnchor),
             panelScroll.leadingAnchor.constraint(equalTo: panel.leadingAnchor),
             panelScroll.trailingAnchor.constraint(equalTo: panel.trailingAnchor),
@@ -1322,7 +1321,7 @@ final class SidebarView: NSView {
     /// The panel's sizes at the zoom of the moment (the user's chosen height is a height, and stays).
     private func applyPanelScale() {
         for (constraint, points) in panelScaled { constraint.constant = s(points) }
-        agentsEmptyLine.font = NSFont.systemFont(ofSize: s(12))
+        agentsEmptyState.applyScale()
         dividerHeight.constant = Self.agentsDividerHeight
         headerHeight.constant = AgentsPanelHeader.height
         panelMinimum.constant = Self.agentsPanelMinimum
@@ -1388,24 +1387,28 @@ final class SidebarView: NSView {
         }
     }
 
-    /// The panel's size and parts for its state: open with rows (the chosen height, the divider drags),
-    /// collapsed (the header only), or empty (the header and its quiet line).
+    /// The panel's size and parts for its state: whenever it isn't explicitly collapsed by the user,
+    /// it stays fixed at its chosen height (or default third) with a draggable divider even when empty,
+    /// so the sidebar never jumps up and down as agents come and go.
     private func applyAgentsLayout() {
         let collapsed = isAgentsCollapsed, empty = isAgentsEmpty
-        let open = !collapsed && !empty
-        shrunkHeight.constant = AgentsPanelHeader.height + (empty && !collapsed ? Self.agentsEmptyLineHeight : 0)
-        if open {
+        let expanded = !collapsed
+        shrunkHeight.constant = AgentsPanelHeader.height
+        if expanded {
             shrunkHeight.isActive = false
             NSLayoutConstraint.activate([expandedHeight, panelMinimum])
         } else {
             NSLayoutConstraint.deactivate([expandedHeight, panelMinimum])
             shrunkHeight.isActive = true
         }
-        agentsScroll.isHidden = !open
-        agentsEmptyLine.isHidden = !(empty && !collapsed)
-        agentsDivider.isEnabled = open
+        agentsScroll.isHidden = !expanded || empty
+        let showEmpty = expanded && empty
+        agentsEmptyState.isHidden = !showEmpty
+        agentsEmptyLine.isHidden = !showEmpty
+        agentsEmptyState.setActive(showEmpty)
+        agentsDivider.isEnabled = expanded
         // One line between the two parts either way: the divider's while it drags, else the header's.
-        agentsHeader.showsTopLine = !open
+        agentsHeader.showsTopLine = !expanded
         window?.invalidateCursorRects(for: agentsDivider)
         needsLayout = true
         if appliedAgentsState.map({ $0.collapsed != collapsed || $0.empty != empty }) ?? false {
@@ -1653,6 +1656,7 @@ final class SidebarView: NSView {
         reconcile(column, topEntries)
         reconcile(agentsColumn, panelEntries)
         isAgentsEmpty = panelEntries.isEmpty
+        agentsEmptyState.configure(working: inbox.working.count, done: inbox.done.count)
         applyAgentsLayout()
         updateTreeGuides()
         if let cursor, !order.contains(cursor) { self.cursor = selectedItem ?? order.first }
@@ -2250,6 +2254,7 @@ final class SidebarView: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
+
 /// A machine's compact tree header: laptop/server icon, Title Case name, subtle status dot,
 /// optional collapsed chevron/urgent chip, and a quiet + for a new workspace. Right-click for the machine's menu.
 final class MachineHeader: NSView, HoverRefreshing {
@@ -2477,6 +2482,7 @@ final class SectionHeader: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
+
 /// The Agents panel at the bottom of the sidebar: its header over its own scrolling rows. Hidden parts (the
 /// rows while it is collapsed) are out of the accessibility tree, and its empty space drags the window.
 final class AgentsPanelView: NSView {
@@ -2494,6 +2500,459 @@ final class AgentsPanelView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+}
+
+/// Cute, contextual empty state displayed inside the fixed-height Agents panel whenever no rows match
+/// the active view: a sleepy Clotho loom-bot with floating `z z Z` when all is quiet, or a happy
+/// twinkling bot with a live background summary when agents are humming along under `Needs you`.
+final class AgentsEmptyStateView: NSView {
+    enum Mood: Equatable {
+        case snoozing
+        case humming(working: Int, done: Int)
+    }
+
+    let mascot = AgentsEmptyMascotView()
+    let titleLabel = PassthroughLabel(labelWithString: "Nothing needs you")
+    let subtitleLabel = PassthroughLabel(labelWithString: "All quiet on the loom · agents are snoozing")
+    private let stack = NSStackView()
+    private var mascotWidth: NSLayoutConstraint!
+    private var mascotHeight: NSLayoutConstraint!
+    private var centerYConstraint: NSLayoutConstraint!
+    private var isActive = false
+    private(set) var mood: Mood = .snoozing
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        clipsToBounds = true
+        toolTip = "Agents that need you, finish or are working show here"
+
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.init(200), for: .vertical)
+
+        subtitleLabel.alignment = .center
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.maximumNumberOfLines = 2
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitleLabel.setContentCompressionResistancePriority(.init(200), for: .vertical)
+
+        mascot.translatesAutoresizingMaskIntoConstraints = false
+        mascotWidth = mascot.widthAnchor.constraint(equalToConstant: s(56))
+        mascotHeight = mascot.heightAnchor.constraint(equalToConstant: s(44))
+        mascotWidth.priority = NSLayoutConstraint.Priority(400)
+        mascotHeight.priority = NSLayoutConstraint.Priority(400)
+
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = s(4)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.setContentCompressionResistancePriority(.init(200), for: .vertical)
+        for child in [mascot, titleLabel, subtitleLabel] as [NSView] {
+            stack.addArrangedSubview(child)
+        }
+        stack.setCustomSpacing(s(6), after: mascot)
+        addSubview(stack)
+
+        // Keep every constraint below SidebarView's panel height priorities (450..480) and the window's
+        // (500) so the empty state never pushes the panel open when collapsed or in a short window.
+        centerYConstraint = stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -s(4))
+        let lead = stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: s(14))
+        let trail = stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -s(14))
+        for c in [centerYConstraint!, lead, trail] {
+            c.priority = NSLayoutConstraint.Priority(400)
+        }
+
+        NSLayoutConstraint.activate([
+            mascotWidth, mascotHeight,
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            centerYConstraint, lead, trail,
+        ])
+
+        applyScale()
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(working: Int, done: Int) {
+        let newMood: Mood = (working > 0 || done > 0) ? .humming(working: working, done: done) : .snoozing
+        mood = newMood
+        titleLabel.stringValue = "Nothing needs you"
+        switch newMood {
+        case .snoozing:
+            subtitleLabel.stringValue = "All quiet on the loom · agents are snoozing"
+        case .humming(let w, let d):
+            if w > 0 && d > 0 {
+                subtitleLabel.stringValue = "\(w) working quietly · \(d) done"
+            } else if w > 0 {
+                subtitleLabel.stringValue = "\(w) \(w == 1 ? "agent" : "agents") humming along"
+            } else {
+                subtitleLabel.stringValue = "All caught up · \(d) finished"
+            }
+        }
+        mascot.setMood(isHumming: working > 0 || done > 0)
+        applyColors()
+    }
+
+    func setActive(_ active: Bool) {
+        isActive = active
+        mascot.setAnimating(active)
+    }
+
+    func applyScale() {
+        mascotWidth.constant = s(56)
+        mascotHeight.constant = s(44)
+        titleLabel.font = NSFont.systemFont(ofSize: s(12), weight: .medium)
+        subtitleLabel.font = NSFont.systemFont(ofSize: s(10.5), weight: .regular)
+        stack.spacing = s(3)
+        stack.setCustomSpacing(s(6), after: mascot)
+        centerYConstraint.constant = -s(4)
+        mascot.invalidateIntrinsicContentSize()
+        mascot.needsLayout = true
+    }
+
+    private func applyColors() {
+        withAppearance {
+            titleLabel.textColor = Theme.secondaryText
+            subtitleLabel.textColor = Theme.dimText
+        }
+        mascot.refreshColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    override func layout() {
+        super.layout()
+        // When the panel is dragged very tight, gracefully hide the subtitle so nothing clips.
+        let compact = bounds.height < s(96)
+        if subtitleLabel.isHidden != compact {
+            subtitleLabel.isHidden = compact
+        }
+        mascot.isHidden = bounds.height < s(56)
+    }
+
+    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+}
+
+/// Custom vector Clotho loom-bot illustration rendered with crisp `CAShapeLayer`s:
+/// - Snoozing mood: peaceful curved sleeping eyes, blush cheeks, soft floating `z z Z` bubbles.
+/// - Humming mood: happy smiling eyes, mint-lit antenna, gently twinkling 4-point sparkles.
+/// Respects Reduce Motion and pauses animations automatically when hidden or off-window.
+final class AgentsEmptyMascotView: NSView {
+    private let haloLayer = CAShapeLayer()
+    private let shadowLayer = CAShapeLayer()
+    private let botGroup = CALayer()
+    private let antennaStem = CAShapeLayer()
+    private let antennaTip = CAShapeLayer()
+    private let leftEar = CAShapeLayer()
+    private let rightEar = CAShapeLayer()
+    private let headLayer = CAShapeLayer()
+    private let leftEye = CAShapeLayer()
+    private let rightEye = CAShapeLayer()
+    private let smileLayer = CAShapeLayer()
+    private let leftBlush = CAShapeLayer()
+    private let rightBlush = CAShapeLayer()
+    private let sleepZs: [CATextLayer] = [CATextLayer(), CATextLayer(), CATextLayer()]
+    private let sparkles: [CAShapeLayer] = [CAShapeLayer(), CAShapeLayer(), CAShapeLayer()]
+
+    private var isHumming = false
+    private var wantsAnimation = false
+    private var motionObserver: NSObjectProtocol?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        setAccessibilityElement(false)
+        guard let root = layer else { return }
+
+        root.addSublayer(haloLayer)
+        root.addSublayer(shadowLayer)
+        root.addSublayer(botGroup)
+
+        for sub in [antennaStem, leftEar, rightEar, headLayer, antennaTip, leftBlush, rightBlush, leftEye, rightEye, smileLayer] {
+            botGroup.addSublayer(sub)
+        }
+
+        let zStrings = ["z", "z", "Z"]
+        for (idx, z) in sleepZs.enumerated() {
+            z.string = zStrings[idx]
+            z.alignmentMode = .center
+            z.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            root.addSublayer(z)
+        }
+        for sp in sparkles {
+            root.addSublayer(sp)
+        }
+
+        motionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncAnimations() }
+        }
+        refreshColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let motionObserver { NSWorkspace.shared.notificationCenter.removeObserver(motionObserver) }
+    }
+
+    func setMood(isHumming: Bool) {
+        guard self.isHumming != isHumming else { return }
+        self.isHumming = isHumming
+        needsLayout = true
+        refreshColors()
+        syncAnimations()
+    }
+
+    func setAnimating(_ on: Bool) {
+        wantsAnimation = on
+        syncAnimations()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        for z in sleepZs { z.contentsScale = scale }
+        syncAnimations()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width, h = bounds.height
+        guard w > 4, h > 4 else { return }
+        let unit = min(w / 56.0, h / 44.0)
+        let cx = w * 0.5
+        let cy = h * 0.48
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        botGroup.frame = bounds
+
+        // Soft ambient glow behind the bot
+        let haloR = 17.5 * unit
+        haloLayer.path = CGPath(ellipseIn: CGRect(x: cx - haloR, y: cy - haloR * 0.85, width: haloR * 2, height: haloR * 1.75), transform: nil)
+
+        // Subtle hovering shadow underneath
+        let shW = 20.0 * unit, shH = 3.6 * unit
+        shadowLayer.path = CGPath(ellipseIn: CGRect(x: cx - shW / 2, y: cy - 15.5 * unit, width: shW, height: shH), transform: nil)
+
+        // Rounded squircle bot head
+        let headW = 27.0 * unit, headH = 20.0 * unit
+        let headRect = CGRect(x: cx - headW / 2, y: cy - headH / 2, width: headW, height: headH)
+        headLayer.path = CGPath(roundedRect: headRect, cornerWidth: 8.2 * unit, cornerHeight: 8.2 * unit, transform: nil)
+        headLayer.lineWidth = max(1.0, 1.25 * unit)
+
+        // Cute little ear nubs
+        let earW = 3.2 * unit, earH = 6.2 * unit
+        leftEar.path = CGPath(roundedRect: CGRect(x: headRect.minX - earW * 0.75, y: cy - earH / 2, width: earW, height: earH), cornerWidth: 1.5 * unit, cornerHeight: 1.5 * unit, transform: nil)
+        rightEar.path = CGPath(roundedRect: CGRect(x: headRect.maxX - earW * 0.25, y: cy - earH / 2, width: earW, height: earH), cornerWidth: 1.5 * unit, cornerHeight: 1.5 * unit, transform: nil)
+
+        // Antenna stem + glowing orb tip
+        let stem = CGMutablePath()
+        stem.move(to: CGPoint(x: cx, y: headRect.maxY))
+        stem.addLine(to: CGPoint(x: cx, y: headRect.maxY + 4.4 * unit))
+        antennaStem.path = stem
+        antennaStem.lineWidth = max(1.0, 1.3 * unit)
+        antennaStem.lineCap = .round
+
+        let tipR = 2.4 * unit
+        antennaTip.path = CGPath(ellipseIn: CGRect(x: cx - tipR, y: headRect.maxY + 4.2 * unit - tipR * 0.2, width: tipR * 2, height: tipR * 2), transform: nil)
+
+        // Rosy blush cheeks
+        let blushW = 4.0 * unit, blushH = 2.4 * unit
+        let blushY = cy - 2.6 * unit
+        leftBlush.path = CGPath(ellipseIn: CGRect(x: cx - 9.4 * unit, y: blushY - blushH / 2, width: blushW, height: blushH), transform: nil)
+        rightBlush.path = CGPath(ellipseIn: CGRect(x: cx + 5.4 * unit, y: blushY - blushH / 2, width: blushW, height: blushH), transform: nil)
+
+        // Eyes: happy upward arcs (`◠ ◠`) when humming, sleepy downward arcs (`◡ ◡`) when snoozing
+        let eyeY = cy + 1.2 * unit
+        let eyeW = 4.4 * unit
+        let eyeCurve = (isHumming ? 2.6 : -2.4) * unit
+        func eyePath(centerX: CGFloat) -> CGPath {
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: centerX - eyeW / 2, y: eyeY))
+            p.addQuadCurve(to: CGPoint(x: centerX + eyeW / 2, y: eyeY), control: CGPoint(x: centerX, y: eyeY + eyeCurve))
+            return p
+        }
+        leftEye.path = eyePath(centerX: cx - 5.2 * unit)
+        rightEye.path = eyePath(centerX: cx + 5.2 * unit)
+        for eye in [leftEye, rightEye] {
+            eye.fillColor = nil
+            eye.lineWidth = max(1.1, 1.45 * unit)
+            eye.lineCap = .round
+        }
+
+        // Tiny cozy smile
+        let sm = CGMutablePath()
+        let smY = cy - 3.0 * unit
+        let smHalf = (isHumming ? 2.6 : 1.8) * unit
+        sm.move(to: CGPoint(x: cx - smHalf, y: smY))
+        sm.addQuadCurve(to: CGPoint(x: cx + smHalf, y: smY), control: CGPoint(x: cx, y: smY - (isHumming ? 2.3 : 1.3) * unit))
+        smileLayer.path = sm
+        smileLayer.fillColor = nil
+        smileLayer.lineWidth = max(1.0, 1.25 * unit)
+        smileLayer.lineCap = .round
+
+        // Floating `z z Z` positions (snoozing)
+        let zSpecs: [(dx: CGFloat, dy: CGFloat, fontSize: CGFloat)] = [
+            (15.5, 6.5, 7.5),
+            (19.5, 11.5, 9.0),
+            (23.5, 16.5, 10.5),
+        ]
+        for (idx, z) in sleepZs.enumerated() {
+            let sp = zSpecs[idx]
+            let sz = max(7.0, sp.fontSize * unit)
+            z.font = NSFont.systemFont(ofSize: sz, weight: .semibold)
+            z.fontSize = sz
+            z.frame = CGRect(x: cx + sp.dx * unit - sz * 0.6, y: cy + sp.dy * unit - sz * 0.6, width: sz * 1.2, height: sz * 1.2)
+            z.isHidden = isHumming
+        }
+
+        // Four-point star sparkles (humming)
+        let spSpecs: [(dx: CGFloat, dy: CGFloat, r: CGFloat)] = [
+            (-18.5, 9.5, 3.6),
+            (18.5, 11.0, 4.2),
+            (15.5, -6.0, 2.8),
+        ]
+        for (idx, spLayer) in sparkles.enumerated() {
+            let sp = spSpecs[idx]
+            let sx = cx + sp.dx * unit, sy = cy + sp.dy * unit
+            let r = sp.r * unit, inner = r * 0.28
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: sx, y: sy + r))
+            p.addQuadCurve(to: CGPoint(x: sx + r, y: sy), control: CGPoint(x: sx + inner, y: sy + inner))
+            p.addQuadCurve(to: CGPoint(x: sx, y: sy - r), control: CGPoint(x: sx + inner, y: sy - inner))
+            p.addQuadCurve(to: CGPoint(x: sx - r, y: sy), control: CGPoint(x: sx - inner, y: sy - inner))
+            p.addQuadCurve(to: CGPoint(x: sx, y: sy + r), control: CGPoint(x: sx - inner, y: sy + inner))
+            p.closeSubpath()
+            spLayer.path = p
+            spLayer.isHidden = !isHumming
+        }
+
+        CATransaction.commit()
+    }
+
+    func refreshColors() {
+        withAppearance {
+            let dark = effectiveAppearance.isDark
+            let accentTint: NSColor = isHumming ? Theme.success : Theme.accent
+            let haloAlpha: CGFloat = dark ? (isHumming ? 0.14 : 0.11) : (isHumming ? 0.12 : 0.09)
+            haloLayer.fillColor = accentTint.withAlphaComponent(haloAlpha).cgColor
+            shadowLayer.fillColor = (dark ? NSColor.black.withAlphaComponent(0.32) : NSColor.black.withAlphaComponent(0.08)).cgColor
+
+            let headFill = dark
+                ? Theme.sidebar.blended(withFraction: 0.14, of: .white) ?? Theme.pill
+                : NSColor.white.blended(withFraction: 0.04, of: accentTint) ?? .white
+            headLayer.fillColor = headFill.cgColor
+            headLayer.strokeColor = accentTint.withAlphaComponent(dark ? 0.45 : 0.38).cgColor
+
+            let earColor = accentTint.withAlphaComponent(dark ? 0.36 : 0.30).cgColor
+            leftEar.fillColor = earColor
+            rightEar.fillColor = earColor
+
+            antennaStem.strokeColor = Theme.dimText.withAlphaComponent(0.65).cgColor
+            antennaTip.fillColor = (isHumming ? Theme.success : Theme.accent.withAlphaComponent(0.75)).cgColor
+
+            let faceStroke = (dark ? Theme.foreground.withAlphaComponent(0.86) : Theme.foreground.withAlphaComponent(0.78)).cgColor
+            leftEye.strokeColor = faceStroke
+            rightEye.strokeColor = faceStroke
+            smileLayer.strokeColor = faceStroke
+
+            let blush = NSColor.systemPink.withAlphaComponent(dark ? 0.32 : 0.24).cgColor
+            leftBlush.fillColor = blush
+            rightBlush.fillColor = blush
+
+            let zColor = Theme.accent.withAlphaComponent(dark ? 0.72 : 0.65).cgColor
+            for (idx, z) in sleepZs.enumerated() {
+                z.foregroundColor = zColor
+                z.opacity = Float(0.85 - Double(idx) * 0.16)
+            }
+
+            let sparkleColors: [NSColor] = [Theme.success, Theme.caution, Theme.accent]
+            for (idx, sp) in sparkles.enumerated() {
+                sp.fillColor = sparkleColors[idx % sparkleColors.count].withAlphaComponent(dark ? 0.85 : 0.75).cgColor
+            }
+        }
+    }
+
+    private func syncAnimations() {
+        let shouldAnimate = wantsAnimation && window != nil && !isHidden && !AgentMarkView.reducesMotion()
+            && NSClassFromString("XCTestCase") == nil
+
+        botGroup.removeAnimation(forKey: "clothoBotFloat")
+        haloLayer.removeAnimation(forKey: "clothoHaloBreath")
+        for z in sleepZs { z.removeAnimation(forKey: "clothoSleepZ") }
+        for sp in sparkles { sp.removeAnimation(forKey: "clothoSparkle") }
+
+        guard shouldAnimate else { return }
+
+        // Gentle vertical breathing hover for the bot
+        let bob = CABasicAnimation(keyPath: "transform.translation.y")
+        bob.fromValue = -1.2
+        bob.toValue = 1.6
+        bob.duration = isHumming ? 2.2 : 3.0
+        bob.autoreverses = true
+        bob.repeatCount = .infinity
+        bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        botGroup.add(bob, forKey: "clothoBotFloat")
+
+        // Subtle ambient halo breath
+        let halo = CABasicAnimation(keyPath: "opacity")
+        halo.fromValue = 0.65
+        halo.toValue = 1.0
+        halo.duration = isHumming ? 2.2 : 3.0
+        halo.autoreverses = true
+        halo.repeatCount = .infinity
+        halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        haloLayer.add(halo, forKey: "clothoHaloBreath")
+
+        if isHumming {
+            // Twinkling sparkles
+            for (idx, sp) in sparkles.enumerated() {
+                let twinkle = CAKeyframeAnimation(keyPath: "opacity")
+                twinkle.values = [0.25, 1.0, 0.25]
+                twinkle.keyTimes = [0.0, 0.5, 1.0]
+                twinkle.duration = 2.4
+                twinkle.beginTime = CACurrentMediaTime() + Double(idx) * 0.7
+                twinkle.repeatCount = .infinity
+                twinkle.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                sp.add(twinkle, forKey: "clothoSparkle")
+            }
+        } else {
+            // Soft staggered drifting `z z Z`
+            for (idx, z) in sleepZs.enumerated() {
+                let driftY = CABasicAnimation(keyPath: "transform.translation.y")
+                driftY.fromValue = -2.0
+                driftY.toValue = 4.5
+                let driftX = CABasicAnimation(keyPath: "transform.translation.x")
+                driftX.fromValue = -1.0
+                driftX.toValue = 2.2
+                let fade = CAKeyframeAnimation(keyPath: "opacity")
+                fade.values = [0.0, 0.85, 0.65, 0.0]
+                fade.keyTimes = [0.0, 0.25, 0.72, 1.0]
+                let group = CAAnimationGroup()
+                group.animations = [driftY, driftX, fade]
+                group.duration = 3.2
+                group.beginTime = CACurrentMediaTime() + Double(idx) * 0.95
+                group.repeatCount = .infinity
+                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                z.add(group, forKey: "clothoSleepZ")
+            }
+        }
+    }
 }
 
 /// One clickable segment inside `AgentsPanelHeader`'s filter bar (`All 4`, `● 1`, `● 1`, `◌ 2`).
@@ -3071,6 +3530,7 @@ private final class FlippedView: NSView {
     }
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
+
 
 /// A row of the sidebar's workspace list: the name in line with the machine's, and on the trailing edge the
 /// workspace's agents chip (its most urgent agent state, and how many of its agents are in it) and a quiet
