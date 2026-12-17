@@ -1,9 +1,11 @@
-# Status and handoff (2026-12-17, after clothod 0.1.42, relay 03349ad4, Mac 1.0.35, iOS 202612160905)
+# Status and handoff (2026-12-17, after clothod 0.1.42, relay 03349ad4, Mac 1.0.36, iOS 202612160905)
 
 CLAUDE.md has the rules, including Shipping (ship verified work without asking) and the Mac's disk
 rule. This file has where things stand. The main session keeps it current.
 
 ## Where things stand
+
+- **Mac 1.0.36**, build 202612171604 (796281f, clothod 0.1.42 bundled), is public: tighter sidebar left alignment (explicit `+8 / -10 pt` column constraints instead of stack `edgeInsets`, locking machine icons, tree guides, Agents chevron, and agent marks onto one vertical rail under the traffic lights) and a custom whisper-thin `SidebarScroller` overlay scrollbar (`3.5 pt`, low opacity) clear of tab counts and `+` buttons. Verified 83/83 sidebar/drag/hover/selection/scale tests + dark/light snapshots on the build Mac. Published to clotho.app (feed, redirect, and zip checked live, sha256 1fd2ec38…, notarization dde78c86-832b-46d0-85a7-8c71c31dc906).
 
 - **Mac 1.0.35**, build 202612171550 (26217bc, clothod 0.1.42 bundled), is public: compact tree sidebar with Option B design (user, 2026-12-17): machine headers show laptop/server icons, Title Case names in `secondaryText`, subtle hover/collapsed chevron, and 1 pt vertical tree guides beneath each expanded machine; workspace rows are tighter (`s(23)` tall, `s(1)` spacing, `s(8)` group spacing), hide single-tab counts, show quiet monospaced digits for multi-tab workspaces, and use semantic `AgentChip` badges (spinning ring + count for working, `!` + count for Needs you/Error, check circle for Done); the Agents panel replaces stacked section/disclosure headers with an equal-width segmented filter bar (`All`, `Needs you`, `Done`, `Working`) that auto-resets to `All` when a filtered bucket empties, and renders Needs you, Error, and Done-with-message as calm 2-line cards. Mac suite on the build Mac: 650 tests (18 skipped), all sidebar/selection/scale suites 70/70 passed (two timing flakes `AgentAnswerReplyPathTests` and `NewWorkspaceRenameTests` passed 11/11 on isolated rerun). Published to clotho.app (feed, redirect, and zip checked live, sha256 7a49cd82…, notarization fe800ace-7b9b-4ac6-b5aa-8ee5174341e1).
 
