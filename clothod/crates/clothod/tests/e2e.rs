@@ -8801,6 +8801,99 @@ async fn antigravity_hooks_and_psp_together() {
     wait_agent(&c, p, "cleared when agy exits", |a| a.is_null()).await;
 }
 
+/// Codex speaks OSC 7501 natively (`app=codex`) and uses its `notify` hook for turn completion.
+/// During Turn 1, OSC 7501 promotes it from `detected` to `osc` so stray BELs do not leave
+/// `attention` stuck and `blocked` -> `working` clears `Needs you`. After Turn 1's `--codex-notify`
+/// promotes it to `hook` (keeping its session), Turn 2's OSC 7501 `working` -> `blocked` -> `working`
+/// -> `idle` transitions work cleanly without losing the session.
+#[tokio::test]
+async fn codex_osc_7501_and_notify_hook_together() {
+    let env = env_with(&[("CLOTHOD_TEST_OSC_REFILL_MS", "50"), ("CLOTHOD_TEST_SETTLE_MS", "0")]);
+    let c = env.client().await;
+    let dir = env.dir.path();
+    let p = new_pane(&c, sh()).await;
+    let b = test_bin();
+    let thread = "019a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8";
+    let payload = json!({
+        "type": "agent-turn-complete",
+        "thread-id": thread,
+        "last-assistant-message": "Finished Turn 1.",
+        "input-messages": ["Run tests"],
+    })
+    .to_string();
+    let codex = dir.join("scripts/codex");
+    script_file(
+        &codex,
+        &format!(
+            "#!/bin/sh\n\
+             printf '\\033]7501;state=working:app=codex\\033\\\\'\n\
+             read x\n\
+             printf '\\007'\n\
+             read x\n\
+             printf '\\033]7501;state=blocked:kind=permission:app=codex\\033\\\\'\n\
+             read x\n\
+             printf '\\033]7501;state=working:app=codex\\033\\\\'\n\
+             read x\n\
+             '{}' report --codex-notify '{}'\n\
+             read x\n\
+             printf '\\033]7501;state=working:app=codex\\033\\\\'\n\
+             read x\n\
+             printf '\\033]7501;state=blocked:kind=permission:app=codex\\033\\\\'\n\
+             read x\n\
+             printf '\\033]7501;state=working:app=codex\\033\\\\'\n\
+             read x\n\
+             printf '\\033]7501;state=idle:app=codex\\033\\\\'\n\
+             read x\n",
+            b,
+            payload
+        ),
+    );
+    c.input(p, format!("{}\r", codex.display()).as_bytes());
+    let step = || c.input(p, b"\r");
+
+    // Turn 1 starts via OSC 7501: promoted to `osc`, no attention.
+    let a = wait_agent(&c, p, "turn 1 working", |a| a["kind"] == "codex" && a["source"] == "osc" && a["state"] == "running").await;
+    assert_eq!(a["attention"], false, "{a}");
+
+    // Stray BEL while Codex is reporting OSC 7501 does not stick `attention`.
+    step();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let a = pane_agent(&c, p).await;
+    assert_eq!((a["source"].clone(), a["state"].clone(), a["attention"].clone()), (json!("osc"), json!("running"), json!(false)), "{a}");
+
+    // Mid-turn permission wait, then resumed working clears `attention`.
+    step();
+    let a = wait_agent(&c, p, "turn 1 blocked", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    assert_eq!(a["message"], "Needs your permission", "{a}");
+    step();
+    let a = wait_agent(&c, p, "turn 1 resumed", |a| a["state"] == "running" && a["attention"] == false).await;
+    assert_eq!(a["message"], Value::Null, "{a}");
+
+    // Turn 1 ends via `--codex-notify`: upgrades to `hook` with session and `done` alert.
+    step();
+    let a = wait_agent(&c, p, "turn 1 notify done", |a| a["source"] == "hook" && a["state"] == "done").await;
+    assert_eq!((a["session"].clone(), a["attention"].clone(), a["message"].clone()), (json!(thread), json!(true), json!("Finished Turn 1.")), "{a}");
+
+    // Turn 2 starts via OSC 7501 `working`: clears Turn 1's `done` attention and keeps session.
+    step();
+    let a = wait_agent(&c, p, "turn 2 working", |a| a["state"] == "running" && a["attention"] == false).await;
+    assert_eq!((a["source"].clone(), a["session"].clone()), (json!("hook"), json!(thread)), "{a}");
+
+    // Turn 2 permission wait -> resumed -> interrupted (`idle`) rests cleanly.
+    step();
+    let a = wait_agent(&c, p, "turn 2 blocked", |a| a["state"] == "waiting" && a["attention"] == true).await;
+    assert_eq!((a["source"].clone(), a["message"].clone()), (json!("hook"), json!("Needs your permission")), "{a}");
+    step();
+    let a = wait_agent(&c, p, "turn 2 resumed", |a| a["state"] == "running" && a["attention"] == false).await;
+    assert_eq!(a["session"], thread, "{a}");
+    step();
+    let a = wait_agent(&c, p, "turn 2 idle", |a| a["state"] == "done" && a["idle"] == true).await;
+    assert_eq!((a["source"].clone(), a["attention"].clone(), a["session"].clone()), (json!("hook"), json!(false), json!(thread)), "{a}");
+
+    step();
+    wait_agent(&c, p, "cleared when codex exits", |a| a.is_null()).await;
+}
+
 // ---- Antigravity as agy 1.5.27 prints it: idle is not a finished turn ------------------------
 //
 // The reports below are the bytes observed from agy 1.5.27: BEL-terminated, and the query sits

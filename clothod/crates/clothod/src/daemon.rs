@@ -3393,9 +3393,11 @@ impl Daemon {
                             a.state = "waiting".into();
                             a.message = None;
                             a.message_from_output = false;
+                            a.osc_blocked = false;
                             a.guess = false;
                             self.set_agent(p, Some(a.clone()));
                         }
+                        a.osc_blocked = false;
                         a.attention = true;
                         self.set_agent(p, Some(a));
                         self.broadcast("bell", json!({"pane": p.id}));
@@ -3582,19 +3584,19 @@ impl Daemon {
     /// What the pane's output asks for (a notification, or an OSC 7501 state), within the
     /// pane's limits.
     ///
-    /// - A hook-reported agent speaks for itself: nothing here touches it. The one exception is
-    ///   a kind that speaks OSC 7501 (`kinds::speaks_psp`) and has no hook for "it asks the
-    ///   user": its own `blocked` report makes it wait, and the `working` that follows ends
-    ///   that wait (`osc_hook_blocked`).
-    /// - A detected agent takes a notification the way it takes a BEL. A detected agent of a
-    ///   `speaks_psp` kind whose OSC 7501 report names that kind becomes its own reporter: the
-    ///   pane's agent turns into one of source `osc` with the reported state.
-    /// - Otherwise the pane gets, or keeps, an agent of source `osc`. While that is of a
-    ///   `speaks_psp` kind and its program runs, a plain notification is ignored: its 7501
-    ///   state already said it.
+    /// - A hook-reported agent speaks for itself: nothing here touches it. The exception is a
+    ///   kind that speaks OSC 7501 (`kinds::speaks_psp`) and whose hooks do not cover every
+    ///   lifecycle state (Antigravity lacks a permission hook; Codex's `notify` hook only reports
+    ///   turn completion): its own OSC 7501 reports fill those gaps (`osc_hook_blocked`).
+    /// - A detected agent whose own OSC 7501 report arrives (`app` matches its kind) becomes its
+    ///   own reporter: the pane's agent turns into one of source `osc` with the reported state.
+    ///   Any other detected agent takes a notification or `blocked` like a BEL, and clears a
+    ///   non-notification `blocked` wait when the matching `working`, `idle`, or `clear` arrives.
+    /// - Otherwise the pane gets, or keeps, an agent of source `osc`. While that is a known agent
+    ///   and its program runs, a plain notification is ignored: its 7501 state already said it.
     /// - `idle` (a `silent` done) ends the program's own `blocked` and clears its attention. It
     ///   never touches an alert: a raised `done` or `error`, or a notification's wait, stays.
-    /// - A `done` from an `osc` agent of a `speaks_psp` kind that has not worked
+    /// - A `done` from an `osc` agent of a known agent kind that has not worked
     ///   (`Agent::worked`) is read as `idle`. Any other program's first `done` is a `done`: a
     ///   script that only ever prints `done` alerts.
     ///
@@ -3603,11 +3605,12 @@ impl Daemon {
     /// unless a newer report came first.
     fn osc_state(&self, p: &mut Pane, mut r: OscReport) {
         let speaks = crate::kinds::speaks_psp;
+        let known_osc = |k: &str| speaks(k) || crate::kinds::known(k);
         // The program states its own status over OSC 7501: its notification says nothing more.
         // (A status the user has seen still stands for its running program.) Only while that
         // program runs: once it is gone, what it left in the pane (its `done` or `error`) is
         // over like a status the user has seen, and the notification is another program's.
-        let left = r.notification && p.agent.as_ref().is_some_and(|a| a.source == "osc" && speaks(&a.kind));
+        let left = r.notification && p.agent.as_ref().is_some_and(|a| a.source == "osc" && known_osc(&a.kind));
         if left && p.agent.as_ref().is_some_and(|a| owner::known_alive(p.pid, a.owner())) {
             return;
         }
@@ -3617,22 +3620,40 @@ impl Daemon {
         let seen = p.agent.clone().filter(|a| a.seen || left);
         let seen_owner = seen.as_ref().filter(|a| a.source == "osc" && !left).map(Agent::owner);
         let cur = p.agent.clone().filter(|a| !a.seen && !left);
+        // A hook-reported agent whose own OSC 7501 report this is (`clear` may omit `app`).
+        let own_hook = |a: &Agent| !r.notification && speaks(&a.kind) && (r.kind.as_deref() == Some(a.kind.as_str()) || (r.clear && r.kind.is_none()));
         // A detected agent whose own OSC 7501 report this is: it takes over below.
-        let own = |a: &Agent| !r.notification && speaks(&a.kind) && r.kind.as_deref() == Some(a.kind.as_str());
+        let own_detected = |a: &Agent| !r.notification && !r.clear && r.kind.as_deref() == Some(a.kind.as_str());
         match cur.as_ref().map(|a| a.source) {
             Some("hook") => {
                 let a = cur.unwrap();
-                if !a.pane_bound && own(&a) {
+                if !a.pane_bound && own_hook(&a) {
                     self.osc_hook_blocked(p, a, r);
                 }
                 return;
             }
-            Some("detected") if !own(cur.as_ref().unwrap()) => {
+            Some("detected") if !own_detected(cur.as_ref().unwrap()) => {
+                let mut a = cur.unwrap();
+                if !r.notification && (r.state == "running" || (r.state == "done" && r.silent) || r.clear) {
+                    if a.osc_blocked {
+                        a.osc_blocked = false;
+                        a.message = None;
+                        a.message_from_output = false;
+                        a.attention = false;
+                        if r.state == "running" {
+                            a.state = "running".into();
+                            a.guess = false;
+                        } else {
+                            a.guess = true;
+                        }
+                        self.set_agent(p, Some(a));
+                    }
+                    return;
+                }
                 // Only what calls the user; detection goes on guessing the rest.
                 if r.state != "waiting" || r.clear {
                     return;
                 }
-                let mut a = cur.unwrap();
                 if a.attention && a.message == r.message {
                     return;
                 }
@@ -3643,6 +3664,7 @@ impl Daemon {
                 }
                 // The text is the pane's output, whatever the agent: never for the model.
                 a.message_from_output = true;
+                a.osc_blocked = !r.notification;
                 if a.state != "waiting" {
                     a.state = "waiting".into();
                     a.message = r.message.clone();
@@ -3677,9 +3699,9 @@ impl Daemon {
             || detected.as_ref().is_some_and(|a| !a.guess && a.state == "running");
         // The kind the report is for: the one it names, else the pane's `osc` agent's (or the
         // seen one's that it replaces).
-        let rests_first = r.kind.as_deref().or(osc.as_ref().or(seen.as_ref().filter(|a| a.source == "osc" && !left)).map(|a| a.kind.as_str())).is_some_and(speaks);
-        // A `done` before any work ended nothing: the program is at rest. Only for a kind that
-        // speaks the protocol (Antigravity prints `done` where it means `idle`, as it starts):
+        let rests_first = r.kind.as_deref().or(osc.as_ref().or(seen.as_ref().filter(|a| a.source == "osc" && !left)).map(|a| a.kind.as_str())).is_some_and(known_osc);
+        // A `done` before any work ended nothing: the program is at rest. Only for a known agent
+        // kind (interactive agents may print `done` where they mean `idle`, as they start):
         // any other program's `done` is its whole report, and alerts. A held `done` was judged
         // when it arrived.
         if r.state == "done" && !r.silent && !r.notification && !was_held && !worked && rests_first {
@@ -3738,13 +3760,18 @@ impl Daemon {
         // Work it reports now, or a turn's end (only taken as one after work, above).
         a.worked = worked || r.state == "running" || (r.state == "done" && !r.silent);
         // What the detected agent leaves to the `osc` one that replaces it (`detect_agent`
-        // carries the same the other way).
+        // carries the same the other way). The agent's own word that it works or rests clears
+        // any earlier detection/BEL attention instead of carrying it forward.
         if let Some(o) = &detected {
-            (a.attention, a.quiet, a.needs_user, a.tier, a.attention_id) = (o.attention, o.quiet, o.needs_user.filter(|_| o.attention), o.tier, o.attention_id);
-            // Detection often reads a quiet agent as waiting before its own report says so:
-            // the same state from the agent itself is news (as a hook taking over is).
-            if r.state == "waiting" {
-                a.attention = true;
+            if r.state == "running" || r.silent {
+                a.attention = false;
+            } else {
+                (a.attention, a.quiet, a.needs_user, a.tier, a.attention_id) = (o.attention, o.quiet, o.needs_user.filter(|_| o.attention), o.tier, o.attention_id);
+                // Detection often reads a quiet agent as waiting before its own report says so:
+                // the same state from the agent itself is news (as a hook taking over is).
+                if r.state == "waiting" {
+                    a.attention = true;
+                }
             }
         }
         if let Some(kind) = r.kind {
@@ -3765,23 +3792,44 @@ impl Daemon {
     }
 
     /// An OSC 7501 report by a hook-reported agent `a` of a kind that speaks the protocol, naming
-    /// itself (`osc_state` checked that). Its hooks have no event for "it asks the user", so:
+    /// itself (`osc_state` checked that). Its hooks do not cover every state, so:
     /// - `blocked` makes it wait, with the report's text (the pane's output: never for the
     ///   model), within the pane's rise and update limits. A refused rise is held, as in
     ///   `osc_state`;
     /// - `working`, while it waits because of such a report, sets it running again and clears
-    ///   attention as a hook's `running` does;
-    /// - `idle`, while it waits because of such a report, ends that wait too (the user answered,
-    ///   and no work followed): it rests, as a `done` that raises nothing (`silent`). The turn
-    ///   is over with it: its prompt and tool are cleared, and an open turn is closed
-    ///   (`close_turn_at_rest`).
+    ///   attention as a hook's `running` does. For a kind whose hook only reports turn completion
+    ///   (Codex: `!hooks_report_session_start`), `working` also starts a new turn from `done`,
+    ///   `error`, `starting`, or any wait (keeping `session`);
+    /// - `idle` (or `clear`), while it waits because of such a report — or while a turn-end-only
+    ///   hooked agent is `running` — ends that wait/turn: it rests, as a `done` that raises
+    ///   nothing (`silent`), closing any open turn (`close_turn_at_rest`);
+    /// - `error`, for a turn-end-only hooked agent, raises an error alert (within the pane's
+    ///   limits, plain text).
     ///
     /// Everything else is ignored whole: the hooks say it.
     fn osc_hook_blocked(&self, p: &mut Pane, mut a: Agent, r: OscReport) {
         let was_held = r.held_owner.is_some();
+        let notify_only = !crate::kinds::hooks_report_session_start(&a.kind);
         // A newer report of its own replaces a held one.
         p.osc.held = None;
         if r.clear {
+            if (a.osc_blocked && a.state == "waiting") || (notify_only && a.state == "running") {
+                a.state = "done".into();
+                a.silent = true;
+                a.needs_user_fixed = Some(false);
+                a.message = None;
+                a.message_from_output = false;
+                a.osc_blocked = false;
+                a.settling = false;
+                a.stalled = false;
+                let prompt = a.prompt.take();
+                (a.tool, a.tool_input) = (None, None);
+                a.choices.clear();
+                a.questions.clear();
+                a.question = None;
+                self.set_agent(p, Some(a));
+                self.close_turn_at_rest(p, prompt);
+            }
             return;
         }
         match r.state {
@@ -3819,6 +3867,7 @@ impl Daemon {
                 self.set_agent(p, Some(a));
             }
             "running" if a.osc_blocked && a.state == "waiting" => {
+                p.agent_last_activity = Instant::now();
                 a.state = "running".into();
                 a.message = None;
                 a.message_from_output = false;
@@ -3829,8 +3878,33 @@ impl Daemon {
                 a.question = None;
                 self.set_agent(p, Some(a));
             }
+            "running" if notify_only => {
+                p.agent_last_activity = Instant::now();
+                if a.state == "running" {
+                    return;
+                }
+                a.state = "running".into();
+                a.silent = false;
+                a.needs_user_fixed = None;
+                a.settling = false;
+                a.stalled = false;
+                a.stalled_alerted = false;
+                a.osc_blocked = false;
+                a.message = None;
+                a.message_from_output = false;
+                a.tail = None;
+                a.prompt = None;
+                (a.tool, a.tool_input) = (None, None);
+                a.choices.clear();
+                a.questions.clear();
+                a.question = None;
+                a.last_turn_id = None;
+                a.turn_started = Some(unix_now());
+                a.turn_git_token = self.pane_git_changes(p).and_then(|c| c.get("token").and_then(Value::as_str).map(String::from));
+                self.set_agent(p, Some(a));
+            }
             // Not `running`: no hook follows a rest, and the stall check would alert on it.
-            "done" if r.silent && a.osc_blocked && a.state == "waiting" => {
+            "done" if r.silent && ((a.osc_blocked && a.state == "waiting") || (notify_only && a.state == "running")) => {
                 a.state = "done".into();
                 a.silent = true;
                 a.needs_user_fixed = Some(false);
@@ -3838,6 +3912,7 @@ impl Daemon {
                 a.message_from_output = false;
                 a.osc_blocked = false;
                 a.settling = false;
+                a.stalled = false;
                 // The turn it waited in is over: nothing of it is left on an agent at rest.
                 let prompt = a.prompt.take();
                 (a.tool, a.tool_input) = (None, None);
@@ -3846,6 +3921,38 @@ impl Daemon {
                 a.question = None;
                 self.set_agent(p, Some(a));
                 self.close_turn_at_rest(p, prompt);
+            }
+            "error" if notify_only => {
+                if a.state == "error" && a.attention && a.message == r.message {
+                    return;
+                }
+                if a.attention {
+                    if !p.osc.update() {
+                        p.osc.drop_one();
+                        return;
+                    }
+                } else if !p.osc.rise() {
+                    if !was_held {
+                        p.osc.drop_one();
+                    }
+                    let owner = r.held_owner.unwrap_or_else(|| owner::resolve(p.pid, None, None));
+                    p.osc.held = Some(OscReport { held_owner: Some(owner), ..r });
+                    return;
+                }
+                a.message_from_output = true;
+                a.osc_blocked = false;
+                a.stalled = false;
+                a.settling = false;
+                a.silent = false;
+                a.needs_user_fixed = None;
+                if a.state != "error" {
+                    a.state = "error".into();
+                    a.message = r.message.clone();
+                    self.set_agent(p, Some(a.clone()));
+                }
+                a.message = r.message;
+                a.attention = true;
+                self.set_agent(p, Some(a));
             }
             _ => {}
         }
@@ -4538,7 +4645,8 @@ impl Daemon {
                     // the program's own first word that it rests stands over what detection
                     // read from its output (a BEL), so an idle agent never has attention.
                     let rests = a.silent && old.as_ref().is_some_and(|o| o.state == "waiting" || (o.source == "detected" && a.source == "osc"));
-                    a.attention = had && !working && !rests;
+                    let osc_unblocked = !a.osc_blocked && old.as_ref().is_some_and(|o| o.source == "detected" && o.osc_blocked);
+                    a.attention = had && !working && !rests && !osc_unblocked;
                     a.settling = false;
                     a.active_review = false;
                     a.tier = if a.attention {
@@ -8297,6 +8405,129 @@ mod tests {
             d.set_agent(&mut p, Some(waiting));
             d.osc_state(&mut p, psp("claude", "running", None));
             assert_eq!(p.agent.as_ref().unwrap().state, "waiting");
+        });
+    }
+
+    /// Codex speaks OSC 7501 natively, while its `notify` hook only reports turn completion.
+    /// Detected Codex promotes to `osc` (clearing any earlier BEL attention on `working`/`idle`),
+    /// and hooked Codex uses its own OSC 7501 reports for Turn 2+ `working`, `blocked`, `idle`,
+    /// `error`, and `clear` while preserving its session and `done` alerts.
+    #[test]
+    fn codex_osc_7501_promotes_detected_and_drives_hooked_turns() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+            let mut p = test_pane();
+
+            // Detected Codex stuck with BEL attention while `detect_agent` guessed `running`.
+            let mut det = Agent::blank("codex", "running", "detected");
+            det.guess = true;
+            det.attention = true;
+            det.needs_user = Some(true);
+            p.agent = Some(det);
+
+            // Codex's own `working` promotes to `osc` and clears stale BEL attention.
+            d.osc_state(&mut p, psp("codex", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.attention), ("osc", "codex", "running", false));
+
+            // Mid-turn permission wait and resume.
+            d.osc_state(&mut p, psp("codex", "waiting", Some("Needs your permission")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention, a.message.as_deref()), ("osc", "waiting", true, Some("Needs your permission")));
+            d.osc_state(&mut p, psp("codex", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention, a.message.as_deref()), ("osc", "running", false, None));
+
+            // Hooked Codex after Turn 1's `--codex-notify` (`done`, settled with session & attention).
+            let mut p = test_pane();
+            let mut hook = Agent::blank("codex", "done", "hook");
+            hook.session = Some("019a-codex-thread".into());
+            hook.message = Some("Turn 1 complete.".into());
+            hook.attention = true;
+            hook.needs_user = Some(false);
+            p.agent = Some(hook);
+            assert!(p.agent.as_ref().unwrap().attention);
+
+            // A stray `clear` or `idle` after `--codex-notify` never wipes Turn 1's `done` alert.
+            d.osc_state(&mut p, OscReport { clear: true, ..OscReport::default() });
+            d.osc_state(&mut p, OscReport { state: "done", silent: true, exit_clears: true, kind: Some("codex".into()), ..OscReport::default() });
+            assert_eq!((p.agent.as_ref().unwrap().state.as_str(), p.agent.as_ref().unwrap().attention), ("done", true));
+
+            // Turn 2 starts (`working`): clears Turn 1's attention and keeps session + hook source.
+            d.osc_state(&mut p, psp("codex", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention, a.session.as_deref()), ("hook", "running", false, Some("019a-codex-thread")));
+            assert!(a.turn_started.is_some());
+
+            // Mid-turn permission wait, then `clear` (no `app`, as Codex emits `state=clear`) ends it.
+            d.osc_state(&mut p, psp("codex", "waiting", Some("Needs your permission")));
+            let a = p.agent.clone().unwrap();
+            assert!(a.attention && a.osc_blocked && a.state == "waiting");
+            d.osc_state(&mut p, OscReport { clear: true, ..OscReport::default() });
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.silent, a.attention, a.osc_blocked), ("done", true, false, false));
+
+            // Cancelled Turn 3: `working` -> `idle` puts hooked Codex cleanly at rest.
+            d.osc_state(&mut p, psp("codex", "running", None));
+            assert_eq!(p.agent.as_ref().unwrap().state, "running");
+            d.osc_state(&mut p, OscReport { state: "done", silent: true, exit_clears: true, kind: Some("codex".into()), ..OscReport::default() });
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.silent, a.attention), ("done", true, false));
+
+            // Turn 4 error raises an alert, then `working` clears it.
+            d.osc_state(&mut p, psp("codex", "error", Some("API error")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.attention, a.message.as_deref()), ("error", true, Some("API error")));
+            d.osc_state(&mut p, psp("codex", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.state.as_str(), a.attention, a.message.as_deref()), ("running", false, None));
+        });
+    }
+
+    /// Any detected agent that emits its own OSC 7501 (`app` matches its kind) promotes to `osc`
+    /// instead of trapping `blocked` without `working`/`idle`; unnamed or subprocess OSC 7501
+    /// `blocked` on a detected agent clears when its matching `working`/`idle`/`clear` arrives.
+    #[test]
+    fn any_detected_agent_speaking_osc_7501_promotes_and_unblocks_cleanly() {
+        in_runtime(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let d = test_daemon(dir.path());
+
+            // Detected Gemini speaking its own OSC 7501: blocked -> working clears attention.
+            let mut p = test_pane();
+            p.agent = Some(Agent::blank("gemini", "running", "detected"));
+            d.osc_state(&mut p, psp("gemini", "waiting", Some("Allow write?")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.attention), ("osc", "gemini", "waiting", true));
+            d.osc_state(&mut p, psp("gemini", "running", None));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention), ("osc", "running", false));
+
+            // Detected unhooked Claude emitting `done` on startup before any `working` rests as idle.
+            let mut p = test_pane();
+            p.agent = Some(Agent::blank("claude", "starting", "detected"));
+            d.osc_state(&mut p, psp("claude", "done", Some("Ready")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.kind.as_str(), a.state.as_str(), a.silent, a.attention), ("osc", "claude", "done", true, false));
+
+            // Subprocess / unnamed OSC 7501 `blocked` on a detected agent clears on `working` or `idle`,
+            // even if `detect_agent` flipped state to guessed `running` in between.
+            let mut p = test_pane();
+            p.agent = Some(Agent::blank("aider", "running", "detected"));
+            d.osc_state(&mut p, psp("terraform", "waiting", Some("Apply plan?")));
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.state.as_str(), a.attention, a.osc_blocked), ("detected", "waiting", true, true));
+            // Simulate `detect_agent` guessing `running` while still `osc_blocked`.
+            let mut guessed = a;
+            guessed.state = "running".into();
+            guessed.guess = true;
+            d.set_agent(&mut p, Some(guessed));
+            assert!(p.agent.as_ref().unwrap().attention);
+            // Subprocess reports `idle`: clears `osc_blocked` and `attention`.
+            d.osc_state(&mut p, OscReport { state: "done", silent: true, exit_clears: true, kind: Some("terraform".into()), ..OscReport::default() });
+            let a = p.agent.clone().unwrap();
+            assert_eq!((a.source, a.attention, a.osc_blocked, a.message.as_deref()), ("detected", false, false, None));
         });
     }
 

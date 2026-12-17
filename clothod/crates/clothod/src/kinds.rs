@@ -2,8 +2,8 @@
 //! called, and which kinds clothod can resume. docs/protocol.md, "Agents".
 //!
 //! Hooks (`clothod hooks`, see `agents.rs`) exist for claude, codex, antigravity and copilot.
-//! Antigravity (`agy`) also reports its own state over `OSC 7501` ([`speaks_psp`]). The name
-//! `antigravity` is also the Antigravity desktop app's: started in a pane's foreground it is
+//! Antigravity (`agy`) and Codex also report their own state over `OSC 7501` ([`speaks_psp`]). The
+//! name `antigravity` is also the Antigravity desktop app's: started in a pane's foreground it is
 //! found as this kind too (on the dev box the `antigravity` binary is that app).
 //!
 //! The other kinds are found by their process name only, and their state comes from the screen
@@ -84,9 +84,9 @@ pub fn hooks_report_session_start(kind: &str) -> bool {
 }
 
 /// The kinds that speak the terminal's agent-state protocol: clothod answers their
-/// `OSC 7501;?` query, and trusts the state their own `OSC 7501` reports over what it detects.
+/// `OSC 7501;?` query, and trusts the state their own `OSC 7501` reports alongside their hooks.
 pub fn speaks_psp(kind: &str) -> bool {
-    kind == "antigravity"
+    matches!(kind, "antigravity" | "codex")
 }
 
 /// Longest kind name, in bytes.
@@ -173,9 +173,10 @@ mod tests {
     }
 
     #[test]
-    fn only_antigravity_speaks_psp() {
+    fn antigravity_and_codex_speak_psp() {
         assert!(speaks_psp("antigravity"));
-        for k in ["claude", "codex", "gemini", "agy", "opencode", "copilot", "aider", "amp", "cursor", "other", ""] {
+        assert!(speaks_psp("codex"));
+        for k in ["claude", "gemini", "agy", "opencode", "copilot", "aider", "amp", "cursor", "other", ""] {
             assert!(!speaks_psp(k), "{k}");
         }
     }
